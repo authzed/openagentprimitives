@@ -1,0 +1,44 @@
+export const meta = {
+  title: 'SandboxExecutionAuthority',
+  section: 'Reference',
+  group: 'CRD reference',
+  order: 3180,
+  description: 'SandboxExecutionAuthority is opt-in installation execution authority.',
+}
+
+# SandboxExecutionAuthority
+
+**Group** `agentprimitives.authzed.com` · **Scope** Namespaced
+
+SandboxExecutionAuthority is opt-in installation execution authority. Any spec
+generation change fences existing attempts, including disable/enable cycles
+which occur entirely between controller observations. Deletion denies grants.
+
+## Spec
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `spec.enabled` \* | `boolean` |  |
+| `spec.installationID` \* | `string` |  |
+| `spec.signingSecretName` \* | `string` | SigningSecretName pins the trusted issuer credential into the durable epoch. |
+| `spec.transportSecretName` \* | `string` | TransportSecretName names a trusted bridge credential Secret in this namespace. |
+
+<small>\* required</small>
+
+## Status
+
+Status is controller-owned (observed state).
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `status.authorityGeneration` | `integer (int64)` |  |
+| `status.credentialDigest` | `string` |  |
+| `status.credentialUID` | `string` |  |
+| `status.credentialVersion` | `string` |  |
+| `status.enabled` | `boolean` |  |
+| `status.observedGeneration` | `integer (int64)` |  |
+| `status.signingCredentialUID` | `string` |  |
+| `status.signingCredentialVersion` | `string` |  |
+
+<small>\* required</small>
+

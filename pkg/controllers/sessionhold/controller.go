@@ -38,6 +38,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"github.com/google/uuid"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -70,7 +71,8 @@ import (
 // rather than panicking, so a misconfigured test fixture fails loudly instead
 // of crashing the process.
 type Reconciler struct {
-	Client client.Client
+	Client    client.Client
+	APIReader client.Reader
 
 	// Memory is the operator's signing memory facade (opSigned in
 	// internal/cmd/operator/main.go). Used to read the session's plan-gate log
@@ -147,6 +149,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if hold.IsReleased() {
+		if err := r.ensureReleaseBoundary(ctx, &hold); err != nil {
+			return ctrl.Result{}, err
+		}
 		// Terminal from this controller's perspective: the AgentSession
 		// reconciler is the one that reacts to a released hold.
 		return ctrl.Result{}, nil
@@ -433,12 +438,18 @@ func (r *Reconciler) Decide(ctx context.Context, d channelinteractions.Decision)
 
 	prior := hold.DeepCopy()
 	hold.Status.Phase = spiceboxv1alpha1.SessionHoldPhaseReleased
+	hold.Status.ReleaseNonce = uuid.NewString()
+	hold.Status.ReleasedAt = nil
+	hold.Status.ReleaseWitnessUID = ""
 	hold.Status.Determination = "released"
 	hold.Status.ReleasedBy = approvedBy
-	if err := r.Client.Status().Patch(ctx, hold, client.MergeFrom(prior)); err != nil {
+	if err := r.Client.Status().Patch(ctx, hold, client.MergeFromWithOptions(prior, client.MergeFromWithOptimisticLock{})); err != nil {
 		return channelinteractions.Outcome{}, fmt.Errorf("sessionhold: decide: patch release for %s/%s: %w",
 			hold.Namespace, hold.Name, err)
 	}
+	// The decision caller is channelsd: persist disposition only. The
+	// operator's Released watch completes the nonce-bound witness; until then
+	// invocation admission remains closed without granting channelsd ConfigMaps.
 	logger.Info("sessionhold: released", "hold", hold.Namespace+"/"+hold.Name, "session", ns+"/"+name)
 	return channelinteractions.Outcome{Result: channelevents.OutcomeApproved, OutcomeText: "Released"}, nil
 }

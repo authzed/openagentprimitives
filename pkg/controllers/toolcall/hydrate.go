@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"strings"
 	"time"
@@ -29,6 +31,11 @@ const fileTransferTimeout = 30 * time.Second
 // tar archive over stdin to a `tar -x` invocation, using executor (already
 // bound to the session's sandbox — see executorFor).
 func (r *Reconciler) hydrateInputs(ctx context.Context, sess *spiceboxv1alpha1.SpiceboxSession, callID string, executor exec.Executor, artifacts []spiceboxv1alpha1.InputArtifact) error {
+	ft, h, _ := r.fileTransfererFor(sess)
+	return r.hydrateBoundInputs(ctx, executionBinding{executor: executor, transferer: ft, handle: h}, callID, artifacts)
+}
+
+func (r *Reconciler) hydrateBoundInputs(ctx context.Context, binding executionBinding, callID string, artifacts []spiceboxv1alpha1.InputArtifact) error {
 	if len(artifacts) == 0 {
 		return nil
 	}
@@ -45,11 +52,11 @@ func (r *Reconciler) hydrateInputs(ctx context.Context, sess *spiceboxv1alpha1.S
 	ctx, cancel := context.WithTimeout(ctx, fileTransferTimeout)
 	defer cancel()
 
-	if ft, h, ok := r.fileTransfererFor(sess); ok {
-		return r.hydrateInputsNative(ctx, ft, h, destDir, artifacts)
+	if binding.transferer != nil {
+		return r.hydrateInputsNative(ctx, binding.transferer, binding.handle, destDir, artifacts)
 	}
 
-	streamer, ok := executor.(exec.StreamingExecutor)
+	streamer, ok := binding.executor.(exec.StreamingExecutor)
 	if !ok {
 		return fmt.Errorf("executor does not support streaming (input hydration requires it)")
 	}
@@ -134,6 +141,14 @@ func (r *Reconciler) buildInputTar(ctx context.Context, artifacts []spiceboxv1al
 // are shaped the same as the tar path's per-file failures, so a hydration
 // failure surfaces identically regardless of which mechanism moved the file.
 func (r *Reconciler) hydrateInputsNative(ctx context.Context, ft sandboxkinds.FileTransferer, h sandboxkinds.Handle, destDir string, artifacts []spiceboxv1alpha1.InputArtifact) error {
+	var limit int64
+	limits, bounded := ft.(sandboxkinds.FileTransferLimits)
+	if bounded {
+		limit = limits.MaxBufferedFileBytes(h)
+		if limit <= 0 || limit == math.MaxInt64 {
+			return errors.New("invalid buffered file limit")
+		}
+	}
 	for _, a := range artifacts {
 		clean, err := cleanArtifactPath(a.Path)
 		if err != nil {
@@ -144,10 +159,16 @@ func (r *Reconciler) hydrateInputsNative(ctx context.Context, ft sandboxkinds.Fi
 		if err != nil {
 			return fmt.Errorf("fetch %s: %w", a.ArtifactRef, err)
 		}
-		data, err := io.ReadAll(rc)
-		_ = rc.Close()
-		if err != nil {
+		var source io.Reader = rc
+		if bounded {
+			source = io.LimitReader(rc, limit+1)
+		}
+		data, err := io.ReadAll(source)
+		if err = errors.Join(err, rc.Close()); err != nil {
 			return fmt.Errorf("read %s: %w", a.ArtifactRef, err)
+		}
+		if bounded && int64(len(data)) > limit {
+			return fmt.Errorf("read %s: buffered file limit exceeded", a.ArtifactRef)
 		}
 
 		if err := ft.PutFile(ctx, h, path.Join(destDir, clean), data); err != nil {

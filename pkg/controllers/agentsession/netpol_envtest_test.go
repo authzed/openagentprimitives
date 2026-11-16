@@ -92,7 +92,7 @@ func TestReconcileStampsSandboxNetworkPolicy(t *testing.T) {
 	}{
 		{name: "class mode none → full-deny sandbox policy", network: spiceboxv1alpha1.SpiceboxNetwork{Mode: spiceboxv1alpha1.NetworkModeNone}, createClass: true, wantEgress: 0},
 		{name: "class mode allowlist → DNS + 443/80 coarse egress", network: spiceboxv1alpha1.SpiceboxNetwork{Mode: spiceboxv1alpha1.NetworkModeAllowlist, AllowedHosts: []string{"api.example.com"}}, createClass: true, wantEgress: 2},
-		{name: "missing SpiceboxClass → fail-closed full-deny policy", createClass: false, wantEgress: 0},
+		{name: "missing SpiceboxClass → fail-closed before sandbox policy or bundle", createClass: false, wantEgress: 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,6 +127,22 @@ func TestReconcileStampsSandboxNetworkPolicy(t *testing.T) {
 
 			sessName := "np-sb"
 			require.NoError(t, env.Client.Create(ctx, validSession(sessName, acName)), "create AgentSession")
+			if !tc.createClass {
+				var reconcileErr error
+				for i := 0; i < 5; i++ {
+					_, reconcileErr = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: sessName}})
+					if reconcileErr != nil {
+						break
+					}
+				}
+				require.Error(t, reconcileErr)
+				assert.Contains(t, reconcileErr.Error(), className)
+				var bundle spiceboxv1alpha1.SpiceboxSession
+				assert.True(t, apierrors.IsNotFound(env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: sessName + "-code"}, &bundle)))
+				var np networkingv1.NetworkPolicy
+				assert.True(t, apierrors.IsNotFound(env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: sessName + "-code-sandbox-netpol"}, &np)))
+				return
+			}
 			reconcileN(t, r, "default", sessName, 5)
 
 			var np networkingv1.NetworkPolicy

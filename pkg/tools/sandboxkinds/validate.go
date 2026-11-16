@@ -16,11 +16,22 @@ import (
 // blank-imports. Each check names the capability and the backend, so the
 // resulting condition tells an operator what to change.
 func ValidateClassAgainstKind(k Kind, spec v1alpha1.SpiceboxClassSpec) error {
+	switch spec.EffectiveExecutionLifetime() {
+	case v1alpha1.SandboxLifetimeSession:
+	case v1alpha1.SandboxLifetimeInvocation:
+		if err := validateInvocationClass(spec); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("spec.executionLifetime %q is unsupported", spec.ExecutionLifetime)
+	}
+
 	required := []struct {
 		feature Feature
 		asked   bool
 		field   string
 	}{
+		{FeatureInvocationLifetime, spec.EffectiveExecutionLifetime() == v1alpha1.SandboxLifetimeInvocation, "spec.executionLifetime"},
 		{FeatureConfigMapMounts, len(spec.Mounts) > 0, "spec.mounts"},
 		{FeatureToolchainOverlay, len(spec.Toolchains) > 0, "spec.toolchains"},
 		{FeatureUnpackMounts, hasUnpackMount(spec.Mounts), "spec.mounts"},
@@ -86,4 +97,20 @@ func hasUnpackMount(mounts []v1alpha1.SpiceboxMount) bool {
 		}
 	}
 	return false
+}
+
+// validateInvocationClass rejects state/identity delivery paths that cannot be
+// part of a fresh invocation. Backend-specific image/resource policy remains
+// Kind.ValidateClass's responsibility; plain configuration env is permitted.
+func validateInvocationClass(spec v1alpha1.SpiceboxClassSpec) error {
+	if spec.Sandbox.WarmPool != nil && spec.Sandbox.WarmPool.Replicas != 0 {
+		return fmt.Errorf("spec.sandbox.warmPool must be disabled for Invocation lifetime")
+	}
+	if len(spec.Mounts) > 0 {
+		return fmt.Errorf("spec.mounts are unsupported for Invocation lifetime; use bounded artifact transfer")
+	}
+	if len(spec.PrivateVolumes) > 0 {
+		return fmt.Errorf("spec.privateVolumes are unsupported for Invocation lifetime")
+	}
+	return nil
 }

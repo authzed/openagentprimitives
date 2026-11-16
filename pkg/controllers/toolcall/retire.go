@@ -41,8 +41,9 @@ func CacheSelector() labels.Selector {
 // drops the object from the cache and this controller never sees it again. A
 // finalizer left on it then could never be removed, and the owner-ref cascade
 // that GCs the call with its AgentSession would leave it Terminating forever.
-// The finalizer has nothing to protect at this point anyway: its only work is
-// cancelling a call that is still running, and a terminal call is not.
+// Invocation reconciliation must confirm physical termination and storage
+// cleanup before reaching this write; terminal status alone does not release
+// an invocation finalizer. Session calls have no invocation cleanup obligation.
 func (r *Reconciler) retire(ctx context.Context, tc *spiceboxv1alpha1.ToolCall) error {
 	if tc.Labels[spiceboxv1alpha1.LabelToolCallRetired] == "true" &&
 		!controllerutil.ContainsFinalizer(tc, spiceboxv1alpha1.FinalizerToolCall) {

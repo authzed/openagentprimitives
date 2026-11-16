@@ -2,7 +2,7 @@ export const meta = {
   title: 'SpiceboxClass',
   section: 'Reference',
   group: 'CRD reference',
-  order: 3240,
+  order: 3260,
   description: 'SpiceboxClass is the template a tool sandbox is cut from: image, resources, network mode, mounts, and the toolspecs and toolchains available inside it.',
 }
 
@@ -25,6 +25,7 @@ than starting a sandbox without the compiler it promised.
 | Field | Type | Description |
 | --- | --- | --- |
 | `spec.envDefaults` | `map[string]string` | EnvDefaults is merged into every bundle pod's spicebox container as unconditional environment variables. Used to point process-level env at PrivateVolumes mount paths (e.g. GIT_DIR=/var/ap-git/.git so git's metadata + url-rewrite credentials never land on the shared workspace). Keys that exactly match an auth-injected env var (those declared sensitive in any builtin toolkit's env.allowed) are rejected at class validation. |
+| `spec.executionLifetime` | `string` | ExecutionLifetime selects session reuse or a fresh sandbox per attempt. It is independent of backend configuration and tier overrides. _(enum: Session \| Invocation; default: Session)_ |
 | `spec.image` | `string` | Image is the OCI image used for sandbox pods of this class. Optional: when empty, the operator's configured default sandbox image is used (--sandbox-image, which `oap install` registry-qualifies for the cluster, the same way it does the runner image). Set it only to pin a custom sandbox image — most classes (and every identity-setup bundle) should leave it unset so the image is portable across local and cloud clusters. |
 | `spec.mounts` | `[]object` | Mounts are extra read-only volumes composed into every sandbox pod. |
 | `spec.mounts[].digest` | `string` | Digest is the expected content identity ("sha256:..."), verified before the content is used. Empty skips verification. |

@@ -48,3 +48,15 @@ func (r *Reconciler) fileTransfererFor(sess *spiceboxv1alpha1.SpiceboxSession) (
 	}
 	return ft, sandboxkinds.HandleFromStatus(h), true
 }
+
+// sessionExecutionBinding preserves the existing session-lifetime transport.
+func (r *Reconciler) sessionExecutionBinding(sess *spiceboxv1alpha1.SpiceboxSession) (executionBinding, error) {
+	executor, err := r.executorFor(sess)
+	if err != nil {
+		return executionBinding{}, err
+	}
+	h := sandboxkinds.HandleFromStatus(sess.Status.Sandbox)
+	rt, _ := r.Runtimes.For(h.Kind)
+	ft, _, _ := r.fileTransfererFor(sess)
+	return executionBinding{runtime: rt, handle: h, executor: executor, transferer: ft, lifetime: spiceboxv1alpha1.SandboxLifetimeSession}, nil
+}

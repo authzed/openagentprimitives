@@ -37,7 +37,7 @@ func TestReconcileBundleTimeout_UnschedulableNamesTheSchedulerReason(t *testing.
 	bundle := bundleWithPod("s1", "code", "s1-code-pod", started)
 	pod := pendingUnschedulablePod("s1-code-pod", "uid-1", started, schedMsg)
 
-	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod)
+	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod, sessionLifetimeBundleClass())
 	runReconciles(t, r, "s1", 5)
 
 	got := getSession(t, c, "s1")
@@ -71,7 +71,7 @@ func TestReconcileBundleTimeout_ScheduledButNotReadyKeepsImagePullMessage(t *tes
 	bundle := bundleWithPod("s1", "code", "s1-code-pod", started)
 	pod := pendingNoSchedFailurePod("s1-code-pod", started) // scheduled, just not Ready
 
-	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod)
+	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod, sessionLifetimeBundleClass())
 	runReconciles(t, r, "s1", 5)
 
 	got := getSession(t, c, "s1")

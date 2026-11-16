@@ -250,7 +250,9 @@ type Reconciler struct {
 	// where a stale answer would hand a child a share already spent or
 	// charge a child against an out-of-date status. Falls back to Client
 	// when nil (unit-test convenience, mirroring pkg/controllers/workshop's
-	// APIReader).
+	// APIReader). It also confirms suspected child absence before a terminal
+	// failure: a cached child NotFound is a retryable wiring error, never proof
+	// that the API object disappeared.
 	APIReader          client.Reader
 	Scheme             *runtime.Scheme
 	Authz              LineageWriter
@@ -382,7 +384,7 @@ type Reconciler struct {
 }
 
 // reader returns the uncached APIReader when wired, else the cached Client.
-// See the APIReader field for the one read routed through it.
+// See the APIReader field for the authoritative reads.
 func (r *Reconciler) reader() client.Reader {
 	if r.APIReader != nil {
 		return r.APIReader
@@ -1830,7 +1832,16 @@ func (r *Reconciler) fail(ctx context.Context, sr *v1.SubagentRequest, reason, m
 //     finished.
 func (r *Reconciler) reconcileChild(ctx context.Context, sr *v1.SubagentRequest) (ctrl.Result, error) {
 	var child v1.AgentSession
-	err := r.Get(ctx, types.NamespacedName{Namespace: sr.Status.ChildRef.Namespace, Name: sr.Status.ChildRef.Name}, &child)
+	key := types.NamespacedName{Namespace: sr.Status.ChildRef.Namespace, Name: sr.Status.ChildRef.Name}
+	err := r.Get(ctx, key, &child)
+	if apierrors.IsNotFound(err) {
+		// Child Create and request status can reach their informer queues in either
+		// order. Never turn a cache miss into a permanent delegation failure.
+		if r.APIReader == nil {
+			return ctrl.Result{}, fmt.Errorf("confirm child disappearance requires an uncached APIReader")
+		}
+		err = r.APIReader.Get(ctx, key, &child)
+	}
 	if apierrors.IsNotFound(err) {
 		return r.fail(ctx, sr, "ChildVanished",
 			fmt.Sprintf("child session %s/%s no longer exists", sr.Status.ChildRef.Namespace, sr.Status.ChildRef.Name))

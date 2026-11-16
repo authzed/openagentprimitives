@@ -19,6 +19,7 @@ Files at the root:
 
 | File                           | Holds                                                                                                                                                           |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`invocation.go`](invocation.go) | Invocation identity, request validation, stable handle recovery, durable revocation and host lifecycle observations. |
 | [`kind.go`](kind.go)           | The `Kind` and `Runtime` interfaces and the `Feature` set.                                                                                                      |
 | [`kubeshape.go`](kubeshape.go) | Handle-ref helpers for backends whose sandbox happens to be a namespaced Kubernetes object. A convenience for the kinds that agree, not a widening of the seam. |
 | [`status.go`](status.go)       | `ErrPreconditionPending` and the shared `Reason` vocabulary. Not an enum — nothing switches on it; consumers that must branch use `Status.Phase`.               |
@@ -43,3 +44,11 @@ Files at the root:
 
 Part of [`pkg/tools`](../README.md). See the root
 [`README.md`](../../../README.md) and [`AGENTS.md`](../../../AGENTS.md).
+
+Invocation runtimes must implement `InvocationRuntime`, `RevocableRuntime` and
+`FileTransferer`. `RecoverInvocation` only looks up or reserves a stable logical
+attempt handle: it never boots a guest. Revoke and teardown must fence that
+handle durably before accepting any delayed `EnsureInvocation`, including when
+provisioning never started. `EnsureInvocation` returns the same logical handle;
+providers keep physical VM identifiers behind it. Recovery therefore remains
+safe after lost handle writes and after the parent bundle disappears.

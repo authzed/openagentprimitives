@@ -148,7 +148,7 @@ func TestReconcileBundleUnschedulableSurface(t *testing.T) {
 			ac := classWithBundle("ac1", spiceboxv1alpha1.ToolBundle{Name: "code", Class: "toolbelt"})
 			sess := sessionCreatedAt("s1", "ac1", sessCreated)
 			bundle := bundleWithPod("s1", "code", tc.podName, nowT.Add(-45*time.Second))
-			r, c := fakeReconciler(t, clock, ac, sess, bundle, tc.pod)
+			r, c := fakeReconciler(t, clock, ac, sess, bundle, tc.pod, sessionLifetimeBundleClass())
 			rec := &monRecorder{}
 			r.MonitoringPublish = rec.publish
 
@@ -209,7 +209,7 @@ func TestReconcileBundleUnschedulableMonitoringDeduped(t *testing.T) {
 	bundle := bundleWithPod("s1", "code", "s1-code-pod", nowT.Add(-45*time.Second))
 	pod := pendingUnschedulablePod("s1-code-pod", "uid-dedupe", nowT.Add(-45*time.Second),
 		"0/3 nodes are available: 3 Insufficient cpu.")
-	r, _ := fakeReconciler(t, clock, ac, sess, bundle, pod)
+	r, _ := fakeReconciler(t, clock, ac, sess, bundle, pod, sessionLifetimeBundleClass())
 	rec := &monRecorder{}
 	r.MonitoringPublish = rec.publish
 
@@ -273,7 +273,7 @@ func TestReconcileSandboxSchedulingClearsWhenStallResolves(t *testing.T) {
 	sess := sessionCreatedAt("s1", "ac1", nowT.Add(-2*time.Minute))
 	bundle := bundleWithPod("s1", "code", "s1-code-pod", nowT.Add(-45*time.Second))
 	pod := pendingUnschedulablePod("s1-code-pod", "uid-clears", nowT.Add(-45*time.Second), schedMsg)
-	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod)
+	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod, sessionLifetimeBundleClass())
 
 	runReconciles(t, r, "s1", 5)
 

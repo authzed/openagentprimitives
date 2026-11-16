@@ -128,7 +128,7 @@ func TestReconcileCapacityHold(t *testing.T) {
 			}
 			bundle := bundleWithPod("s1", "code", "s1-code-pod", started)
 
-			r, c := fakeReconciler(t, clock, ac, sess, bundle, tc.pod(started))
+			r, c := fakeReconciler(t, clock, sessionLifetimeBundleClass(), ac, sess, bundle, tc.pod(started))
 			r.CapacityHoldTimeout = tc.holdTimeout
 			runReconciles(t, r, "s1", 5)
 
@@ -222,7 +222,7 @@ func TestReconcileCapacityHold_StableAcrossPasses(t *testing.T) {
 		Reason: "Ready", LastTransitionTime: metav1.NewTime(nowT.Add(-11 * time.Minute)),
 	}}
 	det := capacityStalledDetector("s1", nowT.Add(-10*time.Minute))
-	r, c := fakeReconciler(t, clock, ac, sess, bundle, detectorSettings(t), det)
+	r, c := fakeReconciler(t, clock, sessionLifetimeBundleClass(), ac, sess, bundle, detectorSettings(t), det)
 
 	runReconciles(t, r, "s1", 3)
 	first := apimeta.FindStatusCondition(getSession(t, c, "s1").Status.Conditions, spiceboxv1alpha1.AgentSessionConditionCapacityHold)
@@ -281,7 +281,7 @@ func TestReconcileCapacityHold_ReleasedWhenBundlesLandDespiteLaterWait(t *testin
 	ac.Spec.AgentIdentity = "not-created-yet"
 	sess := sessionCreatedAt("s1", "ac1", nowT.Add(-30*time.Minute))
 	heldForBundles(sess, nowT.Add(-25*time.Minute))
-	r, c := fakeReconciler(t, clock, ac, sess, readyBundle("s1", nowT.Add(-30*time.Minute), nowT.Add(-time.Minute)))
+	r, c := fakeReconciler(t, clock, sessionLifetimeBundleClass(), ac, sess, readyBundle("s1", nowT.Add(-30*time.Minute), nowT.Add(-time.Minute)))
 
 	runReconciles(t, r, "s1", 3)
 
@@ -302,7 +302,7 @@ func TestReconcileCapacityHold_DetectorAfterBundleHoldIsNewEpisode(t *testing.T)
 	bundleHeld := nowT.Add(-35 * time.Minute)
 	heldForBundles(sess, bundleHeld)
 	det := capacityStalledDetector("s1", nowT.Add(-2*time.Minute))
-	r, c := fakeReconciler(t, clock, ac, sess, readyBundle("s1", nowT.Add(-40*time.Minute), nowT.Add(-3*time.Minute)),
+	r, c := fakeReconciler(t, clock, sessionLifetimeBundleClass(), ac, sess, readyBundle("s1", nowT.Add(-40*time.Minute), nowT.Add(-3*time.Minute)),
 		detectorSettings(t), det)
 
 	runReconciles(t, r, "s1", 3)

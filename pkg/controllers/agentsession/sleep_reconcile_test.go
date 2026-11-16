@@ -274,7 +274,7 @@ func TestSleepResumePreservesWorkspacePVC(t *testing.T) {
 	pvc := BuildWorkspacePVC(sess, "rwx-storage", "2Gi")
 	pvc.UID = "workspace-pvc-uid-1"
 
-	c := buildFakeClient(t, sess, class, bundle(gitName), bundle(codeName), runner, pvc)
+	c := buildFakeClient(t, sess, class, bundle(gitName), bundle(codeName), runner, pvc, &spiceboxv1alpha1.SpiceboxClass{ObjectMeta: metav1.ObjectMeta{Name: "toolbelt"}})
 	r := &Reconciler{
 		Client:                   c,
 		APIReader:                c,

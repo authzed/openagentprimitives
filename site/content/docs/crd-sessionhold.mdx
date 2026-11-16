@@ -2,7 +2,7 @@ export const meta = {
   title: 'SessionHold',
   section: 'Reference',
   group: 'CRD reference',
-  order: 3180,
+  order: 3200,
   description: 'SessionHold parks an AgentSession for forensic review and gates its return to running on a human decision.',
 }
 
@@ -45,6 +45,9 @@ Status is controller-owned (observed state).
 | `status.interactionRef` | `string` | InteractionRef is the requestRef of the published release card. |
 | `status.observedGeneration` | `integer (int64)` |  |
 | `status.phase` | `string` | Phase is Active or Released. |
+| `status.releaseNonce` | `string` | ReleaseNonce is unpredictable and persisted with the authorized release disposition before creating its API-server timestamp witness. |
+| `status.releaseWitnessUID` | `string` |  |
+| `status.releasedAt` | `string (date-time)` | ReleasedAt is the API-server-authored witness creation timestamp. Retained with the hold so calls queued while held cannot obtain their first execution grant. |
 | `status.releasedBy` | `string` | ReleasedBy is the canonical subject of the human who approved the release card, set once by the SessionHold controller's Decide alongside Phase=Released. The AgentSession reconciler reads it back to attribute the lifecyclecore.Released event it emits when it observes this hold released. |
 | `status.snapshotHandle` | `string` | SnapshotHandle names the workspace snapshot taken at trip time, empty until the snapshot Job completes. |
 | `status.trippedAt` | `string (date-time)` | TrippedAt is when the controller first observed this hold. An OBSERVATION, set once: it must never live in spec, or a re-apply stops being a no-op. |

@@ -465,6 +465,10 @@ func operatorComponent() component {
 		// (excluded from this minimality table below, like every other status
 		// subresource).
 		"sessionholds": {"get", "list", "watch", "create"},
+		// Execution authority controller observes installation records; issuance
+		// creates durable per-attempt latches and reads them without the cache.
+		"sandboxexecutionauthorities": {"get", "list", "watch"},
+		"sandboxexecutionleases":      {"get", "list", "create"},
 		// SubagentRequest controller (pkg/controllers/subagentrequest): Gets its
 		// own CR by name and the manager's For(&SubagentRequest{}) needs
 		// list;watch for the informer. No update/patch on the main resource —
@@ -483,6 +487,9 @@ func operatorComponent() component {
 		// delegations are reclaimed by nothing else.
 		"subagentrequests": {"get", "list", "watch", "create", "delete"},
 	})
+	for _, resource := range []string{"sandboxexecutionauthorities", "sandboxexecutionleases"} {
+		required = append(required, req{group: apGroup, resource: resource, subresource: "status", verb: "update"})
+	}
 	// Status subresources the operator actually writes. grantedKeys skips every
 	// */status rule when checking MINIMALITY (controller-gen emits them as a set
 	// on every owned resource, and they are not a privilege-escalation surface),

@@ -35,3 +35,5 @@ resources:
   - agentprimitives.authzed.com_workshops.yaml
   - agentprimitives.authzed.com_workshopprobes.yaml
   - agentprimitives.authzed.com_workspacesources.yaml
+  - agentprimitives.authzed.com_sandboxexecutionauthorities.yaml
+  - agentprimitives.authzed.com_sandboxexecutionleases.yaml

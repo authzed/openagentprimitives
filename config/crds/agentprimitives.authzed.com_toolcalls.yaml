@@ -394,6 +394,99 @@ spec:
                   - type
                   type: object
                 type: array
+              execution:
+                description: Execution records the durable invocation attempt, independently
+                  of process outcome.
+                properties:
+                  absoluteDeadline:
+                    format: date-time
+                    type: string
+                  attemptID:
+                    type: string
+                  authorityGeneration:
+                    description: AuthorityGeneration freezes the installation epoch
+                      before any host operation.
+                    format: int64
+                    type: integer
+                  cleanupCompletedAt:
+                    format: date-time
+                    type: string
+                  cleanupState:
+                    description: CleanupState describes destruction independently
+                      of ToolCall's process exit code.
+                    type: string
+                  dispatchState:
+                    type: string
+                  executionAuthorityUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  installationID:
+                    description: Installation identity is frozen with the attempt;
+                      reconfiguration cannot rebind it.
+                    type: string
+                  ownerUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  policyDigest:
+                    type: string
+                  revocationState:
+                    type: string
+                  revokedAt:
+                    format: date-time
+                    type: string
+                  sandbox:
+                    description: |-
+                      SandboxHandle is the CRD-serializable form of sandboxkinds.Handle: an opaque
+                      reference only the owning kind interprets.
+                    properties:
+                      kind:
+                        description: Kind is the sandbox kind that owns Ref.
+                        type: string
+                      prewarmed:
+                        description: |-
+                          Prewarmed reports whether this sandbox was adopted from a pool of
+                          already-running capacity rather than created on demand.
+
+                          LOAD-BEARING, not decoration. A pre-warming backend may resolve Ref
+                          differently for an adopted sandbox than for a cold one, and every verb
+                          (status, teardown, exec) resolves from the stored handle alone. It is
+                          persisted here, rather than recomputed, precisely so it survives an
+                          operator restart: recomputing it would ask a question whose inputs no
+                          longer exist once the sandbox is running.
+                        type: boolean
+                      ref:
+                        description: |-
+                          Ref is the backend's own identifier for this sandbox. The pod backend
+                          uses "<namespace>/<podName>"; another backend may use a bare ID.
+                        type: string
+                    required:
+                    - kind
+                    - ref
+                    type: object
+                  sandboxKind:
+                    description: |-
+                      SandboxKind is frozen before provisioning so cleanup can recover a logical
+                      attempt handle even when the bundle and the handle status write are lost.
+                    type: string
+                  stopRequestedAt:
+                    format: date-time
+                    type: string
+                  terminatedAt:
+                    format: date-time
+                    type: string
+                required:
+                - absoluteDeadline
+                - attemptID
+                - ownerUID
+                - policyDigest
+                - sandboxKind
+                type: object
               exitCode:
                 description: ExitCode is the process exit status; nil when it never
                   ran or is running.

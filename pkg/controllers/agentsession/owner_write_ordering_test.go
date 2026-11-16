@@ -141,7 +141,7 @@ func TestReconcileWritesOwnerBeforeBundleGates(t *testing.T) {
 				spiceboxv1alpha1.AnnotationStartedByCanonicalID: starter,
 			}
 
-			r, _ := fakeReconciler(t, clock, ac, sess, tc.bundle())
+			r, _ := fakeReconciler(t, clock, ac, sess, tc.bundle(), sessionLifetimeBundleClass())
 			granter := &ownerRecordingGranter{}
 			r.AuthzGranter = granter
 

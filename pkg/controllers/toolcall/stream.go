@@ -31,7 +31,26 @@ const interactiveSafetyCeiling = 4 * time.Hour
 // status.streaming. Terminal conditions are set from the goroutine via a
 // direct status patch on the ToolCall.
 func (r *Reconciler) reconcileStreaming(ctx context.Context, tc *spiceboxv1alpha1.ToolCall, resolved *resolvedCall, agentEnv map[string]string) (ctrl.Result, error) {
+	if hasTrueCondition(tc, spiceboxv1alpha1.ToolCallConditionRunning) {
+		return r.reconcileStreamingBound(ctx, tc, resolved, agentEnv, executionBinding{})
+	}
+	binding, err := r.resolveExecutionBinding(ctx, tc, resolved)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return r.reconcileStreamingBound(ctx, tc, resolved, agentEnv, binding)
+}
+
+func (r *Reconciler) reconcileStreamingBound(ctx context.Context, tc *spiceboxv1alpha1.ToolCall, resolved *resolvedCall, agentEnv map[string]string, binding executionBinding) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
+	ownsBinding := true
+	defer func() {
+		if ownsBinding {
+			binding.stop()
+		}
+	}()
+	operationCtx, finishOperation := binding.operationContext(ctx)
+	defer finishOperation()
 
 	// Already running in this operator's registry?
 	if hasTrueCondition(tc, spiceboxv1alpha1.ToolCallConditionRunning) {
@@ -63,16 +82,10 @@ func (r *Reconciler) reconcileStreaming(ctx context.Context, tc *spiceboxv1alpha
 	// Resolve the exec transport bound to this session's own sandbox. Never a
 	// fallback to a default backend: a session with no handle yet, or one
 	// whose kind has no runtime, fails the tool call outright.
-	executor, err := r.executorFor(resolved.session)
-	if err != nil {
-		r.setFailed(tc, spiceboxv1alpha1.ReasonSandboxUnresolved, err.Error())
-		finished := metav1.Now()
-		tc.Status.FinishedAt = &finished
-		return ctrl.Result{}, r.Client.Status().Update(ctx, tc)
-	}
+	executor := binding.executor
 
 	// Prepare hydration (re-uses Phase 2 code path — works in stream mode too).
-	if err := r.hydrateInputs(ctx, resolved.session, string(tc.UID), executor, tc.Spec.InputArtifacts); err != nil {
+	if err := r.hydrateBoundInputs(operationCtx, binding, string(tc.UID), tc.Spec.InputArtifacts); err != nil {
 		r.setFailed(tc, spiceboxv1alpha1.ReasonHydrateFailed, err.Error())
 		finished := metav1.Now()
 		tc.Status.FinishedAt = &finished
@@ -116,7 +129,17 @@ func (r *Reconciler) reconcileStreaming(ctx context.Context, tc *spiceboxv1alpha
 			timeout = 60 * time.Second
 		}
 	}
-	execCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	execParent := context.Background()
+	if binding.guardCtx != nil {
+		execParent = binding.guardCtx
+	}
+	execCtx, cancelTimeout := context.WithTimeout(execParent, timeout)
+	cancel := func() { binding.stop(); cancelTimeout() }
+
+	if err := r.markInvocationDispatched(operationCtx, tc); err != nil {
+		cancel()
+		return ctrl.Result{}, err
+	}
 
 	stream, err := streamer.StreamExec(execCtx, exec.Request{
 		Command: cmd,
@@ -138,7 +161,12 @@ func (r *Reconciler) reconcileStreaming(ctx context.Context, tc *spiceboxv1alpha
 		// exec for interactive ToolCalls — see Reconciler's deletion branch.
 		// stream-mode ToolCalls inherit it too; harmless because nothing
 		// calls CancelAndUnregister for them.
-		Cancel: cancel,
+		Cancel: func() {
+			if binding.cancelGuard != nil {
+				binding.cancelGuard(context.Canceled)
+			}
+			cancel()
+		},
 	}); err != nil {
 		cancel()
 		_ = stream.Close()
@@ -163,8 +191,20 @@ func (r *Reconciler) reconcileStreaming(ctx context.Context, tc *spiceboxv1alpha
 	}
 
 	// Kick off a goroutine that waits for exec completion and finalizes status.
-	go r.watchStreamCompletion(tc.DeepCopy(), resolved.session.DeepCopy(), stream, cancel, logger)
+	if binding.detachRequest != nil {
+		if err := binding.detachRequest(); err != nil {
+			cancel()
+			_ = stream.Close()
+			r.Registry.Unregister(tc.Namespace, tc.Name)
+			return ctrl.Result{}, err
+		}
+	}
+	ownsBinding = false
+	go r.watchStreamCompletion(tc.DeepCopy(), resolved.session.DeepCopy(), stream, cancel, logger, binding)
 
+	if tc.Status.Execution != nil {
+		return ctrl.Result{RequeueAfter: invocationPollInterval}, nil
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -174,8 +214,8 @@ func (r *Reconciler) watchStreamCompletion(
 	stream *exec.Stream,
 	cancelExec context.CancelFunc,
 	logger interface{ Error(error, string, ...any) },
+	binding executionBinding,
 ) {
-	defer cancelExec()
 	// Remove from the registry only AFTER the terminal status patch below.
 	// reconcileStreaming reads Running=True + registry-absence as "the operator
 	// restarted"; unregistering first would open a window in which a reconcile
@@ -183,8 +223,30 @@ func (r *Reconciler) watchStreamCompletion(
 	// the terminal condition is written, Reconcile short-circuits on it
 	// instead. A defer also makes removal unconditional on every exit path.
 	defer r.Registry.Unregister(tc.Namespace, tc.Name)
+	defer cancelExec()
 
 	result, waitErr := stream.Wait()
+
+	// Harvest once with its own transfer budget. A best-effort capture failure
+	// must not spend the separate budget for persisting the known process exit,
+	// and a status conflict must not repeat native reads or artifact-store writes.
+	var outputArtifacts []spiceboxv1alpha1.OutputArtifact
+	harvested := false
+	if tc.Status.Execution != nil {
+		harvestParent := context.Background()
+		if binding.guardCtx != nil {
+			harvestParent = binding.guardCtx
+		}
+		harvestCtx, cancelHarvest := context.WithTimeout(harvestParent, fileTransferTimeout)
+		var harvestErr error
+		outputArtifacts, harvestErr = r.harvestBoundOutputs(harvestCtx, binding, sess, tc)
+		cancelHarvest()
+		if harvestErr != nil {
+			logger.Error(harvestErr, "stream watcher: harvest invocation outputs")
+		} else {
+			harvested = true
+		}
+	}
 
 	// Patch terminal status. Retry on conflict: the main reconciler may be
 	// doing a concurrent status update (e.g., re-validating a Running ToolCall),
@@ -207,6 +269,12 @@ func (r *Reconciler) watchStreamCompletion(
 		if fresh.TerminalCondition() != "" {
 			return // already finalized (e.g., delete-while-running)
 		}
+		if fresh.Status.Execution != nil {
+			if harvested {
+				fresh.Status.OutputArtifacts = outputArtifacts
+			}
+			fresh.Status.Execution.DispatchState = dispatchCompleted
+		}
 		exitCode := result.ExitCode
 		fresh.Status.ExitCode = &exitCode
 		finished := metav1.Now()
@@ -218,6 +286,8 @@ func (r *Reconciler) watchStreamCompletion(
 		switch {
 		case waitErr != nil && strings.Contains(waitErr.Error(), "context deadline exceeded"):
 			r.setTimeout(&fresh)
+		case waitErr != nil && fresh.Status.Execution != nil:
+			r.setFailed(&fresh, spiceboxv1alpha1.ReasonExecClosed, waitErr.Error())
 		case exitCode == 0:
 			r.setSucceeded(&fresh)
 		default:

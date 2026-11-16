@@ -105,7 +105,7 @@ func newProvisioningGateFixture(t *testing.T) provisioningGateFixture {
 	}
 
 	class := provisioningGateClass()
-	c := buildFakeClient(t, sess, class)
+	c := buildFakeClient(t, sess, class, &spiceboxv1alpha1.SpiceboxClass{ObjectMeta: metav1.ObjectMeta{Name: "toolbelt"}})
 	r := &Reconciler{
 		Client:    c,
 		APIReader: c,

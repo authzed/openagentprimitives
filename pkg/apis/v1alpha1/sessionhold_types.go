@@ -53,6 +53,18 @@ type SessionHoldSpec struct {
 }
 
 type SessionHoldStatus struct {
+	// ReleaseNonce is unpredictable and persisted with the authorized release
+	// disposition before creating its API-server timestamp witness.
+	// +optional
+	ReleaseNonce string `json:"releaseNonce,omitempty"`
+	// +optional
+	ReleaseWitnessUID string `json:"releaseWitnessUID,omitempty"`
+
+	// ReleasedAt is the API-server-authored witness creation timestamp. Retained with the
+	// hold so calls queued while held cannot obtain their first execution grant.
+	// +optional
+	ReleasedAt *metav1.Time `json:"releasedAt,omitempty"`
+
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
@@ -137,6 +149,13 @@ const LabelCascadeOf = "agentprimitives.authzed.com/cascade-of"
 // IsReleased reports whether this hold has been cleared by a human.
 func (h *SessionHold) IsReleased() bool {
 	return h.Status.Phase == SessionHoldPhaseReleased
+}
+
+// FencesCall checks the persisted server-authored release boundary. It is
+// conservative while the two-phase release is incomplete. Admission must also
+// freshly validate the retained witness via executionlease.HoldFencesCall.
+func (h *SessionHold) FencesCall(created metav1.Time) bool {
+	return !h.IsReleased() || h.Status.ReleaseNonce == "" || h.Status.ReleaseWitnessUID == "" || h.Status.ReleasedAt == nil || !h.Status.ReleasedAt.Before(&created)
 }
 
 // +kubebuilder:object:root=true

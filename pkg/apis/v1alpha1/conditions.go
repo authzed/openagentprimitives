@@ -100,6 +100,15 @@ const (
 	ToolCallConditionFailed    = "Failed"
 	ToolCallConditionTimeout   = "Timeout"
 	ToolCallConditionCanceled  = "Canceled"
+	// ToolCallConditionExecutionRevoked confirms a durable revoke latch only;
+	// host-side termination and cleanup require their own confirmations.
+	ToolCallConditionExecutionRevoked = "ExecutionRevoked"
+	// ToolCallConditionExecutionTerminated confirms the host observed the worker
+	// and guest stopped, independently of the tool process's exit status.
+	ToolCallConditionExecutionTerminated = "ExecutionTerminated"
+	// ToolCallConditionExecutionCleanupComplete confirms writable execution
+	// state and staging have been removed after termination was confirmed.
+	ToolCallConditionExecutionCleanupComplete = "ExecutionCleanupComplete"
 	// ToolCallConditionSnapshotAuditRecorded indicates the workspace
 	// snapshot audit entry (tool_dispatch_snapshot memory kind) has
 	// been recorded for this ToolCall. Used by the toolcall reconciler

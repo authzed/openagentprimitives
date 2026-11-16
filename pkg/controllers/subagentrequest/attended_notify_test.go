@@ -56,7 +56,7 @@ func newAttendedNotifyReconciler(t *testing.T, objs ...client.Object) (*Reconcil
 	mem := memory.NewLocal(inmem.NewBackend())
 	var published []recordedPublish
 	r := &Reconciler{
-		Client: c, Scheme: sch, Authz: &fakeAuthz{}, MaxDelegationDepth: 3,
+		Client: c, APIReader: c, Scheme: sch, Authz: &fakeAuthz{}, MaxDelegationDepth: 3,
 		ParentMemory: mem,
 		PublishInteraction: func(_ context.Context, ns, name string, env channelevents.Envelope) error {
 			published = append(published, recordedPublish{ns: ns, name: name, env: env})

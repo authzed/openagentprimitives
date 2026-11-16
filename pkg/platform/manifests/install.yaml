@@ -16930,6 +16930,198 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
+  name: sandboxexecutionauthorities.agentprimitives.authzed.com
+spec:
+  group: agentprimitives.authzed.com
+  names:
+    kind: SandboxExecutionAuthority
+    listKind: SandboxExecutionAuthorityList
+    plural: sandboxexecutionauthorities
+    singular: sandboxexecutionauthority
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SandboxExecutionAuthority is opt-in installation execution authority. Any spec
+          generation change fences existing attempts, including disable/enable cycles
+          which occur entirely between controller observations. Deletion denies grants.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              enabled:
+                type: boolean
+              installationID:
+                type: string
+              signingSecretName:
+                description: SigningSecretName pins the trusted issuer credential
+                  into the durable epoch.
+                type: string
+              transportSecretName:
+                description: TransportSecretName names a trusted bridge credential
+                  Secret in this namespace.
+                type: string
+            required:
+            - enabled
+            - installationID
+            - signingSecretName
+            - transportSecretName
+            type: object
+          status:
+            properties:
+              authorityGeneration:
+                format: int64
+                type: integer
+              credentialDigest:
+                type: string
+              credentialUID:
+                type: string
+              credentialVersion:
+                type: string
+              enabled:
+                type: boolean
+              observedGeneration:
+                format: int64
+                type: integer
+              signingCredentialUID:
+                type: string
+              signingCredentialVersion:
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: sandboxexecutionleases.agentprimitives.authzed.com
+spec:
+  group: agentprimitives.authzed.com
+  names:
+    kind: SandboxExecutionLease
+    listKind: SandboxExecutionLeaseList
+    plural: sandboxexecutionleases
+    singular: sandboxexecutionlease
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SandboxExecutionLease is the durable, bounded per-attempt sequence/revoke latch.
+          A fresh installation enablement or credential cannot reset this record.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              absoluteExpiry:
+                format: date-time
+                type: string
+              authorityName:
+                type: string
+              scope:
+                description: ExecutionScope identifies an immutable execution attempt;
+                  it contains no secrets.
+                properties:
+                  attemptID:
+                    maxLength: 256
+                    type: string
+                  installationID:
+                    maxLength: 256
+                    type: string
+                  ownerUID:
+                    maxLength: 256
+                    type: string
+                  policyDigest:
+                    maxLength: 256
+                    type: string
+                  toolCallUID:
+                    maxLength: 256
+                    type: string
+                required:
+                - attemptID
+                - installationID
+                - ownerUID
+                - policyDigest
+                - toolCallUID
+                type: object
+            required:
+            - absoluteExpiry
+            - authorityName
+            - scope
+            type: object
+            x-kubernetes-validations:
+            - message: execution lease scope is immutable
+              rule: self == oldSelf
+          status:
+            properties:
+              authorityGeneration:
+                format: int64
+                type: integer
+              installationUID:
+                type: string
+              reason:
+                type: string
+              revoked:
+                type: boolean
+              sequence:
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
   name: sessionholds.agentprimitives.authzed.com
 spec:
   group: agentprimitives.authzed.com
@@ -17064,6 +17256,19 @@ spec:
                 type: integer
               phase:
                 description: Phase is Active or Released.
+                type: string
+              releaseNonce:
+                description: |-
+                  ReleaseNonce is unpredictable and persisted with the authorized release
+                  disposition before creating its API-server timestamp witness.
+                type: string
+              releaseWitnessUID:
+                type: string
+              releasedAt:
+                description: |-
+                  ReleasedAt is the API-server-authored witness creation timestamp. Retained with the
+                  hold so calls queued while held cannot obtain their first execution grant.
+                format: date-time
                 type: string
               releasedBy:
                 description: |-
@@ -19520,6 +19725,15 @@ spec:
                   sensitive in any builtin toolkit's env.allowed) are rejected at class
                   validation.
                 type: object
+              executionLifetime:
+                default: Session
+                description: |-
+                  ExecutionLifetime selects session reuse or a fresh sandbox per attempt.
+                  It is independent of backend configuration and tier overrides.
+                enum:
+                - Session
+                - Invocation
+                type: string
               image:
                 description: |-
                   Image is the OCI image used for sandbox pods of this class. Optional: when
@@ -20408,6 +20622,15 @@ spec:
                       sensitive in any builtin toolkit's env.allowed) are rejected at class
                       validation.
                     type: object
+                  executionLifetime:
+                    default: Session
+                    description: |-
+                      ExecutionLifetime selects session reuse or a fresh sandbox per attempt.
+                      It is independent of backend configuration and tier overrides.
+                    enum:
+                    - Session
+                    - Invocation
+                    type: string
                   image:
                     description: |-
                       Image is the OCI image used for sandbox pods of this class. Optional: when
@@ -24777,6 +25000,99 @@ spec:
                   - type
                   type: object
                 type: array
+              execution:
+                description: Execution records the durable invocation attempt, independently
+                  of process outcome.
+                properties:
+                  absoluteDeadline:
+                    format: date-time
+                    type: string
+                  attemptID:
+                    type: string
+                  authorityGeneration:
+                    description: AuthorityGeneration freezes the installation epoch
+                      before any host operation.
+                    format: int64
+                    type: integer
+                  cleanupCompletedAt:
+                    format: date-time
+                    type: string
+                  cleanupState:
+                    description: CleanupState describes destruction independently
+                      of ToolCall's process exit code.
+                    type: string
+                  dispatchState:
+                    type: string
+                  executionAuthorityUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  installationID:
+                    description: Installation identity is frozen with the attempt;
+                      reconfiguration cannot rebind it.
+                    type: string
+                  ownerUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  policyDigest:
+                    type: string
+                  revocationState:
+                    type: string
+                  revokedAt:
+                    format: date-time
+                    type: string
+                  sandbox:
+                    description: |-
+                      SandboxHandle is the CRD-serializable form of sandboxkinds.Handle: an opaque
+                      reference only the owning kind interprets.
+                    properties:
+                      kind:
+                        description: Kind is the sandbox kind that owns Ref.
+                        type: string
+                      prewarmed:
+                        description: |-
+                          Prewarmed reports whether this sandbox was adopted from a pool of
+                          already-running capacity rather than created on demand.
+
+                          LOAD-BEARING, not decoration. A pre-warming backend may resolve Ref
+                          differently for an adopted sandbox than for a cold one, and every verb
+                          (status, teardown, exec) resolves from the stored handle alone. It is
+                          persisted here, rather than recomputed, precisely so it survives an
+                          operator restart: recomputing it would ask a question whose inputs no
+                          longer exist once the sandbox is running.
+                        type: boolean
+                      ref:
+                        description: |-
+                          Ref is the backend's own identifier for this sandbox. The pod backend
+                          uses "<namespace>/<podName>"; another backend may use a bare ID.
+                        type: string
+                    required:
+                    - kind
+                    - ref
+                    type: object
+                  sandboxKind:
+                    description: |-
+                      SandboxKind is frozen before provisioning so cleanup can recover a logical
+                      attempt handle even when the bundle and the handle status write are lost.
+                    type: string
+                  stopRequestedAt:
+                    format: date-time
+                    type: string
+                  terminatedAt:
+                    format: date-time
+                    type: string
+                required:
+                - absoluteDeadline
+                - attemptID
+                - ownerUID
+                - policyDigest
+                - sandboxKind
+                type: object
               exitCode:
                 description: ExitCode is the process exit status; nil when it never
                   ran or is running.
@@ -26778,6 +27094,8 @@ rules:
   - mcpservers/status
   - publicendpoints/status
   - relationshipsources/status
+  - sandboxexecutionauthorities/status
+  - sandboxexecutionleases/status
   - sessionholds/status
   - sessionuseridentities/status
   - sidecartoolboxes/status
@@ -26844,6 +27162,7 @@ rules:
   - clusteridentityproviders
   - clusterskillsources
   - relationshipsources
+  - sandboxexecutionauthorities
   - skillsources
   - spiceboxtoolchains
   verbs:
@@ -26874,6 +27193,14 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - sandboxexecutionleases
+  verbs:
+  - create
+  - get
+  - list
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
