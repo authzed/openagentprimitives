@@ -235,6 +235,7 @@ knowledge-graph layer and durable artifacts.
   `KG_INGESTION_STRATEGY`, `MEMORY_READ_SOURCE`, …)
 
 The `desktop-vm` invocation backend uses `pkg/platform/desktopvm/` for trusted
-catalog validation, installation authority, execution leases, physical supervision
-and cleanup. Its experiment guests are disposable and offline. Native release
-acceptance remains pending; see [Desktop execution](docs/desktop-vm-execution.md).
+catalog validation, installation authority, execution leases, physical
+supervision and cleanup. Its experiment guests are disposable and offline.
+Native release acceptance remains pending; see
+[Desktop execution](docs/desktop-vm-execution.md).

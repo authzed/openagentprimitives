@@ -12,7 +12,7 @@ import.
 | [`registry`](registry/)         | The process-wide registry, over `pkg/x/kindregistry`. Fail-closed: an unknown _or empty_ name misses, so a typo'd `spec.sandbox.kind` surfaces as a validation error rather than silently installing the built-in backend.                                 |
 | [`pod`](pod/)                   | The built-in backend: a `corev1.Pod`. The kind every `SpiceboxClass` gets when `spec.sandbox.kind` is unset.                                                                                                                                               |
 | [`agentsandbox`](agentsandbox/) | The `agents.x-k8s.io` `Sandbox` CR backend. Bring-your-own — AP installs neither the controller nor its CRDs, so `NewRuntime` fails closed when they are absent, which is what keeps its owned-object watch unregistered on clusters that cannot serve it. |
-| [`desktopvm`](desktopvm/) | Opt-in invocation-only Desktop backend; authenticated host broker, fresh offline VM, durable revocation and verified cleanup. Native acceptance is required before release. |
+| [`desktopvm`](desktopvm/)       | Opt-in invocation-only Desktop backend; authenticated host broker, fresh offline VM, durable revocation and verified cleanup. Native acceptance is required before release.                                                                                |
 | [`conformance`](conformance/)   | The assertions every backend must satisfy, in executable form. A new backend proves itself by passing `conformance.Run`.                                                                                                                                   |
 | [`internal`](internal/)         | Test-support only — see its own README.                                                                                                                                                                                                                    |
 
@@ -54,6 +54,8 @@ provisioning never started. `EnsureInvocation` returns the same logical handle;
 providers keep physical VM identifiers behind it. Recovery therefore remains
 safe after lost handle writes and after the parent bundle disappears.
 
-Desktop execution preparation, supported ceilings and emergency recovery are described in
-[`docs/desktop-vm-execution.md`](../../../docs/desktop-vm-execution.md). The host-trusted
-bundle determines image and worker identities; callers cannot supply host paths or catalogs.
+Desktop execution preparation, supported ceilings and emergency recovery are
+described in
+[`docs/desktop-vm-execution.md`](../../../docs/desktop-vm-execution.md). The
+host-trusted bundle determines image and worker identities; callers cannot
+supply host paths or catalogs.

@@ -1,9 +1,9 @@
 # Desktop VM synthetic smoke agent
 
 This opt-in developer preview uses Desktop's configured real model to call one
-fixed offline tool in a fresh VM. Follow the [source build and isolated setup
-runbook](../../docs/desktop-vm-execution.md#build-and-try-the-real-model-demo) first.
-No native build or live agent success is established by this example.
+fixed offline tool in a fresh VM. Follow the
+[source build and isolated setup runbook](../../docs/desktop-vm-execution.md#build-and-try-the-real-model-demo)
+first. No native build or live agent success is established by this example.
 
 The agent inherits the configured model; normal Desktop setup supplies its
 credentials outside the guest. This bundle contains no credentials, authored
@@ -11,8 +11,8 @@ Channel, repository source, provider override, mounts, overlays or warm pool.
 Only its dedicated `desktop-vm-smoke` class selects Invocation + `desktop-vm`
 with `offline-kind-v1`: 2 CPU, 3 GiB RAM, 12 GiB writable disk, network `none`.
 It changes no shared class or default. All resource and toolkit names are
-specific to this demo. Stop if these names already belong to another install;
-do not adopt or overwrite unrelated objects.
+specific to this demo. Stop if these names already belong to another install; do
+not adopt or overwrite unrelated objects.
 
 From the source repository, after isolated Desktop setup, use the absolute
 `OAP`, `SUPPORT_DIR`, `RESOURCES_DIR` and `REPO` variables from the runbook.
@@ -50,11 +50,11 @@ question flags in place of `--values`:
 ```
 
 Replace the angle-bracket placeholders; do not run both installation variants.
-Both questions are required strings without defaults. They bind `spec.image`
-and `spec.sandbox.config.manifestSHA256` on the dedicated SpiceboxClass.
-Malformed answers fail question validation. Well-formed but mismatched catalog
-identities fail VM admission; install/lint alone does not attest catalog equality.
-The authored sentinels are deliberately invalid: direct apply is not this
+Both questions are required strings without defaults. They bind `spec.image` and
+`spec.sandbox.config.manifestSHA256` on the dedicated SpiceboxClass. Malformed
+answers fail question validation. Well-formed but mismatched catalog identities
+fail VM admission; install/lint alone does not attest catalog equality. The
+authored sentinels are deliberately invalid: direct apply is not this
 installation flow. Do not put the raw disk identity in `requires.images`, which
 is for OCI container images.
 
@@ -73,19 +73,20 @@ kubectl --kubeconfig "$SUPPORT_DIR/kubeconfig" \
   agent chat desktop-vm-smoke
 ```
 
-Require current `Valid=True` conditions on the agent, class, toolspec and toolkit;
-inspect condition messages and stop on invalid/pending resources. No `--name`
-prefix is used above, so the authored names are retained. CLI chat creates its
-normal local channel; the new agent is also selectable in Desktop browser chat.
+Require current `Valid=True` conditions on the agent, class, toolspec and
+toolkit; inspect condition messages and stop on invalid/pending resources. No
+`--name` prefix is used above, so the authored names are retained. CLI chat
+creates its normal local channel; the new agent is also selectable in Desktop
+browser chat.
 
 Ask: **Run the offline VM demo once and report its observed output.** Then ask:
-**Run the offline VM demo again in a separate call and report its output.**
-The agent should call `experiment_desktop-vm-smoke-report` with subcommand `run`
+**Run the offline VM demo again in a separate call and report its output.** The
+agent should call `experiment_desktop-vm-smoke-report` with subcommand `run`
 each time. The synchronous run subcommand allows 3 minutes per call, including
-cold boot, within the 600-second VM ceiling and 10-minute agent budget.
-The fixed shell policy checks that `/work/result.html` does not exist,
-prints the guest platform with `uname -s -m`, writes a small synthetic HTML file,
-and prints it. No model argument is interpolated into shell text. A second
+cold boot, within the 600-second VM ceiling and 10-minute agent budget. The
+fixed shell policy checks that `/work/result.html` does not exist, prints the
+guest platform with `uname -s -m`, writes a small synthetic HTML file, and
+prints it. No model argument is interpolated into shell text. A second
 invocation must start with fresh writable state; its earlier report must not
 survive. The existence check is a smoke signal, not proof of containment.
 
@@ -98,10 +99,10 @@ kubectl --kubeconfig "$SUPPORT_DIR/kubeconfig" --namespace default \
 ```
 
 This first smoke returns stdout only. The HTML file stays in the disposable
-guest; artifact capture/delivery, arbitrary code and repository tools are outside
-this demo. Permissive tool authorization and disabled plan gating are explicit
-choices for this single fixed, credential-free command, not guidance for tools
-with credentials or broader effects.
+guest; artifact capture/delivery, arbitrary code and repository tools are
+outside this demo. Permissive tool authorization and disabled plan gating are
+explicit choices for this single fixed, credential-free command, not guidance
+for tools with credentials or broader effects.
 
 While the owning Desktop process is still alive, stop execution from another
 terminal with the same absolute paths:
