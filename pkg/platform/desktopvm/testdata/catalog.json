@@ -1,0 +1,89 @@
+{
+  "agentSHA256": "bbeca7a9803fbdd6fab28a50a68ef15cd7f51897458d38d70ba238f80e0a19d9",
+  "builder": {
+    "dockerfileSHA256": "8e3c18c145914a4d1bb4dab0cb3b45d8ea4b454f138136735a79c1f2f9384740",
+    "imageID": "sha256:5e8fded59fad9ba5441e6d9b1b12cac7a7d05d7b2fc4d23225b35fe348ef4793"
+  },
+  "coldBootOnly": true,
+  "diskBytes": 12884901888,
+  "format": "raw",
+  "inputs": [
+    {
+      "name": "base.qcow2",
+      "sha256": "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e",
+      "url": "https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-arm64.img",
+      "version": "Ubuntu 24.04 noble 20261017"
+    },
+    {
+      "name": "docker.tgz",
+      "sha256": "873b3e0207857c3b2f28392fb922f3ea6efe37620c16d4d4aaf2fef409c90b73",
+      "url": "https://download.docker.com/linux/static/stable/aarch64/docker-29.9.2.tgz",
+      "version": "29.9.2"
+    },
+    {
+      "name": "kind",
+      "sha256": "9fc6fbcdddbfdd1d1648a8da0d1f9e09dbd772f01ba815403a2641920db2620f",
+      "url": "https://github.com/kubernetes-sigs/kind/releases/download/v0.28.0/kind-linux-arm64",
+      "version": "v0.28.0"
+    },
+    {
+      "name": "kubectl",
+      "sha256": "d595d1a26b7444e0beb122e25750ee4524e74414bbde070b672b423139295ce6",
+      "url": "https://dl.k8s.io/release/v1.33.1/bin/linux/arm64/kubectl",
+      "version": "v1.33.1"
+    },
+    {
+      "name": "node.tar",
+      "sha256": "6aa2049bd330c34bfecc68171f73d5b79b5dce04efe96b804b5356c5029d6085",
+      "url": "",
+      "version": "v1.33.1"
+    },
+    {
+      "name": "workload.tar",
+      "sha256": "cd8c4ed4d8c1c75d38b9efd73acf2f2cec2a5a180b1e11bfdbd413b9cfcc7726",
+      "url": "",
+      "version": "1.37-musl"
+    }
+  ],
+  "lockSHA256": "6d0aa86fa428712cbd9eb30aec2f33d8589f73bd6dfae3bb68252c98f67bc0ce",
+  "offlineImages": [
+    {
+      "alias": "oap-offline/node:v1.33.1",
+      "archive": "node.tar",
+      "imageID": "sha256:0208e7cdc206f2a4ee8cfdac3118e2ba0edcc821b87c6be4f881d67b8dd2b2b8",
+      "indexDigest": "sha256:8d866994839cd096b3590681c55a6fa4a071fdaf33be7b9660e5697d2ed13002",
+      "reference": "kindest/node@sha256:6b76b3bc1d6b22bf50c4add7f128c2b78936d5f8939f6b2c1752c43bd58ae260",
+      "role": "node"
+    },
+    {
+      "alias": "oap-offline/workload:1.37-musl",
+      "archive": "workload.tar",
+      "arm64Manifest": "sha256:83b3d49dc18b4da7c6dbbee68071b2a2e6fce14306f0fa10789a5ecf9911ff07",
+      "imageID": "sha256:bb8bf98012f97f27d28993bbfc08ff7d56225639d3ad31e66595ee08bfe61623",
+      "reference": "busybox@sha256:222ad6d973c0d198014546a65cd02c5fdedcc172123c5b4c2bf0af636550bd94",
+      "role": "workload"
+    }
+  ],
+  "platform": "linux/arm64",
+  "profile": {
+    "concurrency": 1,
+    "cpus": 2,
+    "diskBytes": 12884901888,
+    "maxBufferedFileBytes": 67108864,
+    "maxDurationSeconds": 600,
+    "memoryBytes": 3221225472
+  },
+  "recipeSHA256": "6856d63617e9f6d3fd0c9ce52d408500c25176a1708e62ae89725a3d39a20dcf",
+  "schema": 1,
+  "serviceSHA256": "b586ac81440753d25956417c9b70783d33924f3880f0ce1fcfab15380d8c7c08",
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "verified": {
+    "emptyMachineID": true,
+    "noCloudState": true,
+    "noExternalNetworkConfiguration": true,
+    "noRandomSeed": true,
+    "noSSHKeys": true,
+    "canonicalWorkRoot": true
+  },
+  "workerSHA256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
