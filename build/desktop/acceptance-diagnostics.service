@@ -1,0 +1,13 @@
+[Unit]
+Description=Bounded private acceptance startup diagnostics
+After=network-online.target ssh.service ssh.socket apguest.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/bin/acceptance-diagnostics
+TimeoutStartSec=30
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/hvc0
+[Install]
+WantedBy=multi-user.target
