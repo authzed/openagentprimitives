@@ -10,6 +10,14 @@ metadata:
 # scalars + an Update for conditions); secrets are read by name (no cluster-wide
 # list/watch). Guarded by TestRBACSufficiency.
 rules:
+  # Release decisions record only a nonce and decision; the operator creates
+  # the immutable, server-timestamped release witness.
+  - apiGroups: ["agentprimitives.authzed.com"]
+    resources: ["sessionholds"]
+    verbs: ["list"]
+  - apiGroups: ["agentprimitives.authzed.com"]
+    resources: ["sessionholds/status"]
+    verbs: ["patch"]
   - apiGroups: ["agentprimitives.authzed.com"]
     resources: ["channels"]
     verbs: ["get","list","watch"]

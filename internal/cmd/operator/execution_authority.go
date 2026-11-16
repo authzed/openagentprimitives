@@ -11,6 +11,8 @@ import (
 	"time"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds"
+	desktopkind "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/desktopvm"
 	jose "github.com/go-jose/go-jose/v4"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -84,4 +86,21 @@ func (s *standingExecutionSigner) Sign(payload []byte) (*jose.JSONWebSignature, 
 		return nil, fmt.Errorf("execution issuer signing authority changed")
 	}
 	return s.Signer.Sign(payload)
+}
+
+func desktopExecutionFactories(ctx context.Context, reader client.Reader) (map[string]func(sandboxkinds.Deps) (sandboxkinds.Runtime, error), error) {
+	ref := os.Getenv("AP_DESKTOP_EXECUTION_BRIDGE_SECRET")
+	if ref == "" {
+		return nil, nil
+	}
+	parts := strings.Split(ref, "/")
+	authority := strings.Split(os.Getenv("AP_EXECUTION_AUTHORITY"), "/")
+	if len(parts) != 2 || len(authority) != 2 {
+		return nil, fmt.Errorf("Desktop execution requires namespace/name Secret and authority references")
+	}
+	rt, err := desktopkind.RuntimeFromSecret(ctx, reader, client.ObjectKey{Namespace: authority[0], Name: authority[1]}, client.ObjectKey{Namespace: parts[0], Name: parts[1]})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]func(sandboxkinds.Deps) (sandboxkinds.Runtime, error){desktopkind.Name: func(sandboxkinds.Deps) (sandboxkinds.Runtime, error) { return rt, nil }}, nil
 }

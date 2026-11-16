@@ -1,0 +1,145 @@
+{
+  "name": "desktop-vm-invocation",
+  "description": "Two real Desktop adapter invocations through authenticated Bridge/Broker and bounded synthetic guest protocol. The second tool result names its actual captured stdout ArtifactRef; artifact_prepare uses source=tool_output to deliver those same HTML bytes. No canned sandbox outputs, physical VM or model credentials. Native canonical /work image verification belongs to the deployment gate.",
+  "agentDir": "testdata/desktop-vm-invocation/manifests",
+  "agentClass": "desktop-vm-fixture",
+  "fakeDeliverySurfaces": true,
+  "userTurns": [
+    "run two isolated experiments and send the HTML"
+  ],
+  "mintedIDs": {
+    "operation": [
+      "op-d00d000000000001"
+    ],
+    "artifact": [
+      "artifact-d00d000000000001"
+    ]
+  },
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "run two isolated experiments"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "new_operation",
+            "args": {
+              "description": "run two synthetic offline experiments"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "new_operation",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "experiment_offline-report",
+            "args": {
+              "operation_id": "op-d00d000000000001",
+              "_reason": "first offline invocation",
+              "args": [
+                "run"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "experiment_offline-report",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "<!doctype html><title>Invocation artifact</title><p>captured offline</p>"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "experiment_offline-report",
+            "args": {
+              "operation_id": "op-d00d000000000001",
+              "_reason": "second fresh offline invocation",
+              "args": [
+                "run"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "experiment_offline-report",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "<!doctype html><title>Invocation artifact</title><p>captured offline</p>",
+        "capture": {
+          "capturedHTML": "stdout=([^,\\s]+)"
+        }
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "artifact_prepare",
+            "args": {
+              "kind": "html",
+              "payload": "{{capturedHTML}}",
+              "filename": "result.html",
+              "name": "Invocation artifact",
+              "description": "Captured offline experiment HTML.",
+              "source": "tool_output"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "artifact_prepare",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "respond_to_user",
+            "args": {
+              "text": "Both fresh invocations completed; HTML attached.",
+              "attached": [
+                "artifact-d00d000000000001"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "delivered"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "two fresh invocations and delivered HTML"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "agentReplyContains": [
+      "HTML attached"
+    ],
+    "artifactsDelivered": [
+      "artifact-d00d000000000001"
+    ]
+  }
+}

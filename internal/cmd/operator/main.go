@@ -201,7 +201,8 @@ import (
 	execremote "github.com/authzed/openagentprimitives/pkg/tools/exec/remote"
 	"github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds"
 	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/agentsandbox" // register the agent-sandbox backend (BYO; skipped when its CRDs are absent)
-	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/pod"          // register the built-in sandbox backend
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/desktopvm"
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/pod" // register the built-in sandbox backend
 	sandboxregistry "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/tools/skillbundle"
 	skillbundlemem "github.com/authzed/openagentprimitives/pkg/tools/skillbundle/memory"
@@ -2073,6 +2074,11 @@ func run(cfg *config) {
 	// map (see AGENTS.md on nil interfaces).
 	sandboxLog := log.WithName("sandboxkinds")
 	sandboxRuntimes := sandboxkinds.Runtimes{}
+	runtimeFactories, err := desktopExecutionFactories(signalCtx, mgr.GetAPIReader())
+	if err != nil {
+		log.Error(err, "invalid Desktop execution bridge configuration")
+		os.Exit(1)
+	}
 	for _, k := range sandboxregistry.All() {
 		var rt sandboxkinds.Runtime
 		rt, err := k.NewRuntime(sandboxkinds.Deps{
@@ -2085,6 +2091,7 @@ func run(cfg *config) {
 			// participant can act on, so it goes to the monitoring channel and
 			// not the participant-facing notice path.
 			MonitoringPublish: monitoringPublish,
+			RuntimeFactories:  runtimeFactories,
 		})
 		if err != nil {
 			sandboxLog.Info("sandbox kind unavailable; skipping runtime construction", "kind", k.Name(), "err", err.Error())

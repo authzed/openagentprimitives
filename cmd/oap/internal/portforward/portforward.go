@@ -70,7 +70,7 @@ func (p *PortForwarder) Done() <-chan error { return p.done }
 
 // Start opens the port-forward to a Pod matched by the configured selector.
 // Returns when the local port is bound and ready, or when ctx is canceled.
-func (p *PortForwarder) Start(ctx context.Context, out io.Writer) error {
+func (p *PortForwarder) Start(ctx context.Context, out io.Writer) (retErr error) {
 	clientset, err := kubernetes.NewForConfig(p.cfg)
 	if err != nil {
 		return err
@@ -89,7 +89,7 @@ func (p *PortForwarder) Start(ctx context.Context, out io.Writer) error {
 		return fmt.Errorf("no ready running pods in %s matching %q (service %q)", p.namespace, p.selector, p.service)
 	}
 
-	roundTripper, upgrader, err := spdy.RoundTripperFor(p.cfg)
+	roundTripper, owner, err := newOwnedSPDYTransport(ctx, p.cfg)
 	if err != nil {
 		return fmt.Errorf("spdy: %w", err)
 	}
@@ -102,10 +102,19 @@ func (p *PortForwarder) Start(ctx context.Context, out io.Writer) error {
 		Path:   fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/portforward", p.namespace, pod.Name),
 		Host:   host.Host,
 	}
-	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: roundTripper}, "POST", target)
+	dialer := spdy.NewDialer(owner, &http.Client{Transport: roundTripper}, "POST", target)
 
 	p.stopCh = make(chan struct{})
 	p.ready = make(chan struct{})
+	success := false
+	defer func() {
+		if !success {
+			p.Stop()
+			if err := owner.Close(); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+	}()
 
 	// Build the ports spec for client-go's portforward: "<local>:<remote>" or
 	// ":<remote>" when the caller wants OS assignment.
@@ -121,14 +130,20 @@ func (p *PortForwarder) Start(ctx context.Context, out io.Writer) error {
 	}
 
 	p.done = make(chan error, 1)
-	go func() { p.done <- fwd.ForwardPorts() }()
+	go func() {
+		err := fwd.ForwardPorts()
+		// Release even rejected HTTP upgrades before Start can return the failure.
+		if closeErr := owner.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+		p.done <- err
+	}()
 
 	select {
 	case <-p.ready:
 	case err := <-p.done:
 		return err
 	case <-ctx.Done():
-		close(p.stopCh)
 		return ctx.Err()
 	}
 
@@ -140,6 +155,7 @@ func (p *PortForwarder) Start(ctx context.Context, out io.Writer) error {
 		return errors.New("no forwarded ports")
 	}
 	p.local = ports[0].Local
+	success = true
 	return nil
 }
 

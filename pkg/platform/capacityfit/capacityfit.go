@@ -22,6 +22,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
 	"github.com/authzed/openagentprimitives/pkg/platform/schedfit"
+	"github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/registry"
 )
 
 const (
@@ -120,6 +121,20 @@ var capacityDimensions = []capacityDimension{
 		SetCeiling:  func(c *schedfit.Ceiling, v int64) { c.EphemeralBytes = v },
 		SetHeadroom: func(h *schedfit.Headroom, v int64) { h.EphemeralBytes = v },
 	},
+}
+
+// ClusterResourceClass reports whether this document needs node capacity
+// fitting. Unset, unknown and malformed backend selectors retain the legacy
+// conservative check; only explicit registered backend metadata can opt out.
+func ClusterResourceClass(cr *unstructured.Unstructured) bool {
+	if cr.GetKind() != "SpiceboxClass" {
+		return false
+	}
+	name, _, err := unstructured.NestedString(cr.Object, "spec", "sandbox", "kind")
+	if err != nil {
+		return true
+	}
+	return registry.UsesClusterResources(name)
 }
 
 // classResources decodes a bundled SpiceboxClass's spec.resources into the
@@ -253,7 +268,7 @@ func allocateRoom(crs []*unstructured.Unstructured, h schedfit.Headroom) map[str
 	rooms := map[string]schedfit.Headroom{}
 	reqs := map[string]corev1.ResourceList{}
 	for _, cr := range crs {
-		if cr.GetKind() != "SpiceboxClass" {
+		if !ClusterResourceClass(cr) {
 			continue
 		}
 		res, err := classResources(cr)
@@ -350,20 +365,20 @@ func Questions(crs []*unstructured.Unstructured, c schedfit.Ceiling, h schedfit.
 	installed func(name string) (*unstructured.Unstructured, error)) ([]oap.Question, []string, error) {
 
 	if !c.Known {
-		// Nothing to check if the bundle carries no SpiceboxClass at all — an
+		// Nothing to check if the bundle carries no cluster-owned class — an
 		// unknown ceiling is the common case on an elastic cloud (GKE Autopilot,
 		// EKS/AKS node-group autoscaling), and every install of a bundle with no
-		// SpiceboxClass would otherwise print a warning about a check that had
+		// cluster-owned class would otherwise print a warning about a check that had
 		// nothing to run against. That trains an operator to skim past
 		// Result.Warnings, which is exactly where a REAL clamp notice lives.
-		hasSpiceboxClass := false
+		hasClusterClass := false
 		for _, cr := range crs {
-			if cr.GetKind() == "SpiceboxClass" {
-				hasSpiceboxClass = true
+			if ClusterResourceClass(cr) {
+				hasClusterClass = true
 				break
 			}
 		}
-		if !hasSpiceboxClass {
+		if !hasClusterClass {
 			return nil, nil, nil
 		}
 		// The caller already knows why (c.Source explains it); nothing is
@@ -381,7 +396,7 @@ func Questions(crs []*unstructured.Unstructured, c schedfit.Ceiling, h schedfit.
 	rooms := allocateRoom(crs, h)
 
 	for _, cr := range crs {
-		if cr.GetKind() != "SpiceboxClass" {
+		if !ClusterResourceClass(cr) {
 			continue
 		}
 		name := cr.GetName()

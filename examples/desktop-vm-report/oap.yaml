@@ -1,0 +1,5 @@
+oapFormatVersion: "1"
+agent:
+  version: "1.0.0"
+compat:
+  crdApiVersion: agentprimitives.authzed.com/v1alpha1

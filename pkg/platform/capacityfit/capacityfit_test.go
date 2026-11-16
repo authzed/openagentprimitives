@@ -3,6 +3,10 @@ package capacityfit
 import (
 	"testing"
 
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/agentsandbox"
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/desktopvm"
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/pod"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -567,4 +571,79 @@ func TestQuestions_NonSpiceboxClassDocsIgnored(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, qs)
 	assert.Empty(t, notices)
+}
+
+// Excluding host-owned resources must affect both prompting and allocation.
+func TestHostClassCapacity(t *testing.T) {
+	vm := sandboxClass("test-host-class", "2", "3Gi", "12Gi", "", "")
+	require.NoError(t, unstructured.SetNestedField(vm.Object, "desktop-vm", "spec", "sandbox", "kind"))
+	original := vm.DeepCopy()
+	for _, tc := range []struct {
+		name    string
+		ceiling schedfit.Ceiling
+		room    schedfit.Headroom
+	}{
+		{"tiny known node leaves host profile untouched", schedfit.Ceiling{Known: true, CPUMilli: 100, MemBytes: 256 * mib, EphemeralBytes: 256 * mib}, schedfit.Headroom{Known: true, CPUMilli: 100, MemBytes: 256 * mib, EphemeralBytes: 256 * mib}},
+		{"unknown ceiling has no host warning", schedfit.Ceiling{Source: "unknown test capacity"}, schedfit.Headroom{}},
+		{"ordinary node never reads installed host class", desktopCeiling, desktopHeadroom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qs, notices, err := Questions([]*unstructured.Unstructured{vm}, tc.ceiling, tc.room, func(string) (*unstructured.Unstructured, error) {
+				t.Error("read installed host class")
+				return nil, nil
+			})
+			require.NoError(t, err)
+			assert.Empty(t, qs)
+			assert.Empty(t, notices)
+			assert.Equal(t, original, vm)
+		})
+	}
+	t.Run("mixed bundle leaves pod headroom and questions unchanged", func(t *testing.T) {
+		pod := sandboxClass("test-pod-class", "3", "4Gi", "16Gi", "128Mi", "128Mi")
+		podOnly := []*unstructured.Unstructured{pod}
+		mixed := []*unstructured.Unstructured{vm, pod}
+		want, wantNotices, err := Questions(podOnly, desktopCeiling, desktopHeadroom, noInstalled)
+		require.NoError(t, err)
+		require.NotEmpty(t, want)
+		got, notices, err := Questions(mixed, desktopCeiling, desktopHeadroom, noInstalled)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+		assert.Equal(t, wantNotices, notices)
+		assert.Equal(t, allocateRoom(podOnly, desktopHeadroom), allocateRoom(mixed, desktopHeadroom))
+		assert.Equal(t, original, vm)
+	})
+}
+
+func TestConservativeBackendCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		backend any
+		present bool
+	}{
+		{"default remains checked", nil, false}, {"pod remains checked", map[string]any{"kind": "pod"}, true},
+		{"agent sandbox remains checked", map[string]any{"kind": "agent-sandbox"}, true},
+		{"unknown remains checked", map[string]any{"kind": "test-unknown-backend"}, true},
+		{"malformed kind remains checked", map[string]any{"kind": int64(42)}, true},
+		{"malformed backend remains checked", "desktop-vm", true},
+		{"empty backend remains checked", map[string]any{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := sandboxClass("test-cluster-class", "3", "4Gi", "16Gi", "128Mi", "128Mi")
+			if tc.present {
+				require.NoError(t, unstructured.SetNestedField(cr.Object, tc.backend, "spec", "sandbox"))
+			}
+			qs, notices, err := Questions([]*unstructured.Unstructured{cr}, desktopCeiling, desktopHeadroom, noInstalled)
+			require.NoError(t, err)
+			assert.NotEmpty(t, qs)
+			assert.NotEmpty(t, notices)
+			_, notices, err = Questions([]*unstructured.Unstructured{cr}, schedfit.Ceiling{Source: "unknown test capacity"}, schedfit.Headroom{}, noInstalled)
+			require.NoError(t, err)
+			require.Len(t, notices, 1)
+			require.NoError(t, unstructured.SetNestedField(cr.Object, "invalid", "spec", "resources", "cpu"))
+			_, notices, err = Questions([]*unstructured.Unstructured{cr}, desktopCeiling, desktopHeadroom, noInstalled)
+			require.NoError(t, err)
+			require.Len(t, notices, 1)
+			assert.Contains(t, notices[0], "decode spec.resources")
+		})
+	}
 }

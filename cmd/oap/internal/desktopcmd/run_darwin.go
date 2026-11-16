@@ -54,6 +54,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/browser"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
+	"github.com/authzed/openagentprimitives/pkg/platform/desktopvm/diskimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/idp/passwordkind"
 	"github.com/authzed/openagentprimitives/pkg/platform/manifests"
 	xbrowser "github.com/authzed/openagentprimitives/pkg/x/browser"
@@ -172,9 +173,21 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	options, _ := ctx.Value(desktopOptionsKey{}).(desktopOptions)
+	if err := validateDesktopOptions(options); err != nil {
+		return err
+	}
 	support, err := desktopSupportDir()
 	if err != nil {
 		return fmt.Errorf("desktop: resolve Application Support directory: %w", err)
+	}
+
+	defaultSupport := support
+	if options.Support != "" {
+		support, err = resolveIsolatedSupport(options.Support, support)
+		if err != nil {
+			return err
+		}
 	}
 
 	resources, err := desktopResourcesDir()
@@ -182,6 +195,22 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 		return fmt.Errorf("desktop: resolve bundle Resources directory: %w", err)
 	}
 
+	if options.Resources != "" {
+		resources = filepath.Clean(options.Resources)
+	}
+	if options.AcceptanceHeadless {
+		resources, err = acceptanceDirectories(support, resources, defaultSupport)
+		if err != nil {
+			return err
+		}
+	}
+	var clusterMAC string
+	if options.Support != "" {
+		clusterMAC, err = isolatedExecutionMAC(support)
+		if err != nil {
+			return err
+		}
+	}
 	logFile, err := openDesktopLogFile(support)
 	if err != nil {
 		return fmt.Errorf("desktop: open log file: %w", err)
@@ -203,11 +232,15 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 	defer lock.Close()
 
 	st := &desktopState{
-		ctx:       ctx,
-		out:       out,
-		logFile:   logFile,
-		support:   support,
-		resources: resources,
+		ctx:                ctx,
+		out:                out,
+		logFile:            logFile,
+		support:            support,
+		resources:          resources,
+		withoutGraphiti:    options.WithoutGraphiti,
+		executionEnabled:   options.Execution,
+		acceptanceHeadless: options.AcceptanceHeadless,
+		executionMAC:       clusterMAC,
 	}
 	onNotifyFailed = func(title string, err error) {
 		st.logf("notify(%q) failed: %v", title, err)
@@ -226,6 +259,9 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 		if verr := cfg.Validate(); verr != nil {
 			loadErr = verr
 		}
+	}
+	if options.AcceptanceHeadless && loadErr != nil {
+		return fmt.Errorf("acceptance requires prewritten valid configuration: %w", loadErr)
 	}
 	st.needsConfigAtStart = loadErr != nil
 	if st.needsConfigAtStart {
@@ -273,6 +309,16 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 		close(st.orphanCleanupDone)
 	}()
 
+	if options.AcceptanceHeadless {
+		return runAcceptanceLifecycle(ctx, out, func() error {
+			st.bringUp(cfg)
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return st.runErr
+		}, func(stopCtx context.Context) error {
+			return stopHeadlessExecutionAndVM(stopCtx, st.stopExecution, st.eng.Down, st.logf)
+		})
+	}
 	srv := setupui.New(st.timeline, st.onConfigSubmit)
 	srv.SetLogf(st.logf)
 	srv.SetOnOpenDashboard(func() error {
@@ -328,6 +374,9 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), quitShutdownTimeout)
 		defer cancel()
+		if err := st.stopExecution(shutdownCtx); err != nil {
+			st.logf("execution shutdown: %v", err)
+		}
 		if err := st.eng.Down(shutdownCtx); err != nil {
 			st.logf("runDesktop: stop-on-exit failed: %v", err)
 		}
@@ -365,12 +414,19 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 // (menu item click handlers, the bring-up loop, and onExit all run
 // concurrently with systray's own event-dispatch goroutine).
 type desktopState struct {
-	ctx       context.Context
-	out       io.Writer
-	logFile   *os.File
-	support   string
-	resources string
-	eng       *desktop.Engine
+	acceptanceHeadless bool
+	withoutGraphiti    bool
+	executionEnabled   bool
+	executionMAC       string
+	executionProvider  executionCluster
+	executionMu        sync.Mutex
+	execution          *executionHost
+	ctx                context.Context
+	out                io.Writer
+	logFile            *os.File
+	support            string
+	resources          string
+	eng                *desktop.Engine
 
 	// initialConfig is the config loaded from disk at process start; valid
 	// (usable) only when needsConfigAtStart is false. onReady starts
@@ -557,7 +613,7 @@ func shouldRestageDiskImage(stagedExists bool, stagedMarker string, bundled os.F
 // cycles before this check existed. Reuse (no copy) only when the staged
 // and bundled copies already match, so a plain relaunch keeps the running
 // VM's disk state.
-func ensureDiskImage(resourcesDir, supportDir string) (string, error) {
+func ensureDiskImage(resourcesDir, supportDir string) (path string, err error) {
 	dst := filepath.Join(supportDir, rootfsImageName)
 	src := filepath.Join(resourcesDir, rootfsImageName)
 	markerPath := filepath.Join(supportDir, rootfsStagedFromMarker)
@@ -588,27 +644,32 @@ func ensureDiskImage(resourcesDir, supportDir string) (string, error) {
 		return dst, nil
 	}
 
-	in, err := os.Open(src)
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return "", fmt.Errorf("open bundled rootfs image %q (build the .app via `mage desktop:app` first): %w", src, err)
 	}
-	defer in.Close()
+	defer func() { err = errors.Join(err, in.Close()) }()
+	// Record the identity of the opened pristine file, not a replaced path.
+	bundledInfo, err = in.Stat()
+	if err != nil {
+		return "", err
+	}
 
 	if err := os.MkdirAll(supportDir, 0o700); err != nil {
 		return "", fmt.Errorf("create %q: %w", supportDir, err)
 	}
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// Keep staging private and owned; never truncate a shared .tmp path.
+	stageDir, err := os.MkdirTemp(supportDir, ".rootfs-stage-")
 	if err != nil {
 		return "", fmt.Errorf("stage rootfs image: %w", err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
+	defer func() { err = errors.Join(err, os.RemoveAll(stageDir)) }()
+	tmp := filepath.Join(stageDir, "image")
+	out, _, err := diskimage.Create(in, tmp, bundledInfo.Size(), diskimage.PreferClone)
+	if err != nil {
 		return "", fmt.Errorf("stage rootfs image: %w", err)
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+	if err := errors.Join(out.Sync(), out.Close()); err != nil {
 		return "", fmt.Errorf("stage rootfs image: %w", err)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
@@ -687,7 +748,10 @@ func (s *desktopState) newEngine() *desktop.Engine {
 	// engine construction itself never touches the filesystem beyond reading
 	// config — see bringUp.
 	vmCfg := buildVMConfig(filepath.Join(s.support, rootfsImageName), s.support, s.resources)
+	vmCfg.MACAddress = s.executionMAC
+	vmCfg.RetainExecutionSSH = s.executionEnabled
 	provider := vz.New(vmCfg)
+	s.executionProvider = provider
 	hooks := desktop.EngineHooks{
 		Install:   s.installHook,
 		Configure: s.configureHook,
@@ -781,18 +845,26 @@ func (s *desktopState) installHook(ctx context.Context, kubeconfig []byte, _ map
 	// pipeline still has to bring up, so they stay disabled until bring-up
 	// completes (enableRunningMenu).
 	s.enableKubectlMenuItem()
-	r := installcmd.UnattendedRoutingOpts()
 	w := &installDetailWriter{underlying: s.logWriter(), timeline: s.timeline}
 	// The desktop VM has no --builder-starters equivalent and no notion of
 	// "the installer's own identity" to default one to, so it skips the
 	// builder rather than guessing an identity that would silently lock the
 	// class to nobody real (mirrors `oap init`'s same call — see there).
-	return installcmd.RunInstall(ctx, ctx, installcmd.InstallConfig{
+	err = installcmd.RunInstall(ctx, ctx, s.installConfig(w, dg))
+	if err != nil {
+		return err
+	}
+	return s.startExecution(ctx)
+}
+
+// installConfig carries the Desktop process options into every bring-up.
+func (s *desktopState) installConfig(w io.Writer, dg *apcmd.Globals) installcmd.InstallConfig {
+	return installcmd.InstallConfig{
 		Out:                 w,
 		G:                   dg,
 		Tags:                manifests.Tags{},
 		DryRun:              "",
-		Routing:             r,
+		Routing:             installcmd.UnattendedRoutingOpts(),
 		PinningMode:         "",
 		Strat:               cloud.MustFor(cloud.KeyDesktop),
 		Ext:                 installcmd.ExternalSpiceDB{}, // no external SpiceDB for `oap desktop`
@@ -804,9 +876,10 @@ func (s *desktopState) installHook(ctx context.Context, kubeconfig []byte, _ map
 		ImagesPrebaked:      true,
 		ClampUndersizedPVCs: false,
 		WithoutBuilder:      true,
+		WithoutGraphiti:     s.withoutGraphiti,
 		BuilderStarters:     nil,
 		Rail:                nil, // `oap desktop` installs unattended, no wizard rail
-	})
+	}
 }
 
 // waitClusterAPIReady polls the guest's Kubernetes API until a Nodes().List
@@ -1162,7 +1235,7 @@ func (s *desktopState) provisionPasswordIdP(ctx context.Context, dg *apcmd.Globa
 		return err
 	}
 
-	cl, cleanup, err := apspicedb.NewAuthzClient(ctx, apspicedb.ClusterAuthzDialer(dg))
+	cl, cleanup, err := newDesktopAuthzClient(ctx, apspicedb.ClusterAuthzDialer(dg), s.logf)
 	if err != nil {
 		return fmt.Errorf("connect to authz service: %w", err)
 	}
@@ -1703,6 +1776,9 @@ func (s *desktopState) bringUp(cfg desktop.Config) {
 	// The VM kubeconfig now exists (writeKubeconfig ran as part of Up), so
 	// the checkmark can reflect reality; outside the lock above since
 	// refreshKubectlCheckmark takes s.mu itself.
+	if s.acceptanceHeadless {
+		return
+	}
 	s.refreshKubectlCheckmark()
 	// Populate the "Active sessions" submenu immediately rather than waiting a
 	// full watchSessions tick, so the list is current the moment the cluster
@@ -1758,6 +1834,9 @@ func (s *desktopState) enableRunningMenu() (heldLink string, claimed bool) {
 // success. refreshKubectlCheckmark takes s.mu itself, so it runs outside the
 // lock. Nil-guarded for the same onReady race enableRunningMenu documents.
 func (s *desktopState) enableKubectlMenuItem() {
+	if s.acceptanceHeadless {
+		return
+	}
 	s.mu.Lock()
 	if s.kubectlItem != nil {
 		s.kubectlItem.Enable()
@@ -1768,7 +1847,9 @@ func (s *desktopState) enableKubectlMenuItem() {
 
 func (s *desktopState) fail(err error) {
 	s.logf("error: %v", err)
-	notify("OAP Desktop — error", err.Error())
+	if !s.acceptanceHeadless {
+		notify("OAP Desktop — error", err.Error())
+	}
 	s.setStatus(menubaricons.StateError, fmt.Sprintf("Error: %v", err), "OAP Desktop — error (see View logs…)")
 	s.mu.Lock()
 	if s.uninstallItem != nil {
@@ -1810,7 +1891,9 @@ func (s *desktopState) setStatus(state menubaricons.State, title, tooltip string
 	if anim != nil {
 		anim.SetState(state)
 	}
-	systray.SetTooltip(tooltip)
+	if !s.acceptanceHeadless {
+		systray.SetTooltip(tooltip)
+	}
 	if item != nil {
 		item.SetTitle(title)
 	}
@@ -2644,9 +2727,23 @@ func (s *desktopState) stopCluster() {
 	s.dropHeldLink("The local cluster was stopped, so the pending agent install was cancelled.")
 
 	s.setStatus(menubaricons.StateShuttingDown, "Stopping…", "OAP Desktop — stopping…")
-	if err := s.eng.Down(s.ctx); err != nil {
+	s.executionMu.Lock()
+	stoppedExecution := s.execution
+	s.executionMu.Unlock()
+	stopped, err := stopExecutionAndVM(s.ctx, s.stopExecution, s.eng.Down)
+	if !stopped {
 		s.fail(fmt.Errorf("stop: %w", err))
 		return
+	}
+	if err != nil {
+		// Host cleanup was complete and the VM is now stopped. Its relay no
+		// longer exists even if the SSH STOP acknowledgement was unavailable.
+		s.executionMu.Lock()
+		if s.execution == stoppedExecution {
+			s.execution = nil
+		}
+		s.executionMu.Unlock()
+		s.logf("stopped VM; relay SSH stop acknowledgement unavailable: %v", err)
 	}
 	s.logf("stopped")
 	s.setStatus(menubaricons.StateStopped, "Stopped", "OAP Desktop — stopped")
@@ -2680,6 +2777,10 @@ func (s *desktopState) uninstall() {
 	s.stopTakingLinksForUninstall()
 
 	s.setStatus(menubaricons.StateUninstalling, "Uninstalling…", "OAP Desktop — uninstalling…")
+	if err := s.stopExecution(s.ctx); err != nil {
+		s.fail(fmt.Errorf("execution cleanup prevents uninstall: %w", err))
+		return
+	}
 	if err := s.eng.Uninstall(s.ctx); err != nil {
 		s.fail(fmt.Errorf("uninstall: %w", err))
 		return
@@ -2714,6 +2815,9 @@ func (s *desktopState) quit() {
 	s.setStatus(menubaricons.StateShuttingDown, "Quitting…", "OAP Desktop — quitting…")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), quitShutdownTimeout)
 	defer cancel()
+	if err := s.stopExecution(shutdownCtx); err != nil {
+		s.logf("execution shutdown: %v", err)
+	}
 	if err := s.eng.Down(shutdownCtx); err != nil {
 		s.logf("quit: stop failed: %v", err)
 	}

@@ -49,7 +49,21 @@ type ExtraQuestions func(ctx context.Context, crs []*unstructured.Unstructured) 
 // runtime fast-fail still covers a pod that genuinely cannot be placed).
 func New(ctx context.Context, typed kubernetes.Interface, ctrl client.Client) ExtraQuestions {
 	skip := func(notice string) ExtraQuestions {
-		return func(context.Context, []*unstructured.Unstructured) ([]oap.Question, []string, error) {
+		return func(_ context.Context, crs []*unstructured.Unstructured) ([]oap.Question, []string, error) {
+			// Keep diagnostics for all existing bundles, including those without
+			// classes, but host-only classes have no cluster capacity to check.
+			hasHostClass := false
+			for _, cr := range crs {
+				if capacityfit.ClusterResourceClass(cr) {
+					return nil, []string{notice}, nil
+				}
+				if cr.GetKind() == "SpiceboxClass" {
+					hasHostClass = true
+				}
+			}
+			if hasHostClass {
+				return nil, nil, nil
+			}
 			return nil, []string{notice}, nil
 		}
 	}

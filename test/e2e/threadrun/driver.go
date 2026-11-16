@@ -93,6 +93,13 @@ func Load(t *testing.T, dir string) bt.Bundle {
 // run produced; both discovery suites ignore it.
 func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	t.Helper()
+	return RunWithOptions(t, dir, b, nil)
+}
+
+// RunWithOptions permits an integration test to inject trusted host failure
+// boundaries before startup while retaining the real transcript/result checks.
+func RunWithOptions(t *testing.T, dir string, b bt.Bundle, configure func(*e2e.Options)) *e2e.Harness {
+	t.Helper()
 
 	// A bundle driving a real streaming toolkit needs the ToolCall reconciler,
 	// the gateway and the fake exec binder; every other bundle is cheaper
@@ -171,11 +178,12 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// untouched.
 	metaCanner := bt.NewMetaToolCanner(b.MetaToolReplies)
 
-	h := e2e.Start(t, e2e.Options{
-		AgentDir:               b.AgentDir,
-		ExtraManifests:         loadManifests(t, dir, b),
-		DefaultUser:            b.DefaultUser, // empty keeps the harness default
-		WithToolCallController: streamDriver != nil || len(sandboxNames) > 0,
+	options := e2e.Options{
+		AgentDir:                    b.AgentDir,
+		ExtraManifests:              loadManifests(t, dir, b),
+		DefaultUser:                 b.DefaultUser, // empty keeps the harness default
+		WithToolCallController:      streamDriver != nil || len(sandboxNames) > 0,
+		ConfigureToolCallController: desktopFixtureConfigurer(t, dir, b),
 		// See planGateDenialStreakThresholdFor's doc: an operator-wide flag in
 		// production, not a bt.Bundle field.
 		PlanGateDenialStreakThreshold: planGateDenialStreakThresholdFor(b),
@@ -187,7 +195,11 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 		FilterOfferedTools:            toolCatalog.Filter(),
 		ReplaceAssembledTool:          metaCanner.Replacer(),
 		WithGoalExecution:             b.Goals != nil && b.Goals.Execution,
-	})
+	}
+	if configure != nil {
+		configure(&options)
+	}
+	h := e2e.Start(t, options)
 
 	// Canned outputs for the tools whose disposition is ReplayOutput. Keyed by
 	// SERVER-side name, which is what h.MCP.OnTool takes.
@@ -493,6 +505,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	checkProviderIDsConsumed(t, providerIDs)
 	checkToolCatalogConsulted(t, toolCatalog)
 	checkMetaRepliesApplied(t, metaCanner)
+	checkInvocationHandleIsolation(t, h)
 
 	return h
 }
@@ -1985,7 +1998,16 @@ func stampBundleSessionsReady(
 			for i := range list.Items {
 				sb := &list.Items[i]
 				dirty := false
-				if sb.Status.PodName == "" {
+
+				if sb.Status.ResolvedClass == nil {
+					var cls spiceboxv1alpha1.SpiceboxClass
+					if err := h.K8s.Get(ctx, client.ObjectKey{Name: sb.Spec.Class}, &cls); err == nil {
+						sb.Status.ResolvedClass = cls.Spec.DeepCopy()
+						dirty = true
+					}
+				}
+				invocation := sb.Status.ResolvedClass != nil && sb.Status.ResolvedClass.EffectiveExecutionLifetime() == spiceboxv1alpha1.SandboxLifetimeInvocation
+				if sb.Status.PodName == "" && !invocation {
 					sb.Status.PodName = sb.Name + "-pod" // mirrors podspec.PodNameFor
 					// The handle the ToolCall reconciler resolves an executor
 					// through. Only meaningful when the reconciler is running
@@ -1999,13 +2021,6 @@ func stampBundleSessionsReady(
 				if streamDriver != nil && sb.Status.PodName != "" && !installed[sb.Name] {
 					h.FakeExec().ProgramStreamFunc(sb.Namespace+"/"+sb.Status.PodName+":sandbox", streamDriver)
 					installed[sb.Name] = true
-				}
-				if sb.Status.ResolvedClass == nil {
-					var cls spiceboxv1alpha1.SpiceboxClass
-					if err := h.K8s.Get(ctx, client.ObjectKey{Name: sb.Spec.Class}, &cls); err == nil {
-						sb.Status.ResolvedClass = cls.Spec.DeepCopy()
-						dirty = true
-					}
 				}
 				// The sandbox responder needs the class tool catalog, so it goes
 				// in only once ResolvedClass is populated — which the block

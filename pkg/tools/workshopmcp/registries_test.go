@@ -42,5 +42,6 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack"
 	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/agentsandbox"
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/desktopvm"
 	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/pod"
 )

@@ -342,9 +342,9 @@ type FileTransferer interface {
 // hydration; absence preserves the backend's existing behavior. A bounded
 // backend must also enforce the limit in PutFile/GetFile themselves.
 //
-// Adapters for bounded native backends must forward their transport limit.
-// Larger inputs require separate bounded staging chunks; this does not change
-// aggregate quotas or file counts.
+// Desktop VM adapters must implement this and forward the bound vmguest client
+// limit: min(configured aggregate quota, hard 64 MiB). Larger inputs require
+// separate bounded staging chunks; this does not change aggregate quotas/count.
 type FileTransferLimits interface {
 	MaxBufferedFileBytes(Handle) int64
 }

@@ -59,7 +59,7 @@ MNT=/mnt/rootfs
 : "${FSTAB_LINE:?FSTAB_LINE env var required}"
 : "${SSH_AUTHORIZED_KEY:?SSH_AUTHORIZED_KEY env var required}"
 
-for f in "$CLOUDIMG" "$K3S_IMAGES_TAR" "$OUT/k3s" "$OUT/apguest" "$OUT/images-minimal.tar.zst"; do
+for f in "$CLOUDIMG" "$K3S_IMAGES_TAR" "$OUT/k3s" "$OUT/apguest" "$OUT/apvmrelay" "$OUT/images-minimal.tar.zst"; do
   if [ ! -f "$f" ]; then
     echo "rootfs-customize: expected input $f missing (bind-mount misconfigured?)" >&2
     exit 1
@@ -140,10 +140,13 @@ mkdir -p "$MNT/etc/systemd/system/systemd-networkd-wait-online.service.d"
 echo "==> rootfs-customize: copy-in binaries + scripts"
 install -m 0755 "$OUT/k3s" "$MNT/usr/local/bin/k3s"
 install -m 0755 "$OUT/apguest" "$MNT/usr/local/bin/apguest"
+install -m 0755 "$OUT/apvmrelay" "$MNT/usr/local/bin/apvmrelay"
 
 echo "==> rootfs-customize: copy-in systemd units"
 install -m 0644 "$STATIC/k3s.service" "$MNT/etc/systemd/system/k3s.service"
 install -m 0644 "$STATIC/apguest.service" "$MNT/etc/systemd/system/apguest.service"
+# Deliberately disabled; Desktop explicitly starts this only with --execution-vm.
+install -m 0644 "$STATIC/apvmrelay.service" "$MNT/etc/systemd/system/apvmrelay.service"
 install -m 0644 "$STATIC/ssh-hostkeys.service" "$MNT/etc/systemd/system/ssh-hostkeys.service"
 install -m 0644 "$STATIC/ssh-service-hostkeys.conf" "$MNT/etc/systemd/system/ssh.service.d/10-ap-hostkeys.conf"
 

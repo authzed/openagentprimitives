@@ -717,8 +717,11 @@ type InstallConfig struct {
 	// ClampUndersizedPVCs allows preflight to clamp a requested PVC size up
 	// to a provider's storage-class minimum instead of failing.
 	ClampUndersizedPVCs bool
-	WithoutBuilder      bool
-	BuilderStarters     []string
+	// WithoutGraphiti disables Graphiti for an isolated Desktop test invocation.
+	// The zero value preserves ordinary install behavior.
+	WithoutGraphiti bool
+	WithoutBuilder  bool
+	BuilderStarters []string
 	// Rail is nil for every flag-driven caller (`oap install`, `oap
 	// desktop`, today's `oap init`); NewWithRail forwards a nil rail to
 	// progress.New verbatim, so their checklist is byte-for-byte unchanged.
@@ -1080,7 +1083,7 @@ func RunInstall(ctx, recheckCtx context.Context, cfg InstallConfig) error {
 	// Declining leaves the cluster untouched (nothing has been applied yet). On
 	// --yes / --defaults / a non-TTY this never prompts — it only adds the
 	// summary lines, so automation is not blocked.
-	comps := buildCoreComponents(bundle, tags, statefulDec.ClassName, strat, ext, mirrorMap)
+	comps := cfg.coreComponents(bundle, tags, statefulDec.ClassName, mirrorMap)
 	proceed, err := confirmPlan(comps, r, rep, os.Stdin, out, r.assumeYes, isInteractive())
 	if err != nil {
 		return err
@@ -1375,9 +1378,16 @@ func RunInstall(ctx, recheckCtx context.Context, cfg InstallConfig) error {
 	// fatal (as before); graphiti's READINESS is optional and handled by the
 	// pipeline component below, which warns + continues in a degraded state.
 	var graphitiKeyConfigured bool
-	if err := m.ensure(ctx, "graphiti config", func(ctx context.Context) error {
-		configured, err := ensureGraphitiConfig(ctx, out, bundle.REST)
+	graphitiStep := "graphiti config"
+	if cfg.WithoutGraphiti {
+		graphitiStep = "disable graphiti for isolated testing"
+	}
+	if err := m.ensure(ctx, graphitiStep, func(ctx context.Context) error {
+		configured, err := cfg.prepareGraphiti(ctx, out, bundle)
 		if err != nil {
+			if cfg.WithoutGraphiti {
+				return err
+			}
 			return fmt.Errorf("ensure graphiti config: %w", err)
 		}
 		graphitiKeyConfigured = configured
@@ -1391,7 +1401,7 @@ func RunInstall(ctx, recheckCtx context.Context, cfg InstallConfig) error {
 	// re-install can export OPENAI_API_KEY correctly while an earlier,
 	// keyless install's empty Secret is what graphiti actually reads — the
 	// local env alone would wrongly say "fixed".
-	if !graphitiKeyConfigured {
+	if !cfg.WithoutGraphiti && !graphitiKeyConfigured {
 		rep.Info("graphiti: KG extraction disabled until OPENAI_API_KEY is set")
 	}
 
@@ -1435,11 +1445,7 @@ func RunInstall(ctx, recheckCtx context.Context, cfg InstallConfig) error {
 	// never fails because of it, but a not-ready graphiti means knowledge-graph
 	// and memory features are unavailable until it becomes ready. A single
 	// readiness check immediately after Run surfaces the impact to the operator.
-	if ready, err := deploymentReady(bundle.Typed, "agentprimitives-system", "spicebox-graphiti")(ctx); err != nil {
-		rep.Warn("couldn't confirm graphiti readiness: %v", err)
-	} else if !ready {
-		rep.Warn("graphiti is not ready: knowledge-graph and memory features are degraded until graphiti is running")
-	}
+	cfg.warnGraphitiReadiness(ctx, bundle, rep)
 
 	// Same treatment for extractord: Optional so Run never fails because of it,
 	// but a not-ready extractord means every inbound file attachment reports

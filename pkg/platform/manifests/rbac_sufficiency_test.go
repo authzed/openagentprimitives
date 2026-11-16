@@ -8,7 +8,14 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/authzed/openagentprimitives/pkg/authz/executionlease"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
+	"github.com/authzed/openagentprimitives/pkg/controllers/sessionhold"
+	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	authzv1 "k8s.io/api/authorization/v1"
@@ -20,6 +27,8 @@ import (
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -181,6 +190,8 @@ func TestRBACSufficiency(t *testing.T) {
 	// rule added to BuildRunnerRBAC belongs in that table AND in the
 	// required-access set below.
 	runnerSessionSA := applyRunnerSessionRBAC(t, ctx, env.Client)
+
+	t.Run("channelsd-release-witness", func(t *testing.T) { verifyChannelsdReleaseWitness(t, ctx, env) })
 
 	components := []component{
 		operatorComponent(),
@@ -983,6 +994,9 @@ func channelsdComponent() component {
 			// liveInteractiveToolCall lists ToolCalls (label-filtered) to route
 			// inbound messages to a live interactive tool's stdin.
 			g("toolcalls", "list"),
+			// Release handler lists the hold and records only decision + nonce.
+			g("sessionholds", "list"),
+			{group: apGroup, resource: "sessionholds", subresource: "status", verb: "patch"},
 			g("sessionuseridentities", "get"),
 			// The inbound initiative gate reads the SubagentRequest that
 			// created a delegated child, to learn whether a person may open a
@@ -1009,7 +1023,7 @@ func channelsdComponent() component {
 			g("workshops", "list"),
 			{group: apGroup, resource: "workshops", subresource: "status", verb: "patch"},
 		},
-		forbidden: []req{{resource: "secrets", verb: "create", namespace: "default"}},
+		forbidden: []req{{resource: "secrets", verb: "create", namespace: "default"}, {resource: "configmaps", verb: "create", namespace: "default"}},
 	}
 }
 
@@ -1258,4 +1272,50 @@ func workshopReaderComponent(saUser string) component {
 		},
 		forbidden: []req{{resource: "secrets", verb: "get", namespace: "default"}},
 	}
+}
+
+// A real impersonated channelsd client records a release decision without being
+// able to create the witness. Only operator reconciliation completes admission.
+func verifyChannelsdReleaseWitness(t *testing.T, ctx context.Context, env *testenv.Env) {
+	t.Helper()
+	hold := &spiceboxv1alpha1.SessionHold{ObjectMeta: metav1.ObjectMeta{Name: "release-rbac", Namespace: "default"}, Spec: spiceboxv1alpha1.SessionHoldSpec{SessionRef: spiceboxv1alpha1.NamespacedRef{Namespace: "default", Name: "release-session"}, Reason: "synthetic release", Source: "manual"}}
+	require.NoError(t, env.Client.Create(ctx, hold))
+	hold.Status.Phase = spiceboxv1alpha1.SessionHoldPhaseActive
+	hold.Status.InteractionRef = "release-card"
+	require.NoError(t, env.Client.Status().Update(ctx, hold))
+	cfg := rest.CopyConfig(env.Cfg)
+	cfg.Impersonate.UserName = "system:serviceaccount:agentprimitives-system:spicebox-channelsd"
+	channels, err := client.New(cfg, client.Options{Scheme: env.Scheme})
+	require.NoError(t, err)
+	decision := &sessionhold.Reconciler{Client: channels, Memory: memory.NewLocal(inmem.NewBackend())}
+	out, err := decision.Decide(ctx, channelinteractions.Decision{Session: channelevents.SessionRef{Namespace: "default", Name: "release-session"}, Payload: channelevents.InteractionDecisionPayload{RequestRef: "release-card", ActionID: "approve", Decider: channelevents.ExternalIdentity{Kind: "slack", ExternalID: "fixture-owner", Email: "fixture@example.com"}}})
+	require.NoError(t, err)
+	assert.Equal(t, channelevents.OutcomeApproved, out.Result)
+	require.NoError(t, env.Client.Get(ctx, client.ObjectKeyFromObject(hold), hold))
+	assert.True(t, hold.IsReleased())
+	require.NotEmpty(t, hold.Status.ReleaseNonce)
+	assert.Empty(t, hold.Status.ReleaseWitnessUID)
+	assert.Nil(t, hold.Status.ReleasedAt)
+	witness := executionlease.ReleaseWitness(hold)
+	err = channels.Create(ctx, witness)
+	require.True(t, apierrors.IsForbidden(err), "channelsd must not create a witness: %v", err)
+	fenced, err := executionlease.HoldFencesCall(ctx, env.Client, hold, metav1.NewTime(time.Now().Add(time.Hour)))
+	require.NoError(t, err)
+	assert.True(t, fenced, "missing boundary denies every invocation")
+	operator := &sessionhold.Reconciler{Client: env.Client, APIReader: env.Client}
+	_, err = operator.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hold)})
+	require.NoError(t, err)
+	require.NoError(t, env.Client.Get(ctx, client.ObjectKeyFromObject(hold), hold))
+	require.NotEmpty(t, hold.Status.ReleaseWitnessUID)
+	require.NoError(t, env.Client.Get(ctx, client.ObjectKeyFromObject(witness), witness))
+	require.NoError(t, executionlease.ValidateReleaseWitness(hold, witness))
+	assert.True(t, *witness.Immutable)
+	assert.Equal(t, string(witness.UID), hold.Status.ReleaseWitnessUID)
+	assert.True(t, hold.Status.ReleasedAt.Equal(&witness.CreationTimestamp))
+	fenced, err = executionlease.HoldFencesCall(ctx, env.Client, hold, hold.CreationTimestamp)
+	require.NoError(t, err)
+	assert.True(t, fenced, "old attempts never revive")
+	fenced, err = executionlease.HoldFencesCall(ctx, env.Client, hold, metav1.NewTime(witness.CreationTimestamp.Add(time.Second)))
+	require.NoError(t, err)
+	assert.False(t, fenced, "only a new post-witness call may run")
 }

@@ -50,3 +50,83 @@ doesn't say otherwise.
   hostname is the cluster operator's job — a DNS-aware network plugin (Cilium, Calico) consuming the recorded
   allowlist.
 </Callout>
+
+## Opt-in Desktop invocation VMs
+
+The `desktop-vm` backend requires `executionLifetime: Invocation` on Apple Silicon
+Desktop. Start it with `oap desktop --execution-vm --support-dir /absolute/private/directory`.
+The isolated directory has its own stable cluster MAC, disk, kubeconfig and execution trust;
+ordinary Desktop defaults and the current kubectl context are unchanged. A developer may
+supply a packaged resource directory with `--resources-dir`. The persistent cluster image
+must include the disabled `apvmrelay.service`; an older image fails with a rebuild message.
+The experiment image has no external NIC, host share or SSH service.
+
+The accepted `offline-kind-v1` catalog uses image
+`sha256:fc9388ded77e92a136dc872ea4cc70b7422d43117fac2d7f60c333484320a6c3`
+and config `{"profile":"offline-kind-v1","manifestSHA256":"d0079c5b02660d6ff7e8d6c3bc74585b22f4d2802205e0c86281cd72eba93b38"}`.
+That manifest digest identifies the current prepared bundle; startup computes it from
+host-trusted bundled bytes and pins it per installation. Callers cannot supply host paths or
+choose a different manifest. A fresh isolated installation can explicitly accept a new reviewed
+bundle; an existing installation rejects an unexpected manifest change.
+
+`mage desktop:executionWorker` is an explicit trusted preparation step that verifies the accepted
+disk, builds and signs the current host worker, and publishes its updated manifest last without
+rebuilding the disk. Interrupted publication leaves a mismatched pair that packaging/startup
+reject. `OAP_DESKTOP_EXECUTION_IMAGE=1 mage desktop:app` consumes already-prepared verified
+execution artifacts; it does not silently refresh them. Building a bundle and accepting it into
+an installation are separate steps.
+
+Its whole-VM resources must be exactly 2 CPUs, 3Gi memory and 12Gi ephemeral storage.
+The maximum VM lifetime is 600 seconds, including boot and queue time, with one concurrent
+VM and one queued attempt. The host retains up to 4096 attempt records; exhaustion requires
+explicit administrative retention work, never automatic forgetting of revoked attempts.
+
+Execution is buffered, with at most 256KiB stdin, 2MiB aggregate output, 64MiB aggregate
+file transfer and 256 files; each buffered file is also capped at 64MiB. Larger offline
+inputs must be baked into the accepted immutable image. Commands are never replayed after
+an ambiguous dispatch or lost result. Existing session-scoped pod classes remain the default.
+
+Invocation bundles require toolkits with no credential requirements and no selected
+`AgentIdentity` or credential remapping. Leave the AgentClass and AgentSession default
+identity empty. An agent combining a credentialed fetch tool and an isolated experiment
+assigns the identity explicitly to the session-scoped fetch bundle:
+
+```yaml
+toolBundles:
+  - name: fetch
+    class: fetch-pod
+    toolspecs: [fetch-readonly]
+    agentIdentity: fetch-identity
+  - name: experiment
+    class: offline-experiment-vm
+    toolspecs: [offline-report]
+```
+
+The Desktop file adapter accepts canonical `/work/...` artifact paths and validated
+relative paths, rejecting traversal and other absolute roots. The native image must
+provide a real `/work` directory and root its guest protocol there; the prepared
+`/workspace` image still requires that correction and a new reviewed catalog before
+native deployment acceptance. Portable fixture tests do not establish that native gate.
+
+The shared API's default `pidsLimit: 64` is **inapplicable pod vocabulary**, not a VM PID
+security limit. Omitted or canonical PID defaults are accepted; custom PID limits, explicit
+pod scratch limits, runtime classes, toolchains, mounts, warm pools and external networking
+are rejected. Canonical session defaults (30m idle and 4h maximum) describe the enclosing
+session, not the VM authorization or its 600-second deadline. Custom session defaults are
+rejected.
+
+Use `oap desktop execution stop --support-dir /absolute/private/directory` for local
+emergency containment. It stops computation and latches admissions closed through a private
+Unix socket, independently of cluster credentials. `execution reset` requires confirmed
+physical termination and disk cleanup for every record, then freshly checks the still-pinned,
+enabled authority and both Secrets before rotating transport identity and constructing a new
+broker. Old attempts remain tombstoned and require new attempt identities and grants.
+
+Ordinary restart never recreates deleted Secrets, overwrites changed trust, or re-enables a
+disabled authority. Reset cannot repair those conditions or an interrupted provisioning or
+rotation transaction; explicit administrative reconciliation and reauthorization are required.
+Keep the private trust directory and execution journal for that reconciliation. Cleanup
+uncertainty retains the ownership domain and blocks admission. Host polling checks authority
+and credential epochs every two seconds; short execution grants independently bound execution
+when the control plane is unavailable. Native end-to-end containment and timing acceptance
+remain required before deploying this backend for sensitive experiments.

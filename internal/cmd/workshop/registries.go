@@ -61,6 +61,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/imports" // register the static/oauth/federated/githubApp credkind.Kinds the broker dispatches to via registry.Get
 	_ "github.com/authzed/openagentprimitives/pkg/platform/workspacekinds/git"        // register git workspace-source driver
 	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/agentsandbox"    // register the agent-sandbox backend (BYO; skipped when its CRDs are absent) — mirrors the operator, see header comment
-	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/pod"             // register the built-in sandbox backend — mirrors the operator, see header comment
-	_ "github.com/authzed/openagentprimitives/pkg/tools/toolkitstream/claude"         // registers claude-stream-json
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/desktopvm"
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/pod"     // register the built-in sandbox backend — mirrors the operator, see header comment
+	_ "github.com/authzed/openagentprimitives/pkg/tools/toolkitstream/claude" // registers claude-stream-json
 )

@@ -20,6 +20,10 @@ const (
 // VMConfig describes the VM to provision. Paths point into the .app's
 // Resources at runtime.
 type VMConfig struct {
+	// RetainExecutionSSH keeps only the successful boot SSH transport for fixed relay lifecycle operations. Default false.
+	RetainExecutionSSH bool
+	// MACAddress optionally overrides the persistent cluster NAT identity. Empty preserves the existing Desktop default.
+	MACAddress    string
 	DiskImagePath string // raw rootfs.img (k3s baked in)
 	EFIStorePath  string // EFI variable store (created if absent)
 	CPUCount      uint

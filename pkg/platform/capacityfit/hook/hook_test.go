@@ -2,6 +2,7 @@ package hook_test
 
 import (
 	"context"
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/desktopvm"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -80,4 +81,13 @@ func TestNew(t *testing.T) {
 		require.Len(t, notices, 1)
 		assert.Contains(t, notices[0], "cluster kind registered")
 	})
+}
+
+func TestUnavailableClusterDoesNotWarnForHostClass(t *testing.T) {
+	cr := fakeSpiceboxClassCR("test-host-class", "3Gi")
+	require.NoError(t, unstructured.SetNestedField(cr.Object, "desktop-vm", "spec", "sandbox", "kind"))
+	qs, notices, err := hook.New(context.Background(), nil, nil)(context.Background(), []*unstructured.Unstructured{cr})
+	require.NoError(t, err)
+	assert.Empty(t, qs)
+	assert.Empty(t, notices)
 }
