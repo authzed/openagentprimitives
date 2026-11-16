@@ -17,14 +17,14 @@ import.
 
 Files at the root:
 
-| File                           | Holds                                                                                                                                                           |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`invocation.go`](invocation.go) | Invocation identity, request validation, stable handle recovery, durable revocation and host lifecycle observations. |
-| [`kind.go`](kind.go)           | The `Kind` and `Runtime` interfaces and the `Feature` set.                                                                                                      |
-| [`kubeshape.go`](kubeshape.go) | Handle-ref helpers for backends whose sandbox happens to be a namespaced Kubernetes object. A convenience for the kinds that agree, not a widening of the seam. |
-| [`status.go`](status.go)       | `ErrPreconditionPending` and the shared `Reason` vocabulary. Not an enum — nothing switches on it; consumers that must branch use `Status.Phase`.               |
-| [`validate.go`](validate.go)   | `ValidateClassAgainstKind` — rejects a class asking for a capability its resolved backend does not support.                                                     |
-| [`workspace.go`](workspace.go) | `CheckWorkspaceDomains`.                                                                                                                                        |
+| File                             | Holds                                                                                                                                                           |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`invocation.go`](invocation.go) | Invocation identity, request validation, stable handle recovery, durable revocation and host lifecycle observations.                                            |
+| [`kind.go`](kind.go)             | The `Kind` and `Runtime` interfaces and the `Feature` set.                                                                                                      |
+| [`kubeshape.go`](kubeshape.go)   | Handle-ref helpers for backends whose sandbox happens to be a namespaced Kubernetes object. A convenience for the kinds that agree, not a widening of the seam. |
+| [`status.go`](status.go)         | `ErrPreconditionPending` and the shared `Reason` vocabulary. Not an enum — nothing switches on it; consumers that must branch use `Status.Phase`.               |
+| [`validate.go`](validate.go)     | `ValidateClassAgainstKind` — rejects a class asking for a capability its resolved backend does not support.                                                     |
+| [`workspace.go`](workspace.go)   | `CheckWorkspaceDomains`.                                                                                                                                        |
 
 ## Constraints
 
