@@ -88,6 +88,10 @@ var crGroupVersionResources = []schema.GroupVersionResource{
 	// applies: omitting it here would wedge teardown on a finalizer nothing
 	// is left running to clear.
 	{Group: "agentprimitives.authzed.com", Version: "v1alpha1", Resource: "accesstokens"},
+	// Retain execution latches until owners and ToolCalls have drained while
+	// the operator is still running, then remove leases before their authority.
+	{Group: "agentprimitives.authzed.com", Version: "v1alpha1", Resource: "sandboxexecutionleases"},
+	{Group: "agentprimitives.authzed.com", Version: "v1alpha1", Resource: "sandboxexecutionauthorities"},
 }
 
 // cleanDefaultTimeout is `oap clean`'s own budget for a full teardown. Named

@@ -7,11 +7,13 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -21,7 +23,10 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/apcmd"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/kube"
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 )
@@ -219,6 +224,81 @@ func TestOperatorArtifactStoreURL(t *testing.T) {
 
 	empty := &kube.Bundle{Typed: k8sfake.NewSimpleClientset()}
 	assert.Equal(t, "", operatorArtifactStoreURL(context.Background(), empty), "absent Deployment ⇒ empty, no error surface needed")
+}
+
+func TestRunCleanRemovesExecutionRecordsAfterOwnersBeforeOperator(t *testing.T) {
+	ctx := context.Background()
+	const group = "agentprimitives.authzed.com"
+	gvr := func(resource string) schema.GroupVersionResource {
+		return schema.GroupVersionResource{Group: group, Version: "v1alpha1", Resource: resource}
+	}
+	fixtures := []struct{ resource, kind, namespace string }{
+		{"agentsessions", "AgentSession", "test-workspace"},
+		{"spiceboxsessions", "SpiceboxSession", "test-workspace"},
+		{"toolcalls", "ToolCall", "test-workspace"},
+		{"sandboxexecutionleases", "SandboxExecutionLease", "agentprimitives-system"},
+		{"sandboxexecutionauthorities", "SandboxExecutionAuthority", "agentprimitives-system"},
+	}
+	listKinds := map[schema.GroupVersionResource]string{}
+	for _, resource := range crGroupVersionResources {
+		listKinds[resource] = resource.Resource + "List"
+	}
+	// Register expected execution kinds independently of the deletion registry:
+	// an omitted entry must leave a fixture behind rather than panic the fake.
+	for _, fixture := range fixtures {
+		listKinds[gvr(fixture.resource)] = fixture.kind + "List"
+	}
+	listKinds[schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}] = "StorageClassList"
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+	for _, fixture := range fixtures {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": group + "/v1alpha1", "kind": fixture.kind,
+			"metadata": map[string]interface{}{"name": "test-record", "namespace": fixture.namespace},
+		}}
+		_, err := dyn.Resource(gvr(fixture.resource)).Namespace(fixture.namespace).Create(ctx, obj, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	operator := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "spicebox-operator", "namespace": "agentprimitives-system"},
+	}}
+	_, err := dyn.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}).Namespace("agentprimitives-system").Create(ctx, operator, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	var deletes []string
+	dyn.PrependReactor("delete", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetResource().Group == group {
+			deletes = append(deletes, a.GetResource().Resource)
+		} else if a.GetResource().Resource == "deployments" && a.(k8stesting.DeleteAction).GetName() == "spicebox-operator" {
+			deletes = append(deletes, "operator")
+		}
+		return false, nil, nil // keep actual fake tracker deletion and drain checks
+	})
+	controllerScheme := runtime.NewScheme()
+	require.NoError(t, apiextv1.AddToScheme(controllerScheme))
+	controller := fake.NewClientBuilder().WithScheme(controllerScheme).WithObjects(
+		&apiextv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "sandboxexecutionleases." + group}},
+		&apiextv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "sandboxexecutionauthorities." + group}},
+	).Build()
+	bundle := &kube.Bundle{Dynamic: dyn, Typed: k8sfake.NewSimpleClientset(), Controller: controller}
+	globals := &apcmd.Globals{BundleFn: func() (*kube.Bundle, error) { return bundle, nil }}
+	var out bytes.Buffer
+	// Empty fake typed clients report no artifact URL; keeping namespaces and
+	// components avoids cloud strategies and namespace finalizer remediation.
+	require.NoError(t, runClean(ctx, &out, globals, cleanOptions{
+		Yes: true, KeepNamespace: true, KeepComponents: true, Timeout: time.Second,
+	}))
+	assert.Equal(t, []string{"agentsessions", "spiceboxsessions", "toolcalls", "sandboxexecutionleases", "sandboxexecutionauthorities", "operator"}, deletes,
+		"owners and calls must drain before execution records, while the operator is alive")
+	for _, fixture := range fixtures[3:] {
+		_, err := dyn.Resource(gvr(fixture.resource)).Namespace(fixture.namespace).Get(ctx, "test-record", metav1.GetOptions{})
+		assert.True(t, errors.IsNotFound(err), "%s CR must be deleted: %v", fixture.resource, err)
+		err = controller.Get(ctx, client.ObjectKey{Name: fixture.resource + "." + group}, &apiextv1.CustomResourceDefinition{})
+		assert.True(t, errors.IsNotFound(err), "%s CRD must be deleted: %v", fixture.resource, err)
+	}
+	for _, action := range dyn.Actions() {
+		assert.NotEqual(t, "patch", action.GetVerb(), "normal cleanup must not force-remove finalizers")
+	}
 }
 
 func TestCleanCoversEveryCRD(t *testing.T) {
