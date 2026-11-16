@@ -2,3 +2,7 @@ site/public/media/*.mp4 filter=lfs diff=lfs merge=lfs -text
 site/public/media/*.webm filter=lfs diff=lfs merge=lfs -text
 site/public/media/*.png filter=lfs diff=lfs merge=lfs -text
 site/public/media/*.jpg filter=lfs diff=lfs merge=lfs -text
+
+# Keep generated CRD reference output unchanged while checking hand-written whitespace.
+site/content/docs/crd-sandboxexecutionauthority.mdx whitespace=-blank-at-eof
+site/content/docs/crd-sandboxexecutionlease.mdx whitespace=-blank-at-eof
