@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,7 +100,9 @@ type Relay struct {
 	MaxConcurrentSessions int
 
 	// MaxLaneBacklog caps how many envelopes one session may have queued;
-	// zero means DefaultMaxLaneBacklog. See DefaultMaxLaneBacklog.
+	// zero means DefaultMaxLaneBacklog. Replies and interaction prompts may
+	// exceed it, by at most as much again, when there is no queued progress
+	// to drop in their place — see backlogClass.
 	MaxLaneBacklog int
 
 	// HandleTimeout bounds how long one envelope's delivery may take; zero
@@ -184,6 +187,12 @@ func (r *Relay) Start(ctx context.Context) error {
 				"subject", msg.Subject, "deadline", timeout.String())
 		}
 	})
+	r.lanes.classify = func(msg *nats.Msg) backlogClass { return backlogClassOf(msg.Subject) }
+	r.lanes.onOverflow = func(key string) {
+		nctx, cancel := context.WithTimeout(deliveryCtx, deliveryFollowUpTimeout)
+		defer cancel()
+		r.surfaceBacklogOverflow(nctx, key)
+	}
 	lanes := r.lanes
 	sub, err := r.NC.Subscribe(subjects.AnyOutTree, func(msg *nats.Msg) {
 		lanes.dispatch(laneKey(msg.Subject), msg)
@@ -1116,6 +1125,81 @@ func (r *Relay) surfaceDeliveryFailure(
 	if err != nil {
 		logger.Info("outbound relay: delivery-failure notice also failed to send; channel unreachable",
 			"err", err.Error())
+	}
+}
+
+// backlogOverflowNotice is posted to a session's channel when its backlog
+// overflowed and envelopes were dropped. It names both outcomes because the
+// relay cannot tell the reader which of them happened to THEM: progress is
+// shed first and is usually all that is lost, but past the reserve a reply or
+// a prompt can be too.
+const backlogOverflowNotice = "Delivery to this channel fell behind and some of this session's updates were skipped. " +
+	"Progress updates are skipped first; if a reply or an approval request you were expecting has not arrived, please ask again."
+
+// surfaceBacklogOverflow tells the session's channel that its backlog
+// overflowed, so dropped envelopes leave more than a channelsd log line.
+// Called once per overflow episode, on the session's lane (see
+// sessionLanes.onOverflow), with a context bounded by
+// deliveryFollowUpTimeout: the lane is already behind, and the channel it is
+// behind on is the one this notice goes to.
+//
+// Best-effort like surfaceDeliveryFailure: every path that cannot post says
+// why in the log, where the drops themselves are already recorded.
+func (r *Relay) surfaceBacklogOverflow(ctx context.Context, laneKey string) {
+	logger := log.FromContext(ctx).WithValues("session", laneKey)
+	ns, name, ok := strings.Cut(laneKey, "/")
+	if !ok {
+		// The shared lane for unparseable subjects: there is no session to tell.
+		logger.Info("outbound relay: backlog overflow not surfaced, lane has no session")
+		return
+	}
+	// A consumer that never delivers for this session has nothing to say to
+	// it; whichever consumer does has a lane, and an overflow, of its own.
+	if r.Accept != nil && !r.Accept(ns, name) {
+		return
+	}
+	var sess spiceboxv1alpha1.AgentSession
+	if err := r.K8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &sess); err != nil {
+		logger.Info("outbound relay: backlog overflow not surfaced, AgentSession lookup failed", "err", err.Error())
+		return
+	}
+	binding := spiceboxv1alpha1.OutboundBinding(&sess)
+	if binding == nil {
+		logger.Info("outbound relay: backlog overflow not surfaced, session not channel-attached")
+		return
+	}
+	// Only to a person. A conversational child's own binding is an agent
+	// Channel into its parent's transcript, which is no place for a notice
+	// from the relay (respond_to_user is withheld there for the same reason).
+	human, err := registry.DeliversToHuman(binding.Kind)
+	if err != nil {
+		logger.Info("outbound relay: backlog overflow not surfaced, channel kind lookup failed", "err", err.Error())
+		return
+	}
+	if !human {
+		logger.Info("outbound relay: backlog overflow not surfaced, the session's channel is not one a person reads",
+			"channelKind", binding.Kind)
+		return
+	}
+	sender, err := r.Senders.SenderFor(ctx, &sess)
+	if err != nil {
+		logger.Info("outbound relay: backlog overflow not surfaced, sender resolution errored", "err", err.Error())
+		return
+	}
+	if sender == nil {
+		logger.Info("outbound relay: backlog overflow not surfaced, no sender for this channel")
+		return
+	}
+	notice, err := channelevents.BuildEnvelope(ns, name, channelevents.KindUserMessage,
+		channelevents.OutboundUserMessagePayload{Text: backlogOverflowNotice})
+	if err != nil {
+		logger.Info("outbound relay: build backlog-overflow notice failed", "err", err.Error())
+		return
+	}
+	_, err = sender.Send(ctx, sessionInfoFor(&sess, binding), notice)
+	r.noteDeliveryOutcome(ctx, sess.Namespace, binding, err)
+	if err != nil {
+		logger.Info("outbound relay: backlog-overflow notice failed to send", "err", err.Error())
 	}
 }
 

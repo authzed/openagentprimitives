@@ -52,3 +52,50 @@ func isHumanDirected(k channelevents.Kind) bool {
 	_, ok := humanDirectedKinds[k]
 	return ok
 }
+
+// sheddableKinds is the set of envelope kinds a full session backlog gives up
+// first (see backlogClass): progress that a later envelope of the same kind,
+// or the reply itself, supersedes.
+//
+// An EXPLICIT list for the reason humanDirectedKinds is one: nothing about a
+// new kind's Go type says whether losing one is harmless, and a default would
+// decide it by accident. A kind not listed here is not shed.
+//
+//   - KindAssistantStreamDelta is the live rendering of a reply whose full
+//     text arrives in the user_message that finalises it. It is published per
+//     token, so it is also what fills a lane.
+//   - KindToolActivity is a watchdog tick; the next one re-arms the same timer.
+//   - KindTurnProgress and KindOperationActivity are throttled SNAPSHOTS of
+//     cumulative state, each replacing the last.
+//
+// Deliberately NOT here: tool_progress (its Done=true removes a tool from the
+// status line, and nothing later repeats it), turn_activity (an active⇄paused
+// transition the silence watchdog cannot infer), and the tool_session stream
+// (output, not progress — a gap corrupts it).
+var sheddableKinds = map[channelevents.Kind]struct{}{
+	channelevents.KindAssistantStreamDelta: {},
+	channelevents.KindToolActivity:         {},
+	channelevents.KindTurnProgress:         {},
+	channelevents.KindOperationActivity:    {},
+}
+
+// backlogClassOf is how a full session backlog treats the envelope published
+// on subject. It reads the kind from the SUBJECT because the decision is made
+// in the NATS callback, before any envelope is decoded. The subject's kind is
+// the publisher's word, but only about its own session's lane: mislabelling
+// an envelope can cost or spare that session's own output, nobody else's.
+func backlogClassOf(subject string) backlogClass {
+	_, _, kind, ok := channelevents.ParseOutSubjectKind(subject)
+	switch {
+	case !ok:
+		return backlogOrdinary
+	case kind == channelevents.KindUserMessage || isHumanDirected(kind):
+		// What a person is waiting on: the agent's reply, and the interaction
+		// family — a card, its resolution, a refused click.
+		return backlogProtected
+	}
+	if _, shed := sheddableKinds[kind]; shed {
+		return backlogSheddable
+	}
+	return backlogOrdinary
+}

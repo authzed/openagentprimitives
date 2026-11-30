@@ -321,6 +321,225 @@ func TestSessionLanes_FullLaneDropsNewestAndKeepsOthersFlowing(t *testing.T) {
 		"what was queued is delivered in order; what was dropped never is")
 }
 
+// classByData lets a lanes test say how a full lane should treat each message
+// in the message itself: "p…" is something a person waits on, "s…" is
+// sheddable progress, anything else is ordinary.
+func classByData(m *nats.Msg) backlogClass {
+	switch {
+	case strings.HasPrefix(string(m.Data), "p"):
+		return backlogProtected
+	case strings.HasPrefix(string(m.Data), "s"):
+		return backlogSheddable
+	default:
+		return backlogOrdinary
+	}
+}
+
+// A full lane used to drop whatever arrived next. A lane fills with per-token
+// progress, and what arrives next is the reply — so the drop is now chosen by
+// what the envelope is, and the session is told once that something was lost.
+func TestSessionLanes_FullLaneDropsByKindAndReportsOncePerEpisode(t *testing.T) {
+	const backlog = 3 // the reserve for protected envelopes is the same again
+	cases := []struct {
+		name string
+		// Dispatched, in order, behind a wedged head-of-line envelope.
+		arrivals []string
+		// What is eventually handled after the head, in order.
+		wantHandled []string
+		wantDropped int
+		wantReports int
+	}{
+		{
+			name:        "lane never fills: nothing dropped, nothing reported",
+			arrivals:    []string{"s1", "s2", "p1"},
+			wantHandled: []string{"s1", "s2", "p1"},
+		},
+		{
+			name:        "progress arrives at a lane full of progress: the arrival is dropped",
+			arrivals:    []string{"s1", "s2", "s3", "s4", "s5"},
+			wantHandled: []string{"s1", "s2", "s3"},
+			wantDropped: 2,
+			wantReports: 1,
+		},
+		{
+			name:        "reply arrives at a lane full of progress: the oldest progress gives up its place",
+			arrivals:    []string{"s1", "s2", "s3", "p1"},
+			wantHandled: []string{"s2", "s3", "p1"},
+			wantDropped: 1,
+			wantReports: 1,
+		},
+		{
+			name:        "ordinary envelope arrives at a lane holding progress: progress goes, not the arrival",
+			arrivals:    []string{"o1", "s1", "o2", "o3"},
+			wantHandled: []string{"o1", "o2", "o3"},
+			wantDropped: 1,
+			wantReports: 1,
+		},
+		{
+			name:        "ordinary envelope arrives with no progress queued: the arrival is dropped",
+			arrivals:    []string{"o1", "p1", "o2", "o3"},
+			wantHandled: []string{"o1", "p1", "o2"},
+			wantDropped: 1,
+			wantReports: 1,
+		},
+		{
+			name:        "reply arrives with no progress queued: admitted past the cap, nothing dropped",
+			arrivals:    []string{"o1", "o2", "o3", "p1", "p2", "p3"},
+			wantHandled: []string{"o1", "o2", "o3", "p1", "p2", "p3"},
+		},
+		{
+			name:        "reply arrives with the reserve spent too: dropped, and reported",
+			arrivals:    []string{"p1", "p2", "p3", "p4", "p5", "p6", "p7"},
+			wantHandled: []string{"p1", "p2", "p3", "p4", "p5", "p6"},
+			wantDropped: 1,
+			wantReports: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release, wedged := make(chan struct{}), make(chan struct{})
+			var mu sync.Mutex
+			var handled, reports []string
+			lanes := newSessionLanes(context.Background(), 2, backlog, func(m *nats.Msg) {
+				if string(m.Data) == "head" {
+					close(wedged)
+					<-release
+					return
+				}
+				mu.Lock()
+				handled = append(handled, string(m.Data))
+				mu.Unlock()
+			})
+			lanes.classify = classByData
+			lanes.onOverflow = func(key string) {
+				mu.Lock()
+				// Recorded with what had been handled by then, to show the
+				// report is made ahead of the surviving backlog.
+				reports = append(reports, fmt.Sprintf("%s after %d", key, len(handled)))
+				mu.Unlock()
+			}
+
+			lanes.dispatch("sess", &nats.Msg{Subject: "sess", Data: []byte("head")})
+			<-wedged
+			for _, a := range tc.arrivals {
+				lanes.dispatch("sess", &nats.Msg{Subject: "sess", Data: []byte(a)})
+			}
+			lanes.mu.Lock()
+			dropped := lanes.lanes["sess"].dropped
+			lanes.mu.Unlock()
+			close(release)
+			lanes.wait()
+
+			assert.Equal(t, tc.wantDropped, dropped, "envelopes dropped")
+			assert.Equal(t, tc.wantHandled, handled, "what survived is delivered in arrival order")
+			require.Len(t, reports, tc.wantReports, "one report per overflow episode, however many were dropped")
+			if tc.wantReports > 0 {
+				assert.Equal(t, "sess after 0", reports[0], "the session hears of the loss before the surviving backlog")
+			}
+		})
+	}
+}
+
+// One report per EPISODE, not per lane lifetime: a lane that recovers and
+// overflows again has lost something new, and says so again.
+func TestSessionLanes_OverflowIsReportedAgainAfterTheLaneRecovers(t *testing.T) {
+	step := make(chan struct{})
+	var reports atomic.Int32
+	lanes := newSessionLanes(context.Background(), 1, 2, func(*nats.Msg) { <-step })
+	lanes.onOverflow = func(string) { reports.Add(1) }
+	msg := func() *nats.Msg { return &nats.Msg{Subject: "sess"} }
+	queued := func() int {
+		lanes.mu.Lock()
+		defer lanes.mu.Unlock()
+		return len(lanes.lanes["sess"].pending)
+	}
+
+	// One in flight, two queued (the cap), and two more dropped.
+	for i := 0; i < 5; i++ {
+		if i == 1 {
+			require.True(t, waitUntil(t, 5*time.Second, func() bool { return queued() == 0 }), "head taken off the queue")
+		}
+		lanes.dispatch("sess", msg())
+	}
+	step <- struct{}{} // finish the head; the report is made, then the next is taken
+	require.True(t, waitUntil(t, 5*time.Second, func() bool { return reports.Load() == 1 && queued() == 1 }),
+		"first episode reported once, and the lane drained to half its cap")
+
+	// Fill it again: one queued already, one more fits, two are dropped.
+	for i := 0; i < 3; i++ {
+		lanes.dispatch("sess", msg())
+	}
+	close(step)
+	lanes.wait()
+	assert.Equal(t, int32(2), reports.Load(), "the second episode is reported too")
+}
+
+// End to end through the relay, with the kinds a real lane fills with: stream
+// deltas queue behind a slow delivery until the lane is full, and then the
+// reply arrives. The reply must be delivered, and the channel told that
+// something was skipped.
+func TestRelay_FullBacklogShedsProgressNotTheReplyAndTellsTheChannel(t *testing.T) {
+	nc := connectNATS(t)
+	cli := fakeClientWith(t, defaultSession())
+	sndr := &gatedTextSender{entered: make(chan struct{}), release: make(chan struct{})}
+	r := startRelay(t, nc, cli, &fixedResolver{s: sndr}, func(r *Relay) { r.MaxLaneBacklog = 2 })
+
+	reply := func(text string) {
+		publishOut(t, nc, "default", "foo", string(channelevents.KindUserMessage),
+			buildEnv(t, "foo", channelevents.KindUserMessage, channelevents.OutboundUserMessagePayload{Text: text}))
+	}
+	reply("first reply")
+	<-sndr.entered // in flight, holding the lane
+	for i := 0; i < 3; i++ {
+		publishOut(t, nc, "default", "foo", string(channelevents.KindAssistantStreamDelta),
+			buildEnv(t, "foo", channelevents.KindAssistantStreamDelta,
+				channelevents.AssistantStreamDeltaPayload{EventType: "text_delta"}))
+	}
+	reply("final reply")
+	require.True(t, waitUntil(t, 5*time.Second, func() bool {
+		r.lanes.mu.Lock()
+		defer r.lanes.mu.Unlock()
+		ln := r.lanes.lanes["default/foo"]
+		return ln != nil && ln.dropped == 2
+	}), "one delta dropped on arrival and one evicted for the reply")
+	close(sndr.release)
+
+	require.True(t, waitUntil(t, 5*time.Second, func() bool { return len(sndr.texts()) >= 3 }),
+		"the reply queued behind a full backlog was never delivered")
+	assert.Equal(t, []string{"first reply", backlogOverflowNotice, "final reply"}, sndr.texts(),
+		"the channel is told once that updates were skipped, and the reply still arrives")
+}
+
+// gatedTextSender blocks its first Send until released and records the text of
+// every user message it is handed.
+type gatedTextSender struct {
+	entered, release chan struct{}
+	once             sync.Once
+	mu               sync.Mutex
+	got              []string
+}
+
+func (s *gatedTextSender) Send(_ context.Context, _ channelkinds.SessionInfo, env channelevents.Envelope) (channelkinds.SubChannelSendResult, error) {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	var pl channelevents.OutboundUserMessagePayload
+	if err := json.Unmarshal(env.Payload, &pl); err != nil {
+		return channelkinds.SubChannelSendResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.got = append(s.got, pl.Text)
+	return channelkinds.SubChannelSendResult{}, nil
+}
+
+func (s *gatedTextSender) texts() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.got)
+}
+
 func TestSessionLanes_WaitCtxBoundedByContext(t *testing.T) {
 	release := make(chan struct{})
 	lanes := newSessionLanes(context.Background(), 1, 0, func(*nats.Msg) { <-release })
