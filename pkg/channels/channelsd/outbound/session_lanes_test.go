@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,7 +14,11 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 )
@@ -139,36 +144,135 @@ func TestRelay_WedgedDeliveryReleasesItsSlotAtTheDeadline(t *testing.T) {
 	}
 }
 
-// wedgingSender never returns for one session until its context ends, and
-// records deliveries for every other.
+// wedgingSender does not return from one session's first send until its
+// context ends, and records every other delivery.
 type wedgingSender struct {
 	wedge     string
 	abandoned chan struct{}
 	mu        sync.Mutex
+	wedged    bool
 	got       []string
 }
 
 func (s *wedgingSender) Send(ctx context.Context, sess channelkinds.SessionInfo, _ channelevents.Envelope) (channelkinds.SubChannelSendResult, error) {
-	if sess.Name == s.wedge {
-		<-ctx.Done()
-		// Non-blocking: the relay's failure fallback sends again on the same
-		// (already expired) context, and only the first abandonment matters.
-		select {
-		case s.abandoned <- struct{}{}:
-		default:
-		}
-		return channelkinds.SubChannelSendResult{}, ctx.Err()
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.got = append(s.got, sess.Name)
-	return channelkinds.SubChannelSendResult{}, nil
+	// Only the first send wedges: the failure notice that follows it arrives
+	// on a fresh context, and wedging that too would hold the slot again.
+	wedge := sess.Name == s.wedge && !s.wedged
+	if wedge {
+		s.wedged = true
+	} else {
+		s.got = append(s.got, sess.Name)
+	}
+	s.mu.Unlock()
+	if !wedge {
+		return channelkinds.SubChannelSendResult{}, nil
+	}
+	<-ctx.Done()
+	s.abandoned <- struct{}{}
+	return channelkinds.SubChannelSendResult{}, ctx.Err()
 }
 
 func (s *wedgingSender) delivered(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Contains(s.got, name)
+}
+
+// A delivery abandoned at its deadline is the failure a user most needs to
+// hear about: a slow upload on a reply ends with nothing in the channel. What
+// reports it — the notice and the Channel's Deliverable condition — must not
+// run on the delivery's own context, which has expired by then.
+func TestRelay_DeliveryAbandonedAtDeadlineIsStillReported(t *testing.T) {
+	nc := connectNATS(t)
+	api := fakeClientWithChannelStatus(t, defaultSession(), deliverableChannel())
+	// The fake client ignores its context; a real one refuses an expired one.
+	var mu sync.Mutex
+	var recorded []metav1.ConditionStatus
+	cli := interceptor.NewClient(api.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return c.Get(ctx, k, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if ch, ok := obj.(*spiceboxv1alpha1.Channel); ok {
+				for _, cond := range ch.Status.Conditions {
+					if cond.Type == spiceboxv1alpha1.ChannelConditionDeliverable {
+						mu.Lock()
+						recorded = append(recorded, cond.Status)
+						mu.Unlock()
+					}
+				}
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	sndr := &stallFirstSender{}
+	startRelay(t, nc, cli, &fixedResolver{s: sndr}, withRecordDeliverability(), func(r *Relay) {
+		r.HandleTimeout = 200 * time.Millisecond
+	})
+
+	for _, text := range []string{"the slow reply", "the next reply"} {
+		publishOut(t, nc, "default", "foo", string(channelevents.KindUserMessage),
+			buildEnv(t, "foo", channelevents.KindUserMessage, channelevents.OutboundUserMessagePayload{Text: text}))
+	}
+
+	require.True(t, waitUntil(t, 5*time.Second, func() bool { return len(sndr.sends()) >= 2 }),
+		"the session's lane never moved past the abandoned delivery")
+	sends := sndr.sends()
+	assert.Equal(t, deliveryFailureNotice, sends[0].text, "the user is told the reply was lost")
+	assert.NoError(t, sends[0].ctxErr, "the notice is sent on a live context, not the delivery's expired one")
+	assert.Equal(t, "the next reply", sends[1].text, "the lane moves on to the session's next envelope")
+	assert.NoError(t, sends[1].ctxErr, "the next envelope gets a deadline of its own")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []metav1.ConditionStatus{metav1.ConditionFalse, metav1.ConditionTrue}, recorded,
+		"the abandoned delivery is recorded on the Channel, then the notice that landed")
+}
+
+// stallFirstSender does not return from its first Send until the context ends,
+// then records the text of every later one and whether its context was live.
+type stallFirstSender struct {
+	mu      sync.Mutex
+	stalled bool
+	got     []recordedSend
+}
+
+type recordedSend struct {
+	text   string
+	ctxErr error
+}
+
+func (s *stallFirstSender) Send(ctx context.Context, _ channelkinds.SessionInfo, env channelevents.Envelope) (channelkinds.SubChannelSendResult, error) {
+	s.mu.Lock()
+	first := !s.stalled
+	s.stalled = true
+	s.mu.Unlock()
+	if first {
+		<-ctx.Done()
+		return channelkinds.SubChannelSendResult{}, ctx.Err()
+	}
+	var pl channelevents.OutboundUserMessagePayload
+	if err := json.Unmarshal(env.Payload, &pl); err != nil {
+		return channelkinds.SubChannelSendResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.got = append(s.got, recordedSend{text: pl.Text, ctxErr: ctx.Err()})
+	return channelkinds.SubChannelSendResult{}, ctx.Err()
+}
+
+func (s *stallFirstSender) sends() []recordedSend {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.got)
 }
 
 func TestSessionLanes_FullLaneDropsNewestAndKeepsOthersFlowing(t *testing.T) {

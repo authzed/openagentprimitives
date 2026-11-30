@@ -200,8 +200,20 @@ func (r *Relay) Start(ctx context.Context) error {
 // timeout of their own, and a delivery that never returns holds one of the
 // MaxConcurrentSessions slots for good: enough of them and every other session
 // waits again. Generous, because one envelope can legitimately carry file
-// uploads; an abandoned delivery fails through the ordinary send-error path.
+// uploads. An abandoned delivery fails through the ordinary send-error path,
+// whose follow-up runs on its own short budget (deliveryFollowUpTimeout)
+// because this one is spent by then.
 const DefaultHandleTimeout = 2 * time.Minute
+
+// deliveryFollowUpTimeout bounds what the relay does AFTER a delivery has
+// failed or been shed: recording the outcome on the Channel and posting the
+// notice that tells the user. It is deliberately not the delivery's own
+// context — that one has expired in exactly the case that most needs
+// reporting — and deliberately short: the follow-up runs on the session's
+// lane, holding a concurrency slot, so a lane is held for at most the
+// delivery deadline plus this. It fits inside StopGracePeriod, so a failure
+// that lands during shutdown is still reported before the process exits.
+const deliveryFollowUpTimeout = 10 * time.Second
 
 // StopGracePeriod is how long a process shutting down should let Stop drain
 // queued deliveries. It has to fit inside the pod's termination grace period
@@ -986,21 +998,24 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 		logger.Info("outbound relay: drop, no sender for this kind on this channel")
 		return
 	}
-	sessInfo := channelkinds.SessionInfo{
-		Namespace: sess.Namespace, Name: sess.Name, Channel: outBinding, Annotations: sess.Annotations,
-		// SessionInitiator is the BARE canonical id of the session starter; the
-		// annotation stores the "user:"-prefixed form, which StartedByCanonical
-		// strips. Out-of-band applied senders (slack's credential_linked notice)
-		// carry no recipient in the payload and resolve it from here — without it
-		// they silently skip delivery.
-		SessionInitiator: spiceboxv1alpha1.StartedByCanonical(&sess),
-	}
+	sessInfo := sessionInfoFor(&sess, outBinding)
 	res, err := sender.Send(ctx, sessInfo, env)
+	// What follows a FAILED send — recording it and telling the user — gets a
+	// budget of its own. ctx carries the delivery's deadline, and the failure
+	// most worth reporting is the one that spent it: a send abandoned at the
+	// deadline leaves ctx expired, so a status write or a notice attempted on
+	// it fails before it starts and the user is left with silence.
+	followCtx := ctx
+	if err != nil {
+		var cancel context.CancelFunc
+		followCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), deliveryFollowUpTimeout)
+		defer cancel()
+	}
 	// Every real send outcome — success or failure, own binding or a
 	// human-directed ancestor's — is folded into that Channel's Deliverable
 	// condition, so the monitoring watcher sees a channel that swallows
 	// deliveries instead of only channelsd's logs seeing it.
-	r.noteDeliveryOutcome(ctx, bindingOwner.Namespace, outBinding, err)
+	r.noteDeliveryOutcome(followCtx, bindingOwner.Namespace, outBinding, err)
 	if err != nil {
 		logger.Info("outbound relay: sender.Send errored", "err", err.Error())
 		// A failed user-reply delivery must be SURFACED, not just logged: the
@@ -1011,7 +1026,7 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 		// attachment, a malformed block) while the channel itself is healthy, so
 		// a degraded plain-text notice on the SAME sender does reach the user.
 		if env.Kind == channelevents.KindUserMessage {
-			r.surfaceDeliveryFailure(ctx, logger, sender, bindingOwner.Namespace, sessInfo, env)
+			r.surfaceDeliveryFailure(followCtx, logger, sender, bindingOwner.Namespace, sessInfo, env)
 		}
 		return
 	}
@@ -1043,6 +1058,20 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 				logger.Info("outbound relay: patch InputChannel thread_ts from SendResult failed", "err", err.Error())
 			}
 		}
+	}
+}
+
+// sessionInfoFor is what a Sender is told about the session it is sending for,
+// with binding as the Channel the envelope goes out through.
+func sessionInfoFor(sess *spiceboxv1alpha1.AgentSession, binding *spiceboxv1alpha1.ChannelBinding) channelkinds.SessionInfo {
+	return channelkinds.SessionInfo{
+		Namespace: sess.Namespace, Name: sess.Name, Channel: binding, Annotations: sess.Annotations,
+		// SessionInitiator is the BARE canonical id of the session starter; the
+		// annotation stores the "user:"-prefixed form, which StartedByCanonical
+		// strips. Out-of-band applied senders (slack's credential_linked notice)
+		// carry no recipient in the payload and resolve it from here — without it
+		// they silently skip delivery.
+		SessionInitiator: spiceboxv1alpha1.StartedByCanonical(sess),
 	}
 }
 
