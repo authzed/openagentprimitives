@@ -182,6 +182,9 @@ func goalRowBlocks(row channelkinds.GoalSummary) []slackapi.Block {
 	if row.RenewalPending {
 		lines = append(lines, ":hourglass_flowing_sand: A renewal of this goal's approval is waiting for a manager.")
 	}
+	if row.RenewalWaitsForRun {
+		lines = append(lines, goalRenewalWaitsLine)
+	}
 	switch n := len(row.Managers); n {
 	case 0:
 	case 1:
@@ -213,6 +216,10 @@ func goalRowBlocks(row channelkinds.GoalSummary) []slackapi.Block {
 	}
 	return append(blocks, slackapi.NewActionBlock("goal_actions:"+row.Resource, buttons...))
 }
+
+// goalRenewalWaitsLine stands in for the Renew button while approving a
+// renewal would be refused for an unfinished earlier run.
+const goalRenewalWaitsLine = ":hourglass_flowing_sand: Can't be renewed yet: a run under its earlier approval hasn't finished. Renew it once that run is done."
 
 func goalButton(action, resource, label string, style slackapi.Style) *slackapi.ButtonBlockElement {
 	btn := slackapi.NewButtonBlockElement(homeGoalActionID(action, resource), resource,

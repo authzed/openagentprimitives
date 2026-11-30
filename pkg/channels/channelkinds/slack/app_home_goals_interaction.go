@@ -233,6 +233,9 @@ func goalActFailureNotice(action string, err error) string {
 		return ":warning: That goal no longer exists, or you can no longer see it."
 	case errors.Is(err, goals.ErrInvalid) && isGoalApproval(action):
 		return goalNothingToApproveNotice(verb)
+	case errors.Is(err, goals.ErrRenewalWaitsForRun):
+		// Trying again now fails the same way; waiting is the answer.
+		return ":hourglass_flowing_sand: Not renewed yet: a run under this goal's earlier approval is still in progress. Nothing is wrong. Renew it again once that run has finished."
 	default:
 		return fmt.Sprintf(":warning: Couldn't %s this goal — please try again. If it keeps failing, check with your workspace admin.", verb)
 	}

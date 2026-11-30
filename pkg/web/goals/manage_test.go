@@ -417,6 +417,74 @@ func TestManageRenew(t *testing.T) {
 	})
 }
 
+// Approving a renewal is refused while a run is still bound to the approval
+// the last renewal replaced. The list says so instead of offering Renew, from
+// the rule the decision itself is refused by, and offers it again once that
+// run has finished.
+func TestManageRenewIsNotOfferedWhileAnEarlierRunIsUnfinished(t *testing.T) {
+	ctx := operatorCtx()
+	m := newManageFlow(t)
+	first := m.goal.Execution.Digest
+	_, err := m.store.Schedule(ctx, m.goal)
+	require.NoError(t, err)
+	at := m.goal.Execution.Terms.DueAt.Add(time.Second)
+	due, err := m.store.Due(ctx, at, 10)
+	require.NoError(t, err)
+	require.Len(t, due, 1)
+	running, err := m.store.Claim(ctx, core.ClaimRequest{ID: due[0].ID, Worker: "operator", Now: at, Lease: time.Minute, OwnerLimit: 1, ClassLimit: 4})
+	require.NoError(t, err)
+
+	row := m.row(t, m.carol)
+	assert.True(t, row.CanRenew, "nothing is bound to an earlier approval yet")
+	assert.False(t, row.RenewalWaitsForRun)
+	status, res, body := m.act(t, m.carol, core.ActRenew)
+	require.Equal(t, http.StatusOK, status, body)
+	require.NoError(t, m.decide(t, *res.Approval, m.carol), "the first renewal is approved")
+	renewed := m.current(t)
+	require.Equal(t, first, renewed.PriorExecution.Digest, "the run's approval is kept beside the renewal")
+	// As the decision's event does: queued runs move to the renewal, the
+	// claimed one stays bound to the approval it started under.
+	_, err = m.store.Schedule(ctx, renewed)
+	require.NoError(t, err)
+
+	for _, viewer := range []struct {
+		name, who string
+		waits     bool
+	}{
+		{name: "a manager: told the renewal waits, Renew not offered", who: m.carol, waits: true},
+		{name: "a plain member: neither (never could renew)", who: m.bob},
+	} {
+		t.Run(viewer.name, func(t *testing.T) {
+			row := m.row(t, viewer.who)
+			assert.Equal(t, viewer.waits, row.RenewalWaitsForRun)
+			assert.False(t, row.CanRenew)
+		})
+	}
+
+	// A click that raced the list is refused by the same rule, and the
+	// refusal is the one a surface can name.
+	status, res, body = m.act(t, m.carol, core.ActRenew)
+	require.Equal(t, http.StatusOK, status, body)
+	require.NotNil(t, res.Approval)
+	err = m.decide(t, *res.Approval, m.carol)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), core.ErrRenewalWaitsForRun.Error())
+	assert.Equal(t, renewed.Execution.Digest, m.current(t).Execution.Digest, "nothing was approved")
+	row = m.row(t, m.carol)
+	assert.True(t, row.RenewalPending)
+	assert.True(t, row.RenewalWaitsForRun, "still waiting with the renewal pending")
+	assert.False(t, row.CanRenew)
+
+	_, err = m.store.Finish(ctx, running, core.OccurrenceCancelled, at)
+	require.NoError(t, err)
+	row = m.row(t, m.carol)
+	assert.False(t, row.RenewalWaitsForRun, "the earlier run has finished")
+	assert.True(t, row.CanRenew)
+	status, res, body = m.act(t, m.carol, core.ActRenew)
+	require.Equal(t, http.StatusOK, status, body)
+	require.NoError(t, m.decide(t, *res.Approval, m.carol), "and the renewal is approved")
+}
+
 func TestManageStandingPlan(t *testing.T) {
 	m := newManageFlow(t)
 	for _, tc := range []struct {

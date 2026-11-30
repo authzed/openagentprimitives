@@ -83,7 +83,13 @@ type GoalSummary struct {
 	NoManagerInGroup bool `json:"noManagerInGroup,omitempty"`
 	CanPause         bool `json:"canPause,omitempty"`
 	CanManage        bool `json:"canManage,omitempty"`
-	CanRenew         bool `json:"canRenew,omitempty"`
+	// CanRenew: the viewer may manage this active goal and renewing it would
+	// approve something. False while RenewalWaitsForRun.
+	CanRenew bool `json:"canRenew,omitempty"`
+	// RenewalWaitsForRun: the viewer could renew, but approving a renewal is
+	// refused until a run under the approval the last renewal replaced has
+	// finished (ErrRenewalWaitsForRun). Nothing to do but wait.
+	RenewalWaitsForRun bool `json:"renewalWaitsForRun,omitempty"`
 	// CanResume: the viewer may manage this paused goal and there is still
 	// something to resume it under — a standing plan to approve and a run
 	// left in its last approved terms.

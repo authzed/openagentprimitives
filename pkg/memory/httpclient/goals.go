@@ -20,10 +20,12 @@ func (c *Client) Goals(ctx context.Context, ns, name string, req webgoals.Reques
 }
 
 // GoalConflict rebuilds the goal sentinel a 409 from the goal server stands
-// for, wrapping err; any other err is returned as it is. The server answers
+// for, wrapping err (its status stays readable, StatusCode); any other err is
+// returned as it is. The server answers
 // every goals.ErrConflict with 409 and the refusal's own message, so a
 // conflict that wraps a narrower sentinel still carries that sentinel's text:
-// a second reply after a hand-off comes back as goals.ErrReplyHandedOff, and
+// a second reply after a hand-off comes back as goals.ErrReplyHandedOff, a
+// renewal held for an unfinished run as goals.ErrRenewalWaitsForRun, and
 // every other conflict (a run no longer current, a consent no longer bound, a
 // stale revision) as plain goals.ErrConflict.
 func GoalConflict(err error) error {
@@ -31,10 +33,12 @@ func GoalConflict(err error) error {
 	if !errors.As(err, &se) || se.code != http.StatusConflict {
 		return err
 	}
-	if strings.Contains(se.msg, webgoals.ErrReplyHandedOff.Error()) {
-		return fmt.Errorf("%w: %v", webgoals.ErrReplyHandedOff, err)
+	for _, narrower := range []error{webgoals.ErrReplyHandedOff, webgoals.ErrRenewalWaitsForRun} {
+		if strings.Contains(se.msg, narrower.Error()) {
+			return fmt.Errorf("%w: %w", narrower, err)
+		}
 	}
-	return fmt.Errorf("%w: %v", webgoals.ErrConflict, err)
+	return fmt.Errorf("%w: %w", webgoals.ErrConflict, err)
 }
 
 func (c *Client) CommitGoalConsent(ctx context.Context, entry memory.Entry) error {
@@ -42,9 +46,11 @@ func (c *Client) CommitGoalConsent(ctx context.Context, entry memory.Entry) erro
 }
 
 // CheckGoalConsent asks the goal server whether decider may decide the signed
-// request, before any decision is recorded. A refusal carries its reason.
+// request, before any decision is recorded. A refusal carries its reason, and
+// a conflict the goal sentinel it stands for (GoalConflict), so a surface can
+// tell a renewal that only has to wait from one that failed.
 func (c *Client) CheckGoalConsent(ctx context.Context, request memory.Entry, decider string, approved bool) error {
-	return c.do(ctx, http.MethodPost, "/goals/decision/check", goalconsent.Check{Request: request, Decider: decider, Approved: approved}, nil)
+	return GoalConflict(c.do(ctx, http.MethodPost, "/goals/decision/check", goalconsent.Check{Request: request, Decider: decider, Approved: approved}, nil))
 }
 
 // GroupGoalRun asks the goal server whether ns/name is the live run of a

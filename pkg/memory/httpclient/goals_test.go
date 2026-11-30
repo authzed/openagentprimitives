@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/goals"
+	"github.com/authzed/openagentprimitives/pkg/memory"
 )
 
 // TestManageGoalsRebuildsTheGoalRefusal: the management API answers a
@@ -68,7 +69,9 @@ func TestGoalConflictRebuildsTheNarrowestSentinel(t *testing.T) {
 		body      string
 		conflict  bool
 		handedOff bool
+		waits     bool
 	}{
+		{name: "409 naming a renewal held for an unfinished run: ErrRenewalWaitsForRun", status: http.StatusConflict, body: "goal g1: " + goals.ErrRenewalWaitsForRun.Error() + "; approve this renewal once it has", conflict: true, waits: true},
 		{name: "409 naming the hand-off: ErrReplyHandedOff", status: http.StatusConflict, body: "prepare reply: " + goals.ErrReplyHandedOff.Error(), conflict: true, handedOff: true},
 		{name: "409 for any other conflict: ErrConflict only", status: http.StatusConflict, body: goals.ErrConflict.Error(), conflict: true},
 		{name: "404: neither", status: http.StatusNotFound, body: "goal or requested source unavailable"},
@@ -82,10 +85,43 @@ func TestGoalConflictRebuildsTheNarrowestSentinel(t *testing.T) {
 			rebuilt := GoalConflict(err)
 			assert.Equal(t, tc.conflict, errors.Is(rebuilt, goals.ErrConflict))
 			assert.Equal(t, tc.handedOff, errors.Is(rebuilt, goals.ErrReplyHandedOff))
+			assert.Equal(t, tc.waits, errors.Is(rebuilt, goals.ErrRenewalWaitsForRun))
 			code, ok := StatusCode(err)
 			require.True(t, ok)
 			assert.Equal(t, tc.status, code)
 		})
 	}
 	assert.NoError(t, GoalConflict(nil))
+}
+
+// TestCheckGoalConsentRebuildsTheConflict: the decision check's 409 comes back
+// as the goal sentinel it stands for, so a surface deciding a renewal can tell
+// "wait for the earlier run" from any other refusal.
+func TestCheckGoalConsentRebuildsTheConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		conflict bool
+		waits    bool
+	}{
+		{name: "409 for a renewal held by an unfinished run: ErrRenewalWaitsForRun", status: http.StatusConflict, body: "goal g1: " + goals.ErrRenewalWaitsForRun.Error() + "; approve this renewal once it has", conflict: true, waits: true},
+		{name: "409 for any other conflict: ErrConflict only", status: http.StatusConflict, body: goals.ErrConflict.Error() + ": this request was already decided", conflict: true},
+		{name: "403: neither", status: http.StatusForbidden, body: goals.ErrDenied.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/goals/decision/check", r.URL.Path)
+				http.Error(w, tc.body, tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			err := New(srv.URL, "tok").CheckGoalConsent(context.Background(), memory.Entry{}, "user:u1", true)
+			require.Error(t, err)
+			assert.Equal(t, tc.conflict, errors.Is(err, goals.ErrConflict))
+			assert.Equal(t, tc.waits, errors.Is(err, goals.ErrRenewalWaitsForRun))
+			code, ok := StatusCode(err)
+			require.True(t, ok, "the status is still readable through the sentinel")
+			assert.Equal(t, tc.status, code)
+		})
+	}
 }

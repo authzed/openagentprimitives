@@ -276,6 +276,12 @@ func (s *Server) summarize(ctx context.Context, viewer identity.CanonicalUserID,
 	row.CanRenew = row.CanManage && g.State == domain.Active &&
 		(row.RenewalPending || (inForce && scheduled) || (!inForce && g.LastApprovedTerms != nil)) &&
 		approvable(g, domain.ActRenew, now)
+	if row.CanRenew {
+		if row.RenewalWaitsForRun, err = s.renewalWaitsForRun(ctx, g, now); err != nil {
+			return domain.GoalSummary{}, err
+		}
+		row.CanRenew = !row.RenewalWaitsForRun
+	}
 	row.CanResume = row.CanManage && g.State == domain.Paused && approvable(g, domain.ActResume, now)
 	return row, nil
 }
@@ -297,6 +303,27 @@ func approvable(g domain.Goal, action string, now time.Time) bool {
 		_, err = domain.RenewedTerms(target.terms, now)
 	}
 	return err == nil
+}
+
+// renewalWaitsForRun reports whether renewing g at now would end in a renewal
+// whose approval is refused until an earlier run has finished. It asks the
+// decide path's own rule (Service.RenewalApprovable), and only when renew
+// decides a renewal: a fresh approval of the last approved terms is not one,
+// and is not held.
+func (s *Server) renewalWaitsForRun(ctx context.Context, g domain.Goal, now time.Time) (bool, error) {
+	target, err := selectApproval(g, domain.ActRenew, now)
+	if err != nil || (target.source != approvePendingRenewal && target.source != approveRenewal) {
+		// approvable has already answered for a goal with nothing to select.
+		return false, nil
+	}
+	switch err := s.Service.RenewalApprovable(ctx, g); {
+	case err == nil:
+		return false, nil
+	case errors.Is(err, domain.ErrRenewalWaitsForRun):
+		return true, nil
+	default:
+		return false, fmt.Errorf("goal %s: checking whether a renewal could be approved: %w", g.ID, err)
+	}
 }
 
 // managerInGroup reports whether any of g's managers — listed on the goal

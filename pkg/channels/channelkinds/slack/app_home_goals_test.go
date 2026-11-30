@@ -311,6 +311,11 @@ func TestAppHomeGoals_ButtonsFollowPermissions(t *testing.T) {
 			want: []string{homeGoalViewPlan, goals.ActPause, goals.ActRenew, goals.ActRemove},
 		},
 		{
+			name: "manager whose renewal waits for an earlier run: no Renew",
+			row:  channelkinds.GoalSummary{State: string(goals.Active), CanPause: true, CanManage: true, RenewalWaitsForRun: true},
+			want: []string{homeGoalViewPlan, goals.ActPause, goals.ActRemove},
+		},
+		{
 			name: "viewer with no permissions: View plan only",
 			row:  channelkinds.GoalSummary{State: string(goals.Active)},
 			want: []string{homeGoalViewPlan},
@@ -343,7 +348,7 @@ func TestAppHomeGoals_FlagsAndDetailsRendered(t *testing.T) {
 		},
 		{
 			Resource: "agent_goal:g-b", Title: "Stalled", Group: "slack_channel:CAAA#member", State: string(goals.Active),
-			BlockedReason: goals.BlockedApprovalExpired,
+			BlockedReason: goals.BlockedApprovalExpired, RenewalWaitsForRun: true,
 		},
 	}
 	text := appHomeText(slackapi.HomeTabViewRequest{Blocks: slackapi.Blocks{BlockSet: goalsPage(rows, 2)}})
@@ -355,6 +360,7 @@ func TestAppHomeGoals_FlagsAndDetailsRendered(t *testing.T) {
 		"renewal",
 		"2 managers",
 		"Can't run: " + goals.BlockedApprovalExpired,
+		"Can't be renewed yet: a run under its earlier approval hasn't finished",
 	} {
 		assert.Contains(t, text, want)
 	}
@@ -559,11 +565,15 @@ func TestHomeGoal_ActErrorSurfacesNoticeLogsAndRepublishes(t *testing.T) {
 		action     string
 		actErr     error
 		wantNotice string
+		notNotice  string
 	}{
 		{name: "denied remove: manager-only notice", action: goals.ActRemove, actErr: fmt.Errorf("%w: not a manager", goals.ErrDenied), wantNotice: "Only a manager of this goal can remove it."},
 		{name: "denied resume: manager-only notice", action: goals.ActResume, actErr: fmt.Errorf("%w: not a manager", goals.ErrDenied), wantNotice: "Only a manager of this goal can resume it."},
 		{name: "other failure: generic notice", action: goals.ActRenew, actErr: errors.New("boom"), wantNotice: "Couldn't renew this goal"},
 		{name: "plan changed since shown: reopen notice", action: goals.ActRenew, actErr: fmt.Errorf("renew: %w: reopen it", goals.ErrPlanChanged), wantNotice: "plan changed since you opened"},
+		{name: "renewal held for an unfinished earlier run: wait notice, not try-again", action: goals.ActRenew, actErr: fmt.Errorf("renew: recording the approval: %w", goals.ErrRenewalWaitsForRun),
+			wantNotice: "a run under this goal's earlier approval is still in progress", notNotice: "please try again"},
+		{name: "any other conflict on renew: generic notice", action: goals.ActRenew, actErr: fmt.Errorf("renew: %w", goals.ErrConflict), wantNotice: "Couldn't renew this goal", notNotice: "still in progress"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -580,6 +590,9 @@ func TestHomeGoal_ActErrorSurfacesNoticeLogsAndRepublishes(t *testing.T) {
 			assert.NoError(t, err, "a refusal is surfaced and logged, not returned for a second log")
 			require.Len(t, api.published, 1, "the tab is republished even on failure")
 			assert.Contains(t, appHomeText(api.published[0]), tc.wantNotice)
+			if tc.notNotice != "" {
+				assert.NotContains(t, appHomeText(api.published[0]), tc.notNotice)
+			}
 			got := logs()
 			assert.Contains(t, got, goalA)
 			assert.Contains(t, got, tc.action)

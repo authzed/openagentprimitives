@@ -259,6 +259,10 @@ func TestSecondRenewalWaitsForRunsUnderTheEarlierApproval(t *testing.T) {
 	require.ErrorIs(t, f.svc.CheckDecision(ctx, f.alice.Domain, g.ID, second.Digest, "bob", true), goals.ErrConflict, "refused before any decision is recorded")
 	_, err = f.svc.DecideExecution(ctx, f.alice.Domain, g.ID, second)
 	require.ErrorIs(t, err, goals.ErrConflict, "a run is still bound to the first approval")
+	require.ErrorIs(t, err, goals.ErrRenewalWaitsForRun, "and the refusal says that waiting is what clears it")
+	stored, err := f.store.Get(ctx, g.Domain, g.ID)
+	require.NoError(t, err)
+	require.ErrorIs(t, f.svc.RenewalApprovable(ctx, stored), goals.ErrRenewalWaitsForRun, "a surface reads the same rule")
 	governed("the refused renewal left the running occurrence governed")
 	require.NoError(t, f.svc.CheckDecision(ctx, f.alice.Domain, g.ID, second.Digest, "bob", false), "declining drops nothing, so it is not refused")
 

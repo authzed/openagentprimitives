@@ -472,7 +472,7 @@ func (s *Service) CheckDecision(ctx context.Context, d Domain, id, digest, decid
 	}
 	if approved {
 		if renewal {
-			if err := s.priorSettled(ctx, g); err != nil {
+			if err := s.RenewalApprovable(ctx, g); err != nil {
 				return err
 			}
 		}
@@ -515,7 +515,7 @@ func (s *Service) DecideExecution(ctx context.Context, d Domain, id string, deci
 	}
 	if decision.Approved {
 		if renewal {
-			if err := s.priorSettled(ctx, g); err != nil {
+			if err := s.RenewalApprovable(ctx, g); err != nil {
 				return Goal{}, err
 			}
 		}
@@ -577,7 +577,7 @@ func (s *Service) DecideExecution(ctx context.Context, d Domain, id string, deci
 //
 // A goal keeps one PriorExecution, so approving a renewal drops the one it
 // already holds. The caller refuses an approval while that one still governs
-// a run (priorSettled).
+// a run (RenewalApprovable).
 func (s *Service) decideRenewal(ctx context.Context, g Goal, c *ExecutionConsent, decision ExecutionDecision, h string) (Goal, error) {
 	store, ok := s.Store.(InPlaceStore)
 	if !ok {
@@ -625,9 +625,18 @@ func (s *Service) decideRenewal(ctx context.Context, g Goal, c *ExecutionConsent
 	return accepted, nil
 }
 
-// priorSettled refuses to approve a renewal of g while a run can still start
-// or is in flight under the approval g's last renewal replaced
-// (PriorExecution). Approving would replace PriorExecution, and that run,
+// ErrRenewalWaitsForRun: a renewal cannot be approved yet, because a run under
+// the approval the goal's last renewal replaced has not finished. It clears on
+// its own once that run has; nothing else about the request is wrong. It is an
+// ErrConflict, and its text is how a client tells it from any other conflict.
+var ErrRenewalWaitsForRun = fmt.Errorf("%w: a run under the approval this goal's last renewal replaced has not finished", ErrConflict)
+
+// RenewalApprovable refuses to approve a renewal of g while a run can still
+// start or is in flight under the approval g's last renewal replaced
+// (PriorExecution), with ErrRenewalWaitsForRun. It is the one statement of
+// that rule: the decide path refuses by it, and a management surface reads it
+// to say a renewal is waiting rather than offer one that would be refused.
+// Approving would replace PriorExecution, and that run,
 // bound to a consent the goal no longer holds (ForConsent), would be denied
 // and superseded mid-flight. The renewal stays pending and can be approved
 // once the run has finished or the earlier approval has run out, after which
@@ -636,7 +645,7 @@ func (s *Service) decideRenewal(ctx context.Context, g Goal, c *ExecutionConsent
 // The runs bound to PriorExecution only ever shrink — nothing new is
 // scheduled under a replaced approval — so a check that passes here still
 // holds when the decision commits.
-func (s *Service) priorSettled(ctx context.Context, g Goal) error {
+func (s *Service) RenewalApprovable(ctx context.Context, g Goal) error {
 	p := g.PriorExecution
 	if p == nil || !s.now().Before(p.Terms.ExpiresAt) {
 		return nil
@@ -654,7 +663,7 @@ func (s *Service) priorSettled(ctx context.Context, g Goal) error {
 		return fmt.Errorf("goal %s: counting runs under its earlier approval: %w", g.ID, err)
 	}
 	if n > 0 {
-		return fmt.Errorf("%w: goal %s: a run under the approval its last renewal replaced has not finished; approve this renewal once it has", ErrConflict, g.ID)
+		return fmt.Errorf("goal %s: %w; approve this renewal once it has", g.ID, ErrRenewalWaitsForRun)
 	}
 	return nil
 }
