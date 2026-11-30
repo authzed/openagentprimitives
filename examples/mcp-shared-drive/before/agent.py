@@ -57,6 +57,9 @@ async def run(prompt: str, url: str, model: str) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print('usage: python agent.py "<prompt>"', file=sys.stderr)
+        sys.exit(2)
     asyncio.run(run(
         sys.argv[1],
         os.environ.get("MCP_URL", "http://localhost:8000/mcp"),

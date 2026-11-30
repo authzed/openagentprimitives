@@ -17,8 +17,12 @@
 # /shared names an ID nothing is related to, and the check refuses it. Writes
 # check the parent folder, so for a target like /shared/eng/drafts/. it is the
 # server that refuses. This relies on the seed holding only canonical paths,
-# the drive having no symlinks, and no allowlisted tool moving, renaming or
+# no symlinks inside the drive, and no allowlisted tool moving, renaming or
 # linking files.
+#
+# /shared itself is a symlink to /tmp/shared (see server/Dockerfile), and the
+# server lists both as allowed directories. Only /shared/... is seeded, so a
+# call that names /tmp/shared/... is refused like any other unseeded path.
 apiVersion: agentprimitives.authzed.com/v1alpha1
 kind: SidecarToolbox
 metadata:
@@ -97,6 +101,7 @@ spec:
           resourceType: folder
           resourceIDExpr: 'args.path.substring(0, args.path.lastIndexOf("/"))'
           resourceIDTransforms: [spicedb_escape]
+          resourceIDHint: "give the file's full path under /shared, such as /shared/eng/drafts/notes.md"
           permission: write
           enforceMode: always
 
@@ -110,6 +115,7 @@ spec:
           resourceType: folder
           resourceIDExpr: 'args.path.substring(0, args.path.lastIndexOf("/"))'
           resourceIDTransforms: [spicedb_escape]
+          resourceIDHint: "give the new folder's full path under /shared, such as /shared/eng/drafts/q3"
           permission: write
           enforceMode: always
 
