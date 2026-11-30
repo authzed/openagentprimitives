@@ -277,6 +277,73 @@ func TestNoteDeliveryOutcome_ConcurrentOutcomesLeaveMemoMatchingLiveCondition(t 
 		"the memo agrees with the live condition, so the next differing outcome is still written")
 }
 
+// A Channel's status write is serialized, and sessions sharing the Channel
+// each hold a concurrency slot while they record their own outcome. Neither an
+// outcome that is already recorded nor one whose delivery has run out of time
+// may sit behind another session's write in flight.
+func TestNoteDeliveryOutcome_DoesNotWaitBehindAnotherSessionsWrite(t *testing.T) {
+	cases := []struct {
+		name string
+		// The second outcome, and how long its own context lasts.
+		sendErr error
+		timeout time.Duration
+	}{
+		{
+			name:    "outcome already recorded: returns from the memo without taking the lock",
+			timeout: time.Minute,
+			sendErr: nil,
+		},
+		{
+			name:    "differing outcome on a short context: gives up at its deadline instead of waiting",
+			timeout: 50 * time.Millisecond,
+			sendErr: errors.New("channel_not_found"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := fakeClientWithChannelStatus(t, deliverableChannel())
+			cli := &pausingStatusClient{Client: inner, landed: make(chan struct{}), resume: make(chan struct{})}
+			r := &Relay{K8s: cli, RecordDeliverability: true}
+			binding := &spiceboxv1alpha1.ChannelBinding{Name: "c1", Kind: "fake"}
+
+			// A success is on record, then a failure's write stalls mid-flight.
+			r.noteDeliveryOutcome(context.Background(), "default", binding, nil)
+			failed := make(chan struct{})
+			go func() {
+				defer close(failed)
+				r.noteDeliveryOutcome(context.Background(), "default", binding, errors.New("not_in_channel"))
+			}()
+			<-cli.landed
+
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+			defer cancel()
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				r.noteDeliveryOutcome(ctx, "default", binding, tc.sendErr)
+			}()
+			select {
+			case <-returned:
+			case <-time.After(5 * time.Second):
+				t.Error("the outcome waited behind another session's status write")
+			}
+
+			close(cli.resume)
+			<-failed
+			<-returned
+
+			live := getDeliverable(t, inner)
+			require.NotNil(t, live, "a Deliverable condition was written")
+			r.delivMu.Lock()
+			memo := r.delivOutcomes["default/c1"]
+			r.delivMu.Unlock()
+			assert.Equal(t, metav1.ConditionFalse, live.Status, "the write in flight is the one that landed")
+			assert.Equal(t, deliverableOutcome{ok: false, message: live.Message}, memo,
+				"the memo agrees with the live condition, so the next differing outcome is still written")
+		})
+	}
+}
+
 // TestRelay_DeliverableWrite_StaleReadKeepsOtherWritersCondition: channelsd
 // serves the relay's Channel reads from an informer cache, so the copy the
 // Deliverable write starts from can predate another writer's condition. A merge

@@ -122,7 +122,7 @@ type Relay struct {
 	delivOutcomes map[string]deliverableOutcome
 	// delivLocks serializes each Channel's Deliverable write (see
 	// lockDeliveryChannel); guarded by delivMu.
-	delivLocks map[string]*sync.Mutex
+	delivLocks map[string]chan struct{}
 }
 
 // defaultStreamDeclineTTL is how long a stream-delta decline is remembered when
