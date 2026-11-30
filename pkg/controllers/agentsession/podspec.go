@@ -126,6 +126,7 @@ func BuildRunnerPod(o PodSpecOpts) (*corev1.Pod, error) {
 			OwnerReferences: sessionOwnerRef(o.Session),
 		},
 		Spec: corev1.PodSpec{
+			Hostname:           podspec.HostnameFor(RunnerPodName(o.Session)),
 			ServiceAccountName: o.ServiceAcct,
 			RestartPolicy:      corev1.RestartPolicyOnFailure,
 			// EnableServiceLinks=false: prevents the kubelet from injecting

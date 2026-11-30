@@ -229,6 +229,9 @@ func Build(s *spiceboxv1alpha1.SpiceboxSession, class spiceboxv1alpha1.SpiceboxC
 		},
 		Spec: spec,
 	}
+	// Set here rather than in BuildClassSpec: it depends on the session's
+	// name, and the class spec is shared with pre-warmed sandboxes.
+	pod.Spec.Hostname = HostnameFor(pod.Name)
 
 	// Shared workspace PVC: mounted at /workspace in addition to the pod-local
 	// /work emptyDir. Present only when the AgentSession controller stamped a

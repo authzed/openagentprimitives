@@ -782,3 +782,25 @@ func TestSidecarReadyDeadlineFor(t *testing.T) {
 		})
 	}
 }
+
+// A delegated child's session name embeds its parent's, so "<session>-sidecar-
+// <ref>" passes 63 bytes with ordinary names. The kubelet would truncate the
+// hostname it derives from that; the pod must carry one that is its own.
+func TestBuildSidecarPod_LongNameGetsADNSLabelHostname(t *testing.T) {
+	sess := sessForPod("subreq-chat-fixture-agent-0123abcd-x7k2p-child")
+	rt := separatePodToolbox("fixture-mcp", "env", "kubeconfig", "KUBECONFIG")
+
+	pod, err := agentsession.BuildSidecarPod(sess, rt, "s-secret-outputs", "s-toolbox-creds", nil, "", "", "")
+	require.NoError(t, err)
+
+	require.Greater(t, len(pod.Name), 63, "fixture pod name must be over the hostname limit")
+	assert.Equal(t, "subreq-chat-fixture-agent-0123abcd-x7k2p-child-sidecar-d9ebfc4b", pod.Spec.Hostname)
+}
+
+func TestBuildSidecarPod_ShortNameLeavesHostnameToTheKubelet(t *testing.T) {
+	pod, err := agentsession.BuildSidecarPod(sessForPod("s1"),
+		separatePodToolbox("k8s", "env", "kubeconfig", "KUBECONFIG"), "s1-secret-outputs", "s1-toolbox-creds", nil, "", "", "")
+	require.NoError(t, err)
+
+	assert.Empty(t, pod.Spec.Hostname)
+}

@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 func TestBuildContainer_imageSourceHardened(t *testing.T) {
@@ -368,4 +369,25 @@ func TestBuildNetworkPolicy_ingressRunnerOnly(t *testing.T) {
 	require.Len(t, peer.PodSelector.MatchExpressions, 1)
 	assert.Equal(t, metav1.LabelSelectorOpDoesNotExist, peer.PodSelector.MatchExpressions[0].Operator)
 	assert.Equal(t, labelSidecar, peer.PodSelector.MatchExpressions[0].Key)
+}
+
+func TestBuildPod_longNameGetsADNSLabelHostname(t *testing.T) {
+	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{
+		Name: "subreq-chat-fixture-agent-0123abcd-x7k2p-child-of-a-longer-parent", Namespace: "ns", UID: "u"}}
+
+	pod, _, err := BuildPod(sess, Spec{Ref: "det", Image: "x:dev", Port: 8919})
+	require.NoError(t, err)
+
+	require.Greater(t, len(pod.Name), 63, "fixture pod name must be over the hostname limit")
+	require.NotEmpty(t, pod.Spec.Hostname, "a pod named past 63 bytes must not leave its hostname to truncation")
+	assert.Empty(t, validation.IsDNS1123Label(pod.Spec.Hostname), "hostname %q must be a DNS label", pod.Spec.Hostname)
+}
+
+func TestBuildPod_shortNameLeavesHostnameToTheKubelet(t *testing.T) {
+	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "ns", UID: "u"}}
+
+	pod, _, err := BuildPod(sess, Spec{Ref: "det", Image: "x:dev", Port: 8919})
+	require.NoError(t, err)
+
+	assert.Empty(t, pod.Spec.Hostname)
 }

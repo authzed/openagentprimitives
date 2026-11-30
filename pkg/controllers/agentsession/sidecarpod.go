@@ -31,6 +31,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/platform/podstatus"
 )
 
@@ -278,6 +279,9 @@ func BuildSidecarPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 			OwnerReferences: sessionOwnerRef(sess),
 		},
 		Spec: corev1.PodSpec{
+			// "<session>-sidecar-<ref>" passes the 63-byte hostname limit for a
+			// delegated child, whose session name embeds its parent's.
+			Hostname: podspec.HostnameFor(SidecarPodName(sess, rt.Ref)),
 			// A long-running MCP server: restart on crash (unlike the one-shot
 			// probe pod, which uses Never).
 			RestartPolicy: corev1.RestartPolicyOnFailure,

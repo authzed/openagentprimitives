@@ -11,6 +11,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -308,6 +309,7 @@ func BuildPod(sess *spiceboxv1alpha1.AgentSession, s Spec) (*corev1.Pod, []corev
 			Labels:          map[string]string{labelSession: sess.Name, labelSidecar: s.Ref},
 		},
 		Spec: corev1.PodSpec{
+			Hostname:                     podspec.HostnameFor("sidecar-" + sess.Name + "-" + s.Ref),
 			RestartPolicy:                corev1.RestartPolicyAlways,
 			AutomountServiceAccountToken: ptr.To(false),
 			Containers:                   []corev1.Container{c},
