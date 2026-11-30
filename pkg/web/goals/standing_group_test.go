@@ -170,3 +170,59 @@ func TestDeriveGroupStandingApproval(t *testing.T) {
 		})
 	}
 }
+
+// A standing approval is honoured only while the manager who gave it can
+// still speak for the goal. Once the group's membership no longer lists them
+// — nothing on the goal touched: still a listed manager, their approval still
+// the one in force — a covered run is no longer approved on their word. It is
+// not denied either: it falls to a card, which only a manager still in the
+// group may decide. The check is live on every derivation, so it holds for
+// each later run and lifts if they return.
+func TestCoveredRunAfterTheApproverLeftTheGroupNeedsACurrentManager(t *testing.T) {
+	r := newGroupRun(t)
+	s, auth := r.c.f.s, r.c.f.auth
+	decides := func(who string) error {
+		return s.AuthorizeGoalManager(operatorCtx(), core.Actor{Domain: r.goal.Domain, User: who}, r.c.stored(t))
+	}
+
+	authority, err := r.derive()
+	require.NoError(t, err)
+	require.NotNil(t, authority, "precondition: the run is covered and approved on alice's standing approval")
+	require.Equal(t, r.c.alice, authority.Approver)
+
+	auth.members[r.c.alice] = false // the next membership sync drops her
+
+	g := r.c.stored(t)
+	require.Contains(t, g.Managers, r.c.alice, "she is still a listed manager")
+	require.True(t, auth.managerTuple(g.ID, r.c.alice), "her manager tuple is untouched")
+	require.Equal(t, r.c.alice, g.Execution.Decision.Owner, "and hers is still the approval in force")
+	for _, attempt := range []string{"the next covered run", "and the one after"} {
+		authority, err = r.derive()
+		require.NoError(t, err, "%s is not denied", attempt)
+		assert.Nil(t, authority, "%s is not approved on a departed manager's word", attempt)
+	}
+
+	for _, tc := range []struct {
+		name, who string
+		allowed   bool
+	}{
+		{name: "the departed approver: cannot decide the run's card", who: r.c.alice},
+		{name: "a manager still in the group: decides it", who: r.c.carol, allowed: true},
+		{name: "a member who is not a manager: cannot", who: r.c.bob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := decides(tc.who)
+			if tc.allowed {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, core.ErrDenied)
+		})
+	}
+
+	auth.members[r.c.alice] = true
+	authority, err = r.derive()
+	require.NoError(t, err)
+	require.NotNil(t, authority, "back in the group, her standing approval covers the run again")
+	assert.Equal(t, r.c.alice, authority.Approver)
+}
