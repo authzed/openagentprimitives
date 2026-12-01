@@ -158,6 +158,15 @@ func BuildChildSession(parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alph
 			}
 		}
 	}
+	// Asides the parent noted and never showed its agent (messages in the
+	// thread that were addressed to someone else) still belong to this
+	// conversation when the child resumes it in the same thread, whoever now
+	// owns it, so the cursor is carried and the child seeds them as background
+	// on its next inbound. A branching fork starts a new thread, where the
+	// parent's cursor names messages that are not in it.
+	if v := parent.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS]; v != "" && !branchesThread {
+		childAnnotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] = v
+	}
 	// Stamp the forked-from-thread annotation when the parent had a Slack thread
 	// binding AND this fork branches into a new thread. The Slack sender reads it
 	// to post a forward-link notice in the parent thread and an ephemeral in the
