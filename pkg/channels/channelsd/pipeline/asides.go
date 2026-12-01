@@ -184,8 +184,10 @@ func (p *Pipeline) clearAsidesSince(ctx context.Context, key types.NamespacedNam
 //
 // One window stays open: an aside written after the triggering message but
 // noted before the clear lands finds the marker already present, leaves it, and
-// is then cleared with it. It is not seeded until another aside re-marks the
-// session at a later cursor, which will not reach back for it.
+// is then cleared with it. That one aside is lost as background — the next
+// aside marks the session at its own, later cursor, and the read that follows
+// starts there. Closing it would take a write on every aside rather than on the
+// first, to buy back a message posted within the moment a turn was starting.
 func (p *Pipeline) catchUpAsides(
 	ctx context.Context,
 	sess *spiceboxv1alpha1.AgentSession,
