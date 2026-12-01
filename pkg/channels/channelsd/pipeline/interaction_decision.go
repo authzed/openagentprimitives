@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -55,7 +56,7 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	if err := pl.Validate(); err != nil {
 		return fmt.Errorf("interaction decision: %w", err)
 	}
-	unlock := p.lockInteraction(env.Session.Namespace, env.Session.Name, pl.RequestRef)
+	unlock := sync.OnceFunc(p.lockInteraction(env.Session.Namespace, env.Session.Name, pl.RequestRef))
 	defer unlock()
 	ns, name := env.Session.Namespace, env.Session.Name
 	ref := ns + "/" + name
@@ -354,6 +355,12 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	// clear failure here must not read back as "the decision failed"; log
 	// with full context per AGENTS.md's no-silent-errors rule instead of
 	// returning an error at this point.
+	//
+	// The lock is released first: the outcome is retained, published and
+	// cached, so nothing is left to serialize, and the clear — locked on its own
+	// read, idempotent — can spend over a second redoing itself
+	// (approvalStatusBackoff) with every other request on this stripe behind it.
+	unlock()
 	if err := p.clearPendingInteraction(ctx, ns, name, pl.RequestRef); err != nil {
 		logger.Info("interaction decision: clear pending-interaction entry failed", "err", err.Error())
 	}

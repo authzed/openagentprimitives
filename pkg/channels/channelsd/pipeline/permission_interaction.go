@@ -95,24 +95,44 @@ func (p *Pipeline) decidePermission(ctx context.Context, d channelinteractions.D
 		}
 	}
 
-	cp := sess.DeepCopy()
-	cp.Status.PendingRequesters = append(cp.Status.PendingRequesters[:idx], cp.Status.PendingRequesters[idx+1:]...)
-	if len(cp.Status.PendingRequesters) == 0 {
-		conditions.Set(cp, &cp.Status.Conditions, metav1.Condition{
-			Type:   spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
-			Status: metav1.ConditionFalse,
-			Reason: "AllResolved",
-		})
-	} else {
-		conditions.Set(cp, &cp.Status.Conditions, metav1.Condition{
-			Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
-			Status:  metav1.ConditionTrue,
-			Reason:  "AwaitingApproval",
-			Message: fmt.Sprintf("%d join request(s) pending", len(cp.Status.PendingRequesters)),
-		})
-	}
-	if err := applyApprovalStatus(ctx, p.K8s, cp, &sess); err != nil {
-		return channelinteractions.Outcome{}, fmt.Errorf("permission decision: clear pending requester on %s/%s: %w", ns, name, err)
+	// Clear the entry from the queue as it is at the write, and recount the
+	// condition from what remains: updateApprovalStatus redoes this from a fresh
+	// read on a conflict, so another requester who asked to join while this one
+	// was being decided is neither dropped nor left behind a False condition.
+	// The grant or denial above is already written, so the entry is re-found by
+	// its request ref on every attempt; one that is gone by then (the TTL sweep
+	// got there) has nothing left to clear.
+	clearCtx := log.IntoContext(ctx, log.FromContext(ctx).WithValues("requestRef", d.Payload.RequestRef))
+	cp, err := updateApprovalStatus(clearCtx, p.K8s, client.ObjectKey{Namespace: ns, Name: name}, func(cur *spiceboxv1alpha1.AgentSession) error {
+		at := -1
+		for i, queued := range cur.Status.PendingRequesters {
+			if queued.RequestRef == d.Payload.RequestRef {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			return nil
+		}
+		cur.Status.PendingRequesters = append(cur.Status.PendingRequesters[:at], cur.Status.PendingRequesters[at+1:]...)
+		if len(cur.Status.PendingRequesters) == 0 {
+			conditions.Set(cur, &cur.Status.Conditions, metav1.Condition{
+				Type:   spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
+				Status: metav1.ConditionFalse,
+				Reason: "AllResolved",
+			})
+		} else {
+			conditions.Set(cur, &cur.Status.Conditions, metav1.Condition{
+				Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
+				Status:  metav1.ConditionTrue,
+				Reason:  "AwaitingApproval",
+				Message: fmt.Sprintf("%d join request(s) pending", len(cur.Status.PendingRequesters)),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return channelinteractions.Outcome{}, fmt.Errorf("permission decision: clear pending requester on %s/%s (requestRef %q): %w", ns, name, d.Payload.RequestRef, err)
 	}
 
 	// Auto-resubmit on approve: replay the requester's stashed message through

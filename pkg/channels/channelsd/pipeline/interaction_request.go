@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -77,44 +76,47 @@ func (p *Pipeline) HandleInteractionRequest(ctx context.Context, env channeleven
 	// (link/notice card) is delivered but never tracked. Still re-emit OUT so
 	// the renderer runs.
 	if cat.Park != "" {
-		var sess spiceboxv1alpha1.AgentSession
 		key := client.ObjectKey{Namespace: env.Session.Namespace, Name: env.Session.Name}
-		if err := p.K8s.Get(ctx, key, &sess); err != nil {
-			return fmt.Errorf("get session %s (requestRef %q): %w", key, pl.RequestRef, err)
-		}
-		// Dedup: the runner re-publishes outstanding requests on restart; the
-		// resume path must not duplicate the entry. A byte-identical re-park is a
-		// no-op through WriteOwned's only-changed diff — but we short-circuit here
-		// so a matched entry is never appended a second time, then still re-emit
-		// OUT (idempotent render) below.
-		for _, existing := range sess.Status.PendingInteractions {
-			if existing.RequestID == pl.RequestRef {
-				return p.reEmitInteractionRequest(env, pl)
+		requestedAt := metav1.NewTime(p.Now())
+		// The entry is appended to the queue AS IT IS NOW, and the write is locked
+		// on that read (updateApprovalStatus): a park or a clear of another request
+		// landing in between redoes this one from a fresh read rather than being
+		// overwritten by it. A park that gave up would leave the runner waiting on
+		// a prompt nobody was shown, so it is redone, not abandoned.
+		parkCtx := log.IntoContext(ctx, log.FromContext(ctx).WithValues("requestRef", pl.RequestRef))
+		if _, err := updateApprovalStatus(parkCtx, p.K8s, key, func(sess *spiceboxv1alpha1.AgentSession) error {
+			// Dedup: the runner re-publishes outstanding requests on restart; the
+			// resume path must not duplicate the entry. A matched entry is never
+			// appended a second time — nothing changes, so nothing is written —
+			// and the request is still re-emitted on OUT (idempotent render) below.
+			for _, existing := range sess.Status.PendingInteractions {
+				if existing.RequestID == pl.RequestRef {
+					return nil
+				}
 			}
-		}
-		cp := sess.DeepCopy()
-		cp.Status.PendingInteractions = append(cp.Status.PendingInteractions, spiceboxv1alpha1.PendingInteraction{
-			RequestID:        pl.RequestRef,
-			Category:         pl.Category,
-			ApproverSubject:  approverSubjectFor(cat, pl, env.Session.Namespace, env.Session.Name),
-			RequestRef:       pl.RequestRef,
-			RequestedAt:      metav1.NewTime(p.Now()),
-			AgentDisplayName: agentDisplayNameFromFields(pl),
-			Summary:          pl.Lead,
-		})
-		// Restore the category's observable pending condition (registry-driven, no
-		// per-category branch). This is a parallel surface — NOT a phase input.
-		if cat.PendingCondition != "" {
-			_, n := pendingConditionActive(cp.Status.PendingInteractions, cat.PendingCondition)
-			conditions.Set(cp, &cp.Status.Conditions, metav1.Condition{
-				Type:    cat.PendingCondition,
-				Status:  metav1.ConditionTrue,
-				Reason:  "AwaitingApproval",
-				Message: fmt.Sprintf("%d %s decision(s) pending", n, pl.Category),
+			sess.Status.PendingInteractions = append(sess.Status.PendingInteractions, spiceboxv1alpha1.PendingInteraction{
+				RequestID:        pl.RequestRef,
+				Category:         pl.Category,
+				ApproverSubject:  approverSubjectFor(cat, pl, env.Session.Namespace, env.Session.Name),
+				RequestRef:       pl.RequestRef,
+				RequestedAt:      requestedAt,
+				AgentDisplayName: agentDisplayNameFromFields(pl),
+				Summary:          pl.Lead,
 			})
-		}
-		if err := applyApprovalStatus(ctx, p.K8s, cp, &sess); err != nil {
-			return fmt.Errorf("apply agentsession pending-interaction status (requestRef %q): %w", pl.RequestRef, err)
+			// Restore the category's observable pending condition (registry-driven, no
+			// per-category branch). This is a parallel surface — NOT a phase input.
+			if cat.PendingCondition != "" {
+				_, n := pendingConditionActive(sess.Status.PendingInteractions, cat.PendingCondition)
+				conditions.Set(sess, &sess.Status.Conditions, metav1.Condition{
+					Type:    cat.PendingCondition,
+					Status:  metav1.ConditionTrue,
+					Reason:  "AwaitingApproval",
+					Message: fmt.Sprintf("%d %s decision(s) pending", n, pl.Category),
+				})
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("apply agentsession pending-interaction status (session %s, requestRef %q): %w", key, pl.RequestRef, err)
 		}
 	}
 	return p.reEmitInteractionRequest(env, pl)
@@ -234,8 +236,13 @@ func (p *Pipeline) HandleInteractionApplied(ctx context.Context, env channeleven
 		return fmt.Errorf("decode interaction applied payload (session %s/%s): %w",
 			env.Session.Namespace, env.Session.Name, err)
 	}
-	unlock := p.lockInteraction(env.Session.Namespace, env.Session.Name, pl.RequestRef)
+	// The lock serializes this timeout with a human decision on the same request
+	// while the winning outcome is chosen, retained and published. It is released
+	// (below) before the status clear, which needs no serialization of its own.
+	unlock := sync.OnceFunc(p.lockInteraction(env.Session.Namespace, env.Session.Name, pl.RequestRef))
 	defer unlock()
+	// Read only to stop here, before anything is published, when the session is
+	// gone; the clear below reads for itself.
 	var sess spiceboxv1alpha1.AgentSession
 	key := client.ObjectKey{Namespace: env.Session.Namespace, Name: env.Session.Name}
 	if err := p.K8s.Get(ctx, key, &sess); err != nil {
@@ -287,33 +294,34 @@ func (p *Pipeline) HandleInteractionApplied(ctx context.Context, env channeleven
 			}
 		}
 	}
-	// Re-read rather than reuse sess: the publishes above took time, and the
-	// clear must be redone from a fresh read if it collides with another writer.
+	// Resolved (timeout path) — never re-surface this prompt. Still under the
+	// lock: the tombstone is what a competing decision reads.
+	p.clearPendingPrompt(ctx, env.Session.Namespace, env.Session.Name, pl.RequestRef)
+	// The outcome is settled and published, so the lock has done its job. The
+	// status clear can spend over a second redoing itself (approvalStatusBackoff),
+	// and every other request on this lock stripe would wait behind it; it needs
+	// no serialization because it is locked on its own read and idempotent — a
+	// competing clear of the same request finds the entry gone and no-ops.
+	unlock()
 	// A request the normal decision path already cleared is a no-op here.
 	if err := p.clearPendingInteraction(ctx, key.Namespace, key.Name, pl.RequestRef); err != nil {
 		return fmt.Errorf("apply agentsession pending-interaction status (session %s, requestRef %q): %w", key, pl.RequestRef, err)
 	}
-	// Resolved (timeout path) — never re-surface this prompt.
-	p.clearPendingPrompt(ctx, env.Session.Namespace, env.Session.Name, pl.RequestRef)
 	return nil
 }
 
-// clearPendingInteractionBackoff bounds how long a resolved interaction's
-// status clear keeps retrying a write conflict: six attempts over ~1.5s. It is
-// deliberately more patient than WriteOwned's own quick retries. Nothing
-// re-delivers a resolution, so a clear that gives up leaves the session showing
-// a decision as pending that nobody can make any more — and a resolution lands
-// exactly when the runner and the operator are busiest writing the same object.
-var clearPendingInteractionBackoff = wait.Backoff{Steps: 6, Duration: 50 * time.Millisecond, Factor: 2, Jitter: 0.1}
-
 // clearPendingInteraction removes the resolved entry from PendingInteractions
 // and recomputes its category's observable condition from the entries that
-// remain, in ONE write (see agentstatus.WriteOwned) — so a session is never
-// left with the condition True and no entry behind it. A conflict redoes the
-// whole read-modify-write from a fresh read. Called from the normal decision
-// path (HandleInteractionDecision, interaction_decision.go) after Applied has
-// published, and from the timeout path (HandleInteractionApplied), so a
-// resolved interaction never leaks a stranded durable entry.
+// remain, in ONE write — so a session is never left with the condition True
+// and no entry behind it. Both are derived from the queue as it is at the
+// moment of the write (updateApprovalStatus): a request parked while this one
+// was being cleared is kept, and keeps its condition True. A conflict redoes
+// the whole read-modify-write from a fresh read; when the redo gives up the
+// error is returned and logged with the session and request ref. Called from
+// the normal decision path (HandleInteractionDecision, interaction_decision.go)
+// after Applied has published, and from the timeout path
+// (HandleInteractionApplied), so a resolved interaction never leaks a stranded
+// durable entry.
 // Idempotent: a matched-index-not-found is a no-op — the category never
 // parked (a non-parking category like identity_choice/permission_request has
 // no PendingInteractions entry at all), or the entry was already cleared
@@ -321,11 +329,8 @@ var clearPendingInteractionBackoff = wait.Backoff{Steps: 6, Duration: 50 * time.
 // call for every category unconditionally.
 func (p *Pipeline) clearPendingInteraction(ctx context.Context, ns, name, requestID string) error {
 	key := client.ObjectKey{Namespace: ns, Name: name}
-	return retry.RetryOnConflict(clearPendingInteractionBackoff, func() error {
-		var sess spiceboxv1alpha1.AgentSession
-		if err := p.K8s.Get(ctx, key, &sess); err != nil {
-			return fmt.Errorf("get session %s: %w", key, err)
-		}
+	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("requestRef", requestID))
+	_, err := updateApprovalStatus(ctx, p.K8s, key, func(sess *spiceboxv1alpha1.AgentSession) error {
 		matchedIdx := -1
 		for i, e := range sess.Status.PendingInteractions {
 			if e.RequestID == requestID {
@@ -337,12 +342,12 @@ func (p *Pipeline) clearPendingInteraction(ctx context.Context, ns, name, reques
 			return nil
 		}
 		resolvedCategory := sess.Status.PendingInteractions[matchedIdx].Category
-		cp := sess.DeepCopy()
-		cp.Status.PendingInteractions = append(
-			cp.Status.PendingInteractions[:matchedIdx],
-			cp.Status.PendingInteractions[matchedIdx+1:]...,
+		sess.Status.PendingInteractions = append(
+			sess.Status.PendingInteractions[:matchedIdx],
+			sess.Status.PendingInteractions[matchedIdx+1:]...,
 		)
-		recomputePendingCondition(cp, resolvedCategory)
-		return applyApprovalStatus(ctx, p.K8s, cp, &sess)
+		recomputePendingCondition(sess, resolvedCategory)
+		return nil
 	})
+	return err
 }
