@@ -19,6 +19,7 @@ import (
 type countingInbound struct {
 	mu   sync.Mutex
 	dec  channelkinds.InboundDecision
+	err  error // returned alongside dec; nil for the ordinary case
 	seen []channelkinds.InboundEvent
 }
 
@@ -26,7 +27,7 @@ func (c *countingInbound) Deliver(_ context.Context, ev channelkinds.InboundEven
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seen = append(c.seen, ev)
-	return c.dec, nil
+	return c.dec, c.err
 }
 
 func (c *countingInbound) count() int {

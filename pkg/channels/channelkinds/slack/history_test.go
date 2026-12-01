@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 )
 
@@ -27,6 +29,10 @@ type fakeHistoryClient struct {
 	botErr  error
 	lastReq *slackapi.GetConversationRepliesParameters
 	botReqs []string // every bots.info lookup, in order — asserts the cache
+	// authUserID is the bot user id auth.test reports; empty for a fixture
+	// that leaves the bot's own id unresolved.
+	authUserID string
+	authErr    error
 }
 
 // AuthTestContext makes this fake an authTester, which is how the kind learns
@@ -35,7 +41,10 @@ type fakeHistoryClient struct {
 // behaviour, but the fixture would then describe a bot that never resolved its
 // own workspace rather than the ordinary case.
 func (f *fakeHistoryClient) AuthTestContext(_ context.Context) (*slackapi.AuthTestResponse, error) {
-	return &slackapi.AuthTestResponse{TeamID: histTestTeam}, nil
+	if f.authErr != nil {
+		return nil, f.authErr
+	}
+	return &slackapi.AuthTestResponse{TeamID: histTestTeam, UserID: f.authUserID}, nil
 }
 
 func (f *fakeHistoryClient) GetConversationRepliesContext(_ context.Context, p *slackapi.GetConversationRepliesParameters) ([]slackapi.Message, bool, string, error) {
@@ -136,6 +145,69 @@ func TestReadHistory_HonorsCursorBoundsAndHasMore(t *testing.T) {
 	assert.Equal(t, "100.4", fake.lastReq.Oldest)
 	assert.Equal(t, "100.9", fake.lastReq.Latest)
 	assert.Equal(t, 10, fake.lastReq.Limit)
+	assert.False(t, fake.lastReq.Inclusive, "cursors are exclusive unless the caller asks otherwise")
+}
+
+func TestReadHistory_InclusiveBoundsReachSlack(t *testing.T) {
+	fake := &fakeHistoryClient{}
+	installHistoryClient(t, fake)
+
+	_, err := (&Kind{}).ReadHistory(context.Background(), channelkinds.Deps{},
+		"thread:C123:100.0", channelkinds.ReadHistoryOpts{AfterTS: "100.4", BeforeTS: "100.9", Inclusive: true})
+	require.NoError(t, err)
+	assert.True(t, fake.lastReq.Inclusive, "a cursor naming the first wanted message must be included")
+	assert.Equal(t, "100.4", fake.lastReq.Oldest)
+}
+
+// The reader marks an aside by the listener's own rule (addressedElsewhere),
+// against the same bot id the listener would hold: the Channel's recorded one
+// when there is one, auth.test's when there is not. A reader that disagreed
+// with the listener would lose exactly the replies the listener withheld.
+func TestReadHistory_MarksAsides(t *testing.T) {
+	const bot = "U_BOT"
+	slackChannel := func(botUserID string) *spiceboxv1alpha1.Channel {
+		return &spiceboxv1alpha1.Channel{Spec: spiceboxv1alpha1.ChannelSpec{
+			Kind:  KindName,
+			Slack: &spiceboxv1alpha1.SlackChannelConfig{BotUserID: botUserID},
+		}}
+	}
+	cases := []struct {
+		name       string
+		text       string
+		channel    *spiceboxv1alpha1.Channel
+		authUserID string
+		authErr    error
+		want       bool
+	}{
+		{name: "opens with another user's mention: aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(bot), want: true},
+		{name: "plain reply: not an aside", text: "what about the second one?", channel: slackChannel(bot)},
+		{name: "another user mentioned mid-message: not an aside", text: "loop in <@U_BOB> on this", channel: slackChannel(bot)},
+		{name: "opens with another user's mention but names the agent: not an aside", text: "<@U_BOB> ask <@U_BOT>", channel: slackChannel(bot)},
+		{name: "opens with a group mention: not an aside", text: "<!subteam^S1> anyone?", channel: slackChannel(bot)},
+		{name: "no recorded bot id, auth.test answers: aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), authUserID: bot, want: true},
+		{name: "no recorded bot id, auth.test names the mentioned user as the bot: not an aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), authUserID: "U_BOB"},
+		{name: "recorded bot id wins over auth.test: aside", text: "<@U_OTHER> can you take this one?", channel: slackChannel(bot), authUserID: "U_OTHER", want: true},
+		{name: "bot id unresolvable: never an aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), authErr: errors.New("ratelimited")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeHistoryClient{
+				replies:    []slackapi.Message{histMsg("U_ALICE", tc.text, "100.5", "")},
+				users:      map[string]*slackapi.User{"U_ALICE": histUser("U_ALICE", "Alice", "a@example.com")},
+				authUserID: tc.authUserID,
+				authErr:    tc.authErr,
+			}
+			installHistoryClient(t, fake)
+
+			page, err := (&Kind{}).ReadHistory(context.Background(), channelkinds.Deps{Channel: tc.channel},
+				"thread:C123:100.0", channelkinds.ReadHistoryOpts{})
+			require.NoError(t, err)
+			require.Len(t, page.Messages, 1)
+			assert.Equal(t, tc.want, page.Messages[0].Aside)
+			assert.Equal(t, tc.want, addressedElsewhere(tc.text, selfBotUserID(context.Background(), channelkinds.Deps{Channel: tc.channel}, fake)),
+				"the flag is the listener's rule, not a second one")
+		})
+	}
 }
 
 // TestReadHistory_LogsUserInfoFailure is the no-silent-errors guard for author

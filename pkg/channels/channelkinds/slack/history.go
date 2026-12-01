@@ -58,26 +58,49 @@ func (k *Kind) ReadHistory(
 		Oldest:    opts.AfterTS,
 		Latest:    opts.BeforeTS,
 		Limit:     opts.Limit,
-		Inclusive: false,
+		Inclusive: opts.Inclusive,
 	})
 	if err != nil {
 		return channelkinds.HistoryPage{}, fmt.Errorf("slack conversations.replies: %w", err)
 	}
 
-	out := resolveAuthors(ctx, cli, raw, selfBotUserID(deps), k.resolveInstalledTeamID(ctx, cli))
+	out := resolveAuthors(ctx, cli, raw, selfBotUserID(ctx, deps, cli), k.resolveInstalledTeamID(ctx, cli))
 	return channelkinds.HistoryPage{Messages: out, HasMore: hasMore}, nil
 }
 
 // selfBotUserID returns the Slack user id of THIS channel's bot, or "" when it
-// has not been resolved yet. Only the kind can answer "is this message mine?",
+// cannot be established. Only the kind can answer "is this message mine?",
 // which is why HistoryMessage.FromSelf is set here rather than inferred by the
 // pipeline. An empty id means nothing is marked FromSelf — the safe direction:
 // the agent may re-read its own reply, but no third-party content is dropped.
-func selfBotUserID(deps channelkinds.Deps) string {
-	if deps.Channel == nil || deps.Channel.Spec.Slack == nil {
+//
+// Resolved the way the listener resolves its own (Start): the Channel's
+// recorded botUserId wins, and auth.test answers when the Channel records none.
+// The two must agree, not merely each be reasonable. The listener decides which
+// replies are asides with ITS id; a reader that fell back to "" where the
+// listener had asked Slack would mark none of them (addressedElsewhere), and
+// the replies withheld from the agent as asides would never come back as
+// background. The lookup is per read and uncached — a Kind serves every Slack
+// Channel in the process, each with its own bot — and only a Channel with no
+// recorded id pays for it.
+func selfBotUserID(ctx context.Context, deps channelkinds.Deps, cli historyClient) string {
+	if id := recordedBotUserID(deps); id != "" {
+		return id
+	}
+	at, ok := cli.(authTester)
+	if !ok {
 		return ""
 	}
-	return deps.Channel.Spec.Slack.BotUserID
+	resp, err := at.AuthTestContext(ctx)
+	if err != nil {
+		log.FromContext(ctx).Info("slack: auth.test failed; this read cannot tell the bot's own messages, or replies addressed to others, apart",
+			"err", err.Error())
+		return ""
+	}
+	if resp == nil {
+		return ""
+	}
+	return resp.UserID
 }
 
 // resolveAuthors turns raw slack messages into channelkinds.HistoryMessages,
@@ -105,6 +128,10 @@ func resolveAuthors(ctx context.Context, cli historyClient, raw []slackapi.Messa
 			Text:             messageText(m),
 			TS:               m.Timestamp,
 			FromApp:          fromApp,
+			// The listener's own rule over the same input it judged — the
+			// message's top-level text, not the block-derived fallback — so
+			// this marks exactly the replies it handed over as asides live.
+			Aside: addressedElsewhere(m.Text, selfBotUserID),
 			// Slack stamps our own bot's posts with its user id; a third-party
 			// webhook carries none at all. Guard on a non-empty selfBotUserID so
 			// an unresolved bot id can never make every app message "ours".
@@ -197,6 +224,16 @@ func resolveBotName(ctx context.Context, cli historyClient, cache map[string]str
 	}
 	cache[botID] = name
 	return name
+}
+
+// recordedBotUserID returns the bot user id the Channel itself records, or ""
+// when it records none. It asks Slack nothing; see selfBotUserID for the
+// resolution a thread read needs.
+func recordedBotUserID(deps channelkinds.Deps) string {
+	if deps.Channel == nil || deps.Channel.Spec.Slack == nil {
+		return ""
+	}
+	return deps.Channel.Spec.Slack.BotUserID
 }
 
 // parseThreadKey splits "thread:<channel_id>:<thread_ts>". The channel id

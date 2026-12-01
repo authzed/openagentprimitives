@@ -1099,6 +1099,26 @@ type InboundEvent struct {
 	// budget exists to stop.
 	FromAgent bool
 
+	// Aside marks a message that belongs to the conversation but was
+	// addressed to someone other than the agent — one person talking to
+	// another in a thread the agent is part of. The listener sets it from raw
+	// transport facts (the kind's own mention markup) and decides nothing
+	// else; a kind with no notion of "addressed to" leaves it false.
+	//
+	// The pipeline starts NO turn for an aside and wakes nothing: no memory
+	// append, no publish to the session, no session created or continued, no
+	// permission request, and no requester stamp — the author did not speak
+	// to the agent and must not become the subject its tool calls act as. It
+	// only notes on the active session, if there is one, that asides exist,
+	// so the next message that IS addressed to the agent can carry them as
+	// background (see HistoryMessage.Aside). The decision comes back as
+	// OutcomeAside, and the listener shows the user nothing for it.
+	//
+	// Only ChannelKey and External's message cursor are read for an aside;
+	// ExternalIDs is not resolved to a canonical user and no reply hook is
+	// called.
+	Aside bool
+
 	// PreTurnAnnotations are session annotations that must be in place BEFORE
 	// the turn this inbound starts, because the turn's own output depends on
 	// them.
@@ -1378,6 +1398,17 @@ const (
 	// the thread before delivering must withdraw that registration on THIS
 	// outcome only.
 	OutcomeThreadOwnedByAnotherAgent
+
+	// OutcomeAside means the inbound was an aside (InboundEvent.Aside): a
+	// message in the conversation addressed to someone other than the agent.
+	// Nothing was routed, no turn was started and no session was created or
+	// continued. At most the pipeline noted on the active session that asides
+	// exist; with no active session it did not even do that, and Session is
+	// then empty.
+	//
+	// Normal, not an error, and nobody is waiting on the agent: listeners
+	// post no Notice and set no "starting…" status.
+	OutcomeAside
 
 	// outcomeSentinel is NOT an outcome. It marks the end of the declared set
 	// so TestEveryOutcomeHasADistinctLabelAndRoundTrips can iterate every

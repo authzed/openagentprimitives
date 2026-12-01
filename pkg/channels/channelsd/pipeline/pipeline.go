@@ -573,8 +573,60 @@ func (p *Pipeline) correlateSessions(
 	return sessions, nil
 }
 
+// classifyCorrelated splits the sessions correlated to an inbound by their
+// continuation disposition (see the comment at its call in Deliver): the newest
+// one a runner will still serve, and the newest one it will not, with that
+// one's disposition. Either may be nil.
+func (p *Pipeline) classifyCorrelated(
+	ctx context.Context, sessions *spiceboxv1alpha1.AgentSessionList,
+) (active, archived *spiceboxv1alpha1.AgentSession, archivedDisp lifecyclecore.Disposition) {
+	for i := range sessions.Items {
+		s := &sessions.Items[i]
+		archivedBySweep := spiceboxv1alpha1.ArchivedBySweep(s)
+		if archivedBySweep {
+			// Resume needs history. Retention can reclaim a swept session's
+			// transcript; waking an amnesiac agent in a thread full of prior
+			// context is worse than forking and seeding from what survives.
+			turns, terr := p.Memory.ReadAll(ctx, s.Namespace, s.Name)
+			if terr != nil {
+				// Fail closed toward the fork: it seeds from memory too, and a
+				// read error must not silently strand the inbound.
+				log.FromContext(ctx).Info("archived-session resume: transcript read failed; forking instead",
+					"session", s.Namespace+"/"+s.Name, "err", terr.Error())
+				archivedBySweep = false
+			} else if len(turns) == 0 {
+				archivedBySweep = false
+			}
+		}
+		disp := lifecyclecore.ContinuationDisposition(lifecyclecore.State{
+			Phase:         lifecyclecore.Phase(s.Status.Phase),
+			FailureReason: s.Status.FailureReason,
+			Archived:      archivedBySweep,
+		})
+		if disp == lifecyclecore.DispResume || disp == lifecyclecore.DispQueue {
+			if active == nil || s.CreationTimestamp.After(active.CreationTimestamp.Time) {
+				active = s
+			}
+			continue
+		}
+		if archived == nil || s.CreationTimestamp.After(archived.CreationTimestamp.Time) {
+			archived = s
+			archivedDisp = disp
+		}
+	}
+	return active, archived, archivedDisp
+}
+
 // Deliver implements channelkinds.InboundPipeline.
 func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (channelkinds.InboundDecision, error) {
+	// An aside was addressed to someone else. It leaves here, ahead of every
+	// step below, because every one of them is a step toward a turn: identity
+	// linkage, the permission check and its join request, the append, the
+	// requester stamp, the wake, a fork or a fresh session.
+	if ev.Aside {
+		return p.noteAside(ctx, ev)
+	}
+
 	canonical := canonicalID(ev.ExternalIDs)
 	// nonHumanSubject marks the no-user-identity branch below: the acting
 	// subject came from Channel.spec.authzSubject and names a "service:<id>"
@@ -680,42 +732,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	//
 	// The most recent archived session carries its disposition forward so the
 	// terminal-continuation block below picks the right branch.
-	var active, archived *spiceboxv1alpha1.AgentSession
-	var archivedDisp lifecyclecore.Disposition
-	for i := range sessions.Items {
-		s := &sessions.Items[i]
-		archivedBySweep := spiceboxv1alpha1.ArchivedBySweep(s)
-		if archivedBySweep {
-			// Resume needs history. Retention can reclaim a swept session's
-			// transcript; waking an amnesiac agent in a thread full of prior
-			// context is worse than forking and seeding from what survives.
-			turns, terr := p.Memory.ReadAll(ctx, s.Namespace, s.Name)
-			if terr != nil {
-				// Fail closed toward the fork: it seeds from memory too, and a
-				// read error must not silently strand the inbound.
-				log.FromContext(ctx).Info("archived-session resume: transcript read failed; forking instead",
-					"session", s.Namespace+"/"+s.Name, "err", terr.Error())
-				archivedBySweep = false
-			} else if len(turns) == 0 {
-				archivedBySweep = false
-			}
-		}
-		disp := lifecyclecore.ContinuationDisposition(lifecyclecore.State{
-			Phase:         lifecyclecore.Phase(s.Status.Phase),
-			FailureReason: s.Status.FailureReason,
-			Archived:      archivedBySweep,
-		})
-		if disp == lifecyclecore.DispResume || disp == lifecyclecore.DispQueue {
-			if active == nil || s.CreationTimestamp.After(active.CreationTimestamp.Time) {
-				active = s
-			}
-			continue
-		}
-		if archived == nil || s.CreationTimestamp.After(archived.CreationTimestamp.Time) {
-			archived = s
-			archivedDisp = disp
-		}
-	}
+	active, archived, archivedDisp := p.classifyCorrelated(ctx, &sessions)
 
 	if active != nil {
 		// 1a. Attended-child redirect: while a LIVE `attended` delegation child
@@ -1018,12 +1035,18 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		}
 
 		// An adopted (mention_only) thread seeds the messages missed since the
-		// last turn before the live message is appended. Default-routing
-		// sessions skip this entirely.
-		if p.ReadHistory != nil &&
-			active.Spec.InputChannel != nil &&
-			active.Spec.InputChannel.RoutingMode == "mention_only" {
-			p.catchUp(ctx, active, ev)
+		// last turn before the live message is appended. A default-routing
+		// session was already handed every reply but the asides — the ones
+		// people addressed to each other — so it seeds only those, and only
+		// when one was noted (noteAside). The two never both run: a
+		// mention_only thread's asides are ordinary missed messages, and the
+		// catch-up already carries them.
+		if p.ReadHistory != nil {
+			if mentionOnly(active) {
+				p.catchUp(ctx, active, ev)
+			} else if active.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] != "" {
+				p.catchUpAsides(ctx, active, ev)
+			}
 		}
 
 		// 3. Memory append + (respawn-on-wake ? annotation patch :) NATS publish.

@@ -1187,25 +1187,24 @@ func (l *slackListener) handleEventsAPI(ctx context.Context, api slackevents.Eve
 					"channel", ev.Channel, "thread", ev.ThreadTimeStamp)
 				return
 			}
+			dedupKey := "message:" + ev.Channel + ":" + ev.TimeStamp
+			if !l.seenEvts.Add(dedupKey) {
+				return
+			}
 			// A reply that opens by @-mentioning somebody else is addressed to
 			// them. In a thread the agent was brought into directly every plain
 			// reply routes, so without this the agent takes a turn on a message
-			// one person wrote to another. A reply that mentions the agent has
-			// already left through the app_mention arm above, so a leading
-			// mention here can only be someone else's — but only when this
-			// listener knows its own id: with botUserID unset the check above
-			// matched nothing, the leading mention may be the agent's own, and
-			// the reply is delivered.
+			// one person wrote to another. It is handed over as an ASIDE
+			// instead: the pipeline starts no turn for it, and only notes that
+			// it exists so the next message addressed to the agent can carry it
+			// as background. See addressedElsewhere for what counts.
 			//
-			// Dropped before the dedup claim and the ambient trigger: the agent
-			// does not see it, now or as context for a later turn.
-			if other := leadingUserMention(ev.Text); other != "" && l.botUserID != "" {
-				log.FromContext(ctx).V(1).Info("slack: dropping thread reply addressed to another user",
-					"channel", ev.Channel, "thread", ev.ThreadTimeStamp, "addressedTo", other)
-				return
-			}
-			dedupKey := "message:" + ev.Channel + ":" + ev.TimeStamp
-			if !l.seenEvts.Add(dedupKey) {
+			// After the dedup claim, so a redelivered event is handed over once;
+			// before the ambient trigger, which classifies what people say to
+			// the room, not what they say to each other.
+			if addressedElsewhere(ev.Text, l.botUserID) {
+				l.handleAside(ctx, ev.User, ev.Channel, ev.ThreadTimeStamp, ev.TimeStamp, ev.Text,
+					slackInboundAttachments(slackMessageEventFiles(ev)))
 				return
 			}
 			l.handleChannelMessage(ctx,
@@ -1264,6 +1263,71 @@ func leadingUserMention(text string) string {
 	}
 	id, _, _ = strings.Cut(id, "|")
 	return id
+}
+
+// addressedElsewhere reports whether a message in a thread the agent is part of
+// was written to somebody else: it opens by @-mentioning a user, and it does
+// not mention the agent anywhere. Such a message is an aside — the agent takes
+// no turn on it (channelkinds.InboundEvent.Aside) and is shown it later only as
+// background (channelkinds.HistoryMessage.Aside).
+//
+// This is the ONE statement of the rule. The listener applies it to a live
+// reply and the history reader applies it to the same reply read back, and the
+// background the agent is later shown is exactly the set both agree on — two
+// copies of the rule would drift, and the difference would be messages the
+// agent either never sees or sees twice.
+//
+// An empty botUserID is never an aside: without its own id the caller cannot
+// tell the agent's mention from someone else's, and guessing "someone else's"
+// would take the agent's own messages away from it.
+func addressedElsewhere(text, botUserID string) bool {
+	if botUserID == "" || mentionsUser(text, botUserID) {
+		return false
+	}
+	return leadingUserMention(text) != ""
+}
+
+// handleAside hands a thread reply addressed to someone else to the pipeline as
+// an aside. Deliberately not handleChannelMessage: that path exists to start a
+// turn, and everything it does around Deliver is a side effect of one — the
+// "is starting…" status, the starter and join notices, the last-inbound stamp
+// that decides who the agent's tool calls act as, the refusal and
+// internal-error notices. None of them may fire for a message the agent was not
+// sent, so this path has none of them to suppress.
+//
+// The author's identity is not resolved (no users.info call): the pipeline
+// neither authorizes an aside nor attributes anything to its author.
+func (l *slackListener) handleAside(
+	ctx context.Context,
+	userID, channelID, threadTS, msgTS, text string,
+	attachments []channelkinds.InboundAttachment,
+) {
+	dec, err := l.deps.Inbound.Deliver(ctx, channelkinds.InboundEvent{
+		Channel:     l.deps.Channel,
+		ExternalIDs: channelkinds.ExternalIdentity{Kind: KindName, ExternalID: identity.RawExternalID(userID)},
+		ChannelKey:  "thread:" + channelID + ":" + threadTS,
+		MessageText: text,
+		Attachments: attachments,
+		ThreadEntry: channelkinds.ThreadEntryReply,
+		Aside:       true,
+		External: map[string]string{
+			"channel_id":  channelID,
+			"thread_ts":   threadTS,
+			"message_ts":  msgTS,
+			"bot_user_id": l.botUserID,
+		},
+	})
+	if err != nil {
+		// Logged, not surfaced: nobody is waiting on the agent for this
+		// message, so an error notice would answer a question nobody asked.
+		// What is lost is this reply as background for a later turn.
+		log.FromContext(ctx).Info("slack: handing a reply addressed to another user to the pipeline failed; it will not be available to the agent as background",
+			"channelID", channelID, "thread", threadTS, "ts", msgTS, "outcome", dec.Outcome, "err", err.Error())
+		return
+	}
+	log.FromContext(ctx).V(1).Info("slack: thread reply addressed to another user; no turn started",
+		"channelID", channelID, "thread", threadTS, "ts", msgTS,
+		"addressedTo", leadingUserMention(text), "outcome", dec.Outcome, "sessionName", dec.Session.Name)
 }
 
 // defaultAppMentionHintGrace is how long the listener waits for a racing

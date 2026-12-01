@@ -315,6 +315,121 @@ func TestE2EContinuationOnExistingSession(t *testing.T) {
 	assert.Len(t, nc.subjects, 2)
 }
 
+// TestE2EAsidesAreNotedThenSeededAsBackground runs the aside round trip against
+// a real API server, which is where the two writes it depends on can actually
+// go wrong: the marker is set under an optimistic lock so that asides arriving
+// together keep the EARLIEST cursor, and it is cleared by a merge patch that
+// removes an annotation.
+//
+// Several asides are delivered at once, then one message for the agent. The
+// asides must start no turn, the marker must name the earliest of them however
+// the writes interleaved, and the message must carry them as one background
+// turn ahead of itself and leave no marker behind.
+func TestE2EAsidesAreNotedThenSeededAsBackground(t *testing.T) {
+	te := testenv.Shared(t)
+	cli := te.Client
+	ch := makeChannel(t, cli, "default", "c-aside")
+	const key = "thread:C1:1700000000.000100"
+
+	existing := &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "aside-sess",
+			Labels: map[string]string{
+				spiceboxv1alpha1.LabelChannelName: "c-aside",
+				spiceboxv1alpha1.LabelChannelKey:  channelkey.LabelValue(key),
+			},
+		},
+		Spec: spiceboxv1alpha1.AgentSessionSpec{
+			Class: "ac1",
+			InputChannel: &spiceboxv1alpha1.ChannelBinding{
+				Name:              "c-aside",
+				Kind:              "fake",
+				Key:               key,
+				Capabilities:      []string{"text", "markdown"},
+				NATSSubjectPrefix: "ap.session.default.aside-sess",
+			},
+		},
+	}
+	require.NoError(t, cli.Create(context.Background(), existing))
+	existing.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseIdle
+	require.NoError(t, cli.Status().Update(context.Background(), existing))
+
+	az := &stubAuthz{checkResult: true}
+	mem := &stubMemory{seeded: map[string][]pipeline.MemTurn{}}
+	nc := &stubNATSPub{}
+	p := newPipeline(t, az, mem, nc, cli)
+
+	asideTS := []string{"1700000000.000500", "1700000000.000300", "1700000000.000400", "1700000000.000600"}
+	const earliest, triggerTS = "1700000000.000300", "1700000000.000700"
+	var gotOpts channelkinds.ReadHistoryOpts
+	p.ReadHistory = func(_ context.Context, _ *spiceboxv1alpha1.Channel, _ string, opts channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+		gotOpts = opts
+		return channelkinds.HistoryPage{Messages: []channelkinds.HistoryMessage{
+			{AuthorDisplayName: "Alice", Text: "@bob can you take this one?", TS: "1700000000.000300", Aside: true},
+			{AuthorDisplayName: "Sam", Text: "a reply the agent already answered", TS: "1700000000.000350"},
+			{AuthorDisplayName: "Bob", Text: "@alice yes, on it", TS: "1700000000.000400", Aside: true},
+		}}, nil
+	}
+
+	var wg sync.WaitGroup
+	for _, ts := range asideTS {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dec, err := p.Deliver(context.Background(), channelkinds.InboundEvent{
+				Channel:     ch,
+				ExternalIDs: channelkinds.ExternalIdentity{Kind: "fake", ExternalID: "U_A"},
+				ChannelKey:  key,
+				MessageText: "@bob can you take this one?",
+				ThreadEntry: channelkinds.ThreadEntryReply,
+				Aside:       true,
+				External:    map[string]string{"message_ts": ts},
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, channelkinds.OutcomeAside, dec.Outcome)
+		}()
+	}
+	wg.Wait()
+
+	sessKey := types.NamespacedName{Namespace: "default", Name: "aside-sess"}
+	var marked spiceboxv1alpha1.AgentSession
+	require.NoError(t, cli.Get(context.Background(), sessKey, &marked))
+	assert.Equal(t, earliest, marked.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS],
+		"asides noted concurrently must leave the EARLIEST cursor, or the ones before it are never fetched")
+	assert.NotContains(t, marked.Annotations, spiceboxv1alpha1.AnnotationWakeRequestedAt, "an aside wakes no runner")
+	assert.Empty(t, mem.appends, "asides append no turn")
+	assert.Empty(t, nc.subjects, "asides publish nothing")
+	assert.Empty(t, az.participantUsers, "an aside's author gains no standing on the session")
+
+	dec, err := p.Deliver(context.Background(), channelkinds.InboundEvent{
+		Channel:     ch,
+		ExternalIDs: channelkinds.ExternalIdentity{Kind: "fake", ExternalID: "U_S", Email: "sam@example.com"},
+		ChannelKey:  key,
+		MessageText: "what did they decide?",
+		ThreadEntry: channelkinds.ThreadEntryReply,
+		External:    map[string]string{"message_ts": triggerTS},
+	})
+	require.NoError(t, err)
+	require.Equal(t, channelkinds.OutcomeRouted, dec.Outcome)
+
+	assert.Equal(t, earliest, gotOpts.AfterTS)
+	assert.Equal(t, triggerTS, gotOpts.BeforeTS)
+	assert.True(t, gotOpts.Inclusive, "the marker names the first aside itself")
+
+	require.Len(t, mem.appends, 2, "one background turn, then the live message")
+	background := mem.appends[0].turn.Content[0].Text
+	assert.Contains(t, background, "addressed to each other, not to you")
+	assert.Contains(t, background, "Alice: @bob can you take this one?")
+	assert.Contains(t, background, "Bob: @alice yes, on it")
+	assert.NotContains(t, background, "a reply the agent already answered", "only the asides are seeded")
+	assert.Equal(t, "what did they decide?", mem.appends[1].turn.Content[0].Text)
+
+	var after spiceboxv1alpha1.AgentSession
+	require.NoError(t, cli.Get(context.Background(), sessKey, &after))
+	assert.NotContains(t, after.Annotations, spiceboxv1alpha1.AnnotationAsidesSinceTS,
+		"the marker is removed once its asides are seeded")
+}
+
 // TestE2EArchivedSessionResumesInPlace pins, against a real API server, that a
 // reply to a session the archive sweep parked routes into that same session.
 // No child CR, no fork-trigger: the user keeps their thread.

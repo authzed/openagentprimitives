@@ -294,13 +294,17 @@ func (f *fakeAuthz) DeleteDataSlotGrants(_ context.Context, _, _ string) error {
 func (f *fakeAuthz) Relations() authz.RelWriter { return nil }
 
 type fakeMemory struct {
-	appends  []memAppend
-	seeded   map[string][]MemTurn // key: ns/name; preloaded for ReadAll
-	err      error
-	readErr  error
-	msgRefs  []recordedMsgRef
-	trigDel  []recordedTriggerDelivery
-	envFacts []recordedEnvelopeFacts
+	appends []memAppend
+	seeded  map[string][]MemTurn // key: ns/name; preloaded for ReadAll
+	err     error
+	// failAppends fails that many Append calls before any succeeds, for a
+	// caller that makes more than one and must degrade when only the first
+	// fails. err, by contrast, fails every call.
+	failAppends int
+	readErr     error
+	msgRefs     []recordedMsgRef
+	trigDel     []recordedTriggerDelivery
+	envFacts    []recordedEnvelopeFacts
 
 	// uploads/uploadResult/uploadErr back UploadInboundAsset. Unused (and so
 	// never called) by every pre-attachments test in this file — attachments.go's
@@ -337,6 +341,10 @@ type recordedEnvelopeFacts struct {
 func (f *fakeMemory) Append(_ context.Context, ns, name string, t MemTurn) error {
 	if f.err != nil {
 		return f.err
+	}
+	if f.failAppends > 0 {
+		f.failAppends--
+		return errors.New("fakeMemory: append failed")
 	}
 	f.appends = append(f.appends, memAppend{ns, name, t})
 	return nil

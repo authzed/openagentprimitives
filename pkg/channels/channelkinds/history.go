@@ -29,6 +29,12 @@ type ReadHistoryOpts struct {
 	AfterTS  string
 	BeforeTS string
 	Limit    int
+	// Inclusive widens both cursors to include the messages AT them. The
+	// default is exclusive on both sides, which suits a cursor naming the last
+	// message already handled; a cursor naming the first message still WANTED
+	// needs this, and no caller can step a kind-opaque cursor back by one to
+	// get the same effect.
+	Inclusive bool
 }
 
 // HistoryPage is the result of ReadHistory.
@@ -64,6 +70,13 @@ type HistoryMessage struct {
 	// app — an alerting webhook, a CI bot — is posting content the agent has
 	// never seen and must not be dropped.
 	FromSelf bool
+	// Aside marks a message that was addressed to someone other than the
+	// agent — the same judgement the kind's listener makes when it sets
+	// InboundEvent.Aside, made by the same rule, so the two cannot disagree
+	// about which messages the agent was never handed. Only the kind can tell:
+	// "addressed to" is written in the transport's own mention markup. A kind
+	// with no such notion leaves it false.
+	Aside bool
 }
 
 // ChannelHistoryReader is implemented by channel kinds that can read the prior

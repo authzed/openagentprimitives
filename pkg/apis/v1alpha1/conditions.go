@@ -1120,6 +1120,16 @@ const (
 	// every catch-up so the next catch-up only seeds messages newer
 	// than this.
 	AnnotationBackfilledThroughTS = "agentprimitives.authzed.com/backfilled-through-ts"
+
+	// AnnotationAsidesSinceTS records the kind-opaque cursor of the EARLIEST
+	// aside not yet seeded into memory: a message in the session's
+	// conversation that was addressed to someone other than the agent, and
+	// so started no turn. The pipeline sets it when the first such message
+	// arrives, leaves it alone for later ones, and clears it once the next
+	// message addressed to the agent has seeded the asides since this cursor
+	// as background. Absent means there is nothing to seed, so no history is
+	// read.
+	AnnotationAsidesSinceTS = "agentprimitives.authzed.com/asides-since-ts"
 )
 
 // Label keys for channel-spawned AgentSessions.
