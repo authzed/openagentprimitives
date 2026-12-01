@@ -1187,6 +1187,23 @@ func (l *slackListener) handleEventsAPI(ctx context.Context, api slackevents.Eve
 					"channel", ev.Channel, "thread", ev.ThreadTimeStamp)
 				return
 			}
+			// A reply that opens by @-mentioning somebody else is addressed to
+			// them. In a thread the agent was brought into directly every plain
+			// reply routes, so without this the agent takes a turn on a message
+			// one person wrote to another. A reply that mentions the agent has
+			// already left through the app_mention arm above, so a leading
+			// mention here can only be someone else's — but only when this
+			// listener knows its own id: with botUserID unset the check above
+			// matched nothing, the leading mention may be the agent's own, and
+			// the reply is delivered.
+			//
+			// Dropped before the dedup claim and the ambient trigger: the agent
+			// does not see it, now or as context for a later turn.
+			if other := leadingUserMention(ev.Text); other != "" && l.botUserID != "" {
+				log.FromContext(ctx).V(1).Info("slack: dropping thread reply addressed to another user",
+					"channel", ev.Channel, "thread", ev.ThreadTimeStamp, "addressedTo", other)
+				return
+			}
 			dedupKey := "message:" + ev.Channel + ":" + ev.TimeStamp
 			if !l.seenEvts.Add(dedupKey) {
 				return
@@ -1229,6 +1246,24 @@ func mentionsUser(text, userID string) bool {
 		return false
 	}
 	return strings.Contains(text, "<@"+userID+">")
+}
+
+// leadingUserMention returns the user id a message opens by @-mentioning, or ""
+// when it opens with anything else. Slack writes a mention as `<@U…>`, or
+// `<@U…|label>` in older payloads; leading whitespace is ignored. Only a user
+// mention counts — `<!here>`, a `<!subteam^…>` group and a `<#C…>` channel
+// link address nobody in particular.
+func leadingUserMention(text string) string {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(text), "<@")
+	if !ok {
+		return ""
+	}
+	id, _, closed := strings.Cut(rest, ">")
+	if !closed {
+		return ""
+	}
+	id, _, _ = strings.Cut(id, "|")
+	return id
 }
 
 // defaultAppMentionHintGrace is how long the listener waits for a racing
