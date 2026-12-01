@@ -398,6 +398,16 @@ const (
 	// than ReasonSlotDeclarationInvalid because it is a claim about the
 	// precondition's own approver routing, judged against the resolved standings.
 	ReasonSlotPreconditionUnroutable = "SlotPreconditionUnroutable"
+	// ReasonToolApprovalUnroutable: a tool's permission check names a resource
+	// type that resolves to no standing, in a mode where a denial of that check
+	// asks a human. The approval router has no pool to route the ask to, so it
+	// is refused before it is raised and the call fails outright.
+	//
+	// Refused at admission only where that outcome is certain — see
+	// validateToolApprovalStandings for which modes ask. Its OWN reason rather
+	// than ReasonSlotDeclarationInvalid because no slot is involved: the type is
+	// named by a tool's check, and the remedy is on the tool's schema fragment.
+	ReasonToolApprovalUnroutable = "ToolApprovalUnroutable"
 	// ReasonRosterInvalid marks an AgentClass whose delegation roster does not
 	// hold together: a spec.subagents graph with a cycle, one that exceeds the
 	// depth ceiling, or one naming a class that does not exist — plus a
