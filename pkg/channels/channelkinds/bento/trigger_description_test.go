@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/bento"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
@@ -86,14 +87,24 @@ func TestDescribeTrigger(t *testing.T) {
 	}
 }
 
-// TestDescribeTrigger_ReachedThroughTheRegistry pins the two lookups the rest
-// of the system uses: the pipeline's opening derivation, and the registry
-// predicate the runner gates the opening-summary surface on.
+// TestDescribeTrigger_ReachedThroughTheRegistry pins the lookup the rest of the
+// system uses — the pipeline's opening derivation, which resolves the kind by
+// the Channel's own name — for both shapes of bento Channel: one with a
+// schedule gets its line, and one without gets none, so the session created
+// from it carries no opening and is offered nothing that edits one.
 func TestDescribeTrigger_ReachedThroughTheRegistry(t *testing.T) {
-	_, ok := registry.TriggerDescriberFor("bento")
+	k, ok := registry.Get("bento")
+	require.True(t, ok, "the bento kind must be registered")
+	_, ok = k.(channelkinds.TriggerDescriber)
 	require.True(t, ok, "the registered bento kind must be a TriggerDescriber")
 
 	opening, ok := outputbind.SessionOpening(scheduleChannel("weekly-digest", "168h"), "cron:weekly-digest:1", "", nil)
 	require.True(t, ok, "a scheduled session must get an opening line")
 	assert.Equal(t, "Scheduled run of weekly-digest (168h)", opening)
+
+	unscheduled := scheduleChannel("inbound-hook", "168h")
+	unscheduled.Spec.Bento.Generate = nil
+	opening, ok = outputbind.SessionOpening(unscheduled, "hook:inbound-hook:1", "", nil)
+	assert.False(t, ok, "a bento Channel with no schedule has nothing to name, so its sessions get no opening line")
+	assert.Empty(t, opening)
 }

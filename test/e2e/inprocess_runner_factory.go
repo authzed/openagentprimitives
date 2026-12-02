@@ -89,6 +89,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	agentsession "github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
@@ -2312,6 +2313,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		if sess.Spec.InputChannel != nil {
 			loop.ChannelKind = sess.Spec.InputChannel.Kind
 		}
+		loop.HasSessionOpening = outputbind.HasSessionOpening(sess)
 		loop.GuardianGrantWriter = f.SpiceDB.Writer(grants.Source)
 		loop.SlotRevoker = f.SpiceDB.Relations()
 		// RelationsWithFloor mirrors cmd/runner/main.go: advance the session
