@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 
+	"golang.org/x/sync/semaphore"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -158,24 +159,22 @@ func (r *Relay) deliveryOutcomeRecorded(key string, o deliverableOutcome) bool {
 }
 
 // lockDeliveryChannel serializes noteDeliveryOutcome's writes per Channel key,
-// giving up with ctx's error if ctx ends first. A one-slot channel rather than
-// a sync.Mutex so that waiting can be abandoned. The lock map is bounded like
-// delivOutcomes, by the Channels actually routed through.
+// giving up with ctx's error if ctx ends first. A weighted semaphore of one
+// rather than a sync.Mutex so that waiting can be abandoned. The lock map is
+// bounded like delivOutcomes, by the Channels actually routed through.
 func (r *Relay) lockDeliveryChannel(ctx context.Context, key string) (unlock func(), err error) {
 	r.delivMu.Lock()
 	if r.delivLocks == nil {
-		r.delivLocks = make(map[string]chan struct{})
+		r.delivLocks = make(map[string]*semaphore.Weighted)
 	}
 	l, ok := r.delivLocks[key]
 	if !ok {
-		l = make(chan struct{}, 1)
+		l = semaphore.NewWeighted(1)
 		r.delivLocks[key] = l
 	}
 	r.delivMu.Unlock()
-	select {
-	case l <- struct{}{}:
-		return func() { <-l }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := l.Acquire(ctx, 1); err != nil {
+		return nil, err
 	}
+	return func() { l.Release(1) }, nil
 }

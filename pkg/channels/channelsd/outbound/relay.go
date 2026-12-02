@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/nats-io/nats.go"
+	"golang.org/x/sync/semaphore"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -125,7 +126,7 @@ type Relay struct {
 	delivOutcomes map[string]deliverableOutcome
 	// delivLocks serializes each Channel's Deliverable write (see
 	// lockDeliveryChannel); guarded by delivMu.
-	delivLocks map[string]chan struct{}
+	delivLocks map[string]*semaphore.Weighted
 }
 
 // defaultStreamDeclineTTL is how long a stream-delta decline is remembered when
