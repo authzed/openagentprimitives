@@ -129,20 +129,31 @@ type permissionSource struct {
 // offered.
 //
 // A toolkit is reachable only through the toolspecs that bind it, and a
-// toolspec's allowSubcommands is a closed list — the validator refuses any
-// subcommand outside it before the call is dispatched, and an argv matching no
-// subcommand at all is refused as unparseable. So for each toolspec, only the
-// subcommands toolspec.AllowsSubcommand admits are walked. That is the
-// validator's own predicate, not a copy of it. Walking every toolspec rather
-// than every toolkit makes the result the union: a subcommand one toolspec
-// excludes and another on the same toolkit allows is still reachable.
+// toolspec's allowSubcommands is a closed list. So for each toolspec, only the
+// subcommands toolspec.AllowsSubcommand admits are walked, and walking every
+// toolspec rather than every toolkit makes the result the union: a subcommand
+// one toolspec excludes and another on the same toolkit allows is still
+// reachable.
+//
+// What makes skipping the rest SAFE is not the dispatch-time validator. The
+// validator does refuse an excluded subcommand, and an argv matching no
+// subcommand at all, but it runs after the tool-call authorization hook — and
+// the hook is where an approval is raised. The layer this narrowing relies on
+// is the hook itself: before it resolves any permission it asks the tool
+// whether the call can be dispatched (tool.CallRefuser, implemented by
+// pkg/agent/tool/sandbox.SandboxTool.RefuseCall over the same
+// AllowsSubcommand), and refuses an excluded or unmatched call outright, in
+// enforcing and permissive mode alike, with no check and no approval ask. A
+// check this walk skips is therefore one no call is ever authorized against.
+// The validator remains the backstop behind it.
 //
 // Per reachable subcommand, a call resolves to one of its argument variants or
 // to its fallback — its own permission, or the toolkit-wide default when it
-// declares none (pkg/agent/tool/sandbox.SandboxTool.PermissionForCall). The
-// default therefore counts only when a reachable subcommand inherits it. A
-// toolkit not in toolkits could not be resolved for this class; what gates its
-// toolspec is unknown here and is reported where the toolkit is resolved.
+// declares none (SandboxTool.PermissionForCall). The default therefore counts
+// only when a reachable subcommand inherits it: the one other way to resolve
+// to it, an argv matching no subcommand, is among the calls the hook refuses.
+// A toolkit not in toolkits could not be resolved for this class; what gates
+// its toolspec is unknown here and is reported where the toolkit is resolved.
 //
 // Three things can still withhold a tool this walk counts. None of them makes
 // the call one the class can never make, so none is a reason to skip the

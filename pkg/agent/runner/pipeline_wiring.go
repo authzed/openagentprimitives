@@ -309,6 +309,22 @@ func (l *Loop) permissionForTool(t tool.Tool, argsMap map[string]any) (authz.Per
 	return ResolvePermissionForArgs(t, argsMap)
 }
 
+// refuseUndispatchableCall asks the named tool whether this call can never be
+// dispatched (tool.CallRefuser). A tool that does not implement it, or is not
+// registered, refuses nothing here. The tool-call authorization hook consults
+// it before it resolves a permission to check.
+func (l *Loop) refuseUndispatchableCall(toolName string, args map[string]any) (string, bool) {
+	t, ok := l.lookupTool(toolName)
+	if !ok {
+		return "", false
+	}
+	r, ok := t.(tool.CallRefuser)
+	if !ok {
+		return "", false
+	}
+	return r.RefuseCall(args)
+}
+
 func (l *Loop) lookupTool(name string) (tool.Tool, bool) {
 	l.toolsMu.RLock()
 	tools := l.Tools // snapshot the slice header under the lock
@@ -387,6 +403,7 @@ func (l *Loop) toolCallAuthzDeps() hooks.ToolCallAuthzDeps {
 			// deny under enforcing.
 			return l.resolveToolPermission(toolName, argsMap)
 		},
+		RefuseCall: l.refuseUndispatchableCall,
 		// BuildInputs MUST set SessionScope = scope.Scope{} (identity — scope
 		// narrowing is the Scope hook's job). Hard-deny enforcement is the Scope
 		// hook's job too (Layer-3 SpiceDB disallow is retired). Spec §8: no

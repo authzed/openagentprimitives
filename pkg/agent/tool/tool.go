@@ -521,6 +521,29 @@ type PerCallPermission interface {
 	PermissionForCall(args map[string]any) (authz.Permission, bool)
 }
 
+// CallRefuser is an optional Tool capability: say, from one call's arguments
+// alone, that the call can never be dispatched.
+//
+// It exists because authorization runs BEFORE dispatch. A sandbox tool covers a
+// whole CLI, and its toolspec admits only some of the toolkit's subcommands;
+// the validator refuses the rest when the call is dispatched. But the
+// tool-call authorization hook resolves a permission and can ask a human for
+// approval first, so a call that was never going to run could still raise a
+// card — and, where the checked type has no standing, dead-end in an approval
+// nobody can be routed. A tool that knows a call is undispatchable says so
+// here, and the hook refuses it outright: no check, no ask, no binding.
+//
+// refused=true is a hard refusal in every tool-call mode. It is NOT an
+// authorization denial that permissive mode may let through: nothing about who
+// is asking could make the call runnable. reason is handed to the model and
+// recorded, so it must name what was refused without echoing argument values.
+//
+// The dispatch-time validation stays the authority and the backstop. A tool
+// must refuse here only what dispatch is certain to refuse.
+type CallRefuser interface {
+	RefuseCall(args map[string]any) (reason string, refused bool)
+}
+
 // PlanGateGoverned is an optional Tool capability: a tool that the plan gate
 // must govern even though its DISPATCH permission is Stateless.
 //

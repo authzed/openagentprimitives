@@ -126,6 +126,54 @@ func (s *SandboxTool) PermissionForCall(args map[string]any) (authz.Permission, 
 	return *sc.Permission, true
 }
 
+// RefuseCall reports a call this tool's toolspec makes undispatchable, so it
+// can be refused before anything is authorized on its behalf (tool.CallRefuser).
+//
+// Two shapes, and both are ones the validator refuses at dispatch whoever is
+// asking:
+//
+//   - the argv selects a subcommand the toolspec's allowSubcommands excludes.
+//     PermissionForCall would still resolve that subcommand's own permission,
+//     because it identifies the subcommand without consulting the toolspec.
+//   - the argv selects no subcommand at all, which fails the validator's parse.
+//     PermissionForCall resolves that to the toolkit-wide default.
+//
+// With both refused, the toolkit default is reached only through an ALLOWED
+// subcommand that declares no permission of its own, and a subcommand's own
+// permission only when the toolspec allows it — the same set the AgentClass
+// controller reasons about at admission (permissionSources).
+//
+// The subcommand is identified by parser.IdentifySubcommand, the lookup
+// PermissionForCall uses, and the allow-list is read by spec.AllowsSubcommand,
+// the predicate the validator uses. It refuses nothing for a tool with no
+// toolspec (a test shape) or a toolkit with a builtin parser, whose reading of
+// an argv this lookup cannot speak for; those calls go on to dispatch and are
+// judged there.
+//
+// The reason names the subcommand by its declared path and never echoes the
+// argv: it is returned to the model and recorded, and an argv can carry a
+// credential.
+func (s *SandboxTool) RefuseCall(args map[string]any) (string, bool) {
+	tk := s.opts.Toolkit
+	if tk == nil || s.opts.Spec == nil || tk.Parser.Kind == "builtin" {
+		return "", false
+	}
+	sc := parser.IdentifySubcommand(tk, argvFrom(args))
+	if sc == nil {
+		return fmt.Sprintf(
+			"%s: the arguments name no subcommand of %s, so this call cannot run. It was refused before "+
+				"any permission was checked; no approval can change that.",
+			s.Name(), tk.Name), true
+	}
+	if !s.allowsSubcommand(sc) {
+		return fmt.Sprintf(
+			"%s: subcommand %q of %s is not allowed by toolspec %q (it is not in allowSubcommands), so this "+
+				"call cannot run. It was refused before any permission was checked; no approval can change that.",
+			s.Name(), strings.Join(sc.Path, " "), tk.Name, s.opts.Spec.Name), true
+	}
+	return "", false
+}
+
 // allowsSubcommand reports whether the toolspec's narrowing admits sc.
 //
 // A subcommand the spec excluded cannot be called, so its permission is not on
