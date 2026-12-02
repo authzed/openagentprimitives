@@ -282,66 +282,58 @@ func TestNoteDeliveryOutcome_ConcurrentOutcomesLeaveMemoMatchingLiveCondition(t 
 // outcome that is already recorded nor one whose delivery has run out of time
 // may sit behind another session's write in flight.
 func TestNoteDeliveryOutcome_DoesNotWaitBehindAnotherSessionsWrite(t *testing.T) {
-	cases := []struct {
-		name string
-		// The second outcome, and how long its own context lasts.
-		sendErr error
-		timeout time.Duration
-	}{
-		{
-			name:    "outcome already recorded: returns from the memo without taking the lock",
-			timeout: time.Minute,
-			sendErr: nil,
-		},
-		{
-			name:    "differing outcome on a short context: gives up at its deadline instead of waiting",
-			timeout: 50 * time.Millisecond,
-			sendErr: errors.New("channel_not_found"),
-		},
+	// second records one more outcome, on a context of its own, while a
+	// failure's write for the same Channel is stalled mid-flight behind a
+	// recorded success. It must return without waiting for that write.
+	second := func(t *testing.T, timeout time.Duration, sendErr error) {
+		t.Helper()
+		inner := fakeClientWithChannelStatus(t, deliverableChannel())
+		cli := &pausingStatusClient{Client: inner, landed: make(chan struct{}), resume: make(chan struct{})}
+		r := &Relay{K8s: cli, RecordDeliverability: true}
+		binding := &spiceboxv1alpha1.ChannelBinding{Name: "c1", Kind: "fake"}
+
+		// A success is on record, then a failure's write stalls mid-flight.
+		r.noteDeliveryOutcome(context.Background(), "default", binding, nil)
+		failed := make(chan struct{})
+		go func() {
+			defer close(failed)
+			r.noteDeliveryOutcome(context.Background(), "default", binding, errors.New("not_in_channel"))
+		}()
+		<-cli.landed
+
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			r.noteDeliveryOutcome(ctx, "default", binding, sendErr)
+		}()
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Error("the outcome waited behind another session's status write")
+		}
+
+		close(cli.resume)
+		<-failed
+		<-returned
+
+		live := getDeliverable(t, inner)
+		require.NotNil(t, live, "a Deliverable condition was written")
+		r.delivMu.Lock()
+		memo := r.delivOutcomes["default/c1"]
+		r.delivMu.Unlock()
+		assert.Equal(t, metav1.ConditionFalse, live.Status, "the write in flight is the one that landed")
+		assert.Equal(t, deliverableOutcome{ok: false, message: live.Message}, memo,
+			"the memo agrees with the live condition, so the next differing outcome is still written")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			inner := fakeClientWithChannelStatus(t, deliverableChannel())
-			cli := &pausingStatusClient{Client: inner, landed: make(chan struct{}), resume: make(chan struct{})}
-			r := &Relay{K8s: cli, RecordDeliverability: true}
-			binding := &spiceboxv1alpha1.ChannelBinding{Name: "c1", Kind: "fake"}
 
-			// A success is on record, then a failure's write stalls mid-flight.
-			r.noteDeliveryOutcome(context.Background(), "default", binding, nil)
-			failed := make(chan struct{})
-			go func() {
-				defer close(failed)
-				r.noteDeliveryOutcome(context.Background(), "default", binding, errors.New("not_in_channel"))
-			}()
-			<-cli.landed
-
-			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
-			defer cancel()
-			returned := make(chan struct{})
-			go func() {
-				defer close(returned)
-				r.noteDeliveryOutcome(ctx, "default", binding, tc.sendErr)
-			}()
-			select {
-			case <-returned:
-			case <-time.After(5 * time.Second):
-				t.Error("the outcome waited behind another session's status write")
-			}
-
-			close(cli.resume)
-			<-failed
-			<-returned
-
-			live := getDeliverable(t, inner)
-			require.NotNil(t, live, "a Deliverable condition was written")
-			r.delivMu.Lock()
-			memo := r.delivOutcomes["default/c1"]
-			r.delivMu.Unlock()
-			assert.Equal(t, metav1.ConditionFalse, live.Status, "the write in flight is the one that landed")
-			assert.Equal(t, deliverableOutcome{ok: false, message: live.Message}, memo,
-				"the memo agrees with the live condition, so the next differing outcome is still written")
-		})
-	}
+	t.Run("outcome already recorded: returns from the memo without taking the lock", func(t *testing.T) {
+		second(t, time.Minute, nil)
+	})
+	t.Run("differing outcome on a short context: gives up at its deadline instead of waiting", func(t *testing.T) {
+		second(t, 50*time.Millisecond, errors.New("channel_not_found"))
+	})
 }
 
 // TestRelay_DeliverableWrite_StaleReadKeepsOtherWritersCondition: channelsd
