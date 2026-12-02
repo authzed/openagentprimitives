@@ -348,7 +348,11 @@ func (t *delegateTool) Execute(ctx context.Context, raw json.RawMessage, _ *tool
 			// The apiserver names it, same reasoning as credential_update's
 			// GenerateName use: a name picked here can collide, and the agent has
 			// no way to retry differently against a name it never chose.
-			GenerateName: fmt.Sprintf("subreq-%s-", t.cfg.SessionName),
+			//
+			// Bounded, not the bare session name: the child session and its
+			// inbox Channel are named from this request's name and must still
+			// fit 63 bytes. spec.parent below carries the parent in full.
+			GenerateName: v1.SubagentRequestGenerateName(t.cfg.SessionName),
 			Namespace:    t.cfg.Namespace,
 		},
 		Spec: v1.SubagentRequestSpec{

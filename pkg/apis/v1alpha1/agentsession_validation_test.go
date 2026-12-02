@@ -24,6 +24,7 @@ package v1alpha1_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -147,4 +148,69 @@ func TestAgentSessionForkedFromImmutableCEL(t *testing.T) {
 			assert.Contains(t, err.Error(), msg)
 		})
 	}
+}
+
+// A session's name is stamped as a label value on its pods, claims and network
+// policies, and is one token of its message subjects and authorization object
+// id. A name the API server would otherwise accept (253 bytes, dots) used to be
+// admitted and then never run. The CRD refuses it at creation instead, with a
+// message that states the rule, and admits everything up to the limit.
+func TestAgentSessionNameCEL(t *testing.T) {
+	env := testenv.Start(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name        string
+		sessionName string
+		wantErr     string
+	}{
+		{name: "short name: admitted", sessionName: "name-rule-short"},
+		{name: "62 bytes: admitted", sessionName: "name-rule-" + strings.Repeat("a", 52)},
+		{name: "63 bytes, the limit: admitted", sessionName: "name-rule-" + strings.Repeat("a", 53)},
+		{
+			name:        "64 bytes: refused, naming the limit",
+			sessionName: "name-rule-" + strings.Repeat("a", 54),
+			wantErr:     "metadata.name must be at most 63 characters",
+		},
+		{
+			name:        "253 bytes, the longest the API server allows: refused, naming the limit",
+			sessionName: "name-rule-" + strings.Repeat("a", 243),
+			wantErr:     "metadata.name must be at most 63 characters",
+		},
+		{
+			name:        "short dotted name: refused, naming the dot",
+			sessionName: "name-rule.dotted",
+			wantErr:     "metadata.name must not contain a dot",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := env.Client.Create(ctx, newParentTestSession(tc.sessionName))
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err, "a name its own pods cannot carry must be refused at creation")
+			assert.True(t, apierrors.IsInvalid(err), "want an Invalid admission error, got %v", err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+
+	// The platform's own composers must never be the ones refused: the longest
+	// names they produce are admitted.
+	t.Run("longest delegated child name: admitted", func(t *testing.T) {
+		parent := "name-rule-" + strings.Repeat("p", 53)
+		child := v1alpha1.SubagentRequestGenerateName(parent) + "x7k2p" + v1alpha1.DelegatedChildNameSuffix
+		sess := newParentTestSession(child)
+		sess.Spec.Parent = &v1alpha1.NamespacedRef{Namespace: "default", Name: parent}
+
+		require.NoError(t, env.Client.Create(ctx, sess))
+
+		var got v1alpha1.AgentSession
+		require.NoError(t, env.Client.Get(ctx, client.ObjectKeyFromObject(sess), &got))
+		require.NotNil(t, got.Spec.Parent)
+		assert.Equal(t, parent, got.Spec.Parent.Name,
+			"the child's name no longer spells its parent out, so spec.parent is what ties them")
+	})
 }

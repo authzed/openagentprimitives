@@ -2728,10 +2728,15 @@ func (p *Pipeline) sweepBeforeMint(ctx context.Context, ns, name string) error {
 
 // makeSessionName produces a deterministic-ish name based on the channel
 // and key. Truncated + suffixed with a hash so k8s names stay valid.
+//
+// A Channel's name may contain dots and a session's may not
+// (AgentSessionNameMaxLength), so they become dashes. The hash is over the
+// channel's real name, so two channels that differ only in a dot still get
+// different sessions.
 func makeSessionName(ch *spiceboxv1alpha1.Channel, key string) string {
 	h := sha256.Sum256([]byte(ch.Name + "/" + key))
 	suffix := hex.EncodeToString(h[:])[:8]
-	base := strings.ReplaceAll(strings.ToLower(ch.Name), "_", "-")
+	base := strings.NewReplacer("_", "-", ".", "-").Replace(strings.ToLower(ch.Name))
 	if len(base) > 40 {
 		base = base[:40]
 	}

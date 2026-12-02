@@ -13,6 +13,8 @@ import (
 // +kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="Turns",type="integer",JSONPath=".status.progress.turnCount"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="metadata.name must be at most 63 characters: a session's name is stamped as a label on its pods, claims and network policies, and a label value cannot be longer"
+// +kubebuilder:validation:XValidation:rule="!self.metadata.name.contains('.')",message="metadata.name must not contain a dot: a session's name is one token of its message subjects and part of its authorization object id, and neither admits one"
 // +genclient
 //
 // AgentSession is one running instance of an AgentClass: a conversation with
