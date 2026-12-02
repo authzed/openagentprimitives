@@ -204,8 +204,57 @@ func TestReadHistory_MarksAsides(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, page.Messages, 1)
 			assert.Equal(t, tc.want, page.Messages[0].Aside)
-			assert.Equal(t, tc.want, addressedElsewhere(tc.text, selfBotUserID(context.Background(), channelkinds.Deps{Channel: tc.channel}, fake)),
+			assert.Equal(t, tc.want, addressedElsewhere(originHuman, tc.text, selfBotUserID(context.Background(), channelkinds.Deps{Channel: tc.channel}, fake)),
 				"the flag is the listener's rule, not a second one")
+		})
+	}
+}
+
+// The text alone does not make an aside: the reader flags exactly what the
+// listener would have handed over as one, and the listener hands over only a
+// person's plain reply. A bot's post that opens with a user mention was either
+// delivered as an ordinary message (cross-agent participation on) or ignored
+// (off) — it is background in neither case — and a subtype the listener rejects
+// outright was never judged at all.
+func TestReadHistory_MarksAsAsideOnlyWhatTheListenerHandsOverAsOne(t *testing.T) {
+	const (
+		bot  = "U_BOT"
+		text = "<@U_BOB> can you take this one?"
+	)
+	cases := []struct {
+		name    string
+		user    string
+		botID   string
+		subType string
+		want    bool
+	}{
+		{name: "a person's reply: aside", user: "U_ALICE", want: true},
+		{name: "a person's reply carrying a file: aside", user: "U_ALICE", subType: slackapi.MsgSubTypeFileShare, want: true},
+		{name: "another agent's post: not an aside", user: "U_PEER", botID: "B_PEER"},
+		{name: "a webhook's post with no user: not an aside", botID: "B_HOOK"},
+		{name: "a legacy bot_message: not an aside", user: "U_PEER", subType: "bot_message"},
+		{name: "the agent's own post: not an aside", user: bot, botID: "B_SELF"},
+		{name: "a person's reply also sent to the channel, which the listener rejects: not an aside", user: "U_ALICE", subType: "thread_broadcast"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := histMsg(tc.user, text, "100.5", tc.botID)
+			m.SubType = tc.subType
+			fake := &fakeHistoryClient{
+				replies: []slackapi.Message{m},
+				users:   map[string]*slackapi.User{"U_ALICE": histUser("U_ALICE", "Alice", "a@example.com")},
+			}
+			installHistoryClient(t, fake)
+
+			page, err := (&Kind{}).ReadHistory(context.Background(),
+				channelkinds.Deps{Channel: &spiceboxv1alpha1.Channel{Spec: spiceboxv1alpha1.ChannelSpec{
+					Kind:  KindName,
+					Slack: &spiceboxv1alpha1.SlackChannelConfig{BotUserID: bot},
+				}}},
+				"thread:C123:100.0", channelkinds.ReadHistoryOpts{})
+			require.NoError(t, err)
+			require.Len(t, page.Messages, 1)
+			assert.Equal(t, tc.want, page.Messages[0].Aside)
 		})
 	}
 }

@@ -141,15 +141,77 @@ func TestThreadReply_AsideDeliveryErrorPostsNothing(t *testing.T) {
 	assert.Empty(t, slackAPI.Ephemerals(channelID))
 }
 
+// Who wrote a reply decides whether it can be an aside at all. Only a person's
+// can: another agent's message is delivered as an ordinary one whenever
+// cross-agent participation admits it — including one that opens by naming the
+// person it is answering, which is how an agent reporting back usually starts —
+// and is not handed over in any form when participation is off.
+func TestThreadReply_OnlyAPersonsReplyIsAnAside(t *testing.T) {
+	const (
+		channelID = "C01"
+		threadTS  = "1700000000.000100"
+		msgTS     = "1700000000.000200"
+		text      = "<@U_ALICE> done, see the PR"
+	)
+	cases := []struct {
+		name          string
+		userID        string
+		botID         string
+		crossAgent    bool
+		wantDelivered int
+		wantAside     bool
+		wantFromAgent bool
+	}{
+		{name: "a person, cross-agent off: aside", userID: "U_BOB", wantDelivered: 1, wantAside: true},
+		{name: "a person, cross-agent on: aside", userID: "U_BOB", crossAgent: true, wantDelivered: 1, wantAside: true},
+		{name: "another agent, cross-agent on: ordinary delivery from an agent", userID: "U_PEER", botID: "B999", crossAgent: true, wantDelivered: 1, wantFromAgent: true},
+		{name: "another agent, cross-agent off: not handed over at all", userID: "U_PEER", botID: "B999"},
+		{name: "the agent itself, cross-agent on: not handed over at all", userID: fakeslack.BotUserID, botID: "B_SELF", crossAgent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inbound := &countingInbound{dec: channelkinds.InboundDecision{
+				Outcome: channelkinds.OutcomeRouted,
+				Queued:  true, // no status write; keeps the assertions on what was handed over
+			}}
+			l := newDedupListener(t, inbound, channelID, threadTS)
+			l.scopesMu.Lock()
+			l.crossAgentEnabled = tc.crossAgent
+			l.scopesMu.Unlock()
+
+			ev := threadReplyEvent(channelID, tc.userID, threadTS, msgTS, text)
+			ev.InnerEvent.Data.(*slackevents.MessageEvent).BotID = tc.botID
+			l.handleEventsAPI(context.Background(), ev)
+
+			require.Equal(t, tc.wantDelivered, inbound.count())
+			if tc.wantDelivered == 0 {
+				return
+			}
+			got := inbound.seen[0]
+			assert.Equal(t, tc.wantAside, got.Aside)
+			assert.Equal(t, tc.wantFromAgent, got.FromAgent)
+			assert.Equal(t, text, got.MessageText)
+		})
+	}
+}
+
 func TestAddressedElsewhere(t *testing.T) {
 	const bot = "U_BOT"
 	cases := []struct {
-		name  string
-		text  string
-		botID string
-		want  bool
+		name   string
+		origin botOrigin
+		text   string
+		botID  string
+		want   bool
 	}{
 		{name: "opens with another user's mention: aside", text: "<@U_BOB> can you take this one?", botID: bot, want: true},
+		{name: "opens with the agent's labelled mention: not an aside", text: "<@U_BOT|agent> retry", botID: bot},
+		{name: "opens with another user's mention, names the agent in the labelled form later: not an aside", text: "<@U_BOB> ask <@U_BOT|agent> about it", botID: bot},
+		{name: "opens with the mention of a user whose id begins with the agent's: aside", text: "<@U_BOT2> can you take this one?", botID: bot, want: true},
+		{name: "opens with the labelled mention of a user whose id begins with the agent's: aside", text: "<@U_BOT2|other> can you take this one?", botID: bot, want: true},
+		{name: "another agent opens with a user's mention: not an aside", origin: originOtherAgent, text: "<@U_BOB> done, see the PR", botID: bot},
+		{name: "the agent's own post opens with a user's mention: not an aside", origin: originSelf, text: "<@U_BOB> done, see the PR", botID: bot},
+		{name: "an unattributed post opens with a user's mention: not an aside", origin: originUnattributed, text: "<@U_BOB> done, see the PR", botID: bot},
 		{name: "opens with another user's mention, mentions the agent later: not an aside", text: "<@U_BOB> ask <@U_BOT> about it", botID: bot},
 		{name: "opens with the agent's mention: not an aside", text: "<@U_BOT> what about this?", botID: bot},
 		{name: "mentions another user mid-message: not an aside", text: "loop in <@U_BOB> on this", botID: bot},
@@ -159,7 +221,7 @@ func TestAddressedElsewhere(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, addressedElsewhere(tc.text, tc.botID))
+			assert.Equal(t, tc.want, addressedElsewhere(tc.origin, tc.text, tc.botID))
 		})
 	}
 }

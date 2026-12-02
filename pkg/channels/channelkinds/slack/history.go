@@ -128,10 +128,7 @@ func resolveAuthors(ctx context.Context, cli historyClient, raw []slackapi.Messa
 			Text:             messageText(m),
 			TS:               m.Timestamp,
 			FromApp:          fromApp,
-			// The listener's own rule over the same input it judged — the
-			// message's top-level text, not the block-derived fallback — so
-			// this marks exactly the replies it handed over as asides live.
-			Aside: addressedElsewhere(m.Text, selfBotUserID),
+			Aside:            handedOverAsAside(m, selfBotUserID),
 			// Slack stamps our own bot's posts with its user id; a third-party
 			// webhook carries none at all. Guard on a non-empty selfBotUserID so
 			// an unresolved bot id can never make every app message "ours".
@@ -224,6 +221,28 @@ func resolveBotName(ctx context.Context, cli historyClient, cache map[string]str
 	}
 	cache[botID] = name
 	return name
+}
+
+// handedOverAsAside reports whether the listener, seeing m arrive live, would
+// have handed it to the pipeline as an aside. It replays the listener's own
+// decisions in the listener's own order, with the listener's own functions and
+// over the same inputs — the subtype gate, who sent it, then the one rule
+// (addressedElsewhere) applied to the message's top-level text, not the
+// block-derived fallback — so the two cannot disagree about which replies the
+// agent was never handed.
+//
+// The sender matters as much as the text. A bot's post that opens with a user
+// mention is not an aside whatever the bound class says about cross-agent
+// participation: with it on the listener delivered that message as an ordinary
+// one, and marking it here would seed it a second time; with it off the
+// listener ignored it, and marking it here would show the agent a bot it was
+// configured not to hear. Either way the answer does not depend on the setting,
+// which is why this reader does not need to know it.
+func handedOverAsAside(m slackapi.Message, selfBotUserID string) bool {
+	if !routesMessageSubType(m.SubType) {
+		return false
+	}
+	return addressedElsewhere(classifyOrigin(m.User, m.BotID, selfBotUserID), m.Text, selfBotUserID)
 }
 
 // recordedBotUserID returns the bot user id the Channel itself records, or ""

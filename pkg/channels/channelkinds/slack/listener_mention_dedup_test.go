@@ -110,14 +110,21 @@ func TestThreadReplyMention_DeliveredExactlyOnce(t *testing.T) {
 		threadTS  = "1700000000.000100"
 		msgTS     = "1700000000.000200"
 	)
-	text := "<@" + fakeslack.BotUserID + "> follow up on that"
+	// Slack writes a mention as `<@U…>`, or `<@U…|label>` in older payloads.
+	// Both are the agent's mention, so both leave the message.channels copy to
+	// the app_mention arm.
+	bare := "<@" + fakeslack.BotUserID + "> follow up on that"
+	labelled := "<@" + fakeslack.BotUserID + "|agent> follow up on that"
 
 	cases := []struct {
 		name  string
+		text  string
 		first bool // true = app_mention arrives first
 	}{
-		{name: "app_mention first: exactly one delivery", first: true},
-		{name: "message.channels first: exactly one delivery", first: false},
+		{name: "app_mention first: exactly one delivery", text: bare, first: true},
+		{name: "message.channels first: exactly one delivery", text: bare, first: false},
+		{name: "labelled mention, app_mention first: exactly one delivery", text: labelled, first: true},
+		{name: "labelled mention, message.channels first: exactly one delivery", text: labelled, first: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,7 +133,7 @@ func TestThreadReplyMention_DeliveredExactlyOnce(t *testing.T) {
 				Queued:  true, // no status write; keeps the assertion on delivery
 			}}
 			l := newDedupListener(t, inbound, channelID, threadTS)
-			appMention, message := threadReplyMentionEvents(channelID, userID, threadTS, msgTS, text)
+			appMention, message := threadReplyMentionEvents(channelID, userID, threadTS, msgTS, tc.text)
 
 			ctx := context.Background()
 			if tc.first {
@@ -140,7 +147,8 @@ func TestThreadReplyMention_DeliveredExactlyOnce(t *testing.T) {
 			require.Equal(t, 1, inbound.count(),
 				"one @-mention in a thread must reach the pipeline exactly once, "+
 					"however Slack orders its app_mention and message.channels deliveries")
-			assert.Equal(t, text, inbound.seen[0].MessageText)
+			assert.Equal(t, tc.text, inbound.seen[0].MessageText)
+			assert.False(t, inbound.seen[0].Aside, "a reply that mentions the agent is never an aside")
 		})
 	}
 }
