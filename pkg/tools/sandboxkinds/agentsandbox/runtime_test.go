@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	runtimepkg "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandboxextv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -629,53 +631,103 @@ func TestEnsure_EligibleSessionClaimsAgainstTheClassWarmPool(t *testing.T) {
 			"over from the pool and names it itself")
 }
 
-// A session named so that "<session>-pod" passes 63 bytes is rendered with an
-// explicit hostname (podspec.HostnameFor), which a pool sandbox, built from the
-// class spec alone, never has. That hostname names a pod adoption never
-// creates: an adopted sandbox keeps the pool's own generated name. So it must
-// not cost the session its warm start, and it must not hide anything else: a
-// long-named session that ALSO adds a shared workspace is still ineligible,
-// and the cold Sandbox it gets instead carries the bounded hostname.
-func TestEnsure_PodHostnameDoesNotDecideAdoption(t *testing.T) {
-	longName := "subreq-chat-fixture-agent-0123abcd-x7k2p-child-of-a-longer-parent"
-	require.Greater(t, len(longName+"-pod"), 63, "fixture pod name must be over the hostname limit")
+// A SandboxClaim's name is the name of the pod the agent-sandbox claim
+// controller cold-starts when the class's pool has nothing ready to hand over,
+// and that pod is built from the pool's class-only template: nothing AP writes
+// can give it a hostname. So a session whose "<session>-pod" passes 63 bytes
+// must never claim, or an empty pool would boot it under the kubelet-truncated
+// hostname podspec.HostnameFor exists to prevent. It gets the direct Sandbox,
+// whose pod template carries the bounded hostname, at the cost of a warm start.
+//
+// The pool's CONTENTS never enter the decision, which is why every row runs
+// against both an empty pool and one holding a ready sandbox and must answer
+// the same: whether a sandbox is ready cannot be known before the claim is
+// written, so a rule that read it would be racy. A name that fits is untouched
+// in both, a claim exactly as before.
+func TestEnsure_SessionClaimsOnlyUnderANameThatFitsAHostname(t *testing.T) {
+	const podSuffixLen = len("-pod")
+	// The longest session name whose pod name is still a DNS label, and the
+	// shortest one past it.
+	fitsName := "subreq-" + strings.Repeat("a", validation.DNS1123LabelMaxLength-podSuffixLen-len("subreq-"))
+	longName := fitsName + "b"
+	childName := "subreq-chat-fixture-agent-0123abcd-x7k2p-child-of-a-longer-parent"
+	require.Len(t, fitsName+"-pod", validation.DNS1123LabelMaxLength)
+	require.Greater(t, len(childName+"-pod"), validation.DNS1123LabelMaxLength)
 
-	for _, tc := range []struct {
+	type row struct {
 		name            string
 		sessionName     string
 		sharedWorkspace bool
-		wantAdopted     bool
-	}{
-		{name: "short name, class shape: adopts", sessionName: "demo-session", wantAdopted: true},
-		{name: "long name, class shape: adopts despite the hostname", sessionName: longName, wantAdopted: true},
+		wantClaim       bool
+	}
+	rows := []row{
+		{name: "short name, class shape: claims", sessionName: "demo-session", wantClaim: true},
+		{name: "pod name of exactly 63 bytes, class shape: claims", sessionName: fitsName, wantClaim: true},
+		{name: "pod name of 64 bytes, class shape: direct Sandbox with a bounded hostname", sessionName: longName},
+		{name: "delegated-child name, class shape: direct Sandbox with a bounded hostname", sessionName: childName},
 		{
-			name:        "long name, shared workspace: cold start, hostname on the Sandbox",
-			sessionName: longName, sharedWorkspace: true, wantAdopted: false,
+			name:        "short name, shared workspace: direct Sandbox, the spec differs from the class",
+			sessionName: "demo-session", sharedWorkspace: true,
 		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rt, c := newTestRuntime(t)
-			class := warmPoolFor(t, rt, "demo-class")
-			sess := newSession(tc.sessionName)
-			if tc.sharedWorkspace {
-				sess = sessionWithSharedWorkspace(t, c)
-				sess.Name = tc.sessionName
-			}
+		{
+			name:        "delegated-child name, shared workspace: direct Sandbox with a bounded hostname",
+			sessionName: childName, sharedWorkspace: true,
+		},
+	}
+	pools := []struct {
+		name  string
+		ready bool
+	}{
+		{name: "empty pool"},
+		{name: "pool holding a ready sandbox", ready: true},
+	}
 
-			h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: class})
-			require.NoError(t, err)
+	for _, tc := range rows {
+		for _, pool := range pools {
+			t.Run(tc.name+" ("+pool.name+")", func(t *testing.T) {
+				rt, c := newTestRuntime(t)
+				class := warmPoolFor(t, rt, "demo-class")
+				if pool.ready {
+					createAdoptedSandbox(t, c, adoptedSandboxName, []metav1.Condition{
+						cond(string(sandboxv1beta1.SandboxConditionReady), metav1.ConditionTrue, "DependenciesReady"),
+					}, adoptedSandboxName)
+				}
+				sess := newSession(tc.sessionName)
+				if tc.sharedWorkspace {
+					sess = sessionWithSharedWorkspace(t, c)
+					sess.Name = tc.sessionName
+				}
+				podName := podspec.PodNameFor(sess)
 
-			assert.Equal(t, tc.wantAdopted, h.Prewarmed)
-			if tc.wantAdopted {
-				assert.Len(t, listClaims(t, c), 1, "adoption is a claim against the class's warm pool")
-				assert.Empty(t, listSandboxes(t, c), "adoption creates no Sandbox of its own")
-				return
-			}
-			assert.Empty(t, listClaims(t, c), "a session that adds to the class shape must not claim")
-			assert.Equal(t, podspec.HostnameFor(podspec.PodNameFor(sess)),
-				getSandbox(t, c, sess).Spec.PodTemplate.Spec.Hostname,
-				"the cold Sandbox's pod IS named for the session, so it carries the bounded hostname")
-		})
+				h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: class})
+				require.NoError(t, err)
+
+				assert.Equal(t, tc.wantClaim, h.Prewarmed)
+				var direct sandboxv1beta1.Sandbox
+				derr := c.Get(t.Context(), types.NamespacedName{Namespace: sess.Namespace, Name: podName}, &direct)
+
+				if tc.wantClaim {
+					claims := listClaims(t, c)
+					require.Len(t, claims, 1, "a session that may adopt claims against the class's warm pool")
+					assert.Equal(t, podName, claims[0].Name, "the claim keeps the session's predictable name")
+					assert.Empty(t, validation.IsDNS1123Label(claims[0].Name),
+						"a pod cold-started under the claim's name must get a usable hostname from the name alone")
+					assert.True(t, apierrors.IsNotFound(derr), "adoption creates no Sandbox of its own, got %v", derr)
+					return
+				}
+
+				assert.Empty(t, listClaims(t, c),
+					"no claim: an exhausted pool would cold-start a pod under the claim's name with no hostname")
+				require.NoError(t, derr, "the session takes the direct Sandbox instead")
+				hostname := direct.Spec.PodTemplate.Spec.Hostname
+				assert.Equal(t, podspec.HostnameFor(podName), hostname,
+					"the direct Sandbox's pod IS named for the session, so it carries that name's hostname")
+				if hostname == "" {
+					hostname = podName
+				}
+				assert.Empty(t, validation.IsDNS1123Label(hostname), "the pod must boot under a hostname that fits a DNS label")
+			})
+		}
 	}
 }
 

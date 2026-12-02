@@ -5,10 +5,12 @@ package conformance
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds"
 )
@@ -52,6 +54,51 @@ type Subject struct {
 	// them, and this is what the one row asserting a real RECLAIM depends on. A
 	// contract a stub can pass is not a contract.
 	CountPrewarmPoolObjects func(ctx context.Context, namespace, className string) (int, error)
+	// SessionPod reports the name and spec.hostname of the pod the cluster will
+	// run for the sandbox h names, as the backend asked for it: hostname is ""
+	// when the backend left it to be derived from the pod's name. The seam has
+	// no verb that exposes a pod, so this is how a backend lets the shared
+	// suite hold it to "a session's pod boots under a hostname that fits a DNS
+	// label" without this package importing that backend's types.
+	//
+	// Where something other than the backend creates the pod (a pool's own
+	// controller), the backend reports what THAT will create for h. Nil for a
+	// backend that runs no pod at all; the hostname rows are skipped.
+	SessionPod func(ctx context.Context, h sandboxkinds.Handle) (podName, hostname string, err error)
+}
+
+// longNamed gives req's session the longest name a session can carry: it is
+// stamped onto the pod as a label VALUE, which caps it at 63 bytes, and every
+// backend appends to it to name the pod, so the pod's name is past the 63 a
+// hostname allows. The fixture's own name stays as the prefix, so sessions
+// stay distinct across subtests.
+func longNamed(req sandboxkinds.EnsureRequest) sandboxkinds.EnsureRequest {
+	name := req.Session.Name + "-"
+	if pad := validation.LabelValueMaxLength - len(name); pad > 0 {
+		name += strings.Repeat("x", pad)
+	}
+	req.Session.Name = name
+	return req
+}
+
+// assertPodHostnameFits Ensures req and asserts the pod behind it boots under
+// a hostname that is one valid DNS label. A pod with no explicit hostname gets
+// its name, which the kubelet truncates past 63 bytes: that truncated value is
+// no longer the pod's own name, and a workload deriving an identity from its
+// hostname then registers one that collides or is refused.
+func assertPodHostnameFits(t *testing.T, s Subject, req sandboxkinds.EnsureRequest) {
+	t.Helper()
+	h, err := s.Runtime.Ensure(context.Background(), req)
+	require.NoError(t, err)
+
+	podName, hostname, err := s.SessionPod(context.Background(), h)
+	require.NoError(t, err)
+	require.NotEmpty(t, podName, "SessionPod must name the pod")
+	if hostname == "" {
+		hostname = podName
+	}
+	assert.Empty(t, validation.IsDNS1123Label(hostname),
+		"pod %q would boot under hostname %q, which is not a DNS label", podName, hostname)
 }
 
 // Run executes the full contract against s.
@@ -163,6 +210,16 @@ func Run(t *testing.T, s Subject) {
 		}
 	})
 
+	if s.SessionPod != nil {
+		t.Run(s.Name+"/A session's pod boots under a hostname that fits a DNS label", func(t *testing.T) {
+			assertPodHostnameFits(t, s, s.NewRequest())
+		})
+
+		t.Run(s.Name+"/A long-named session's pod still boots under a hostname that fits a DNS label", func(t *testing.T) {
+			assertPodHostnameFits(t, s, longNamed(s.NewRequest()))
+		})
+	}
+
 	// Prewarmer is optional, decided by the type assertion rather than a
 	// parallel Feature flag, so a backend that does not implement it skips this
 	// section instead of failing it.
@@ -200,6 +257,25 @@ func Run(t *testing.T, s Subject) {
 			assert.Error(t, pw.ReconcilePool(context.Background(), req),
 				"an empty ClassUID must fail closed, never create an unowned pool")
 		})
+
+		if s.SessionPod != nil {
+			// A pool does not excuse the hostname rule, and it is where the rule
+			// is easiest to lose: a pooled sandbox is built before any session
+			// exists, so whatever creates the pod for a session of a pooled
+			// class may know the session's name only as the name it gives the
+			// pod. Nothing here makes a sandbox ready, so this is the pool with
+			// nothing to hand over, where that pod is created on demand.
+			t.Run(s.Name+"/A long-named session of a class with a pre-warmed pool still boots under a hostname that fits a DNS label", func(t *testing.T) {
+				pool := s.PrewarmPoolRequest()
+				require.NoError(t, pw.ReconcilePool(context.Background(), pool))
+
+				req := longNamed(s.NewRequest())
+				req.Session.Namespace = pool.Namespace
+				req.Session.Spec.Class = pool.ClassName
+				req.Class = pool.Class
+				assertPodHostnameFits(t, s, req)
+			})
+		}
 
 		t.Run(s.Name+"/ReconcilePool is idempotent: a second identical call succeeds", func(t *testing.T) {
 			req := s.PrewarmPoolRequest()

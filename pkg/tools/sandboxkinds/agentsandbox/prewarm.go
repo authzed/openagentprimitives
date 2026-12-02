@@ -259,10 +259,10 @@ func (r *Runtime) SweepOrphanedPools(ctx context.Context, className string, clas
 // (podspec.Build) and claimName is the name Ensure resolves the handle to.
 //
 // A false return with a nil error is an ORDINARY COLD START, not a failure —
-// no prewarming CRDs, no pool for the class, or a session whose rendered
-// PodSpec is not the class's (its pod identity aside; see the first equality
-// below). Each still gets a correct sandbox, just not an instant one, so none
-// sets a Failed condition or logs at error level.
+// no prewarming CRDs, no pool for the class, a session whose rendered PodSpec
+// is not the class's, or a claim name too long to serve as a hostname. Each
+// still gets a correct sandbox, just not an instant one, so none sets a Failed
+// condition or logs at error level.
 func (r *Runtime) tryAdopt(
 	ctx context.Context, req sandboxkinds.EnsureRequest, p *corev1.Pod, claimName string,
 ) (bool, error) {
@@ -272,6 +272,33 @@ func (r *Runtime) tryAdopt(
 		// A pool is named for its class, so a session with no class name has
 		// nothing to claim against. Not an error — the class spec still
 		// rendered, so a cold sandbox is the right answer.
+		return false, nil
+	}
+
+	// A CLAIM IS ONLY SAFE UNDER A NAME THAT IS ALREADY A USABLE HOSTNAME. The
+	// claim's name is not just a lookup key: when the pool has no ready sandbox
+	// to hand over, the agent-sandbox claim controller cold-starts one itself,
+	// names that Sandbox after the claim, and the Sandbox controller names the
+	// pod after the Sandbox. That pod is built from the pool's class-only
+	// template, and a claim can add labels, annotations and env to it but no
+	// PodSpec field, so nothing AP writes can give it a hostname. Past 63 bytes
+	// the kubelet would truncate the name into one, which is exactly what
+	// podspec.HostnameFor exists to prevent.
+	//
+	// So a session whose name needs a hostname does not claim at all. It takes
+	// the direct Sandbox Ensure creates, whose pod template carries the bounded
+	// hostname Build rendered, and gives up a warm start: the price of the
+	// hostname holding on EVERY path. "Claim only when the pool has a sandbox
+	// ready" is not an alternative, because it cannot be decided here: the
+	// controller picks a candidate on its own queue, after other claims may
+	// have drained the pool, so any answer read before the claim is written is
+	// already stale.
+	//
+	// The spec comparison below would turn such a session away too (Build's
+	// hostname is not in the class spec), but only as a side effect of how the
+	// hostname happens to be carried. This states the rule on the name it is
+	// actually about.
+	if podspec.HostnameFor(claimName) != "" {
 		return false, nil
 	}
 
@@ -294,21 +321,9 @@ func (r *Runtime) tryAdopt(
 	// the only one that can catch a toolchain mismatch — both sides here render
 	// from the session's own ResolvedToolchains.
 	//
-	// The session side is compared WITHOUT its pod identity
-	// (podspec.WithoutPodIdentity): the hostname Build gives a pod named past
-	// 63 bytes is derived from the session's own pod name, and an adopted
-	// sandbox never takes that name. Its pod keeps the name the pool generated
-	// for it, which the API server bounds to 63 bytes (a generateName), so its
-	// default hostname already fits a DNS label. Counting the hostname would
-	// cold-start every long-named session, a delegated child above all, over a
-	// field describing a pod that adoption never creates. podspec owns which
-	// fields are identity, so this is still not a list kept here, and only the
-	// session side is stripped: a class spec that somehow carried one would
-	// still read as a difference.
-	//
 	// equality.Semantic, not reflect.DeepEqual, so equivalent resource.Quantity
 	// values ("1" and "1000m") do not read as a difference.
-	if !equality.Semantic.DeepEqual(podspec.WithoutPodIdentity(p.Spec), classSpec) {
+	if !equality.Semantic.DeepEqual(p.Spec, classSpec) {
 		return false, nil
 	}
 

@@ -3,6 +3,7 @@
 package pod_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -69,6 +70,19 @@ func TestConformance_Pod(t *testing.T) {
 		// A pod must schedule before it can serve exec; envtest runs no
 		// kubelet, so it stays Pending.
 		ExpectReadyAfterEnsure: false,
+		// This backend creates the pod itself, so the pod the handle names is
+		// the one the kubelet will run.
+		SessionPod: func(ctx context.Context, h sandboxkinds.Handle) (string, string, error) {
+			ns, name, err := sandboxkinds.ResolveHandle(h, pod.KindName)
+			if err != nil {
+				return "", "", err
+			}
+			var p corev1.Pod
+			if err := env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &p); err != nil {
+				return "", "", fmt.Errorf("get sandbox pod %s/%s: %w", ns, name, err)
+			}
+			return p.Name, p.Spec.Hostname, nil
+		},
 	})
 
 	// Guard against the fixture drifting into a shape envtest silently accepts.

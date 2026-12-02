@@ -229,11 +229,12 @@ func Build(s *spiceboxv1alpha1.SpiceboxSession, class spiceboxv1alpha1.SpiceboxC
 		},
 		Spec: spec,
 	}
-	// Applied here rather than in BuildClassSpec: it depends on this pod's
-	// name, and the class spec is shared with pre-warmed sandboxes, which run
-	// under names of their own. A consumer comparing the two shapes strips it
-	// again with WithoutPodIdentity.
-	applyPodIdentity(pod)
+	// Set here rather than in BuildClassSpec: it depends on this pod's name,
+	// and the class spec is shared with pre-warmed sandboxes, which run under
+	// names of their own. A backend that lets something else create the pod
+	// from the class spec alone (a warm-pool claim) must therefore not do so
+	// for a session whose name needs this.
+	pod.Spec.Hostname = HostnameFor(pod.Name)
 
 	// Shared workspace PVC: mounted at /workspace in addition to the pod-local
 	// /work emptyDir. Present only when the AgentSession controller stamped a

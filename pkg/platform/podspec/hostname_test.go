@@ -6,10 +6,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 )
 
@@ -69,57 +67,4 @@ func TestBuild_ShortNameLeavesHostnameToTheKubelet(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, pod.Spec.Hostname)
-}
-
-// longSessionName puts "<session>-pod" past the 63-byte hostname limit.
-func longSessionName() string {
-	return "subreq-" + strings.Repeat("a", 60) + "-x7k2p-child-toolbelt"
-}
-
-// Build adds nothing to the class shape for a session with no workspace and no
-// mounts, EXCEPT the identity of the pod it names. Stripping that identity must
-// give back exactly BuildClassSpec's output, whatever the name's length: that
-// equality is what a pre-warmed sandbox is matched on, so an identity field
-// applyPodIdentity gains and WithoutPodIdentity does not clear fails here.
-func TestWithoutPodIdentity_LeavesExactlyTheClassShape(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		sessionName string
-	}{
-		{name: "short pod name: nothing to strip, equal to the class spec", sessionName: "s1"},
-		{name: "long pod name: hostname stripped, equal to the class spec", sessionName: longSessionName()},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := baseSession()
-			s.Name = tc.sessionName
-			pod, err := podspec.Build(s, baseClass())
-			require.NoError(t, err)
-			classSpec, err := podspec.BuildClassSpec(baseClass(), nil)
-			require.NoError(t, err)
-
-			assert.True(t, equality.Semantic.DeepEqual(podspec.WithoutPodIdentity(pod.Spec), classSpec),
-				"a session adding nothing to its class must render the class shape once its pod identity is removed")
-		})
-	}
-}
-
-func TestWithoutPodIdentity_KeepsWhatTheSessionAddsAndTheCallersSpec(t *testing.T) {
-	s := baseSession()
-	s.Name = longSessionName()
-	s.Spec.Workspace = spiceboxv1alpha1.WorkspaceConfig{
-		Mode: spiceboxv1alpha1.WorkspaceShared, SharedClaimName: "fixture-workspace",
-	}
-	pod, err := podspec.Build(s, baseClass())
-	require.NoError(t, err)
-	classSpec, err := podspec.BuildClassSpec(baseClass(), nil)
-	require.NoError(t, err)
-	hostname := pod.Spec.Hostname
-	require.NotEmpty(t, hostname, "fixture pod name must be over the hostname limit")
-
-	stripped := podspec.WithoutPodIdentity(pod.Spec)
-
-	assert.Empty(t, stripped.Hostname)
-	assert.False(t, equality.Semantic.DeepEqual(stripped, classSpec),
-		"the shared workspace is a real difference from the class shape and must survive")
-	assert.Equal(t, hostname, pod.Spec.Hostname, "the caller's spec must not be modified")
 }

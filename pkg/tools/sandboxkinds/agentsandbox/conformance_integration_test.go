@@ -125,6 +125,36 @@ func TestConformance_AgentSandbox(t *testing.T) {
 				Replicas: 2,
 			}
 		},
+		// The pod is never created by this backend: the agent-sandbox Sandbox
+		// controller names it after the Sandbox and builds it from the
+		// Sandbox's pod template, so that pair is what a direct Sandbox yields.
+		//
+		// A pre-warmed handle names a SandboxClaim instead. No controller runs
+		// here, so nothing is ever bound, which is the pool with nothing ready:
+		// there the claim controller cold-starts a Sandbox named after the
+		// claim from the pool's class-only template, and a claim cannot add a
+		// hostname to it. So the pod takes the claim's name and no hostname. A
+		// pooled sandbox handed over instead keeps a pool-generated name, which
+		// the API server already bounds to a DNS label.
+		SessionPod: func(ctx context.Context, h sandboxkinds.Handle) (string, string, error) {
+			ns, name, err := sandboxkinds.ResolveHandle(h, agentsandbox.KindName)
+			if err != nil {
+				return "", "", err
+			}
+			key := types.NamespacedName{Namespace: ns, Name: name}
+			if h.Prewarmed {
+				var claim sandboxextv1beta1.SandboxClaim
+				if err := env.Client.Get(ctx, key, &claim); err != nil {
+					return "", "", fmt.Errorf("get sandbox claim %s: %w", key, err)
+				}
+				return claim.Name, "", nil
+			}
+			var sb sandboxv1beta1.Sandbox
+			if err := env.Client.Get(ctx, key, &sb); err != nil {
+				return "", "", fmt.Errorf("get sandbox %s: %w", key, err)
+			}
+			return sb.Name, sb.Spec.PodTemplate.Spec.Hostname, nil
+		},
 		// Counts SandboxWarmPool + SandboxTemplate objects owned by className in
 		// namespace, so conformance.go can prove SweepOrphanedPools actually
 		// deletes objects rather than merely returning nil. Ownership is decided
