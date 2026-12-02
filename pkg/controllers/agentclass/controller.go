@@ -1240,8 +1240,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// declared under spicedbSchema.resources; a tool's check can name a type
 	// defined only in rawZed, which composes and answers checks but has no
 	// standing, so the first denial dead-ends with "declares no standing". Only
-	// the modes in which a denial actually asks are refused.
-	if reason, msg := validateToolApprovalStandings(effectiveToolAuthMode(&ac), resolvedStandings, resolvedServers, keyingToolkits, sidecarToolboxes); reason != "" {
+	// the modes in which a denial actually asks are refused, and only for a
+	// call the class can make: resolvedToolspecs carries each toolspec's
+	// allowSubcommands, so a toolkit subcommand the class excludes is not held
+	// against it.
+	if reason, msg := validateToolApprovalStandings(effectiveToolAuthMode(&ac), resolvedStandings, resolvedServers, resolvedToolspecs, keyingToolkits, sidecarToolboxes); reason != "" {
 		return r.setInvalid(ctx, &ac, reason, msg)
 	}
 

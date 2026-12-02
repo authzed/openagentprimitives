@@ -7,6 +7,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/parser"
+	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/spec"
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/toolkit"
 )
 
@@ -130,17 +131,14 @@ func (s *SandboxTool) PermissionForCall(args map[string]any) (authz.Permission, 
 // A subcommand the spec excluded cannot be called, so its permission is not on
 // this session's surface — listing it would invite a plan to declare authority
 // the agent could never exercise, and a human to approve it.
+//
+// The answer is spec.AllowsSubcommand's, the same one the validator gives when
+// the call is dispatched, so the surface cannot list what dispatch refuses.
 func (s *SandboxTool) allowsSubcommand(sc *toolkit.Subcommand) bool {
-	if s.opts.Spec == nil || len(s.opts.Spec.AllowSubcommands) == 0 {
-		return true // no narrowing declared: the whole toolkit is reachable
+	if s.opts.Spec == nil {
+		return true // no toolspec at all (a test shape): nothing narrows the toolkit
 	}
-	want := strings.Join(sc.Path, " ")
-	for _, a := range s.opts.Spec.AllowSubcommands {
-		if strings.TrimSpace(a) == want {
-			return true
-		}
-	}
-	return false
+	return spec.AllowsSubcommand(s.opts.Spec.AllowSubcommands, sc.Path)
 }
 
 // subcommandWhen renders the CEL that selects a subcommand from an argv.

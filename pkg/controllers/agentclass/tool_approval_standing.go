@@ -6,6 +6,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
+	toolspec "github.com/authzed/openagentprimitives/pkg/tools/toolspec/spec"
 )
 
 // validateToolApprovalStandings refuses a class in which a tool's approval
@@ -24,15 +25,20 @@ import (
 // Valid=True throughout. A session with no human requester hits it first: its
 // service subject is denied, and every call dead-ends in the approval flow.
 //
-// The rule is conditional on the denial actually asking, mirroring
-// pkg/authz/hooks/toolcallauthz.go exactly — a class is refused only for a
-// failure that is certain, never for a standing that is merely absent:
+// The rule is conditional on the denial actually asking — a class is refused
+// only for a failure that is certain, never for a standing that is merely
+// absent. See denialAsks for how that is decided and what it leaves out.
 //
 //   - disabled    no check runs, so nothing is ever denied.
 //   - permissive  a denied readonly/readwrite call proceeds without asking; an
 //     external tool still asks on every call, and a check marked enforceMode
 //     always is not bypassed.
-//   - enforcing   every denial asks.
+//   - enforcing   every denial of a readonly/readwrite check asks, and an
+//     external tool asks on every call.
+//
+// It is also conditional on the call being one the class can MAKE. Refusing a
+// class stops its sessions, so a check nothing can reach must not count: see
+// permissionSources for which checks are reachable.
 //
 // It proves only the STRUCTURAL dead end. It does not claim any requester will
 // be denied — that is a fact about the datastore — only that one who is has no
@@ -42,6 +48,7 @@ func validateToolApprovalStandings(
 	mode string,
 	standings []spiceboxv1alpha1.ResolvedResourceStanding,
 	mcpServers []spiceboxv1alpha1.MCPServer,
+	toolspecs []spiceboxv1alpha1.SpiceboxToolspec,
 	toolkits []spiceboxv1alpha1.SpiceboxToolkit,
 	sidecarToolboxes []spiceboxv1alpha1.SidecarToolbox,
 ) (reason, msg string) {
@@ -52,96 +59,176 @@ func validateToolApprovalStandings(
 	for _, st := range standings {
 		declared[st.ResourceType] = struct{}{}
 	}
-	for _, src := range permissionSources(mcpServers, toolkits, sidecarToolboxes) {
-		for _, perm := range src.permissions {
-			if perm.Check == nil || !denialAsks(mode, perm) {
-				continue
-			}
-			if _, ok := declared[perm.Check.ResourceType]; ok {
-				continue
-			}
-			return spiceboxv1alpha1.ReasonToolApprovalUnroutable,
-				fmt.Sprintf(
-					"%s checks resource type %q, which resolves to no standing, so an approval for "+
-						"it can never be raised and a denied call fails outright. A standing is declared on "+
-						"a spicedbSchema.resources entry; a type defined only in rawZed has none. Declare %q "+
-						"under spicedbSchema.resources with a standing (%q, or %q with an approverPermission).",
-					src.ref, perm.Check.ResourceType, perm.Check.ResourceType,
-					spiceboxv1alpha1.StandingSessionOnly, spiceboxv1alpha1.StandingRequired)
+	for _, src := range permissionSources(mcpServers, toolspecs, toolkits, sidecarToolboxes) {
+		perm := src.permission
+		if perm.Check == nil || !denialAsks(mode, perm) {
+			continue
 		}
+		if _, ok := declared[perm.Check.ResourceType]; ok {
+			continue
+		}
+		return spiceboxv1alpha1.ReasonToolApprovalUnroutable,
+			fmt.Sprintf(
+				"%s checks resource type %q, which resolves to no standing, so an approval for "+
+					"it can never be raised and a denied call fails outright. A standing is declared on "+
+					"a spicedbSchema.resources entry; a type defined only in rawZed has none. Declare %q "+
+					"under spicedbSchema.resources with a standing (%q, or %q with an approverPermission).",
+				src.ref, perm.Check.ResourceType, perm.Check.ResourceType,
+				spiceboxv1alpha1.StandingSessionOnly, spiceboxv1alpha1.StandingRequired)
 	}
 	return "", ""
 }
 
 // denialAsks reports whether a denied check for perm raises an approval under
-// mode, rather than proceeding. The permissive bypass is the one in
-// pkg/authz/hooks/toolcallauthz.go; the two must agree.
-func denialAsks(mode string, perm authz.Permission) bool {
-	if mode != toolAuthModePermissive {
-		return true
-	}
-	return perm.StateImpact == authz.External || perm.Check.EnforceMode == authz.EnforceAlways
-}
-
-// permissionSource is one declarer of tool permissions, named for an error
-// message.
-type permissionSource struct {
-	ref         string
-	permissions []authz.Permission
-}
-
-// permissionSources flattens every permission a class's tools can resolve to.
+// mode, rather than proceeding or going back to the agent as a tool result.
 //
-// Walks the same three CR kinds as keyingSources, and differs in two ways that
-// keep it a separate function: it carries the whole Permission, because whether
-// a denial asks depends on stateImpact, not on the check alone; and it includes
-// a toolkit's toolkit-WIDE default, which gates any argv matching no
-// subcommand and is therefore part of what can be denied.
+// Both halves are the runner's own: authz.Permission.DenialAsks is what
+// needsApproval in pkg/authz/hooks/toolcallauthz.go returns for a denial, and
+// PermissiveProceeds is the permissive bypass that hook applies. Only the
+// inputs differ. The hook holds the check's Result; admission has none, so it
+// passes the override the check DECLARES (enforceMode always) and nothing
+// else.
+//
+// That makes this the declared part of the hook, and narrower than the hook in
+// two places — both of them asks that exist only for a live call, so neither is
+// a failure admission could call certain:
+//
+//   - a dependency-pin drift in "approve" mode (ForceApproval) asks on every
+//     call of the drifted tool, in permissive mode too, whatever its check
+//     says;
+//   - a slot precondition that explains a denial stamps the result
+//     EnforceAlways at run time, which defeats the permissive bypass for a
+//     check that declared no such thing.
+//
+// A class in permissive mode can therefore still reach the dead end through
+// either of those, on a check this function calls non-asking.
+func denialAsks(mode string, perm authz.Permission) bool {
+	if !perm.DenialAsks() {
+		return false
+	}
+	return mode != toolAuthModePermissive || !perm.PermissiveProceeds(perm.DeclaredEnforceOverride())
+}
+
+// permissionSource is one permission a call of the class's tools can resolve
+// to, with a name for whoever has to fix it.
+type permissionSource struct {
+	ref        string
+	permission authz.Permission
+}
+
+// permissionSources flattens every permission a call the class can MAKE
+// resolves to.
+//
+// Walks the same three CR kinds as keyingSources, and differs in ways that keep
+// it a separate function: it carries the whole Permission, because whether a
+// denial asks depends on stateImpact and not on the check alone; and it keeps
+// only what is reachable, because it feeds a refusal.
+//
+// An MCPServer or SidecarToolbox tool is reachable as declared: a class binds
+// the whole server, and nothing on the class narrows which of its tools are
+// offered.
+//
+// A toolkit is reachable only through the toolspecs that bind it, and a
+// toolspec's allowSubcommands is a closed list — the validator refuses any
+// subcommand outside it before the call is dispatched, and an argv matching no
+// subcommand at all is refused as unparseable. So for each toolspec, only the
+// subcommands toolspec.AllowsSubcommand admits are walked. That is the
+// validator's own predicate, not a copy of it. Walking every toolspec rather
+// than every toolkit makes the result the union: a subcommand one toolspec
+// excludes and another on the same toolkit allows is still reachable.
+//
+// Per reachable subcommand, a call resolves to one of its argument variants or
+// to its fallback — its own permission, or the toolkit-wide default when it
+// declares none (pkg/agent/tool/sandbox.SandboxTool.PermissionForCall). The
+// default therefore counts only when a reachable subcommand inherits it. A
+// toolkit not in toolkits could not be resolved for this class; what gates its
+// toolspec is unknown here and is reported where the toolkit is resolved.
+//
+// Three things can still withhold a tool this walk counts. None of them makes
+// the call one the class can never make, so none is a reason to skip the
+// check:
+//
+//   - a settings allowlist that excludes the toolkit or server. That is a fatal
+//     settings violation, so no session of the class starts at all.
+//   - a drifted MCP manifest pin in "block" mode, which withholds the server's
+//     tools until the pin is fixed.
+//   - a plan-gate phase or capability gate, which withholds a tool for part of
+//     a session.
 func permissionSources(
 	mcpServers []spiceboxv1alpha1.MCPServer,
+	toolspecs []spiceboxv1alpha1.SpiceboxToolspec,
 	toolkits []spiceboxv1alpha1.SpiceboxToolkit,
 	sidecarToolboxes []spiceboxv1alpha1.SidecarToolbox,
 ) []permissionSource {
 	var out []permissionSource
 	for _, srv := range mcpServers {
 		for _, tool := range srv.Spec.Tools {
-			out = append(out, permissionSource{
-				ref:         fmt.Sprintf("MCPServer/%s tool/%s", srv.Name, tool.Name),
-				permissions: permissionsFrom(tool.Permission, tool.PermissionVariants),
-			})
+			out = appendPermissions(out, fmt.Sprintf("MCPServer/%s tool/%s", srv.Name, tool.Name),
+				tool.Permission, tool.PermissionVariants)
 		}
 	}
-	for _, tk := range toolkits {
-		out = append(out, permissionSource{
-			ref:         fmt.Sprintf("SpiceboxToolkit/%s default permission", tk.Name),
-			permissions: permissionsFrom(tk.Spec.Permission, nil),
-		})
+
+	byName := make(map[string]*spiceboxv1alpha1.SpiceboxToolkit, len(toolkits))
+	for i := range toolkits {
+		byName[toolkits[i].Name] = &toolkits[i]
+	}
+	for i := range toolspecs {
+		ts := &toolspecs[i]
+		tk, ok := byName[ts.Spec.Toolkit.Name]
+		if !ok {
+			continue
+		}
 		for _, sub := range tk.Spec.Subcommands {
-			out = append(out, permissionSource{
-				ref:         fmt.Sprintf("SpiceboxToolkit/%s %s", tk.Name, strings.Join(sub.Path, " ")),
-				permissions: permissionsFrom(sub.Permission, sub.PermissionVariants),
-			})
+			if !toolspec.AllowsSubcommand(ts.Spec.AllowSubcommands, sub.Path) {
+				continue
+			}
+			via := fmt.Sprintf("%s (allowed by SpiceboxToolspec/%s)", subcommandLabel(sub.Path), ts.Name)
+			fallback, ref := sub.Permission, fmt.Sprintf("SpiceboxToolkit/%s %s", tk.Name, via)
+			if fallback == nil {
+				fallback = tk.Spec.Permission
+				out = appendPermissions(out, ref, nil, sub.PermissionVariants)
+				out = appendPermissions(out,
+					fmt.Sprintf("SpiceboxToolkit/%s default permission, inherited by %s", tk.Name, via),
+					fallback, nil)
+				continue
+			}
+			out = appendPermissions(out, ref, fallback, sub.PermissionVariants)
 		}
 	}
+
 	for _, sc := range sidecarToolboxes {
 		for _, tool := range sc.Spec.Tools {
-			out = append(out, permissionSource{
-				ref:         fmt.Sprintf("SidecarToolbox/%s tool/%s", sc.Name, tool.Name),
-				permissions: permissionsFrom(tool.Permission, tool.PermissionVariants),
-			})
+			out = appendPermissions(out, fmt.Sprintf("SidecarToolbox/%s tool/%s", sc.Name, tool.Name),
+				tool.Permission, tool.PermissionVariants)
 		}
 	}
 	return out
 }
 
-// permissionsFrom returns a declarer's own permission plus every variant's.
-func permissionsFrom(base *authz.Permission, variants []authz.PermissionVariant) []authz.Permission {
-	var out []authz.Permission
-	if base != nil {
-		out = append(out, *base)
+// subcommandLabel names a subcommand path for an error message. The bare
+// binary has an empty path, which would otherwise render as nothing at all.
+func subcommandLabel(path []string) string {
+	if len(path) == 0 {
+		return "(bare command)"
 	}
-	for _, v := range variants {
-		out = append(out, v.Check)
+	return strings.Join(path, " ")
+}
+
+// appendPermissions appends a declarer's own permission plus every variant's,
+// each under a ref that says which of the two it is — an author told only the
+// tool's name would go looking at its base permission for a check that lives in
+// permissionVariants.
+func appendPermissions(
+	out []permissionSource,
+	ref string,
+	base *authz.Permission,
+	variants []authz.PermissionVariant,
+) []permissionSource {
+	if base != nil {
+		out = append(out, permissionSource{ref: ref, permission: *base})
+	}
+	for i, v := range variants {
+		out = append(out, permissionSource{ref: fmt.Sprintf("%s permissionVariants[%d]", ref, i), permission: v.Check})
 	}
 	return out
 }

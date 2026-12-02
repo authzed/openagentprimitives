@@ -404,7 +404,9 @@ const (
 	// is refused before it is raised and the call fails outright.
 	//
 	// Refused at admission only where that outcome is certain — see
-	// validateToolApprovalStandings for which modes ask. Its OWN reason rather
+	// validateToolApprovalStandings for which modes ask — and only for a call
+	// the class can make: a toolkit subcommand its toolspecs exclude is never
+	// dispatched, so its check is not held against the class. Its OWN reason rather
 	// than ReasonSlotDeclarationInvalid because no slot is involved: the type is
 	// named by a tool's check, and the remedy is on the tool's schema fragment.
 	ReasonToolApprovalUnroutable = "ToolApprovalUnroutable"

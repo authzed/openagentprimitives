@@ -247,7 +247,7 @@ func (h *ToolCallAuthz) Eval(ctx context.Context, in pipeline.Input) pipeline.De
 		// Permissive: denied readonly/readwrite proceeds (external still asks).
 		// Force-approved calls bypass permissive: the operator explicitly chose
 		// "approve" mode, so we must always pause for the human.
-		if forceReason == "" && h.d.Mode == "permissive" && perm.StateImpact != authz.External && res.EnforceOverride != authz.EnforceAlways {
+		if forceReason == "" && h.d.Mode == "permissive" && perm.PermissiveProceeds(res.EnforceOverride) {
 			h.d.Logger.Info("permissive: would deny in enforcing mode",
 				"tool", in.Tool.Name, "reason", res.Message)
 			return pipeline.Decision{}
@@ -307,7 +307,7 @@ func (h *ToolCallAuthz) Eval(ctx context.Context, in pipeline.Input) pipeline.De
 
 	if res.IsError() {
 		// Denied, no approval possible. Permissive readonly/readwrite proceeds.
-		if h.d.Mode == "permissive" && perm.StateImpact != authz.External && res.EnforceOverride != authz.EnforceAlways {
+		if h.d.Mode == "permissive" && perm.PermissiveProceeds(res.EnforceOverride) {
 			h.d.Logger.Info("permissive: would deny in enforcing mode (no approval flow)",
 				"tool", in.Tool.Name, "reason", res.Message)
 			return pipeline.Decision{}
@@ -452,11 +452,11 @@ func needsApproval(res authz.Result, perm authz.Permission) bool {
 	if res.UnresolvedResource {
 		return false
 	}
-	switch perm.StateImpact {
-	case authz.Readonly, authz.Readwrite:
-		return perm.Check != nil
-	}
-	return false
+	// What is left is the answer the declaration alone gives, which is also the
+	// one the AgentClass controller reads at admission to decide whether a
+	// class can reach an approval nobody could be routed. It is a method so the
+	// two cannot come to disagree.
+	return perm.DenialAsks()
 }
 
 // unwrapEnvelope strips the {operation_id,_reason,args} wrapper to the inner
