@@ -40,9 +40,11 @@ const (
 	// backlogOrdinary is dropped on arrival at a full lane, unless a
 	// backlogSheddable envelope is queued to give up its place instead.
 	backlogOrdinary backlogClass = iota
-	// backlogSheddable is progress that a later envelope supersedes. It is
-	// dropped on arrival at a full lane, and evicted from the queue, oldest
-	// first, to admit anything that is not sheddable.
+	// backlogSheddable is progress that a later envelope supersedes. A full
+	// lane evicts it from the queue, oldest first, to admit any arrival —
+	// newer progress included, since the newest snapshot is the one worth
+	// keeping. It is dropped on arrival only when nothing sheddable is queued
+	// to give up its place.
 	backlogSheddable
 	// backlogProtected is something a person is waiting on. It is never
 	// dropped to keep a lane within its cap: with nothing sheddable left to
@@ -165,9 +167,10 @@ func (l *sessionLanes) dispatch(key string, msg *nats.Msg) {
 // whether msg is to be queued. Caller holds l.mu.
 func (l *sessionLanes) makeRoomLocked(key string, ln *lane, msg *nats.Msg, class backlogClass) bool {
 	switch {
-	case class != backlogSheddable && ln.sheddable > 0:
-		// Queued progress gives up its place. Oldest first: it is the most
-		// stale, and the furthest from the envelope that supersedes it.
+	case ln.sheddable > 0:
+		// Queued progress gives up its place, to newer progress as much as
+		// to anything else. Oldest first: it is the most stale, and the
+		// furthest from the envelope that supersedes it.
 		i := slices.IndexFunc(ln.pending, func(q queuedMsg) bool { return q.class == backlogSheddable })
 		evicted := ln.pending[i]
 		ln.pending = slices.Delete(ln.pending, i, i+1)

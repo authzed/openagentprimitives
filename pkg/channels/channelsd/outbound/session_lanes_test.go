@@ -355,10 +355,17 @@ func TestSessionLanes_FullLaneDropsByKindAndReportsOncePerEpisode(t *testing.T) 
 			wantHandled: []string{"s1", "s2", "p1"},
 		},
 		{
-			name:        "progress arrives at a lane full of progress: the arrival is dropped",
+			name:        "progress arrives at a lane full of progress: the oldest gives up its place to the newest",
 			arrivals:    []string{"s1", "s2", "s3", "s4", "s5"},
-			wantHandled: []string{"s1", "s2", "s3"},
+			wantHandled: []string{"s3", "s4", "s5"},
 			wantDropped: 2,
+			wantReports: 1,
+		},
+		{
+			name:        "progress arrives with no progress queued: the arrival is dropped",
+			arrivals:    []string{"o1", "p1", "o2", "s1"},
+			wantHandled: []string{"o1", "p1", "o2"},
+			wantDropped: 1,
 			wantReports: 1,
 		},
 		{
@@ -482,7 +489,8 @@ func TestRelay_FullBacklogShedsProgressNotTheReplyAndTellsTheChannel(t *testing.
 	nc := connectNATS(t)
 	cli := fakeClientWith(t, defaultSession())
 	sndr := &gatedTextSender{entered: make(chan struct{}), release: make(chan struct{})}
-	r := startRelay(t, nc, cli, &fixedResolver{s: sndr}, func(r *Relay) { r.MaxLaneBacklog = 2 })
+	resolver := &fixedResolver{s: sndr}
+	r := startRelay(t, nc, cli, resolver, func(r *Relay) { r.MaxLaneBacklog = 2 })
 
 	reply := func(text string) {
 		publishOut(t, nc, "default", "foo", string(channelevents.KindUserMessage),
@@ -501,22 +509,168 @@ func TestRelay_FullBacklogShedsProgressNotTheReplyAndTellsTheChannel(t *testing.
 		defer r.lanes.mu.Unlock()
 		ln := r.lanes.lanes["default/foo"]
 		return ln != nil && ln.dropped == 2
-	}), "one delta dropped on arrival and one evicted for the reply")
+	}), "one delta evicted for a newer delta and one for the reply")
 	close(sndr.release)
 
 	require.True(t, waitUntil(t, 5*time.Second, func() bool { return len(sndr.texts()) >= 3 }),
 		"the reply queued behind a full backlog was never delivered")
-	assert.Equal(t, []string{"first reply", backlogOverflowNotice, "final reply"}, sndr.texts(),
+	assert.Equal(t, []string{"first reply", backlogOverflowNotice().Args().Lead, "final reply"}, sndr.texts(),
 		"the channel is told once that updates were skipped, and the reply still arrives")
+	assert.Equal(t,
+		[]channelevents.Kind{channelevents.KindUserMessage, channelevents.KindInteractionRequest, channelevents.KindUserMessage},
+		sndr.kinds(),
+		"the notice goes out as a notice: sent as a user_message it would be taken for the agent's reply")
+	assert.Equal(t, []string{"interaction"}, resolver.calls(),
+		"and through the interaction sub-channel, where every other notice is rendered")
 }
 
-// gatedTextSender blocks its first Send until released and records the text of
-// every user message it is handed.
+// The event that ends a stream is not progress. A kind that streams a reply
+// into a message it later edits finalises that message on "stop", so a lane
+// that shed the stop along with the deltas left the reply misplaced. It
+// arrives last, behind the deltas that filled the lane, which made it the
+// likeliest envelope of all to be dropped.
+func TestRelay_FullBacklogKeepsTheEventThatEndsAStream(t *testing.T) {
+	nc := connectNATS(t)
+	cli := fakeClientWith(t, defaultSession())
+	sndr := &gatedTextSender{entered: make(chan struct{}), release: make(chan struct{})}
+	sink := &captureSink{}
+	r := startRelay(t, nc, cli, &fixedResolver{s: sndr, sink: sink}, func(r *Relay) { r.MaxLaneBacklog = 2 })
+
+	delta := func(pl channelevents.AssistantStreamDeltaPayload) {
+		publishOut(t, nc, "default", "foo", string(channelevents.KindAssistantStreamDelta),
+			buildEnv(t, "foo", channelevents.KindAssistantStreamDelta, pl))
+	}
+	publishOut(t, nc, "default", "foo", string(channelevents.KindUserMessage),
+		buildEnv(t, "foo", channelevents.KindUserMessage, channelevents.OutboundUserMessagePayload{Text: "first reply"}))
+	<-sndr.entered // in flight, holding the lane
+	for _, text := range []string{"a", "b", "c"} {
+		delta(channelevents.AssistantStreamDeltaPayload{EventType: "text_delta", Text: text})
+	}
+	delta(channelevents.AssistantStreamDeltaPayload{EventType: "stop"})
+	require.True(t, waitUntil(t, 5*time.Second, func() bool {
+		r.lanes.mu.Lock()
+		defer r.lanes.mu.Unlock()
+		ln := r.lanes.lanes["default/foo"]
+		return ln != nil && ln.dropped == 2
+	}), "the lane overflowed: one delta evicted for a newer delta and one for the stop")
+	close(sndr.release)
+	r.lanes.wait()
+
+	var got []string
+	sink.mu.Lock()
+	for _, env := range sink.got {
+		var pl channelevents.AssistantStreamDeltaPayload
+		require.NoError(t, json.Unmarshal(env.Payload, &pl), "decode delivered delta")
+		got = append(got, pl.EventType+":"+pl.Text)
+	}
+	sink.mu.Unlock()
+	assert.Equal(t, []string{"text_delta:c", "stop:"}, got,
+		"the newest delta and the stop survive; older deltas are what the full lane gave up")
+}
+
+// Being a sheddable KIND is not enough to be shed: two of them also carry the
+// event that ends what the rest were progress towards.
+func TestBacklogClassOf_ShedsProgressButNotTheEventThatEndsIt(t *testing.T) {
+	cases := []struct {
+		name    string
+		kind    channelevents.Kind
+		payload any
+		want    backlogClass
+	}{
+		{
+			name:    "stream text_delta: superseded by the reply, shed",
+			kind:    channelevents.KindAssistantStreamDelta,
+			payload: channelevents.AssistantStreamDeltaPayload{EventType: "text_delta", Text: "hi"},
+			want:    backlogSheddable,
+		},
+		{
+			name:    "stream stop: the reply is placed by it, protected like the reply",
+			kind:    channelevents.KindAssistantStreamDelta,
+			payload: channelevents.AssistantStreamDeltaPayload{EventType: "stop"},
+			want:    backlogProtected,
+		},
+		{
+			name:    "stream tool_use_start: a marker, not superseded text, not shed",
+			kind:    channelevents.KindAssistantStreamDelta,
+			payload: channelevents.AssistantStreamDeltaPayload{EventType: "tool_use_start", ToolName: "t"},
+			want:    backlogOrdinary,
+		},
+		{
+			name:    "stream tool_use_stop: a marker, not shed",
+			kind:    channelevents.KindAssistantStreamDelta,
+			payload: channelevents.AssistantStreamDeltaPayload{EventType: "tool_use_stop"},
+			want:    backlogOrdinary,
+		},
+		{
+			name:    "stream event type nobody has classified: not shed",
+			kind:    channelevents.KindAssistantStreamDelta,
+			payload: channelevents.AssistantStreamDeltaPayload{EventType: "something_new"},
+			want:    backlogOrdinary,
+		},
+		{
+			name:    "operation_activity snapshot: replaced by the next, shed",
+			kind:    channelevents.KindOperationActivity,
+			payload: channelevents.OperationActivityPayload{CompactLine: "working"},
+			want:    backlogSheddable,
+		},
+		{
+			name:    "operation_activity cleared: the last of its run, not shed",
+			kind:    channelevents.KindOperationActivity,
+			payload: channelevents.OperationActivityPayload{Cleared: true},
+			want:    backlogOrdinary,
+		},
+		{
+			name:    "turn_progress: a snapshot with no final form, shed",
+			kind:    channelevents.KindTurnProgress,
+			payload: channelevents.TurnProgressPayload{Seq: 3},
+			want:    backlogSheddable,
+		},
+		{
+			name:    "tool_activity: a watchdog tick, shed",
+			kind:    channelevents.KindToolActivity,
+			payload: channelevents.ToolActivityPayload{Tool: "t"},
+			want:    backlogSheddable,
+		},
+		{
+			name:    "tool_progress: its Done is never repeated, not shed",
+			kind:    channelevents.KindToolProgress,
+			payload: channelevents.ToolProgressPayload{CallID: "c"},
+			want:    backlogOrdinary,
+		},
+		{
+			name:    "user_message: the reply, protected",
+			kind:    channelevents.KindUserMessage,
+			payload: channelevents.OutboundUserMessagePayload{Text: "hi"},
+			want:    backlogProtected,
+		},
+	}
+	subjectFor := func(kind channelevents.Kind) string {
+		return channelevents.SubjectOut(channelevents.SubjectPrefix("default", "foo"), kind)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(buildEnv(t, "foo", tc.kind, tc.payload))
+			require.NoError(t, err, "marshal envelope")
+			assert.Equal(t, tc.want, backlogClassOf(&nats.Msg{Subject: subjectFor(tc.kind), Data: data}))
+		})
+	}
+
+	t.Run("stream delta whose body does not decode: not shed", func(t *testing.T) {
+		assert.Equal(t, backlogOrdinary, backlogClassOf(&nats.Msg{
+			Subject: subjectFor(channelevents.KindAssistantStreamDelta), Data: []byte("{not json"),
+		}))
+	})
+}
+
+// gatedTextSender blocks its first Send until released and records the kind
+// of every envelope it is handed, with its text: a user message's own, or a
+// notice's lead.
 type gatedTextSender struct {
 	entered, release chan struct{}
 	once             sync.Once
 	mu               sync.Mutex
 	got              []string
+	gotKinds         []channelevents.Kind
 }
 
 func (s *gatedTextSender) Send(_ context.Context, _ channelkinds.SessionInfo, env channelevents.Envelope) (channelkinds.SubChannelSendResult, error) {
@@ -524,13 +678,17 @@ func (s *gatedTextSender) Send(_ context.Context, _ channelkinds.SessionInfo, en
 		close(s.entered)
 		<-s.release
 	})
-	var pl channelevents.OutboundUserMessagePayload
+	var pl struct {
+		Text string `json:"text"`
+		Lead string `json:"lead"`
+	}
 	if err := json.Unmarshal(env.Payload, &pl); err != nil {
 		return channelkinds.SubChannelSendResult{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.got = append(s.got, pl.Text)
+	s.got = append(s.got, pl.Text+pl.Lead)
+	s.gotKinds = append(s.gotKinds, env.Kind)
 	return channelkinds.SubChannelSendResult{}, nil
 }
 
@@ -538,6 +696,12 @@ func (s *gatedTextSender) texts() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.got)
+}
+
+func (s *gatedTextSender) kinds() []channelevents.Kind {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.gotKinds)
 }
 
 func TestSessionLanes_WaitCtxBoundedByContext(t *testing.T) {

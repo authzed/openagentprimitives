@@ -1,6 +1,10 @@
 package outbound
 
 import (
+	"encoding/json"
+
+	"github.com/nats-io/nats.go"
+
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 )
 
@@ -61,12 +65,19 @@ func isHumanDirected(k channelevents.Kind) bool {
 // new kind's Go type says whether losing one is harmless, and a default would
 // decide it by accident. A kind not listed here is not shed.
 //
-//   - KindAssistantStreamDelta is the live rendering of a reply whose full
-//     text arrives in the user_message that finalises it. It is published per
-//     token, so it is also what fills a lane.
+// Being listed is necessary, not sufficient. Two of these kinds also carry an
+// event that ENDS what the others were progress towards, and nothing later
+// repeats an ending — see backlogClassOf, which reads the payload to tell
+// them apart.
+//
+//   - KindAssistantStreamDelta's text_delta is the live rendering of a reply
+//     whose full text arrives in the user_message that finalises it. It is
+//     published per token, so it is also what fills a lane. Only text_delta
+//     is shed.
 //   - KindToolActivity is a watchdog tick; the next one re-arms the same timer.
 //   - KindTurnProgress and KindOperationActivity are throttled SNAPSHOTS of
-//     cumulative state, each replacing the last.
+//     cumulative state, each replacing the last. An operation_activity marked
+//     Cleared is the last of its run and is not shed.
 //
 // Deliberately NOT here: tool_progress (its Done=true removes a tool from the
 // status line, and nothing later repeats it), turn_activity (an active⇄paused
@@ -79,13 +90,13 @@ var sheddableKinds = map[channelevents.Kind]struct{}{
 	channelevents.KindOperationActivity:    {},
 }
 
-// backlogClassOf is how a full session backlog treats the envelope published
-// on subject. It reads the kind from the SUBJECT because the decision is made
-// in the NATS callback, before any envelope is decoded. The subject's kind is
-// the publisher's word, but only about its own session's lane: mislabelling
-// an envelope can cost or spare that session's own output, nobody else's.
-func backlogClassOf(subject string) backlogClass {
-	_, _, kind, ok := channelevents.ParseOutSubjectKind(subject)
+// backlogClassOf is how a full session backlog treats msg. It reads the kind
+// from the SUBJECT because the decision is made in the NATS callback, before
+// any envelope is decoded. The subject's kind is the publisher's word, but
+// only about its own session's lane: mislabelling an envelope can cost or
+// spare that session's own output, nobody else's.
+func backlogClassOf(msg *nats.Msg) backlogClass {
+	_, _, kind, ok := channelevents.ParseOutSubjectKind(msg.Subject)
 	switch {
 	case !ok:
 		return backlogOrdinary
@@ -94,8 +105,56 @@ func backlogClassOf(subject string) backlogClass {
 		// family — a card, its resolution, a refused click.
 		return backlogProtected
 	}
-	if _, shed := sheddableKinds[kind]; shed {
+	if _, shed := sheddableKinds[kind]; !shed {
+		return backlogOrdinary
+	}
+	switch kind {
+	case channelevents.KindAssistantStreamDelta, channelevents.KindOperationActivity:
+		return progressClassOf(kind, msg.Data)
+	default:
 		return backlogSheddable
 	}
-	return backlogOrdinary
+}
+
+// progressClassOf separates the progress in a sheddable kind from the event
+// that ends it, for the two kinds that carry both. It decodes only the two
+// payload fields that say which, since it runs per token in the NATS
+// callback. A payload that does not decode is not shed: nothing here can say
+// it is harmless to lose, and handle logs it when its turn comes.
+func progressClassOf(kind channelevents.Kind, data []byte) backlogClass {
+	var peek struct {
+		Payload struct {
+			EventType string `json:"eventType"`
+			Cleared   bool   `json:"cleared"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(data, &peek); err != nil {
+		return backlogOrdinary
+	}
+	if kind == channelevents.KindOperationActivity {
+		// Cleared tears the operation tree down and reverts the status line.
+		// Shed, the surface shows a finished operation as running until the
+		// next one starts.
+		if peek.Payload.Cleared {
+			return backlogOrdinary
+		}
+		return backlogSheddable
+	}
+	switch peek.Payload.EventType {
+	case "text_delta":
+		return backlogSheddable
+	case "stop":
+		// Protected, not merely unshed, because the reply depends on it: a
+		// kind that streams into a message it later edits finalises that
+		// message on stop, and the user_message that follows is placed by
+		// whether that happened. Lose the stop and the protected reply lands
+		// in the wrong place, with the next turn streaming into this one's
+		// leftover. It is published once per model call, never per token, so
+		// it cannot be what spends the reserve.
+		return backlogProtected
+	default:
+		// tool_use_start / tool_use_stop, and any event type added later:
+		// markers, not superseded text.
+		return backlogOrdinary
+	}
 }
