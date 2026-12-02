@@ -301,15 +301,18 @@ func BuildPod(sess *spiceboxv1alpha1.AgentSession, s Spec) (*corev1.Pod, []corev
 	if err != nil {
 		return nil, nil, err
 	}
+	// Spelled once: the hostname must be derived from the name the pod actually
+	// carries.
+	name := "sidecar-" + sess.Name + "-" + s.Ref
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            "sidecar-" + sess.Name + "-" + s.Ref,
+			Name:            name,
 			Namespace:       sess.Namespace,
 			OwnerReferences: ownerRef(sess),
 			Labels:          map[string]string{labelSession: sess.Name, labelSidecar: s.Ref},
 		},
 		Spec: corev1.PodSpec{
-			Hostname:                     podspec.HostnameFor("sidecar-" + sess.Name + "-" + s.Ref),
+			Hostname:                     podspec.HostnameFor(name),
 			RestartPolicy:                corev1.RestartPolicyAlways,
 			AutomountServiceAccountToken: ptr.To(false),
 			Containers:                   []corev1.Container{c},

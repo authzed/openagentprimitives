@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -381,6 +382,8 @@ func TestBuildPod_longNameGetsADNSLabelHostname(t *testing.T) {
 	require.Greater(t, len(pod.Name), 63, "fixture pod name must be over the hostname limit")
 	require.NotEmpty(t, pod.Spec.Hostname, "a pod named past 63 bytes must not leave its hostname to truncation")
 	assert.Empty(t, validation.IsDNS1123Label(pod.Spec.Hostname), "hostname %q must be a DNS label", pod.Spec.Hostname)
+	assert.Equal(t, podspec.HostnameFor(pod.Name), pod.Spec.Hostname,
+		"the hostname must be derived from the name the pod actually carries")
 }
 
 func TestBuildPod_shortNameLeavesHostnameToTheKubelet(t *testing.T) {
