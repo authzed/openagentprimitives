@@ -580,28 +580,36 @@ func (p *Pipeline) correlateSessions(
 func (p *Pipeline) classifyCorrelated(
 	ctx context.Context, sessions *spiceboxv1alpha1.AgentSessionList,
 ) (active, archived *spiceboxv1alpha1.AgentSession, archivedDisp lifecyclecore.Disposition) {
+	return classifySessions(sessions, func(s *spiceboxv1alpha1.AgentSession) bool {
+		// Resume needs history. Retention can reclaim a swept session's
+		// transcript; waking an amnesiac agent in a thread full of prior
+		// context is worse than forking and seeding from what survives.
+		turns, terr := p.Memory.ReadAll(ctx, s.Namespace, s.Name)
+		if terr != nil {
+			// Fail closed toward the fork: it seeds from memory too, and a
+			// read error must not silently strand the inbound.
+			log.FromContext(ctx).Info("archived-session resume: transcript read failed; forking instead",
+				"session", s.Namespace+"/"+s.Name, "err", terr.Error())
+			return false
+		}
+		return len(turns) > 0
+	})
+}
+
+// classifySessions is classifyCorrelated without its I/O. sweptResumable
+// answers the one question the session objects cannot: whether a session
+// archived by the idle sweep can still be resumed in place. It is asked only
+// about such sessions.
+func classifySessions(
+	sessions *spiceboxv1alpha1.AgentSessionList,
+	sweptResumable func(*spiceboxv1alpha1.AgentSession) bool,
+) (active, archived *spiceboxv1alpha1.AgentSession, archivedDisp lifecyclecore.Disposition) {
 	for i := range sessions.Items {
 		s := &sessions.Items[i]
-		archivedBySweep := spiceboxv1alpha1.ArchivedBySweep(s)
-		if archivedBySweep {
-			// Resume needs history. Retention can reclaim a swept session's
-			// transcript; waking an amnesiac agent in a thread full of prior
-			// context is worse than forking and seeding from what survives.
-			turns, terr := p.Memory.ReadAll(ctx, s.Namespace, s.Name)
-			if terr != nil {
-				// Fail closed toward the fork: it seeds from memory too, and a
-				// read error must not silently strand the inbound.
-				log.FromContext(ctx).Info("archived-session resume: transcript read failed; forking instead",
-					"session", s.Namespace+"/"+s.Name, "err", terr.Error())
-				archivedBySweep = false
-			} else if len(turns) == 0 {
-				archivedBySweep = false
-			}
-		}
 		disp := lifecyclecore.ContinuationDisposition(lifecyclecore.State{
 			Phase:         lifecyclecore.Phase(s.Status.Phase),
 			FailureReason: s.Status.FailureReason,
-			Archived:      archivedBySweep,
+			Archived:      spiceboxv1alpha1.ArchivedBySweep(s) && sweptResumable(s),
 		})
 		if disp == lifecyclecore.DispResume || disp == lifecyclecore.DispQueue {
 			if active == nil || s.CreationTimestamp.After(active.CreationTimestamp.Time) {
@@ -615,6 +623,24 @@ func (p *Pipeline) classifyCorrelated(
 		}
 	}
 	return active, archived, archivedDisp
+}
+
+// freshChannel re-reads ch, which a listener caches at start and passes on
+// every event, so an in-place spec patch (spec.agentClass) takes effect without
+// a channelsd restart. A failed read returns ch as it was — better stale than
+// failing the inbound — logged at V(1) so a persistent failure, which silently
+// serves the cached spec, is diagnosable.
+func (p *Pipeline) freshChannel(ctx context.Context, ch *spiceboxv1alpha1.Channel) *spiceboxv1alpha1.Channel {
+	if ch == nil {
+		return nil
+	}
+	var fresh spiceboxv1alpha1.Channel
+	if err := p.K8s.Get(ctx, client.ObjectKey{Namespace: ch.Namespace, Name: ch.Name}, &fresh); err != nil {
+		log.FromContext(ctx).V(1).Info("channel re-Get failed; using cached spec",
+			"channel", ch.Namespace+"/"+ch.Name, "err", err.Error())
+		return ch
+	}
+	return &fresh
 }
 
 // Deliver implements channelkinds.InboundPipeline.
@@ -686,20 +712,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	// 0. Re-Get the Channel CR: listeners cache it at start time and pass that
 	// copy on every event, so without this an in-place spec.agentClass patch
 	// would not reach new sessions until channelsd restarted.
-	if ev.Channel != nil {
-		var fresh spiceboxv1alpha1.Channel
-		if err := p.K8s.Get(ctx, client.ObjectKey{
-			Namespace: ev.Channel.Namespace, Name: ev.Channel.Name,
-		}, &fresh); err == nil {
-			ev.Channel = &fresh
-		} else {
-			// On Get error, fall back to ev.Channel as-is — better stale than
-			// failing the inbound entirely. Log at V(1) so a persistent re-Get
-			// failure (which silently serves the cached spec) is diagnosable.
-			log.FromContext(ctx).V(1).Info("channel re-Get failed; using cached spec",
-				"channel", ev.Channel.Namespace+"/"+ev.Channel.Name, "err", err.Error())
-		}
-	}
+	ev.Channel = p.freshChannel(ctx, ev.Channel)
 
 	// Identity resolves via identity.Principal at the pipeline boundary; SpiceDB
 	// sees only `user:<canonicalID>` from here down. There is deliberately no
@@ -1290,6 +1303,12 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			startedBy != ev.ExternalIDs.ExternalID.String() &&
 			archived.Status.Phase != spiceboxv1alpha1.AgentSessionPhaseHeld {
 			inheritHistory := !lifecyclecore.IsPolicyHalt(archived.Status.FailureReason)
+			// Asides ride with the transcript: a child that inherits it gets
+			// them ahead of this message, and a fresh one (a policy halt) gets
+			// neither. See seedAsidesBeforeFork.
+			if inheritHistory {
+				p.seedAsidesBeforeFork(ctx, archived, ev)
+			}
 			wrote, werr := p.writeTakeoverForkTrigger(ctx, archived, ev, canonical, inheritHistory)
 			if werr != nil {
 				return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
@@ -1402,6 +1421,9 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 				}, nil
 			}
 		}
+		// After the sender is known to be allowed to continue this session, and
+		// before the trigger that lets the operator copy its transcript.
+		p.seedAsidesBeforeFork(ctx, archived, ev)
 		wrote, err := p.writeInheritForkTrigger(ctx, archived, ev.MessageText, canonical)
 		if err != nil {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},

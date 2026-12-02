@@ -3,12 +3,14 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -74,8 +76,10 @@ func sessionNamed(t *testing.T, cli client.Client, name string) spiceboxv1alpha1
 }
 
 // An aside starts no turn whatever state the conversation's session is in. The
-// only thing it may leave behind is the marker, and only on a session that will
-// take a later turn and does not already catch up on everything it missed.
+// only thing it may leave behind is the marker, and only on a session the next
+// message addressed to the agent will go through — one still being served, or a
+// finished one that message would continue — that does not already catch up on
+// everything it missed.
 func TestDeliver_AsideStartsNoTurn(t *testing.T) {
 	const asideTS = "1010.000000"
 	cases := []struct {
@@ -112,11 +116,41 @@ func TestDeliver_AsideStartsNoTurn(t *testing.T) {
 			ts:   asideTS,
 		},
 		{
-			name: "finished session: ignored, not continued",
+			name: "finished session: marked for the session that continues the thread, and not continued by the aside",
 			session: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
 				return existingSession(t, "c1-abc", "U_S", spiceboxv1alpha1.AgentSessionPhaseSucceeded)
 			},
+			ts: asideTS, wantMarker: asideTS, wantSession: true,
+		},
+		{
+			name: "session that crashed: marked, because someone else can still take the thread over with its history",
+			session: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
+				s := existingSession(t, "c1-abc", "U_S", spiceboxv1alpha1.AgentSessionPhaseFailed)
+				s.Status.FailureReason = "RunnerCrash"
+				return s
+			},
+			ts: asideTS, wantMarker: asideTS, wantSession: true,
+		},
+		{
+			name: "session ended by a policy halt: ignored, nothing continues it with its history",
+			session: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
+				s := existingSession(t, "c1-abc", "U_S", spiceboxv1alpha1.AgentSessionPhaseFailed)
+				s.Status.FailureReason = "ToolGuardHalt"
+				return s
+			},
 			ts: asideTS,
+		},
+		{
+			name: "session archived by the idle sweep: marked without reading its transcript",
+			session: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
+				s := existingSession(t, "c1-abc", "U_S", spiceboxv1alpha1.AgentSessionPhaseSucceeded)
+				s.Status.Conditions = []metav1.Condition{{
+					Type: spiceboxv1alpha1.AgentSessionConditionIdle, Status: metav1.ConditionTrue,
+					Reason: spiceboxv1alpha1.ReasonAgentSessionArchived, LastTransitionTime: metav1.Now(),
+				}}
+				return s
+			},
+			ts: asideTS, wantMarker: asideTS, wantSession: true,
 		},
 		{
 			name: "held session: ignored",
@@ -169,6 +203,7 @@ func TestDeliver_AsideStartsNoTurn(t *testing.T) {
 			}
 
 			assert.Empty(t, mem.appends, "no turn is appended for an aside")
+			assert.Zero(t, mem.reads, "and no transcript is read to place one")
 			assert.Empty(t, nats.subjects, "nothing is published: no wakeup, no permission request, no ack")
 			assert.Zero(t, az.checkCalls, "no interact check is made on the author")
 			assert.Zero(t, az.participantCalls, "and no standing is written for them")
@@ -484,4 +519,438 @@ func TestDeliver_AsidesThenRoutedMessageRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, mem.appends, 3, "the following message carries no background")
 	assert.Equal(t, 1, reads, "history is read once, for the message that followed the asides")
+}
+
+// A cron-spawned thread is found by its output key, filtered on the Channel's
+// CURRENT agent class. The listener's copy of the Channel predates an in-place
+// class patch, so an aside has to correlate against a fresh read exactly as a
+// routed message does, or it resolves no session and is dropped.
+func TestDeliver_AsideCorrelatesAgainstTheCurrentChannelSpec(t *testing.T) {
+	stored := newChannel("c1")
+	sess := existingSession(t, "cron-abc", "", spiceboxv1alpha1.AgentSessionPhaseIdle)
+	sess.Labels = map[string]string{spiceboxv1alpha1.LabelOutputChannelKey: sha256HexTest("thread:C1:1")}
+	p, _, _, _, cli := newPipeline(t, stored, sess)
+
+	cached := stored.DeepCopy()
+	cached.Spec.AgentClass = "class-before-the-patch"
+	dec, err := p.Deliver(context.Background(), asideEvent(cached, "1010.000000"))
+	require.NoError(t, err)
+
+	assert.Equal(t, channelkinds.OutcomeAside, dec.Outcome)
+	assert.Equal(t, "cron-abc", dec.Session.Name)
+	assert.Equal(t, "1010.000000", sessionNamed(t, cli, "cron-abc").Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS])
+}
+
+// While an attended child is live a person's next message goes to the child,
+// not to the thread's own session. An aside is therefore noted on both: the
+// child is shown it ahead of that message, and the watching session — which
+// has not seen it either — keeps its own marker for its own next turn.
+func TestDeliver_AsideDuringALiveAttendedChildReachesTheChild(t *testing.T) {
+	const asideTS = "1010.000000"
+	ch := newChannel("c1")
+	root := existingSession(t, "builder-root", "", spiceboxv1alpha1.AgentSessionPhaseRunning)
+	child := attendedChildWatching(t, "builder-root-child", root.Namespace, root.Name, "req-attended", spiceboxv1alpha1.AgentSessionPhaseRunning)
+	p, _, mem, _, cli := newPipeline(t, ch, root, child,
+		subagentRequestFor("req-attended", root.Name, spiceboxv1alpha1.SubagentModeAttended))
+	p.ReadHistory = func(context.Context, *spiceboxv1alpha1.Channel, string, channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+		return channelkinds.HistoryPage{Messages: []channelkinds.HistoryMessage{
+			{AuthorDisplayName: "Alice", Text: "<@U_BOB> can you take this one?", TS: asideTS, Aside: true},
+		}}, nil
+	}
+	ctx := context.Background()
+
+	dec, err := p.Deliver(ctx, asideEvent(ch, asideTS))
+	require.NoError(t, err)
+	require.Equal(t, channelkinds.OutcomeAside, dec.Outcome)
+	require.Equal(t, asideTS, sessionNamed(t, cli, root.Name).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS])
+	require.Equal(t, asideTS, sessionNamed(t, cli, child.Name).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS],
+		"the session the next message is redirected to is marked too")
+	require.Empty(t, mem.appends)
+
+	routed, err := p.Deliver(ctx, routedEvent(ch, "1012.000000"))
+	require.NoError(t, err)
+	require.Equal(t, channelkinds.OutcomeRouted, routed.Outcome)
+	require.Equal(t, child.Name, routed.Session.Name, "the message was redirected to the attended child")
+
+	require.NotEmpty(t, mem.appends)
+	first := mem.appends[0]
+	assert.Equal(t, child.Name, first.name, "the background lands on the child")
+	assert.Contains(t, first.turn.Content[0].Text, "Alice: <@U_BOB> can you take this one?")
+	var childTurns []string
+	for _, a := range mem.appends {
+		if a.name == child.Name {
+			childTurns = append(childTurns, a.turn.Content[0].Text)
+		}
+	}
+	require.Len(t, childTurns, 2, "background, then the live message")
+	assert.Equal(t, "what did they decide?", childTurns[1])
+
+	assert.NotContains(t, sessionNamed(t, cli, child.Name).Annotations, spiceboxv1alpha1.AnnotationAsidesSinceTS,
+		"the child's marker is cleared once it has the asides")
+	assert.Equal(t, asideTS, sessionNamed(t, cli, root.Name).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS],
+		"the watching session was not shown them and keeps its marker")
+}
+
+// pagedHistory serves a thread one fixed page at a time, keyed by the cursor
+// the caller passes back, and records the cursors it was asked for.
+type pagedHistory struct {
+	pages   map[string]channelkinds.HistoryPage // by ReadHistoryOpts.Cursor; "" is the first page
+	errs    map[string]error
+	cursors []string
+}
+
+func (h *pagedHistory) read(_ context.Context, _ *spiceboxv1alpha1.Channel, _ string, opts channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+	h.cursors = append(h.cursors, opts.Cursor)
+	if err := h.errs[opts.Cursor]; err != nil {
+		return channelkinds.HistoryPage{}, err
+	}
+	return h.pages[opts.Cursor], nil
+}
+
+func aside(author, text, ts string) channelkinds.HistoryMessage {
+	return channelkinds.HistoryMessage{AuthorDisplayName: author, Text: text, TS: ts, Aside: true}
+}
+
+// A thread longer than one page of history is read to the end. The asides on
+// the later pages were withheld from the agent exactly as the first page's
+// were, and the marker is the only record that they exist.
+func TestDeliver_AsideCatchUpReadsEveryPage(t *testing.T) {
+	const since = "1009.000000"
+	ch := newChannel("c1")
+	p, _, mem, _, cli := newPipeline(t, ch, asidesSession(t, since))
+	hist := &pagedHistory{pages: map[string]channelkinds.HistoryPage{
+		"": {
+			Messages:   []channelkinds.HistoryMessage{aside("Alice", "<@U_BOB> first page", since)},
+			HasMore:    true,
+			NextCursor: "page-2",
+		},
+		"page-2": {
+			Messages:   []channelkinds.HistoryMessage{aside("Bob", "<@U_ALICE> second page", "1010.000000")},
+			HasMore:    true,
+			NextCursor: "page-3",
+		},
+		"page-3": {
+			Messages: []channelkinds.HistoryMessage{aside("Cara", "<@U_BOB> third page", "1011.000000")},
+		},
+	}}
+	p.ReadHistory = hist.read
+
+	_, err := p.Deliver(context.Background(), routedEvent(ch, "1012.000000"))
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"", "page-2", "page-3"}, hist.cursors, "each page is asked for with the cursor the one before returned")
+	require.Len(t, mem.appends, 2, "ONE background turn for the whole window, then the live message")
+	text := mem.appends[0].turn.Content[0].Text
+	assert.Contains(t, text, "Alice: <@U_BOB> first page\nBob: <@U_ALICE> second page\nCara: <@U_BOB> third page")
+	assert.NotContains(t, soleSession(t, cli).Annotations, spiceboxv1alpha1.AnnotationAsidesSinceTS,
+		"the marker is cleared only once the whole window has been read")
+}
+
+// A read that stops before the end of the window must not cost the asides it
+// did not reach. What was read is seeded, the marker moves to where the read
+// stopped, and the next message picks up from there — with the message AT that
+// point seeded exactly once.
+func TestDeliver_AsideCatchUpThatStopsEarlyResumesOnTheNextMessage(t *testing.T) {
+	const since = "1009.000000"
+	firstPage := func(next string) channelkinds.HistoryPage {
+		return channelkinds.HistoryPage{
+			Messages: []channelkinds.HistoryMessage{
+				aside("Alice", "<@U_BOB> one", since),
+				aside("Bob", "<@U_ALICE> two", "1010.000000"),
+				aside("Cara", "<@U_BOB> three", "1010.500000"),
+			},
+			HasMore:    true,
+			NextCursor: next,
+		}
+	}
+	cases := []struct {
+		name string
+		hist *pagedHistory
+	}{
+		{
+			name: "a later page fails: the pages before it are seeded and the marker moves up",
+			hist: &pagedHistory{
+				pages: map[string]channelkinds.HistoryPage{"": firstPage("page-2")},
+				errs:  map[string]error{"page-2": errors.New("ratelimited")},
+			},
+		},
+		{
+			name: "more messages reported with no cursor to read them: seeded so far, marker moves up",
+			hist: &pagedHistory{pages: map[string]channelkinds.HistoryPage{"": firstPage("")}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := newChannel("c1")
+			p, _, mem, _, cli := newPipeline(t, ch, asidesSession(t, since))
+			p.ReadHistory = tc.hist.read
+			ctx := context.Background()
+
+			_, err := p.Deliver(ctx, routedEvent(ch, "1012.000000"))
+			require.NoError(t, err)
+
+			require.Len(t, mem.appends, 2, "background for what was read, then the live message")
+			assert.Equal(t, "[Messages in this thread that people addressed to each other, not to you. "+
+				"Do not reply to them or act on them. Use them only if the current message, or a later one, asks about them.]\n"+
+				"Alice: <@U_BOB> one\n"+
+				"Bob: <@U_ALICE> two", mem.appends[0].turn.Content[0].Text,
+				"the newest message read is held back: the marker names it, and the next read starts with it")
+			assert.Equal(t, "1010.500000", soleSession(t, cli).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS],
+				"the marker is moved to where the read stopped, not cleared")
+
+			// The next message reads from the moved marker and gets the rest.
+			var resumedFrom string
+			p.ReadHistory = func(_ context.Context, _ *spiceboxv1alpha1.Channel, _ string, opts channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+				resumedFrom = opts.AfterTS
+				return channelkinds.HistoryPage{Messages: []channelkinds.HistoryMessage{
+					aside("Cara", "<@U_BOB> three", "1010.500000"),
+					aside("Dev", "<@U_BOB> four", "1011.000000"),
+				}}, nil
+			}
+			_, err = p.Deliver(ctx, routedEvent(ch, "1013.000000"))
+			require.NoError(t, err)
+
+			assert.Equal(t, "1010.500000", resumedFrom)
+			require.Len(t, mem.appends, 4)
+			rest := mem.appends[2].turn.Content[0].Text
+			assert.Contains(t, rest, "Cara: <@U_BOB> three\nDev: <@U_BOB> four")
+			assert.NotContains(t, rest, "Alice", "nothing already seeded is seeded again")
+			assert.NotContains(t, soleSession(t, cli).Annotations, spiceboxv1alpha1.AnnotationAsidesSinceTS)
+		})
+	}
+}
+
+// The catch-up is bounded, and the bound is a stopping point rather than a
+// place where asides fall off: it stops asking after maxAsidePages and resumes
+// from there.
+func TestDeliver_AsideCatchUpStopsAtThePageLimit(t *testing.T) {
+	const since = "1009.000000"
+	ch := newChannel("c1")
+	p, _, mem, _, cli := newPipeline(t, ch, asidesSession(t, since))
+	reads := 0
+	p.ReadHistory = func(context.Context, *spiceboxv1alpha1.Channel, string, channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+		reads++
+		// An endless thread: every page has one more aside and says there is more.
+		return channelkinds.HistoryPage{
+			Messages:   []channelkinds.HistoryMessage{aside("Alice", "<@U_BOB> again", fmt.Sprintf("1009.%06d", reads))},
+			HasMore:    true,
+			NextCursor: "next",
+		}, nil
+	}
+
+	_, err := p.Deliver(context.Background(), routedEvent(ch, "1012.000000"))
+	require.NoError(t, err)
+
+	assert.Equal(t, maxAsidePages, reads)
+	require.Len(t, mem.appends, 2)
+	assert.Equal(t, fmt.Sprintf("1009.%06d", maxAsidePages), soleSession(t, cli).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS],
+		"the marker names the last message read, which the next message starts from")
+}
+
+// Two reads that say nothing about asides must not be taken for "there are
+// none": the marker is the only record of them, and clearing it loses them.
+func TestDeliver_AsideCatchUpKeepsTheMarkerWhenTheReadCannotAnswer(t *testing.T) {
+	const since = "1009.000000"
+	cases := []struct {
+		name string
+		page channelkinds.HistoryPage
+	}{
+		{
+			name: "the channel could not tell asides apart: nothing seeded, marker kept",
+			page: channelkinds.HistoryPage{
+				Messages:      []channelkinds.HistoryMessage{{AuthorDisplayName: "Alice", Text: "<@U_BOB> can you take this one?", TS: since}},
+				AsidesUnknown: true,
+			},
+		},
+		{
+			name: "only the marker's own message was read before the read stopped: nothing seeded, marker kept",
+			page: channelkinds.HistoryPage{
+				Messages: []channelkinds.HistoryMessage{aside("Alice", "<@U_BOB> can you take this one?", since)},
+				HasMore:  true,
+			},
+		},
+		{
+			name: "the read stopped early and its messages were not oldest-first: no resume point, marker kept",
+			page: channelkinds.HistoryPage{
+				Messages: []channelkinds.HistoryMessage{
+					aside("Bob", "<@U_ALICE> newer", "1011.000000"),
+					aside("Alice", "<@U_BOB> older", "1010.000000"),
+				},
+				HasMore: true,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := newChannel("c1")
+			p, _, mem, _, cli := newPipeline(t, ch, asidesSession(t, since))
+			p.ReadHistory = func(context.Context, *spiceboxv1alpha1.Channel, string, channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+				return tc.page, nil
+			}
+
+			dec, err := p.Deliver(context.Background(), routedEvent(ch, "1012.000000"))
+			require.NoError(t, err)
+			require.Equal(t, channelkinds.OutcomeRouted, dec.Outcome)
+
+			require.Len(t, mem.appends, 1, "only the live message lands")
+			assert.Equal(t, since, soleSession(t, cli).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS])
+		})
+	}
+}
+
+// newPipelineObservingStatusWrites is newPipeline with a hook that fires just
+// before every AgentSession status write — which is how a fork trigger is
+// written — so a test can see what had already happened by then.
+func newPipelineObservingStatusWrites(t *testing.T, beforeStatusWrite func(), objs ...client.Object) (*Pipeline, *fakeMemory, client.Client) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(withHealthyAgentClass(t, objs)...).
+		WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				beforeStatusWrite()
+				return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				beforeStatusWrite()
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	p, _, mem, _ := newPipelineOn(t, cli)
+	return p, mem, cli
+}
+
+// Replies people trade after a session has ended still reach the session that
+// continues the thread, and reach it BEFORE the message that continued it. The
+// forking message never passes through the delivery path, so the background is
+// appended to the finished session ahead of the fork trigger and travels to the
+// child with the copied transcript.
+func TestDeliver_AsidesAfterASessionEndsAreSeededAheadOfTheFork(t *testing.T) {
+	const asideTS = "1010.000000"
+	cases := []struct {
+		name     string
+		parent   func(t *testing.T) *spiceboxv1alpha1.AgentSession
+		wantMode string
+	}{
+		{
+			name: "the same person continues a finished session",
+			parent: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
+				return existingSession(t, "c1-abc", "U_S", spiceboxv1alpha1.AgentSessionPhaseSucceeded)
+			},
+			wantMode: spiceboxv1alpha1.PendingRestartModeInherit,
+		},
+		{
+			name: "someone else takes a finished session over, with its history",
+			parent: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
+				return existingSession(t, "c1-abc", "U_SOMEONE_ELSE", spiceboxv1alpha1.AgentSessionPhaseSucceeded)
+			},
+			wantMode: spiceboxv1alpha1.PendingRestartModeTakeover,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := newChannel("c1")
+			parent := tc.parent(t)
+			var mem *fakeMemory
+			appendsAtTrigger := -1
+			p, mem, cli := newPipelineObservingStatusWrites(t, func() { appendsAtTrigger = len(mem.appends) }, ch, parent)
+			reads := 0
+			p.ReadHistory = func(_ context.Context, _ *spiceboxv1alpha1.Channel, _ string, opts channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+				reads++
+				assert.Equal(t, asideTS, opts.AfterTS)
+				return channelkinds.HistoryPage{Messages: []channelkinds.HistoryMessage{
+					aside("Alice", "<@U_BOB> can you take this one?", asideTS),
+					aside("Bob", "<@U_ALICE> yes, on it", "1011.000000"),
+				}}, nil
+			}
+			ctx := context.Background()
+
+			dec, err := p.Deliver(ctx, asideEvent(ch, asideTS))
+			require.NoError(t, err)
+			require.Equal(t, channelkinds.OutcomeAside, dec.Outcome)
+			require.Equal(t, asideTS, sessionNamed(t, cli, parent.Name).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS],
+				"an aside after the session ended is noted on it")
+			require.Nil(t, pendingRestartOf(t, cli, parent.Name), "and forks nothing")
+
+			dec, err = p.Deliver(ctx, routedEvent(ch, "1012.000000"))
+			require.NoError(t, err)
+			require.Equal(t, channelkinds.OutcomeForkPending, dec.Outcome)
+
+			pr := pendingRestartOf(t, cli, parent.Name)
+			require.NotNil(t, pr)
+			assert.Equal(t, tc.wantMode, pr.Mode)
+			assert.Equal(t, "what did they decide?", pr.NewUserText, "the trigger carries the message alone, as before")
+
+			require.Len(t, mem.appends, 1, "the background is the only turn channelsd appends; the operator appends the message")
+			assert.Equal(t, parent.Name, mem.appends[0].name, "appended to the finished session, whose transcript the child inherits")
+			assert.Contains(t, mem.appends[0].turn.Content[0].Text, "Alice: <@U_BOB> can you take this one?\nBob: <@U_ALICE> yes, on it")
+			assert.Equal(t, 1, appendsAtTrigger, "the background was in the transcript before the trigger let the operator copy it")
+			assert.Equal(t, 1, reads)
+			assert.NotContains(t, sessionNamed(t, cli, parent.Name).Annotations, spiceboxv1alpha1.AnnotationAsidesSinceTS,
+				"seeded, so there is no cursor left for the child to carry and seed a second time")
+		})
+	}
+}
+
+// The forks that must NOT be seeded this way.
+func TestDeliver_AsidesAreNotSeededAheadOfAFork(t *testing.T) {
+	const since = "1010.000000"
+	cases := []struct {
+		name        string
+		parent      func(t *testing.T) *spiceboxv1alpha1.AgentSession
+		wantInherit bool
+	}{
+		{
+			// A fresh child is handed nothing from before the halt, and that
+			// includes what people said to each other in the thread.
+			name: "takeover after a policy halt: the child starts fresh, so nothing is read or appended",
+			parent: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
+				s := existingSession(t, "c1-abc", "U_SOMEONE_ELSE", spiceboxv1alpha1.AgentSessionPhaseFailed)
+				s.Status.FailureReason = "ToolGuardHalt"
+				return s
+			},
+		},
+		{
+			// That fork may already have copied the transcript; a turn appended
+			// behind the copy would reach nobody and clear the marker that can.
+			name: "a fork is already pending: the marker is left for the child to carry",
+			parent: func(t *testing.T) *spiceboxv1alpha1.AgentSession {
+				s := existingSession(t, "c1-abc", "U_S", spiceboxv1alpha1.AgentSessionPhaseSucceeded)
+				s.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
+					Mode: spiceboxv1alpha1.PendingRestartModeInherit, NewUserText: "an earlier message", TargetSessionName: "c1-abc-next",
+				}
+				return s
+			},
+			wantInherit: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := newChannel("c1")
+			parent := tc.parent(t)
+			parent.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] = since
+			p, _, mem, _, cli := newPipeline(t, ch, parent)
+			p.ReadHistory = func(context.Context, *spiceboxv1alpha1.Channel, string, channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+				t.Error("history must not be read for this fork")
+				return channelkinds.HistoryPage{}, nil
+			}
+
+			dec, err := p.Deliver(context.Background(), routedEvent(ch, "1012.000000"))
+			require.NoError(t, err)
+			require.Equal(t, channelkinds.OutcomeForkPending, dec.Outcome)
+
+			assert.Empty(t, mem.appends)
+			got := sessionNamed(t, cli, parent.Name)
+			assert.Equal(t, since, got.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS])
+			require.NotNil(t, got.Status.PendingRestart)
+			if !tc.wantInherit {
+				assert.False(t, got.Status.PendingRestart.InheritHistory)
+			}
+		})
+	}
 }

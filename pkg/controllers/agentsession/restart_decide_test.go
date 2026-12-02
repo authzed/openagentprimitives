@@ -321,9 +321,16 @@ func TestBuildChildSession_CarriesUnseededAsidesWithinTheSameThread(t *testing.T
 			want: since,
 		},
 		{
-			name: "takeover by another user: cursor carried", marker: since,
-			pr:   &v1alpha1.PendingRestart{Mode: v1alpha1.PendingRestartModeTakeover, TargetSessionName: "parent-tk1", NewOwnerExternalID: "U_BOB"},
+			name: "takeover by another user, inheriting the history: cursor carried", marker: since,
+			pr:   &v1alpha1.PendingRestart{Mode: v1alpha1.PendingRestartModeTakeover, TargetSessionName: "parent-tk1", NewOwnerExternalID: "U_BOB", InheritHistory: true},
 			want: since,
+		},
+		{
+			// The child after a policy halt is fresh on purpose. The cursor
+			// would have it read back part of the conversation it was not
+			// handed.
+			name: "takeover by another user with no history: cursor dropped", marker: since,
+			pr: &v1alpha1.PendingRestart{Mode: v1alpha1.PendingRestartModeTakeover, TargetSessionName: "parent-tk2", NewOwnerExternalID: "U_BOB"},
 		},
 		{
 			name: "restart-from-here into a new thread: cursor dropped", marker: since,

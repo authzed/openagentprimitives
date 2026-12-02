@@ -164,7 +164,19 @@ func BuildChildSession(parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alph
 	// owns it, so the cursor is carried and the child seeds them as background
 	// on its next inbound. A branching fork starts a new thread, where the
 	// parent's cursor names messages that are not in it.
-	if v := parent.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS]; v != "" && !branchesThread {
+	//
+	// This is the fallback, not the usual route. channelsd seeds the asides
+	// into the parent's transcript before it writes the fork trigger, so they
+	// arrive with the copied history, ahead of the forking message, and the
+	// cursor is already gone by the time this runs. What is still here is
+	// whatever that could not seed, and it reaches the child one message late.
+	//
+	// A takeover that inherits no history carries no cursor either. That child
+	// is fresh on purpose — it follows a policy halt — and the cursor would
+	// have it read back part of the conversation it was deliberately not
+	// handed.
+	inheritsHistory := pr.Mode != spiceboxv1alpha1.PendingRestartModeTakeover || pr.InheritHistory
+	if v := parent.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS]; v != "" && !branchesThread && inheritsHistory {
 		childAnnotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] = v
 	}
 	// Stamp the forked-from-thread annotation when the parent had a Slack thread

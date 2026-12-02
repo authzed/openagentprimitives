@@ -1127,8 +1127,10 @@ const (
 	// so started no turn. The pipeline sets it when the first such message
 	// arrives, leaves it alone for later ones, and clears it once the next
 	// message addressed to the agent has seeded the asides since this cursor
-	// as background. Absent means there is nothing to seed, so no history is
-	// read.
+	// as background — or moves it forward, when that message got through only
+	// part of them. Absent means there is nothing to seed, so no history is
+	// read. It is also set on a FINISHED session, for the asides that follow
+	// its end: the session that continues the conversation picks them up.
 	AnnotationAsidesSinceTS = "agentprimitives.authzed.com/asides-since-ts"
 )
 

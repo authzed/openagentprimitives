@@ -1109,9 +1109,10 @@ type InboundEvent struct {
 	// append, no publish to the session, no session created or continued, no
 	// permission request, and no requester stamp — the author did not speak
 	// to the agent and must not become the subject its tool calls act as. It
-	// only notes on the active session, if there is one, that asides exist,
-	// so the next message that IS addressed to the agent can carry them as
-	// background (see HistoryMessage.Aside). The decision comes back as
+	// only notes that asides exist, on the conversation's session — the one
+	// being served or, once that has finished, the one the next message would
+	// continue — so the next message that IS addressed to the agent can carry
+	// them as background (see HistoryMessage.Aside). The decision comes back as
 	// OutcomeAside, and the listener shows the user nothing for it.
 	//
 	// Only ChannelKey and External's message cursor are read for an aside;
@@ -1402,9 +1403,9 @@ const (
 	// OutcomeAside means the inbound was an aside (InboundEvent.Aside): a
 	// message in the conversation addressed to someone other than the agent.
 	// Nothing was routed, no turn was started and no session was created or
-	// continued. At most the pipeline noted on the active session that asides
-	// exist; with no active session it did not even do that, and Session is
-	// then empty.
+	// continued. At most the pipeline noted on the conversation's session
+	// that asides exist; with no session to note it on it did not even do
+	// that, and Session is then empty.
 	//
 	// Normal, not an error, and nobody is waiting on the agent: listeners
 	// post no Notice and set no "starting…" status.

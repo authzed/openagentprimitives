@@ -302,9 +302,11 @@ type fakeMemory struct {
 	// fails. err, by contrast, fails every call.
 	failAppends int
 	readErr     error
-	msgRefs     []recordedMsgRef
-	trigDel     []recordedTriggerDelivery
-	envFacts    []recordedEnvelopeFacts
+	// reads counts ReadAll calls, for a path that must not read a transcript.
+	reads    int
+	msgRefs  []recordedMsgRef
+	trigDel  []recordedTriggerDelivery
+	envFacts []recordedEnvelopeFacts
 
 	// uploads/uploadResult/uploadErr back UploadInboundAsset. Unused (and so
 	// never called) by every pre-attachments test in this file — attachments.go's
@@ -355,6 +357,7 @@ func (f *fakeMemory) Append(_ context.Context, ns, name string, t MemTurn) error
 // those written during the test. Combining them lets lastInboxTurnIndex
 // see the just-appended turn without requiring tests to pre-seed it.
 func (f *fakeMemory) ReadAll(_ context.Context, ns, name string) ([]MemTurn, error) {
+	f.reads++
 	if f.readErr != nil {
 		return nil, f.readErr
 	}
