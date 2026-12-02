@@ -145,7 +145,8 @@ func (l *sessionLanes) dispatch(key string, msg *nats.Msg) {
 		ln = &lane{}
 		l.lanes[key] = ln
 	}
-	if len(ln.pending) >= l.maxBacklog && !l.makeRoomLocked(key, ln, msg, class) {
+	before := len(ln.pending)
+	if before >= l.maxBacklog && !l.makeRoomLocked(key, ln, msg, class) {
 		l.mu.Unlock()
 		return
 	}
@@ -153,7 +154,12 @@ func (l *sessionLanes) dispatch(key string, msg *nats.Msg) {
 	if class == backlogSheddable {
 		ln.sheddable++
 	}
-	if n := len(ln.pending); n%laneBacklogWarnEvery == 0 {
+	// Only when the queue actually grew. An arrival admitted by evicting
+	// queued progress leaves it the same length, at the cap — a multiple of
+	// laneBacklogWarnEvery by default — and logging it here would be a line
+	// per token for the whole overflow; noteDropLocked already logs the
+	// eviction, throttled.
+	if n := len(ln.pending); n > before && n%laneBacklogWarnEvery == 0 {
 		log.FromContext(l.ctx).Info("outbound relay: session backlog growing; its deliveries are slower than its output",
 			"lane", key, "queued", n)
 	}

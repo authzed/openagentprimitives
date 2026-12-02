@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -445,6 +446,47 @@ func TestSessionLanes_FullLaneDropsByKindAndReportsOncePerEpisode(t *testing.T) 
 			}
 		})
 	}
+}
+
+// The growth line names a session whose queue is GROWING. A full lane that
+// admits newer progress by evicting older progress stays at its cap, so with a
+// cap that is a multiple of laneBacklogWarnEvery — the default is — counting
+// the queue after every admission logged once per token for the whole
+// overflow. Growth into the protected reserve is real growth and still logs.
+func TestSessionLanes_BacklogGrowthIsLoggedOnlyWhenTheQueueGrows(t *testing.T) {
+	const backlog = laneBacklogWarnEvery
+	logger, logged := captureLogSink(t)
+	growthLines := func() int { return strings.Count(logged(), "session backlog growing") }
+
+	release, wedged := make(chan struct{}), make(chan struct{})
+	lanes := newSessionLanes(log.IntoContext(context.Background(), logger), 1, backlog, func(m *nats.Msg) {
+		if string(m.Data) == "head" {
+			close(wedged)
+			<-release
+		}
+	})
+	lanes.classify = classByData
+	dispatch := func(prefix string, n int) {
+		for i := 0; i < n; i++ {
+			lanes.dispatch("sess", &nats.Msg{Subject: "sess", Data: []byte(fmt.Sprintf("%s%d", prefix, i))})
+		}
+	}
+	lanes.dispatch("sess", &nats.Msg{Subject: "sess", Data: []byte("head")})
+	<-wedged
+
+	dispatch("s", backlog)
+	require.Equal(t, 1, growthLines(), "filling the lane to its cap is growth, logged once")
+
+	dispatch("s", 3*backlog)
+	assert.Equal(t, 1, growthLines(), "progress evicting progress at the cap is not growth, and logs nothing more")
+
+	// Protected arrivals first evict every queued sheddable (no growth), then
+	// grow the queue into the reserve up to twice the cap.
+	dispatch("p", 2*backlog)
+	assert.Equal(t, 2, growthLines(), "growing into the protected reserve is growth, and is logged")
+
+	close(release)
+	lanes.wait()
 }
 
 // One report per EPISODE, not per lane lifetime: a lane that recovers and
