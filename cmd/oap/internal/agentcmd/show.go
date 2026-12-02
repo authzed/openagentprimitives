@@ -28,6 +28,9 @@ func newAgentShowCmd(g *apcmd.Globals) *cobra.Command {
 			fmt.Fprintf(out, "Name:           %s\n", ac.Name)
 			fmt.Fprintf(out, "Namespace:      %s\n", ac.Namespace)
 			fmt.Fprintf(out, "Description:    %s\n", ac.Spec.Description)
+			if ac.Spec.Docs != "" {
+				fmt.Fprintf(out, "Docs:           %s\n", ac.Spec.Docs)
+			}
 
 			// Model
 			fmt.Fprintf(out, "Model:\n")
