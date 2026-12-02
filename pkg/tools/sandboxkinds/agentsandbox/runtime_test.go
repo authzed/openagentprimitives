@@ -629,6 +629,56 @@ func TestEnsure_EligibleSessionClaimsAgainstTheClassWarmPool(t *testing.T) {
 			"over from the pool and names it itself")
 }
 
+// A session named so that "<session>-pod" passes 63 bytes is rendered with an
+// explicit hostname (podspec.HostnameFor), which a pool sandbox, built from the
+// class spec alone, never has. That hostname names a pod adoption never
+// creates: an adopted sandbox keeps the pool's own generated name. So it must
+// not cost the session its warm start, and it must not hide anything else: a
+// long-named session that ALSO adds a shared workspace is still ineligible,
+// and the cold Sandbox it gets instead carries the bounded hostname.
+func TestEnsure_PodHostnameDoesNotDecideAdoption(t *testing.T) {
+	longName := "subreq-chat-fixture-agent-0123abcd-x7k2p-child-of-a-longer-parent"
+	require.Greater(t, len(longName+"-pod"), 63, "fixture pod name must be over the hostname limit")
+
+	for _, tc := range []struct {
+		name            string
+		sessionName     string
+		sharedWorkspace bool
+		wantAdopted     bool
+	}{
+		{name: "short name, class shape: adopts", sessionName: "demo-session", wantAdopted: true},
+		{name: "long name, class shape: adopts despite the hostname", sessionName: longName, wantAdopted: true},
+		{
+			name:        "long name, shared workspace: cold start, hostname on the Sandbox",
+			sessionName: longName, sharedWorkspace: true, wantAdopted: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, c := newTestRuntime(t)
+			class := warmPoolFor(t, rt, "demo-class")
+			sess := newSession(tc.sessionName)
+			if tc.sharedWorkspace {
+				sess = sessionWithSharedWorkspace(t, c)
+				sess.Name = tc.sessionName
+			}
+
+			h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: class})
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.wantAdopted, h.Prewarmed)
+			if tc.wantAdopted {
+				assert.Len(t, listClaims(t, c), 1, "adoption is a claim against the class's warm pool")
+				assert.Empty(t, listSandboxes(t, c), "adoption creates no Sandbox of its own")
+				return
+			}
+			assert.Empty(t, listClaims(t, c), "a session that adds to the class shape must not claim")
+			assert.Equal(t, podspec.HostnameFor(podspec.PodNameFor(sess)),
+				getSandbox(t, c, sess).Spec.PodTemplate.Spec.Hostname,
+				"the cold Sandbox's pod IS named for the session, so it carries the bounded hostname")
+		})
+	}
+}
+
 // SECURITY. AP's per-session sandbox NetworkPolicy selects the sandbox POD by
 // agentprimitives.authzed.com/session (pkg/controllers/agentsession/netpol.go).
 // podspec.BuildClassSpec returns a bare PodSpec with NO ObjectMeta, so a

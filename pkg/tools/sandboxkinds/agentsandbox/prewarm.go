@@ -260,8 +260,9 @@ func (r *Runtime) SweepOrphanedPools(ctx context.Context, className string, clas
 //
 // A false return with a nil error is an ORDINARY COLD START, not a failure —
 // no prewarming CRDs, no pool for the class, or a session whose rendered
-// PodSpec is not the class's. Each still gets a correct sandbox, just not an
-// instant one, so none sets a Failed condition or logs at error level.
+// PodSpec is not the class's (its pod identity aside; see the first equality
+// below). Each still gets a correct sandbox, just not an instant one, so none
+// sets a Failed condition or logs at error level.
 func (r *Runtime) tryAdopt(
 	ctx context.Context, req sandboxkinds.EnsureRequest, p *corev1.Pod, claimName string,
 ) (bool, error) {
@@ -293,9 +294,21 @@ func (r *Runtime) tryAdopt(
 	// the only one that can catch a toolchain mismatch — both sides here render
 	// from the session's own ResolvedToolchains.
 	//
+	// The session side is compared WITHOUT its pod identity
+	// (podspec.WithoutPodIdentity): the hostname Build gives a pod named past
+	// 63 bytes is derived from the session's own pod name, and an adopted
+	// sandbox never takes that name. Its pod keeps the name the pool generated
+	// for it, which the API server bounds to 63 bytes (a generateName), so its
+	// default hostname already fits a DNS label. Counting the hostname would
+	// cold-start every long-named session, a delegated child above all, over a
+	// field describing a pod that adoption never creates. podspec owns which
+	// fields are identity, so this is still not a list kept here, and only the
+	// session side is stripped: a class spec that somehow carried one would
+	// still read as a difference.
+	//
 	// equality.Semantic, not reflect.DeepEqual, so equivalent resource.Quantity
 	// values ("1" and "1000m") do not read as a difference.
-	if !equality.Semantic.DeepEqual(p.Spec, classSpec) {
+	if !equality.Semantic.DeepEqual(podspec.WithoutPodIdentity(p.Spec), classSpec) {
 		return false, nil
 	}
 

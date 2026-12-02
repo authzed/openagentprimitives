@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -44,4 +45,31 @@ func HostnameFor(podName string) string {
 		prefix = strings.ReplaceAll(prefix, "--", "-")
 	}
 	return strings.TrimRight(prefix, "-") + suffix
+}
+
+// applyPodIdentity sets the PodSpec fields that follow from WHICH pod this is
+// (its own name) rather than from what the session or its class asked the pod
+// to be. Today that is the hostname alone. A field added here must also be
+// cleared in WithoutPodIdentity; TestWithoutPodIdentity_* holds the two
+// together.
+func applyPodIdentity(pod *corev1.Pod) {
+	pod.Spec.Hostname = HostnameFor(pod.Name)
+}
+
+// WithoutPodIdentity returns spec with every field applyPodIdentity sets
+// cleared: the SHAPE Build rendered, without the identity of the one pod it
+// rendered it for.
+//
+// It exists for a consumer that asks "would a pod built for this session look
+// like that other pod", where the other pod runs under a different name: a
+// pre-warmed sandbox handed to the session keeps the name its pool gave it, so
+// a hostname derived from the session's own pod name describes a pod that will
+// never exist and must not count as a difference. Everything else Build adds
+// (workspace, mounts, env) stays in the result and still counts.
+//
+// spec is taken by value and only a string field is cleared, so the caller's
+// PodSpec is not modified.
+func WithoutPodIdentity(spec corev1.PodSpec) corev1.PodSpec {
+	spec.Hostname = ""
+	return spec
 }
