@@ -48,8 +48,8 @@ func crmctlTool() *sandbox.SandboxTool {
 }
 
 // TestToolCallAuthz_SandboxSubcommandTheToolspecExcludes drives the real
-// tool-call authorization hook, wired the way the Loop wires it, over a real
-// sandbox tool. It is the end-to-end form of the rule the AgentClass controller
+// undispatchable-call and tool-call authorization hooks, wired the way the Loop
+// wires them, over a real sandbox tool. It is the end-to-end form of the rule the AgentClass controller
 // relies on at admission: a subcommand a class's toolspec excludes is never
 // authorized, so a check it names can never raise an approval.
 //
@@ -105,13 +105,19 @@ func TestToolCallAuthz_SandboxSubcommandTheToolspecExcludes(t *testing.T) {
 				return &pipeline.ApprovalAsk{Kind: "tool_call"}, nil
 			}
 
-			dec := hooks.NewToolCallAuthz(deps).Eval(context.Background(), pipeline.Input{
+			in := pipeline.Input{
 				Point: pipeline.PreToolCall,
 				Tool: &pipeline.ToolCallInfo{
 					Name: tl.Name(),
 					Args: json.RawMessage(`{"operation_id":"op-1","_reason":"demo","args":` + tc.argv + `}`),
 				},
-			})
+			}
+			// The two hooks in pipeline order, stopping at the first deny as the
+			// executor does.
+			dec := hooks.NewUndispatchableCall(deps).Eval(context.Background(), in)
+			if dec.Verdict != pipeline.Deny {
+				dec = hooks.NewToolCallAuthz(deps).Eval(context.Background(), in)
+			}
 
 			assert.Equal(t, tc.wantVerdict, dec.Verdict, "reason=%s", dec.Reason)
 			assert.Equal(t, tc.wantAsk, dec.Approval != nil, "approval ask on the decision")

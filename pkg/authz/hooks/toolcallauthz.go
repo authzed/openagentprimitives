@@ -85,14 +85,13 @@ type ToolCallAuthzDeps struct {
 	NormalizeArgs func(in pipeline.Input, argsMap map[string]any) map[string]any
 	// RefuseCall reports a call that can never be dispatched, with the reason to
 	// hand back (tool.CallRefuser, resolved by tool name in the runner). nil, or
-	// refused=false, means the call is authorized as usual.
+	// refused=false, means the call is gated as usual.
 	//
-	// It is consulted BEFORE the check, and a refusal is final in every mode
-	// this hook acts in: the call is denied outright, with no check, no approval
-	// ask and no permissive bypass. That ordering is the point. Dispatch would
-	// refuse such a call anyway, but dispatch comes after this hook, and an ask
-	// raised here for a call that cannot run is at best a pointless card and at
-	// worst an approval nobody can be routed.
+	// ToolCallAuthz does not consult it. It is read by UndispatchableCall, the
+	// hook built from these same deps that runs ahead of every gate able to ask
+	// a human or write a record about a call — this one included. It lives on
+	// this struct because recording the refusal needs exactly what recording a
+	// check needs: the permission, the normalized arguments, the inputs.
 	RefuseCall func(toolName string, args map[string]any) (reason string, refused bool)
 	// RecordDecision records the authz decision to the authzdecision memory
 	// kind. nil-safe (no-op when nil).
@@ -175,15 +174,6 @@ func (h *ToolCallAuthz) Eval(ctx context.Context, in pipeline.Input) pipeline.De
 		}
 	}
 	argsMap = unwrapEnvelope(argsMap)
-
-	// A call the tool itself says can never be dispatched is refused here,
-	// before anything is checked or asked. Like permission resolution below, it
-	// reads the RAW argv.
-	if h.d.RefuseCall != nil {
-		if reason, refused := h.d.RefuseCall(in.Tool.Name, argsMap); refused {
-			return h.refuseUndispatchable(ctx, in, argsMap, reason)
-		}
-	}
 
 	// Permission resolution reads the RAW argv, and must run BEFORE
 	// normalization.
@@ -335,47 +325,6 @@ func (h *ToolCallAuthz) Eval(ctx context.Context, in pipeline.Input) pipeline.De
 		return pipeline.Decision{Verdict: pipeline.Deny, Reason: res.Message}
 	}
 	return pipeline.Decision{}
-}
-
-// refuseUndispatchable denies a call its tool reported as undispatchable, and
-// records the refusal.
-//
-// It is a plain Deny on purpose. Returning an authorization denial would hand
-// the call to everything a denial can become: an approval ask under enforcing,
-// and under permissive a logged pass — which would let a call the toolspec
-// excludes proceed to dispatch on the strength of a mode about something else.
-//
-// The permission is resolved only to give the audit record its resource type
-// and permission: the record says which check the call WOULD have faced and
-// that it was refused before that check ran. No check is made. A permission
-// that does not resolve changes nothing about the refusal; the record is then
-// skipped, since there is no check to describe, and that is logged.
-func (h *ToolCallAuthz) refuseUndispatchable(ctx context.Context, in pipeline.Input, argsMap map[string]any, reason string) pipeline.Decision {
-	h.d.Logger.Info("authz: tool call can never be dispatched; refused before any check or approval",
-		"tool", in.Tool.Name, "mode", h.d.Mode, "reason", reason)
-	if h.d.RecordDecision != nil {
-		perm, err := h.d.ResolvePermission(in.Tool.Name, argsMap)
-		if err != nil {
-			h.d.Logger.Info("authz: undispatchable call's permission did not resolve; the refusal is not recorded as an authz decision",
-				"tool", in.Tool.Name, "err", err.Error())
-		} else {
-			named := argsMap
-			if h.d.NormalizeArgs != nil {
-				if n := h.d.NormalizeArgs(in, argsMap); n != nil {
-					named = n
-				}
-			}
-			var inputs authz.Inputs
-			if h.d.BuildInputs != nil {
-				inputs = h.d.BuildInputs(in, named, perm)
-			}
-			// EnforceAlways: the refusal holds whatever toolCalls.mode says,
-			// and the record must not read as a denial permissive let through.
-			h.d.RecordDecision(ctx, in.Tool.Name, perm,
-				authz.Result{Outcome: authz.OutcomeDenied, Message: reason, EnforceOverride: authz.EnforceAlways}, inputs)
-		}
-	}
-	return pipeline.Decision{Verdict: pipeline.Deny, Reason: reason}
 }
 
 // explainPrecondition turns a bare denial into an explained one when a SLOT

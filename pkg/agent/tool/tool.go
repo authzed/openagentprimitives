@@ -524,14 +524,16 @@ type PerCallPermission interface {
 // CallRefuser is an optional Tool capability: say, from one call's arguments
 // alone, that the call can never be dispatched.
 //
-// It exists because authorization runs BEFORE dispatch. A sandbox tool covers a
+// It exists because the gates run BEFORE dispatch. A sandbox tool covers a
 // whole CLI, and its toolspec admits only some of the toolkit's subcommands;
-// the validator refuses the rest when the call is dispatched. But the
-// tool-call authorization hook resolves a permission and can ask a human for
-// approval first, so a call that was never going to run could still raise a
-// card — and, where the checked type has no standing, dead-end in an approval
-// nobody can be routed. A tool that knows a call is undispatchable says so
-// here, and the hook refuses it outright: no check, no ask, no binding.
+// the validator refuses the rest when the call is dispatched. But the plan
+// gate and the tool-call authorization hook each resolve a permission for the
+// call first and can ask a human about it, so a call that was never going to
+// run could still raise a card — and, where the checked type has no standing,
+// dead-end in an approval nobody can be routed. A tool that knows a call is
+// undispatchable says so here, and the pipeline refuses it ahead of every such
+// gate (pkg/authz/hooks.UndispatchableCall): no record against the plan, no
+// check, no ask, no binding.
 //
 // refused=true is a hard refusal in every tool-call mode. It is NOT an
 // authorization denial that permissive mode may let through: nothing about who

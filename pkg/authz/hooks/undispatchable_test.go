@@ -19,14 +19,24 @@ type recordedDecision struct {
 	res  authz.Result
 }
 
-// TestToolCallAuthz_UndispatchableCall pins what the hook does with a call its
+// evalRefusalThenAuthz runs the two hooks in pipeline order — UndispatchableCall
+// ahead of ToolCallAuthz, both from one set of deps as the runner builds them —
+// and stops at the first deny, as the executor does.
+func evalRefusalThenAuthz(deps hooks.ToolCallAuthzDeps, in pipeline.Input) pipeline.Decision {
+	if dec := hooks.NewUndispatchableCall(deps).Eval(context.Background(), in); dec.Verdict == pipeline.Deny {
+		return dec
+	}
+	return hooks.NewToolCallAuthz(deps).Eval(context.Background(), in)
+}
+
+// TestUndispatchableCall_AheadOfToolCallAuthz pins what happens to a call its
 // tool says can never be dispatched — a subcommand the toolspec excludes — when
 // the check that call would face is one that asks a human on denial.
 //
-// Refused, it must be a plain deny in every mode the hook acts in: no check,
-// no approval ask, and no permissive pass. Not refused, the hook behaves exactly
-// as it did before the refusal existed.
-func TestToolCallAuthz_UndispatchableCall(t *testing.T) {
+// Refused, it must be a plain deny whatever the tool-call mode: no check, no
+// approval ask, and no permissive pass. Not refused, tool-call authorization
+// behaves exactly as it did before the refusal existed.
+func TestUndispatchableCall_AheadOfToolCallAuthz(t *testing.T) {
 	const reason = `gitlike_gh: subcommand "admin purge" of crmctl is not allowed by toolspec "crm-read"`
 	// A readwrite check on a type with no standing: denied, it asks in
 	// enforcing mode and proceeds in permissive.
@@ -76,7 +86,7 @@ func TestToolCallAuthz_UndispatchableCall(t *testing.T) {
 			var asksBuilt int
 			var recorded []recordedDecision
 			var refuseSawArgs map[string]any
-			h := hooks.NewToolCallAuthz(hooks.ToolCallAuthzDeps{
+			deps := hooks.ToolCallAuthzDeps{
 				Mode:              tc.mode,
 				Checker:           chk,
 				ResolvePermission: permResolverFor(perm),
@@ -94,9 +104,9 @@ func TestToolCallAuthz_UndispatchableCall(t *testing.T) {
 				RecordDecision: func(_ context.Context, _ string, p authz.Permission, res authz.Result, _ authz.Inputs) {
 					recorded = append(recorded, recordedDecision{perm: p, res: res})
 				},
-			})
+			}
 
-			dec := h.Eval(context.Background(), pipeline.Input{
+			dec := evalRefusalThenAuthz(deps, pipeline.Input{
 				Point: pipeline.PreToolCall,
 				Tool: &pipeline.ToolCallInfo{
 					Name: "gitlike_gh",
@@ -128,24 +138,82 @@ func TestToolCallAuthz_UndispatchableCall(t *testing.T) {
 
 // A refusal does not depend on the permission resolving: the call cannot run
 // either way. The audit record is skipped, since there is no check to describe.
-func TestToolCallAuthz_UndispatchableCall_PermissionDoesNotResolve(t *testing.T) {
-	recorded := 0
-	h := hooks.NewToolCallAuthz(hooks.ToolCallAuthzDeps{
-		Mode:    "enforcing",
-		Checker: &fakeChecker{},
-		ResolvePermission: func(string, map[string]any) (authz.Permission, error) {
-			return authz.Permission{}, assert.AnError
+// The same holds under toolCalls.mode disabled, which records no authz
+// decisions at all — the refusal itself still stands there, because the plan
+// gate can be on while tool-call authorization is off.
+func TestUndispatchableCall_RefusesEvenWhenNothingCanBeRecorded(t *testing.T) {
+	resolves := permResolverFor(authz.Permission{
+		StateImpact: authz.Readwrite,
+		Check:       &authz.PermissionCheck{ResourceType: "ledger_access", Permission: "write"},
+	})
+	cases := []struct {
+		name    string
+		mode    string
+		resolve func(string, map[string]any) (authz.Permission, error)
+	}{
+		{
+			name: "enforcing, permission does not resolve: denied, nothing recorded",
+			mode: "enforcing",
+			resolve: func(string, map[string]any) (authz.Permission, error) {
+				return authz.Permission{}, assert.AnError
+			},
 		},
-		RefuseCall:     func(string, map[string]any) (string, bool) { return "cannot run", true },
-		RecordDecision: func(context.Context, string, authz.Permission, authz.Result, authz.Inputs) { recorded++ },
-	})
+		{name: "disabled: denied, nothing recorded", mode: "disabled", resolve: resolves},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded := 0
+			h := hooks.NewUndispatchableCall(hooks.ToolCallAuthzDeps{
+				Mode:              tc.mode,
+				ResolvePermission: tc.resolve,
+				RefuseCall:        func(string, map[string]any) (string, bool) { return "cannot run", true },
+				RecordDecision:    func(context.Context, string, authz.Permission, authz.Result, authz.Inputs) { recorded++ },
+			})
 
-	dec := h.Eval(context.Background(), pipeline.Input{
-		Point: pipeline.PreToolCall,
-		Tool:  &pipeline.ToolCallInfo{Name: "gitlike_gh", Args: json.RawMessage(`{}`)},
-	})
+			dec := h.Eval(context.Background(), pipeline.Input{
+				Point: pipeline.PreToolCall,
+				Tool:  &pipeline.ToolCallInfo{Name: "gitlike_gh", Args: json.RawMessage(`{}`)},
+			})
 
-	assert.Equal(t, pipeline.Deny, dec.Verdict)
-	assert.Equal(t, "cannot run", dec.Reason)
-	assert.Zero(t, recorded)
+			assert.Equal(t, pipeline.Deny, dec.Verdict)
+			assert.Equal(t, "cannot run", dec.Reason)
+			assert.Zero(t, recorded)
+		})
+	}
+}
+
+// The hook judges only what it can read and only what a tool refuses.
+func TestUndispatchableCall_StandsAside(t *testing.T) {
+	refuses := func(string, map[string]any) (string, bool) { return "cannot run", true }
+	cases := []struct {
+		name   string
+		refuse func(string, map[string]any) (string, bool)
+		in     pipeline.Input
+	}{
+		{
+			name:   "no tool on the input: allowed through",
+			refuse: refuses,
+			in:     pipeline.Input{Point: pipeline.PreToolCall},
+		},
+		{
+			name:   "arguments that do not parse: allowed through, tool-call authorization denies them fail-closed",
+			refuse: refuses,
+			in:     pipeline.Input{Tool: &pipeline.ToolCallInfo{Name: "gitlike_gh", Args: json.RawMessage(`{not json`)}},
+		},
+		{
+			name: "no refuser wired: allowed through",
+			in:   pipeline.Input{Tool: &pipeline.ToolCallInfo{Name: "gitlike_gh", Args: json.RawMessage(`{}`)}},
+		},
+		{
+			name:   "tool does not refuse: allowed through",
+			refuse: func(string, map[string]any) (string, bool) { return "", false },
+			in:     pipeline.Input{Tool: &pipeline.ToolCallInfo{Name: "gitlike_gh", Args: json.RawMessage(`{}`)}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := hooks.NewUndispatchableCall(hooks.ToolCallAuthzDeps{Mode: "enforcing", RefuseCall: tc.refuse})
+			assert.Equal(t, pipeline.Decision{}, h.Eval(context.Background(), tc.in))
+		})
+	}
 }

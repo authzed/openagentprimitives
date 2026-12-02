@@ -311,8 +311,8 @@ func (l *Loop) permissionForTool(t tool.Tool, argsMap map[string]any) (authz.Per
 
 // refuseUndispatchableCall asks the named tool whether this call can never be
 // dispatched (tool.CallRefuser). A tool that does not implement it, or is not
-// registered, refuses nothing here. The tool-call authorization hook consults
-// it before it resolves a permission to check.
+// registered, refuses nothing here. The undispatchable_call hook consults it
+// ahead of every gate that would otherwise act on the call.
 func (l *Loop) refuseUndispatchableCall(toolName string, args map[string]any) (string, bool) {
 	t, ok := l.lookupTool(toolName)
 	if !ok {

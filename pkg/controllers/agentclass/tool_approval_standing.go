@@ -137,21 +137,22 @@ type permissionSource struct {
 //
 // What makes skipping the rest SAFE is not the dispatch-time validator. The
 // validator does refuse an excluded subcommand, and an argv matching no
-// subcommand at all, but it runs after the tool-call authorization hook — and
-// the hook is where an approval is raised. The layer this narrowing relies on
-// is the hook itself: before it resolves any permission it asks the tool
-// whether the call can be dispatched (tool.CallRefuser, implemented by
-// pkg/agent/tool/sandbox.SandboxTool.RefuseCall over the same
-// AllowsSubcommand), and refuses an excluded or unmatched call outright, in
-// enforcing and permissive mode alike, with no check and no approval ask. A
-// check this walk skips is therefore one no call is ever authorized against.
-// The validator remains the backstop behind it.
+// subcommand at all, but it runs after the gates — and a gate is where an
+// approval is raised. The layer this narrowing relies on is the first of them:
+// the runner's undispatchable_call hook (pkg/authz/hooks.UndispatchableCall)
+// asks the tool whether the call can be dispatched (tool.CallRefuser,
+// implemented by pkg/agent/tool/sandbox.SandboxTool.RefuseCall over the same
+// AllowsSubcommand) and refuses an excluded or unmatched call outright, in
+// every tool-call mode, before the plan gate or tool-call authorization
+// resolves a permission for it. No check runs and nothing is asked. A check
+// this walk skips is therefore one no call is ever authorized against. The
+// validator remains the backstop behind it.
 //
 // Per reachable subcommand, a call resolves to one of its argument variants or
 // to its fallback — its own permission, or the toolkit-wide default when it
 // declares none (SandboxTool.PermissionForCall). The default therefore counts
 // only when a reachable subcommand inherits it: the one other way to resolve
-// to it, an argv matching no subcommand, is among the calls the hook refuses.
+// to it, an argv matching no subcommand, is among the calls that hook refuses.
 // A toolkit not in toolkits could not be resolved for this class; what gates
 // its toolspec is unknown here and is reported where the toolkit is resolved.
 //
