@@ -218,8 +218,16 @@ func TestBuildProbePod_HostnameFitsADNSLabel(t *testing.T) {
 		{name: "pod name of exactly 63 bytes: hostname left to the kubelet", toolbox: fits},
 		{name: "pod name of 64 bytes: explicit hostname that fits", toolbox: fits + "b", wantSet: true},
 		{
-			name:    "longest name the probe label allows: explicit hostname that fits",
+			name:    "name at the label limit: explicit hostname that fits",
 			toolbox: strings.Repeat("a", validation.LabelValueMaxLength), wantSet: true,
+		},
+		{
+			name:    "name past the label limit: explicit hostname, and a label that is still valid",
+			toolbox: strings.Repeat("a", validation.LabelValueMaxLength+1), wantSet: true,
+		},
+		{
+			name:    "long dotted name: explicit hostname, and a label that is still valid",
+			toolbox: "team.fixture." + strings.Repeat("a", 120), wantSet: true,
 		},
 	}
 	for _, tc := range cases {
@@ -234,11 +242,21 @@ func TestBuildProbePod_HostnameFitsADNSLabel(t *testing.T) {
 
 			assert.Equal(t, podspec.HostnameFor(pod.Name), pod.Spec.Hostname,
 				"the hostname must be derived from the pod's own name")
+			for k, v := range pod.Labels {
+				assert.Empty(t, validation.IsValidLabelValue(v), "label %s=%q must be a valid label value", k, v)
+			}
+			assert.Equal(t, pod.Labels[probePodLabelKey],
+				buildProbeNetworkPolicy(cr, "spicebox-system").Spec.PodSelector.MatchLabels[probePodLabelKey],
+				"the probe's NetworkPolicy must select the value the pod is actually labelled with")
 			if !tc.wantSet {
 				assert.Empty(t, pod.Spec.Hostname)
+				assert.NotContains(t, pod.Labels, spiceboxv1alpha1.LabelPodHostname)
+				assert.NotContains(t, pod.Annotations, spiceboxv1alpha1.AnnotationPodHostnameSource)
 				return
 			}
 			assert.Empty(t, validation.IsDNS1123Label(pod.Spec.Hostname))
+			assert.Equal(t, pod.Spec.Hostname, pod.Labels[spiceboxv1alpha1.LabelPodHostname])
+			assert.Equal(t, pod.Name, pod.Annotations[spiceboxv1alpha1.AnnotationPodHostnameSource])
 		})
 	}
 }

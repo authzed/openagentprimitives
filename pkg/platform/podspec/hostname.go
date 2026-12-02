@@ -1,18 +1,12 @@
 package podspec
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"strings"
-
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
-)
 
-// hostnameHashHexLen is how many hex characters of a hash of the FULL pod name
-// HostnameFor appends when it shortens one. Truncation alone is not injective:
-// two pods whose names share a long prefix would get the same hostname. 32
-// bits makes that collision negligible.
-const hostnameHashHexLen = 8
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
+)
 
 // HostnameFor returns the spec.hostname to set on a pod named podName, or ""
 // when the pod name already serves.
@@ -36,12 +30,35 @@ func HostnameFor(podName string) string {
 	if len(podName) <= validation.DNS1123LabelMaxLength {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(podName))
-	suffix := "-" + hex.EncodeToString(sum[:])[:hostnameHashHexLen]
-	keep := validation.DNS1123LabelMaxLength - len(suffix)
-	prefix := strings.ReplaceAll(podName[:keep], ".", "-")
-	for strings.Contains(prefix, "--") {
-		prefix = strings.ReplaceAll(prefix, "--", "-")
+	return boundedname.Shorten(podName, validation.DNS1123LabelMaxLength)
+}
+
+// ApplyHostname gives pod the hostname its name calls for and, when that is a
+// shortened one, the metadata that ties the hostname back to the pod. It is
+// the ONE place a pod builder sets spec.hostname, so the hostname and the keys
+// recording it cannot drift apart.
+//
+// For a pod whose name fits a DNS label it does nothing at all: no hostname,
+// no label, no annotation, so such a pod is built exactly as it was before.
+// Otherwise it sets spec.hostname to HostnameFor(pod.Name), the
+// LabelPodHostname label to that hostname (so the pod can be selected by the
+// hostname a log line or an external system shows), and the
+// AnnotationPodHostnameSource annotation to the full pod name.
+//
+// Call it once the pod's name is final, and before copying pod.Labels or
+// pod.Annotations anywhere else (a Sandbox's pod template, for one).
+func ApplyHostname(pod *corev1.Pod) {
+	hostname := HostnameFor(pod.Name)
+	if hostname == "" {
+		return
 	}
-	return strings.TrimRight(prefix, "-") + suffix
+	pod.Spec.Hostname = hostname
+	if pod.Labels == nil {
+		pod.Labels = map[string]string{}
+	}
+	pod.Labels[spiceboxv1alpha1.LabelPodHostname] = hostname
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[spiceboxv1alpha1.AnnotationPodHostnameSource] = pod.Name
 }

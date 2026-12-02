@@ -127,33 +127,67 @@ func TestConformance_AgentSandbox(t *testing.T) {
 		},
 		// The pod is never created by this backend: the agent-sandbox Sandbox
 		// controller names it after the Sandbox and builds it from the
-		// Sandbox's pod template, so that pair is what a direct Sandbox yields.
+		// Sandbox's pod template, spec and metadata alike, so that is what a
+		// direct Sandbox yields.
 		//
 		// A pre-warmed handle names a SandboxClaim instead. No controller runs
 		// here, so nothing is ever bound, which is the pool with nothing ready:
 		// there the claim controller cold-starts a Sandbox named after the
-		// claim from the pool's class-only template, and a claim cannot add a
-		// hostname to it. So the pod takes the claim's name and no hostname. A
-		// pooled sandbox handed over instead keeps a pool-generated name, which
-		// the API server already bounds to a DNS label.
-		SessionPod: func(ctx context.Context, h sandboxkinds.Handle) (string, string, error) {
+		// claim from the pool's class-only template, and the only thing a claim
+		// adds to the pod is its additionalPodMetadata. So the pod takes the
+		// claim's name, that metadata, and no hostname. A pooled sandbox handed
+		// over instead keeps a pool-generated name, which the API server
+		// already bounds to a DNS label.
+		SessionPod: func(ctx context.Context, h sandboxkinds.Handle) (conformance.SessionPod, error) {
 			ns, name, err := sandboxkinds.ResolveHandle(h, agentsandbox.KindName)
 			if err != nil {
-				return "", "", err
+				return conformance.SessionPod{}, err
 			}
 			key := types.NamespacedName{Namespace: ns, Name: name}
 			if h.Prewarmed {
 				var claim sandboxextv1beta1.SandboxClaim
 				if err := env.Client.Get(ctx, key, &claim); err != nil {
-					return "", "", fmt.Errorf("get sandbox claim %s: %w", key, err)
+					return conformance.SessionPod{}, fmt.Errorf("get sandbox claim %s: %w", key, err)
 				}
-				return claim.Name, "", nil
+				return conformance.SessionPod{
+					Name:        claim.Name,
+					Labels:      claim.Spec.AdditionalPodMetadata.Labels,
+					Annotations: claim.Spec.AdditionalPodMetadata.Annotations,
+				}, nil
 			}
 			var sb sandboxv1beta1.Sandbox
 			if err := env.Client.Get(ctx, key, &sb); err != nil {
-				return "", "", fmt.Errorf("get sandbox %s: %w", key, err)
+				return conformance.SessionPod{}, fmt.Errorf("get sandbox %s: %w", key, err)
 			}
-			return sb.Name, sb.Spec.PodTemplate.Spec.Hostname, nil
+			return conformance.SessionPod{
+				Name:        sb.Name,
+				Hostname:    sb.Spec.PodTemplate.Spec.Hostname,
+				Labels:      sb.Spec.PodTemplate.ObjectMeta.Labels,
+				Annotations: sb.Spec.PodTemplate.ObjectMeta.Annotations,
+			}, nil
+		},
+		// A Sandbox carries its pod's labels on its own metadata as well as on
+		// the pod template, so the API server can select it by them. A match
+		// counts only when the template agrees, since the template is what the
+		// pod is actually built from.
+		FindByPodLabels: func(ctx context.Context, namespace string, labels map[string]string) ([]string, error) {
+			var sandboxes sandboxv1beta1.SandboxList
+			if err := env.Client.List(ctx, &sandboxes,
+				client.InNamespace(namespace), client.MatchingLabels(labels)); err != nil {
+				return nil, fmt.Errorf("list sandboxes in %s: %w", namespace, err)
+			}
+			var names []string
+			for i := range sandboxes.Items {
+				templateLabels := sandboxes.Items[i].Spec.PodTemplate.ObjectMeta.Labels
+				matches := true
+				for k, v := range labels {
+					matches = matches && templateLabels[k] == v
+				}
+				if matches {
+					names = append(names, sandboxes.Items[i].Name)
+				}
+			}
+			return names, nil
 		},
 		// Counts SandboxWarmPool + SandboxTemplate objects owned by className in
 		// namespace, so conformance.go can prove SweepOrphanedPools actually

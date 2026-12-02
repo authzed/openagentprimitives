@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/harness/apnative"
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
 
 func TestBuildRunnerPod_LongNameGetsADNSLabelHostname(t *testing.T) {
@@ -21,6 +22,9 @@ func TestBuildRunnerPod_LongNameGetsADNSLabelHostname(t *testing.T) {
 	require.Greater(t, len(pod.Name), 63, "fixture pod name must be over the hostname limit")
 	require.NotEmpty(t, pod.Spec.Hostname, "a pod named past 63 bytes must not leave its hostname to truncation")
 	assert.Empty(t, validation.IsDNS1123Label(pod.Spec.Hostname), "hostname %q must be a DNS label", pod.Spec.Hostname)
+	assert.Equal(t, pod.Spec.Hostname, pod.Labels[spiceboxv1alpha1.LabelPodHostname],
+		"the pod must be selectable by the hostname it boots under")
+	assert.Equal(t, pod.Name, pod.Annotations[spiceboxv1alpha1.AnnotationPodHostnameSource])
 }
 
 func TestBuildRunnerPod_ShortNameLeavesHostnameToTheKubelet(t *testing.T) {
@@ -28,4 +32,6 @@ func TestBuildRunnerPod_ShortNameLeavesHostnameToTheKubelet(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, pod.Spec.Hostname)
+	assert.NotContains(t, pod.Labels, spiceboxv1alpha1.LabelPodHostname)
+	assert.NotContains(t, pod.Annotations, spiceboxv1alpha1.AnnotationPodHostnameSource)
 }

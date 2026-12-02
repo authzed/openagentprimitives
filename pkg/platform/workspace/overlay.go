@@ -16,7 +16,12 @@ const overlayCutDeadlineSeconds = 900 // 15m
 
 // OverlayCutJobName is the deterministic Job name for cutting a WorkspaceSource
 // base into the dst (session workspace) PVC.
-func OverlayCutJobName(dst PVCRef) string { return "ws-overlay-" + dst.Name }
+//
+// Bounded like the snapshot Jobs (boundedJobName): dst is "<session>-workspace",
+// so the bare concatenation passes the 63 bytes a Job name may have for a
+// session named with 43 or more, and the API server then refuses the Job on
+// every reconcile with nothing reported on the session.
+func OverlayCutJobName(dst PVCRef) string { return boundedJobName("ws-overlay-" + dst.Name) }
 
 // BuildOverlayCutJob constructs the one-shot Job that reflink-copies the
 // materialized checkout at <base>/<checkoutSubdir> into the dst PVC's root —

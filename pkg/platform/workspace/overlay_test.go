@@ -8,6 +8,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A Job's name is stamped onto its pods as a label, so it may not pass 63
+// bytes, and the destination is "<session>-workspace".
+func TestOverlayCutJobName_FitsAJobName(t *testing.T) {
+	const fixed = len("ws-overlay-") + len("-workspace")
+	cases := []struct {
+		name        string
+		sessionName string
+		wantRaw     bool
+	}{
+		{name: "short session: the plain name", sessionName: "sess1", wantRaw: true},
+		{name: "job name of 62 bytes: the plain name", sessionName: strings.Repeat("a", 62-fixed), wantRaw: true},
+		{name: "job name of exactly 63 bytes: the plain name", sessionName: strings.Repeat("a", 63-fixed), wantRaw: true},
+		{name: "job name of 64 bytes: bounded", sessionName: strings.Repeat("a", 64-fixed)},
+		{name: "longest session name: bounded", sessionName: strings.Repeat("a", 63)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := PVCRef{Namespace: "team-a", Name: tc.sessionName + "-workspace"}
+
+			got := OverlayCutJobName(dst)
+
+			assert.LessOrEqual(t, len(got), 63)
+			assert.Equal(t, got, OverlayCutJobName(dst), "must be a pure function of the destination")
+			if tc.wantRaw {
+				assert.Equal(t, "ws-overlay-"+dst.Name, got)
+			}
+		})
+	}
+	assert.NotEqual(t,
+		OverlayCutJobName(PVCRef{Name: strings.Repeat("a", 60) + "-one-workspace"}),
+		OverlayCutJobName(PVCRef{Name: strings.Repeat("a", 60) + "-two-workspace"}),
+		"sessions sharing a long prefix must not share a Job")
+}
+
 func TestBuildOverlayCutJob(t *testing.T) {
 	job := BuildOverlayCutJob(
 		CPByPodConfig{Image: "busybox:1.36", ServiceAccount: "ap-snapshotter"},

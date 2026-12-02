@@ -795,6 +795,9 @@ func TestBuildSidecarPod_LongNameGetsADNSLabelHostname(t *testing.T) {
 
 	require.Greater(t, len(pod.Name), 63, "fixture pod name must be over the hostname limit")
 	assert.Equal(t, "subreq-chat-fixture-agent-0123abcd-x7k2p-child-sidecar-d9ebfc4b", pod.Spec.Hostname)
+	assert.Equal(t, pod.Spec.Hostname, pod.Labels[spiceboxv1alpha1.LabelPodHostname],
+		"the pod must be selectable by the hostname it boots under")
+	assert.Equal(t, pod.Name, pod.Annotations[spiceboxv1alpha1.AnnotationPodHostnameSource])
 }
 
 func TestBuildSidecarPod_ShortNameLeavesHostnameToTheKubelet(t *testing.T) {
@@ -803,4 +806,6 @@ func TestBuildSidecarPod_ShortNameLeavesHostnameToTheKubelet(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, pod.Spec.Hostname)
+	assert.NotContains(t, pod.Labels, spiceboxv1alpha1.LabelPodHostname)
+	assert.NotContains(t, pod.Annotations, spiceboxv1alpha1.AnnotationPodHostnameSource)
 }

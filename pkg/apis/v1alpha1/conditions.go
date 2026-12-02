@@ -1137,6 +1137,39 @@ const (
 	LabelOutputChannelKey = "channel.agentprimitives.authzed.com/output-key"
 )
 
+// LabelPodHostname and AnnotationPodHostnameSource tie a pod's SHORTENED
+// hostname back to the pod.
+//
+// A hostname is one DNS label of at most 63 bytes, and pod names here are
+// composed (a session name plus a per-pod suffix), so a pod named past 63 bytes
+// is given an explicit spec.hostname: a readable prefix of its name plus a hash
+// of the whole name (podspec.HostnameFor). That hostname is what the workload
+// sees, logs, and may register itself under in another system, and the pod's
+// name can no longer be read off it.
+//
+// LabelPodHostname carries the hostname itself, so it can be SELECTED on:
+// `kubectl get pods -A -l agentprimitives.authzed.com/hostname=<hostname>`
+// finds the pod a log line or an external registration names. A shortened
+// hostname is at most 63 bytes of lowercase alphanumerics and dashes, which is
+// a valid label value by construction. AnnotationPodHostnameSource carries the
+// full pod name the hostname was derived from, which a label cannot hold. From
+// the pod, its owner reference and session label lead to the session, and the
+// session's spec.parent / spec.forkedFrom to its parent.
+//
+// Both are stamped by podspec.ApplyHostname, in the same step that sets
+// spec.hostname, and ONLY when it sets one: a pod whose name already fits a DNS
+// label has its name as its hostname, carries neither key, and is built
+// byte-identically to a pod from before these existed. Both are pure functions
+// of the pod's name, so a re-apply is byte-identical.
+//
+// On the agent-sandbox backend the pod is created by that project's own
+// controller from the Sandbox's pod template; the keys ride the template's
+// metadata onto the pod, and the label is also on the Sandbox object itself.
+const (
+	LabelPodHostname            = "agentprimitives.authzed.com/hostname"
+	AnnotationPodHostnameSource = "agentprimitives.authzed.com/hostname-source"
+)
+
 // PinDriftCondition reports whether a dependency's live identity diverged
 // from its recorded pin baseline. Shared by every pinned-dependency CR
 // (MCPServer and SidecarToolbox today).

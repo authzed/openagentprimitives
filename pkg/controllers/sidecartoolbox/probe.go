@@ -25,6 +25,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 const (
@@ -440,7 +441,7 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 		})
 	}
 	ttl := probeTimeoutSeconds(cr)
-	return &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: cr.Namespace,
@@ -452,21 +453,21 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 				Controller:         pointerTrue(),
 				BlockOwnerDeletion: pointerTrue(),
 			}},
-			Labels: map[string]string{probePodLabelKey: cr.Name},
+			Labels: map[string]string{probePodLabelKey: boundedname.LabelValue(cr.Name)},
 		},
 		Spec: corev1.PodSpec{
-			// "probe-<toolbox>-<timestamp>" passes 63 bytes for a SidecarToolbox
-			// named with 42 or more, and the kubelet would then truncate the
-			// name into the hostname the probed image boots under: the same
-			// image that, as a session's sidecar, gets a bounded one. Empty for
-			// a name that fits.
-			Hostname:              podspec.HostnameFor(name),
 			RestartPolicy:         corev1.RestartPolicyNever,
 			Containers:            []corev1.Container{c},
 			Volumes:               volumes,
 			ActiveDeadlineSeconds: &ttl,
 		},
 	}
+	// "probe-<toolbox>-<timestamp>" passes 63 bytes for a SidecarToolbox named
+	// with 42 or more, and the kubelet would then truncate the name into the
+	// hostname the probed image boots under: the same image that, as a
+	// session's sidecar, gets a bounded one.
+	podspec.ApplyHostname(pod)
+	return pod
 }
 
 // probeURL builds the tools/list target for a Ready probe Pod at podIP.
@@ -547,7 +548,7 @@ func buildProbeNetworkPolicy(cr *spiceboxv1alpha1.SidecarToolbox, operatorNamesp
 			}},
 		},
 		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{probePodLabelKey: cr.Name}},
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{probePodLabelKey: boundedname.LabelValue(cr.Name)}},
 			// Ingress-only ON PURPOSE: this policy must not change what a
 			// probed image may dial out; egress posture stays whatever the
 			// namespace already enforces.

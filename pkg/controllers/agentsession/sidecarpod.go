@@ -279,9 +279,6 @@ func BuildSidecarPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 			OwnerReferences: sessionOwnerRef(sess),
 		},
 		Spec: corev1.PodSpec{
-			// "<session>-sidecar-<ref>" passes the 63-byte hostname limit for a
-			// delegated child, whose session name embeds its parent's.
-			Hostname: podspec.HostnameFor(SidecarPodName(sess, rt.Ref)),
 			// A long-running MCP server: restart on crash (unlike the one-shot
 			// probe pod, which uses Never).
 			RestartPolicy: corev1.RestartPolicyOnFailure,
@@ -298,6 +295,9 @@ func BuildSidecarPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 			Volumes:                      volumes,
 		},
 	}
+	// "<session>-sidecar-<ref>" passes the 63-byte hostname limit with quite
+	// ordinary session and toolbox names.
+	podspec.ApplyHostname(pod)
 	return pod, nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
@@ -72,16 +73,29 @@ func TestConformance_Pod(t *testing.T) {
 		ExpectReadyAfterEnsure: false,
 		// This backend creates the pod itself, so the pod the handle names is
 		// the one the kubelet will run.
-		SessionPod: func(ctx context.Context, h sandboxkinds.Handle) (string, string, error) {
+		SessionPod: func(ctx context.Context, h sandboxkinds.Handle) (conformance.SessionPod, error) {
 			ns, name, err := sandboxkinds.ResolveHandle(h, pod.KindName)
 			if err != nil {
-				return "", "", err
+				return conformance.SessionPod{}, err
 			}
 			var p corev1.Pod
 			if err := env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &p); err != nil {
-				return "", "", fmt.Errorf("get sandbox pod %s/%s: %w", ns, name, err)
+				return conformance.SessionPod{}, fmt.Errorf("get sandbox pod %s/%s: %w", ns, name, err)
 			}
-			return p.Name, p.Spec.Hostname, nil
+			return conformance.SessionPod{
+				Name: p.Name, Hostname: p.Spec.Hostname, Labels: p.Labels, Annotations: p.Annotations,
+			}, nil
+		},
+		FindByPodLabels: func(ctx context.Context, namespace string, labels map[string]string) ([]string, error) {
+			var pods corev1.PodList
+			if err := env.Client.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels(labels)); err != nil {
+				return nil, fmt.Errorf("list pods in %s: %w", namespace, err)
+			}
+			names := make([]string, 0, len(pods.Items))
+			for i := range pods.Items {
+				names = append(names, pods.Items[i].Name)
+			}
+			return names, nil
 		},
 	})
 

@@ -726,6 +726,23 @@ func TestEnsure_SessionClaimsOnlyUnderANameThatFitsAHostname(t *testing.T) {
 					hostname = podName
 				}
 				assert.Empty(t, validation.IsDNS1123Label(hostname), "the pod must boot under a hostname that fits a DNS label")
+
+				// The agent-sandbox controller builds the pod from the Sandbox's
+				// pod template, metadata included, so that is where the keys
+				// tying a shortened hostname to its pod must be; the label is on
+				// the Sandbox itself too, so it can be selected by hostname.
+				template := direct.Spec.PodTemplate
+				for k, v := range template.ObjectMeta.Labels {
+					assert.Empty(t, validation.IsValidLabelValue(v), "pod label %s=%q must be a valid label value", k, v)
+				}
+				if template.Spec.Hostname == "" {
+					assert.NotContains(t, template.ObjectMeta.Labels, v1alpha1.LabelPodHostname)
+					assert.NotContains(t, template.ObjectMeta.Annotations, v1alpha1.AnnotationPodHostnameSource)
+					return
+				}
+				assert.Equal(t, template.Spec.Hostname, template.ObjectMeta.Labels[v1alpha1.LabelPodHostname])
+				assert.Equal(t, template.Spec.Hostname, direct.Labels[v1alpha1.LabelPodHostname])
+				assert.Equal(t, podName, template.ObjectMeta.Annotations[v1alpha1.AnnotationPodHostnameSource])
 			})
 		}
 	}
