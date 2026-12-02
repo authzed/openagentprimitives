@@ -206,14 +206,19 @@ func BuildProbePod(wp *spiceboxv1alpha1.WorkshopProbe, operatorNamespace string)
 		deadline = defaultProbeTimeoutSeconds
 	}
 
+	name := ProbePodName(wp)
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            ProbePodName(wp),
+			Name:            name,
 			Namespace:       wp.Namespace,
 			Labels:          probeSelectorLabels(wp),
 			OwnerReferences: []metav1.OwnerReference{probeOwnerRef(wp)},
 		},
 		Spec: corev1.PodSpec{
+			// "<probe>-probe" passes 63 bytes for a WorkshopProbe named with 58
+			// or more, and the kubelet would then truncate the name into the
+			// hostname the probed image boots under. Empty for a name that fits.
+			Hostname:                     podspec.HostnameFor(name),
 			RestartPolicy:                corev1.RestartPolicyNever,
 			AutomountServiceAccountToken: ptr.To(false),
 			ActiveDeadlineSeconds:        ptr.To(deadline),

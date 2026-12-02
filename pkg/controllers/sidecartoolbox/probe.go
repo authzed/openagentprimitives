@@ -23,6 +23,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/pinning"
 	imagepin "github.com/authzed/openagentprimitives/pkg/authz/pinning/kinds/image"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
 )
 
@@ -454,6 +455,12 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 			Labels: map[string]string{probePodLabelKey: cr.Name},
 		},
 		Spec: corev1.PodSpec{
+			// "probe-<toolbox>-<timestamp>" passes 63 bytes for a SidecarToolbox
+			// named with 42 or more, and the kubelet would then truncate the
+			// name into the hostname the probed image boots under: the same
+			// image that, as a session's sidecar, gets a bounded one. Empty for
+			// a name that fits.
+			Hostname:              podspec.HostnameFor(name),
 			RestartPolicy:         corev1.RestartPolicyNever,
 			Containers:            []corev1.Container{c},
 			Volumes:               volumes,
