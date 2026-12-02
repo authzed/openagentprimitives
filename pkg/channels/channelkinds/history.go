@@ -35,6 +35,11 @@ type ReadHistoryOpts struct {
 	// needs this, and no caller can step a kind-opaque cursor back by one to
 	// get the same effect.
 	Inclusive bool
+	// Cursor continues a read that a previous page left unfinished: the
+	// NextCursor that page returned, passed back with the same bounds. It is
+	// kind-opaque. Empty starts at the beginning of the window, and a kind
+	// that does not page by cursor ignores it.
+	Cursor string
 }
 
 // HistoryPage is the result of ReadHistory.
@@ -50,7 +55,20 @@ type HistoryPage struct {
 	// returns response_metadata.next_cursor). Empty when the kind paginates by
 	// message TS instead (the thread reader). Callers prefer NextCursor when
 	// non-empty, else fall back to the oldest message's TS.
+	//
+	// A ConversationReader that pages a bounded read sets it alongside HasMore:
+	// passing it back as ReadHistoryOpts.Cursor returns the next page of the
+	// same window. Its pages run oldest-first as a whole — a following page
+	// holds LATER messages than the one before it — which is what lets a
+	// caller that stops early name the point it stopped at.
 	NextCursor string
+	// AsidesUnknown is set when the kind could not tell which of the returned
+	// messages are asides, so every Aside flag on this page is false whether or
+	// not the message was one. It separates "none of these were asides" from
+	// "this read could not judge": a caller acting on the absence of asides
+	// must treat the second as a read that did not answer, and try again. The
+	// messages themselves are still good.
+	AsidesUnknown bool
 }
 
 // HistoryMessage is one prior message. The reader returns raw facts;
@@ -72,10 +90,13 @@ type HistoryMessage struct {
 	FromSelf bool
 	// Aside marks a message that was addressed to someone other than the
 	// agent — the same judgement the kind's listener makes when it sets
-	// InboundEvent.Aside, made by the same rule, so the two cannot disagree
-	// about which messages the agent was never handed. Only the kind can tell:
-	// "addressed to" is written in the transport's own mention markup. A kind
-	// with no such notion leaves it false.
+	// InboundEvent.Aside, made by the same rule. It is judged on the message
+	// as it reads NOW, so the two agree about any message that has not been
+	// edited since it was posted, and can differ in either direction about one
+	// that has. Only the kind can tell: "addressed to" is written in the
+	// transport's own mention markup. A kind with no such notion leaves it
+	// false; one that has the notion but could not apply it to this read says
+	// so on the page (HistoryPage.AsidesUnknown).
 	Aside bool
 }
 

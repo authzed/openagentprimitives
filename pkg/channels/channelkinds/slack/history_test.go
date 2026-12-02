@@ -178,6 +178,9 @@ func TestReadHistory_MarksAsides(t *testing.T) {
 		authUserID string
 		authErr    error
 		want       bool
+		// wantUnknown: the read could not judge asides at all, which the page
+		// must say rather than leave looking like "no asides here".
+		wantUnknown bool
 	}{
 		{name: "opens with another user's mention: aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(bot), want: true},
 		{name: "plain reply: not an aside", text: "what about the second one?", channel: slackChannel(bot)},
@@ -187,7 +190,8 @@ func TestReadHistory_MarksAsides(t *testing.T) {
 		{name: "no recorded bot id, auth.test answers: aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), authUserID: bot, want: true},
 		{name: "no recorded bot id, auth.test names the mentioned user as the bot: not an aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), authUserID: "U_BOB"},
 		{name: "recorded bot id wins over auth.test: aside", text: "<@U_OTHER> can you take this one?", channel: slackChannel(bot), authUserID: "U_OTHER", want: true},
-		{name: "bot id unresolvable: never an aside", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), authErr: errors.New("ratelimited")},
+		{name: "auth.test fails: not marked, and the page says asides could not be judged", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), authErr: errors.New("ratelimited"), wantUnknown: true},
+		{name: "auth.test returns no bot user id: not marked, and the page says asides could not be judged", text: "<@U_BOB> can you take this one?", channel: slackChannel(""), wantUnknown: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -204,8 +208,70 @@ func TestReadHistory_MarksAsides(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, page.Messages, 1)
 			assert.Equal(t, tc.want, page.Messages[0].Aside)
+			assert.Equal(t, tc.wantUnknown, page.AsidesUnknown)
 			assert.Equal(t, tc.want, addressedElsewhere(originHuman, tc.text, selfBotUserID(context.Background(), channelkinds.Deps{Channel: tc.channel}, fake)),
 				"the flag is the listener's rule, not a second one")
+		})
+	}
+}
+
+// A thread longer than one page is read by passing the cursor Slack returned
+// back in. Without it a caller could see that more exists (HasMore) and have no
+// way to ask for it.
+func TestReadHistory_PagesByCursor(t *testing.T) {
+	fake := &fakeHistoryClient{
+		replies: []slackapi.Message{histMsg("U_ALICE", "hello", "100.5", "")},
+		users:   map[string]*slackapi.User{"U_ALICE": histUser("U_ALICE", "Alice", "a@example.com")},
+		hasMore: true,
+		cursor:  "next-page",
+	}
+	installHistoryClient(t, fake)
+
+	page, err := (&Kind{}).ReadHistory(context.Background(), channelkinds.Deps{},
+		"thread:C123:100.0", channelkinds.ReadHistoryOpts{AfterTS: "100.4", Cursor: "this-page"})
+	require.NoError(t, err)
+
+	require.NotNil(t, fake.lastReq)
+	assert.Equal(t, "this-page", fake.lastReq.Cursor, "the caller's cursor is sent to conversations.replies")
+	assert.Equal(t, "100.4", fake.lastReq.Oldest, "with the same bounds")
+	assert.True(t, page.HasMore)
+	assert.Equal(t, "next-page", page.NextCursor, "and the next page's cursor is handed back")
+}
+
+// The reader is given a reply's text as it stands when read, not as it was
+// posted, and Slack does not say what an edited message used to say. So an edit
+// can change the answer in either direction, and the "edited" flag is not used
+// to second-guess it: an aside whose author only fixed a typo must still come
+// back as one.
+func TestReadHistory_JudgesAnEditedReplyByItsCurrentText(t *testing.T) {
+	cases := []struct {
+		name string
+		text string // as it reads now, after the edit
+		want bool
+	}{
+		{name: "edited, still opening with someone else's mention: aside", text: "<@U_BOB> can you take this one? (fixed typo)", want: true},
+		{name: "edited to open with someone else's mention: marked, though the agent was sent the original", text: "<@U_BOB> actually, over to you", want: true},
+		{name: "edited to drop the leading mention: not marked, though the original was withheld", text: "never mind, sorted"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := histMsg("U_ALICE", tc.text, "100.5", "")
+			m.Edited = &slackapi.Edited{User: "U_ALICE", Timestamp: "100.9"}
+			fake := &fakeHistoryClient{
+				replies: []slackapi.Message{m},
+				users:   map[string]*slackapi.User{"U_ALICE": histUser("U_ALICE", "Alice", "a@example.com")},
+			}
+			installHistoryClient(t, fake)
+
+			page, err := (&Kind{}).ReadHistory(context.Background(),
+				channelkinds.Deps{Channel: &spiceboxv1alpha1.Channel{Spec: spiceboxv1alpha1.ChannelSpec{
+					Kind:  KindName,
+					Slack: &spiceboxv1alpha1.SlackChannelConfig{BotUserID: "U_BOT"},
+				}}},
+				"thread:C123:100.0", channelkinds.ReadHistoryOpts{})
+			require.NoError(t, err)
+			require.Len(t, page.Messages, 1)
+			assert.Equal(t, tc.want, page.Messages[0].Aside)
 		})
 	}
 }
