@@ -3103,6 +3103,12 @@ func run(cfg *config) error {
 		Operations:       ops,
 		State:            sessionStateRegistry,
 		SecretOut:        secretOutStore,
+		// The class and the acting subject are a document revision's author,
+		// stamped by the tool from here rather than taken from the model.
+		// ActingSubject is the loop's method value, read at call time, so it
+		// names the requester of the turn the write happens on.
+		AgentClass:    sess.Spec.Class,
+		ActingSubject: loop.ActingSubject,
 		// SubmitResult and Memory are populated inside Loop.Run; the runner
 		// loop owns those bindings since they need to capture per-loop state.
 	})
