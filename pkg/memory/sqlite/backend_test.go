@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
+	"math/rand"
 	"path/filepath"
 	"testing"
 	"time"
@@ -510,6 +512,87 @@ func TestBackend_QueryLimit(t *testing.T) {
 	res, err := b.Query(context.Background(), memory.Query{Scope: scope, Limit: 1})
 	require.NoError(t, err)
 	assert.Len(t, res.Entries, 1)
+}
+
+// seedOrderedEntries puts n entries whose CreatedAt strictly increases with
+// their number ("e-00" oldest), inserting them in a fixed shuffled order so
+// insertion order, entry_id order and age order all disagree.
+func seedOrderedEntries(t *testing.T, b *memsqlite.Backend, scope memory.Scope, n int) {
+	t.Helper()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, i := range rand.New(rand.NewSource(1)).Perm(n) {
+		require.NoError(t, b.Put(context.Background(), memory.Entry{
+			Scope: scope, Kind: "note", ID: fmt.Sprintf("e-%02d", i),
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+			Content:   json.RawMessage(`{}`),
+		}))
+	}
+}
+
+func entryIDs(entries []memory.Entry) []string {
+	ids := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i] = e.ID
+	}
+	return ids
+}
+
+// The inmem and postgres backends return the newest entries first when a
+// query has a Limit and no explicit order; sqlite must agree, or search on a
+// local install returns an arbitrary slice.
+func TestBackend_QueryLimitWithoutOrderIsNewestFirst(t *testing.T) {
+	c, _ := newTestClient(t)
+	b := memsqlite.NewBackend(c)
+	scope := memory.Scope{Kind: "session", ID: "ns/a"}
+	seedOrderedEntries(t, b, scope, 50)
+
+	res, err := b.Query(context.Background(), memory.Query{Scope: scope, Limit: 5})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"e-49", "e-48", "e-47", "e-46", "e-45"}, entryIDs(res.Entries))
+}
+
+func TestBackend_QueryLimitWithoutOrderTieBreaksOnEntryID(t *testing.T) {
+	c, _ := newTestClient(t)
+	b := memsqlite.NewBackend(c)
+	scope := memory.Scope{Kind: "session", ID: "ns/a"}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, id := range []string{"b", "c", "a"} {
+		require.NoError(t, b.Put(context.Background(), memory.Entry{
+			Scope: scope, Kind: "note", ID: id, CreatedAt: at, Content: json.RawMessage(`{}`),
+		}))
+	}
+
+	res, err := b.Query(context.Background(), memory.Query{Scope: scope, Limit: 2})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, entryIDs(res.Entries), "postgres breaks CreatedAt ties by entry_id ascending")
+}
+
+func TestBackend_QueryLimitWithExplicitAscendingOrderKeepsOldestFirst(t *testing.T) {
+	c, _ := newTestClient(t)
+	b := memsqlite.NewBackend(c)
+	scope := memory.Scope{Kind: "session", ID: "ns/a"}
+	seedOrderedEntries(t, b, scope, 50)
+
+	res, err := b.Query(context.Background(), memory.Query{
+		Scope: scope, Limit: 5, OrderBy: memory.OrderBy{Field: "createdAt"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"e-00", "e-01", "e-02", "e-03", "e-04"}, entryIDs(res.Entries))
+}
+
+func TestBackend_QueryWithoutLimitReturnsEveryEntry(t *testing.T) {
+	c, _ := newTestClient(t)
+	b := memsqlite.NewBackend(c)
+	scope := memory.Scope{Kind: "session", ID: "ns/a"}
+	seedOrderedEntries(t, b, scope, 50)
+
+	res, err := b.Query(context.Background(), memory.Query{Scope: scope})
+	require.NoError(t, err)
+	want := make([]string, 50)
+	for i := range want {
+		want[i] = fmt.Sprintf("e-%02d", i)
+	}
+	assert.ElementsMatch(t, want, entryIDs(res.Entries))
 }
 
 // TestBackend_QueryAllScopes covers Part 2 (not in the original task brief,
