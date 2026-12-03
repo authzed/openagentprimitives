@@ -145,7 +145,10 @@ func containerLifetime(testTimeout time.Duration) time.Duration {
 }
 
 // testBinaryTimeout reads the running test binary's -test.timeout, or zero
-// when there is none to read.
+// when there is none to read. An absent flag (not a test binary) is normal and
+// silent; a flag that exists but does not read as a duration means the testing
+// package changed how it exposes the timeout, so it is reported before the
+// fixture falls back to untimedContainerLifetime.
 func testBinaryTimeout() time.Duration {
 	f := flag.Lookup("test.timeout")
 	if f == nil {
@@ -153,9 +156,16 @@ func testBinaryTimeout() time.Duration {
 	}
 	g, ok := f.Value.(flag.Getter)
 	if !ok {
+		fmt.Fprintf(os.Stderr, "testspicedb: -test.timeout flag value is %T, not a flag.Getter; container lifetime falls back to %s\n",
+			f.Value, untimedContainerLifetime)
 		return 0
 	}
-	d, _ := g.Get().(time.Duration)
+	d, ok := g.Get().(time.Duration)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "testspicedb: -test.timeout flag holds %T, not a time.Duration; container lifetime falls back to %s\n",
+			g.Get(), untimedContainerLifetime)
+		return 0
+	}
 	return d
 }
 

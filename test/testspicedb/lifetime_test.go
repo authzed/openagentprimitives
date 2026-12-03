@@ -34,13 +34,24 @@ func TestContainerLifetime(t *testing.T) {
 	}
 }
 
+// binaryStart is taken during package initialization, moments before
+// testing.M.Run starts the alarm that t.Deadline is measured from (this
+// package's TestMain calls m.Run first thing).
+var binaryStart = time.Now()
+
 // Under `go test` the flag is registered and carries the run's own timeout,
-// which is what the fixture follows.
+// which is what the fixture follows. t.Deadline is the binary's start plus that
+// same timeout, so the value read minus the time left until the deadline is how
+// long the binary has been running. A value unrelated to the real flag (a
+// hardcoded constant) misses that by however far it is off.
 func TestTestBinaryTimeout_ReadsTheRunsOwnTimeout(t *testing.T) {
 	got := testBinaryTimeout()
-	if _, ok := t.Deadline(); !ok {
+	deadline, ok := t.Deadline()
+	if !ok {
 		assert.Zero(t, got, "a run with no deadline reports no timeout")
 		return
 	}
-	assert.Positive(t, got)
+	elapsed := got - time.Until(deadline)
+	assert.InDelta(t, time.Since(binaryStart), elapsed, float64(5*time.Second),
+		"the timeout read must be the run's own -test.timeout, not some other duration")
 }
