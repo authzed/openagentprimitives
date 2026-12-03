@@ -4,14 +4,17 @@
 //	GET  /memory/{kind}/{ns}/{name}    ?limit=&since=&tag= → 200 QueryResult
 //	POST /memory/_query/{ns}/{name}    body Query  → 200 QueryResult
 //	POST /memory/_signal/{ns}/{name}   body Signal → 204
+//	GET  /memory/_document/{ns}/{name}  ?pool=&name=[&revision=] → 200 Entry
+//	GET  /memory/_documents/{ns}/{name} ?pool= → 200 []DocumentSummary
 //
 // The scope is ALWAYS derived from the REQUEST LINE — the request body is
 // never trusted for routing keys. It is Kind="session", ID="{ns}/{name}" from
-// the URL, except on the keyed route, where ?pool=<type>:<id> may name a
-// RESOURCE pool instead: still the request line, and honoured only once the
-// session is PROVED to hold a write grant on that resource (destinationFor).
-// A pool it holds no write grant on is refused, never downgraded to the
-// session scope. "_scope" is reserved: scope teardown is in-process
+// the URL, except where ?pool=<type>:<id> names a RESOURCE pool instead: still
+// the request line, and honoured only once the session is PROVED to hold the
+// right grant on that resource. On the keyed route that is a write grant
+// (destinationFor); on the two document routes it is any slot grant
+// (readPoolFor). A pool the session cannot be proved to hold is refused, never
+// downgraded to the session scope. "_scope" is reserved: scope teardown is in-process
 // (Local.DeleteScope) and answers 405 here.
 //
 // Auth: Authorization: Bearer <token>. A per-session token may read and write
@@ -47,6 +50,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/documentrevision"
 	"github.com/authzed/openagentprimitives/pkg/memory/pools"
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
 	"github.com/authzed/openagentprimitives/pkg/memory/sentinel"
@@ -639,7 +643,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a destination the server cannot resolve, and answering it from the
 	// session scope is the same silent downgrade as any other unproved pool.
 	if _, named := query["pool"]; named && !poolDestinationAllowed(segs[0]) {
-		http.Error(w, "?pool= may only name a destination on the /memory/{kind}/{ns}/{name} route", http.StatusBadRequest)
+		http.Error(w, "?pool= may only name a destination on the /memory/{kind}/{ns}/{name}, _document and _documents routes", http.StatusBadRequest)
 		return
 	}
 	r = r.WithContext(ctx)
@@ -673,6 +677,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handlePtTagResolve(w, r, scope)
 	case "_reindex":
 		h.handleReindex(w, r, scope)
+	case "_document":
+		h.handleGetDocument(w, r, query)
+	case "_documents":
+		h.handleListDocuments(w, r, query)
 	case "_scope":
 		// Scope teardown is in-process (Local.DeleteScope), never HTTP.
 		http.Error(w, "_scope is not an HTTP route", http.StatusMethodNotAllowed)
@@ -684,7 +692,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// handleKind is handed is already the decided one — putEntry keeps
 		// forcing e.Scope from a server-decided value, which is the property
 		// that mattered.
-		dest, code, derr := h.destinationFor(r, query, scope, ns, name)
+		dest, code, derr := h.destinationFor(r, query, scope, ns, name, segs[0])
 		if derr != nil {
 			http.Error(w, derr.Error(), code)
 			return
@@ -705,11 +713,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // _query/_search/_kg are POST-bodied yet read-only by nature.
 func memoryRouteAccess(method, route string) access {
 	switch route {
-	case "_query", "_search", "_kg", "_pttag_verify", "_pttag_resolve", "_preferences_firstparty":
+	case "_query", "_search", "_kg", "_pttag_verify", "_pttag_resolve", "_preferences_firstparty", "_document", "_documents":
 		// _pttag_verify / _pttag_resolve are POST-bodied but read-only by nature
 		// — they read the content store (to bind ids / return entitled content),
-		// mutating nothing — exactly like _query. _preferences_firstparty is a
-		// plain GET, read-only by nature too.
+		// mutating nothing — exactly like _query. _preferences_firstparty and the
+		// two document routes are plain GETs, read-only by nature too.
 		return readAccess
 	case "_signal", "_entry", "_reindex", "_scope", "_pttag_mint", "_preferences_commit", "_preferences_firstparty_commit":
 		return writeAccess
@@ -728,6 +736,10 @@ func memoryRouteAccess(method, route string) access {
 func routePermission(route, method string) (memory.Permission, bool) {
 	switch route {
 	case "_query", "_search", "_preferences", "_preferences_firstparty":
+		return memory.ReadMemory, true
+	case "_document", "_documents":
+		// ReadMemory, so mintPoolApprovals mints the session's read pools on
+		// this request, which is what readPoolFor proves the named pool against.
 		return memory.ReadMemory, true
 	case "_kg":
 		return memory.ReadKG, true
@@ -789,20 +801,28 @@ func backendOverrideAllowed(route, method string) bool {
 }
 
 // poolDestinationAllowed reports whether ?pool= may name this route's
-// destination. Only the keyed "{kind}" route dispatches to a scope that
-// destinationFor decides; every reserved "_"-prefixed route forces its own
-// scope from the URL and would simply IGNORE the parameter.
+// destination. Three routes read it: the keyed "{kind}" route, whose
+// destination destinationFor decides and proves against a write grant, and
+// the two document routes, _document and _documents, which read a pool and
+// prove it against any slot grant (readPoolFor). Every other reserved
+// "_"-prefixed route forces its own scope from the URL and would simply
+// IGNORE the parameter.
 //
 // Refused rather than ignored, for the same reason destinationFor refuses an
 // unproved pool rather than downgrading it: a caller that addressed a pool and
 // silently got the session's own data back has no way to tell, and finds out
 // only when it has already acted on an answer from somewhere else.
 //
-// Derived from the route's own reserved prefix rather than a list, so a
-// reserved route added later inherits the refusal instead of inheriting an
-// exemption by omission. A future route that genuinely wants a pool
-// destination has to say so here, which is the loud direction.
+// The two document routes are named exactly, and every other reserved route
+// is refused by its prefix rather than by a list, so a reserved route added
+// later inherits the refusal instead of an exemption by omission. A future
+// route that genuinely takes a pool has to be named here, which is the loud
+// direction.
 func poolDestinationAllowed(route string) bool {
+	switch route {
+	case "_document", "_documents":
+		return true
+	}
 	return !strings.HasPrefix(route, "_")
 }
 
@@ -843,8 +863,17 @@ func withPoolReadScopes(ctx context.Context, scopes []memory.Scope) context.Cont
 // scope-list expansion should read as "expand to nothing," exactly matching
 // mintPoolApprovals's own degrade path.
 func poolReadScopesFrom(ctx context.Context) []memory.Scope {
-	scopes, _ := ctx.Value(poolReadScopesKey{}).([]memory.Scope)
+	scopes, _ := poolReadScopesResolved(ctx)
 	return scopes
+}
+
+// poolReadScopesResolved is poolReadScopesFrom that also reports whether
+// mintPoolApprovals resolved the read pools on this request at all, for a
+// caller that must tell "this session holds no read pools" from "nobody
+// found out" (readPoolFor). A resolution that found no pools is resolved.
+func poolReadScopesResolved(ctx context.Context) ([]memory.Scope, bool) {
+	scopes, ok := ctx.Value(poolReadScopesKey{}).([]memory.Scope)
+	return scopes, ok
 }
 
 // mintPoolApprovals mints approvals for the resource pools session ns/name
@@ -881,8 +910,9 @@ func poolReadScopesFrom(ctx context.Context) []memory.Scope {
 // expands to nothing, exactly like the mint above it.
 //
 // This is the only place a READ request resolves pools: it stashes p.Read via
-// withPoolReadScopes so handleSearch's scope expansion reuses this resolution
-// instead of reading SpiceDB again. Only a read request — the stash sits
+// withPoolReadScopes so handleSearch's scope expansion, and readPoolFor's proof
+// on the document routes, reuse this resolution instead of reading SpiceDB
+// again. Only a read request — the stash sits
 // inside the arm that approves those scopes, so what a later handler finds
 // there is always something this request may read.
 //
@@ -926,6 +956,11 @@ func (h *handler) mintPoolApprovals(ctx context.Context, ns, name, token string,
 			ctx = memory.WithApproval(ctx, memory.ForBearerToken(memory.ReadMemory, sc.ID, tokenIDFor(token)))
 		}
 	case memory.WriteMemory:
+		// p.Write only: the write_memory pools. A document write into a
+		// write_document pool is admitted without a WriteMemory approval,
+		// because document_revision is append-only and an append-only Put
+		// never consults one; destinationFor's per-kind grant check is what
+		// admits it.
 		for _, sc := range p.Write {
 			ctx = memory.WithApproval(ctx, memory.ForBearerToken(memory.WriteMemory, sc.ID, tokenIDFor(token)))
 		}
@@ -933,10 +968,10 @@ func (h *handler) mintPoolApprovals(ctx context.Context, ns, name, token string,
 	return ctx
 }
 
-// destinationFor resolves where a keyed-route request lands. Default: the
-// URL's session scope, exactly as before. With ?pool=<type>:<id>: that
-// resource's pool, but ONLY once the session is proved to hold a write grant
-// on it.
+// destinationFor resolves where a keyed-route request for kind lands. Default:
+// the URL's session scope, exactly as before. With ?pool=<type>:<id>: that
+// resource's pool, but ONLY once the session is proved to hold the right write
+// grant on it.
 //
 // The body remains untrusted for scope (see putEntry). Naming the destination
 // on the request line rather than in the entry keeps that property literally
@@ -946,16 +981,32 @@ func (h *handler) mintPoolApprovals(ctx context.Context, ns, name, token string,
 // A named pool the session has no grant on is REFUSED, never quietly
 // downgraded to the session scope: a silent downgrade writes the data
 // somewhere plausible and hides the broken grant, which is the failure a human
-// would not notice until the entry was needed and missing.
+// would not notice until the entry was needed and missing. For the same
+// reason a POST of a document_revision with NO ?pool= is refused: a document
+// lives on a resource, and one written to the session scope would be stored
+// where no document reader looks.
 //
-// Proved against p.Write on EVERY method, not only POST. A read-only slot
-// makes a resource a read pool (pools.ForSession puts any slot_grant_* in
-// Read), and a write is an egress into someone else's pool that the read grant
-// never authorized — so "held" is not the question, "writable" is. A GET
-// naming a pool is therefore held to the same, stricter proof; that costs
-// nothing, because a pool the session may only READ is already reachable
-// through _search's own scope expansion, and one gate that cannot disagree
-// with itself is worth more than a second, looser one for listings.
+// What counts as "the right write grant" depends on the method:
+//
+//   - POST is proved against the grant for ITS kind (poolWritableKinds):
+//     write_memory for an observation, write_document for a document
+//     revision. The two are different capabilities over different audiences,
+//     so neither may stand in for the other, and a kind with no row cannot be
+//     POSTed into a pool at all.
+//   - Any other method is proved against ANY write grant (p.AnyWrite()), and
+//     the table does not apply. A read is looser than a write here for two
+//     reasons. A write_document-only session must still seed its signing chain
+//     by reading the pool back before its first revision
+//     (provenance.SigningMemory.PutToPool), and that read lists the pool on
+//     this route. And reading leaks nothing a grant did not already allow: any
+//     slot on the resource makes it a read pool, which already reads its
+//     documents and is reached through _search.
+//
+// Still never against "held": a read-only slot makes a resource a read pool
+// (pools.ForSession puts any slot_grant_* in Read) and that is not a write
+// grant, so a GET naming such a pool is refused with a hint naming _search,
+// the route that does serve it. One gate for the keyed route, rather than a
+// second, looser one for listings.
 //
 // Returns (scope, 0, nil) on success and (zero, status, err) on refusal, so
 // the caller answers with the status this decided rather than re-deriving one
@@ -965,11 +1016,15 @@ func (h *handler) mintPoolApprovals(ctx context.Context, ns, name, token string,
 // latter discards its parse error, so a query string Go rejects would make
 // ?pool= look absent and land the write in the session scope. See the
 // url.ParseQuery call in ServeHTTP.
-func (h *handler) destinationFor(r *http.Request, query url.Values, sessionScope memory.Scope, ns, name string) (memory.Scope, int, error) {
+func (h *handler) destinationFor(r *http.Request, query url.Values, sessionScope memory.Scope, ns, name, kind string) (memory.Scope, int, error) {
 	// Presence, not a non-empty value: `?pool=` named a destination, just not a
 	// resolvable one, and the refusal below is the honest answer to it.
 	vals, named := query["pool"]
 	if !named {
+		if r.Method == http.MethodPost && kind == documentrevision.KindName {
+			return memory.Scope{}, http.StatusBadRequest,
+				fmt.Errorf("memory: a %s is written into a resource pool; name it with ?pool=<type>:<id>", kind)
+		}
 		return sessionScope, 0, nil
 	}
 	if len(vals) != 1 {
@@ -987,6 +1042,18 @@ func (h *handler) destinationFor(r *http.Request, query url.Values, sessionScope
 	dest, err := memory.ParseResourceRef(raw)
 	if err != nil {
 		return memory.Scope{}, http.StatusBadRequest, fmt.Errorf("?pool= %w", err)
+	}
+	// Which grant proves this request. Decided before the grants are read: a
+	// kind no grant can admit is refused the same way whatever the session
+	// holds.
+	writable := pools.Pools.AnyWrite
+	if r.Method == http.MethodPost {
+		perKind, ok := poolWritableKinds[kind]
+		if !ok {
+			return memory.Scope{}, http.StatusForbidden,
+				fmt.Errorf("memory: kind %q may not be written into a resource pool", kind)
+		}
+		writable = perKind
 	}
 	if h.pools == nil {
 		// No reader wired means this server cannot prove a grant, and an
@@ -1007,7 +1074,7 @@ func (h *handler) destinationFor(r *http.Request, query url.Values, sessionScope
 		return memory.Scope{}, http.StatusForbidden,
 			fmt.Errorf("memory: could not resolve this session's write pools: %w", err)
 	}
-	for _, s := range p.Write {
+	for _, s := range writable(p) {
 		if s == dest {
 			return dest, 0, nil
 		}
@@ -1147,6 +1214,16 @@ func (h *handler) putEntry(w http.ResponseWriter, r *http.Request, scope memory.
 	// it is server-decided, never body-supplied.
 	e.Scope = scope
 	e.Kind = kind
+	// A document revision's ID, author and place in the series are claims
+	// Local.Put cannot check; see validateDocumentWrite.
+	if kind == documentrevision.KindName {
+		if status, err := h.validateDocumentWrite(r.Context(), scope, e); err != nil {
+			log.FromContext(r.Context()).Info("memory: document write refused",
+				"scope", scope.ID, "id", e.ID, "status", status, "err", err.Error())
+			httpError(w, err, status)
+			return
+		}
+	}
 	if e.ID == "" {
 		e.ID = memory.NewID(k)
 	}

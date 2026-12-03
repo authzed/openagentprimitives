@@ -293,6 +293,55 @@ definition customer {
 		"the error must name the rule, so an author knows what to rename it to")
 }
 
+// view_document is a resource's document AUDIENCE, so a slot on it would have
+// the composer silently redefine who may read every revision. It must be
+// refused with the same error, in the same shape, as a slot on view_memory —
+// even though it does not end in `_memory`.
+func TestComposeSlots_RefusesASlotOnTheDocumentAudiencePermission(t *testing.T) {
+	src := `definition user {}
+
+definition customer {
+	relation viewer: user
+	permission view = viewer
+	permission view_memory = view
+	permission view_document = view
+}
+`
+	_, _, _, memErr := schema.ComposeSlots(src,
+		[]schema.SlotPair{{ResourceType: "customer", Permission: "view_memory"}})
+	require.Error(t, memErr)
+
+	out, changed, skipped, err := schema.ComposeSlots(src,
+		[]schema.SlotPair{{ResourceType: "customer", Permission: "view_document"}})
+	require.Error(t, err, "a slot on view_document must be refused, not composed")
+	assert.Empty(t, out)
+	assert.False(t, changed)
+	assert.Nil(t, skipped)
+	assert.Equal(t,
+		strings.ReplaceAll(memErr.Error(), "view_memory", "view_document"), err.Error(),
+		"the refusal must be the view_memory refusal with only the permission name changed")
+}
+
+// write_document is the document's write side and is slottable, exactly as
+// write_memory is.
+func TestComposeSlots_AllowsASlotOnTheDocumentWritePermission(t *testing.T) {
+	src := `definition user {}
+
+definition customer {
+	relation owner: user
+	permission view_document = owner
+}
+`
+	out, changed, skipped, err := schema.ComposeSlots(src,
+		[]schema.SlotPair{{ResourceType: "customer", Permission: "write_document"}})
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Empty(t, skipped)
+	assert.Contains(t, out, composedLine("write_document", true))
+	assert.Contains(t, out, "permission view_document = owner\n",
+		"slotting the write side must leave the audience line exactly as written")
+}
+
 // The write side is slottable and must stay so.
 func TestComposeSlots_AllowsASlotOnTheWritePermission(t *testing.T) {
 	src := `definition user {}

@@ -52,6 +52,10 @@ oap kg search      <session> --text "…"    # graph-aware facts
 oap kg related     <session> --entity <id> # neighbors in the graph
 ```
 
+Not everything an agent keeps is searchable. [Resource documents](/docs/resource-documents), the named revisable
+texts kept on a resource, are never indexed and never returned by `search_memory`; an agent reads one by resource
+and name, or lists a resource's documents.
+
 <Callout kind="tip" title="Search is authorized, not just relevant">
   Ranking decides what's *relevant*; the authorization post-filter decides what's *permitted*. Both run on every
   search, so relevance can never surface something the caller has no right to read.

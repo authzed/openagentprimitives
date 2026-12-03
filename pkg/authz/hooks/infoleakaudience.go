@@ -18,17 +18,26 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
 )
 
-// ToolWritesDecl declares that a tool writes into a resource memory pool
-// named by one of its arguments.
+// ToolWritesDecl declares that a tool writes into a resource named by one of
+// its arguments: into its memory pool, or into one of its documents.
 //
 // Function-free and tiny on purpose: unlike the read side, nothing here has
 // to parse a result format, so the declaration is just "which argument holds
-// the destination". It is still supplied by built-in wiring only, never from
-// a CRD — naming a write destination decides where data LANDS, which is a
-// stronger authority than naming what a result's audience is.
+// the destination" and "whose audience it lands in". It is still supplied by
+// built-in wiring only, never from a CRD — naming a write destination decides
+// where data LANDS, which is a stronger authority than naming what a result's
+// audience is.
 type ToolWritesDecl struct {
 	// DestinationArg names the top-level argument carrying "<type>:<id>".
 	DestinationArg string
+	// AudiencePermission names the destination's audience permission.
+	// Empty means memory.PermissionViewMemory.
+	//
+	// A resource's pool and its documents are read by different audiences
+	// (view_memory and view_document), so a write is measured against the
+	// audience of what it writes into. The default is the pool's, which is
+	// what every declaration meant before documents existed.
+	AudiencePermission string
 }
 
 // InfoLeakAudienceDeps is the dependency struct for the InfoLeakAudience hook.
@@ -174,10 +183,11 @@ func (h *InfoLeakAudience) Eval(ctx context.Context, in pipeline.Input) pipeline
 // gate needs is known before dispatch — the destination is an argument, and
 // the taint is what the session has already read.
 //
-// The destination is a POOL, never the channel: the subjects who would newly
-// see this data are whoever holds view_memory on the resource being written
-// to, which has nothing to do with who is in the conversation. That is the
-// whole reason enforceAudienceForTaint takes a Destination.
+// The destination is a RESOURCE, never the channel: the subjects who would
+// newly see this data are whoever holds the declaration's audience permission
+// (view_memory for a pool, view_document for a document) on the resource being
+// written to, which has nothing to do with who is in the conversation. That is
+// the whole reason enforceAudienceForTaint takes a Destination.
 //
 // It REFUSES rather than prompting, and that is the pool destination's own
 // answer to MayAskAnApprover rather than anything this leg decides — see
@@ -290,8 +300,14 @@ func (h *InfoLeakAudience) evalPoolWrite(ctx context.Context, in pipeline.Input)
 		return pipeline.Decision{}
 	}
 
+	// The default lives here, on the declaration, and nowhere else:
+	// PoolDestination takes the permission as given and refuses an empty one.
+	audiencePermission := decl.AudiencePermission
+	if audiencePermission == "" {
+		audiencePermission = memory.PermissionViewMemory
+	}
 	return h.enforceAudienceForTaint(ctx, in.Requester, taint, "",
-		PoolDestination(h.d.LookupSubjects, objType, objID))
+		PoolDestination(h.d.LookupSubjects, objType, objID, audiencePermission))
 }
 
 // evalPostToolCall mirrors EnforceAudienceGateForToolResult: resolve the

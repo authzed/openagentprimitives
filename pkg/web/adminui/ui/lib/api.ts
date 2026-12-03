@@ -1070,6 +1070,61 @@ export const getTokens = (apiBase: string): Promise<AccessTokenRow[]> =>
 export const revokeToken = (apiBase: string, name: string): Promise<AccessTokenRevokeResponse> =>
   postJSON<AccessTokenRevokeResponse>(`${apiBase}/tokens/revoke`, { name });
 
+// DocumentAuthor mirrors documentrevision.Author: the session that wrote a
+// revision. agentClass is a bare class name; subject is the acting principal
+// as stored ("user:…", "service:…", "agentsession:…") and is shown as given.
+export interface DocumentAuthor {
+  session: string;
+  agentClass: string;
+  subject: string;
+}
+
+// DocumentRow mirrors admind.documentRow: one document's latest revision, no text.
+export interface DocumentRow {
+  resource: string; // "<type>:<id>"
+  name: string;
+  revision: number;
+  updatedAt: string;
+  author: DocumentAuthor;
+}
+
+// DocumentsResponse mirrors admind.documentsResponse (GET /documents).
+export interface DocumentsResponse {
+  documents: DocumentRow[];
+  truncated: boolean;
+  skipped?: number; // revisions that failed to decode
+}
+
+// DocumentRevision mirrors admind.documentRevisionRow.
+export interface DocumentRevision {
+  revision: number;
+  createdAt: string;
+  summary: string;
+  author: DocumentAuthor;
+  signed: boolean;
+  text: string;
+}
+
+// DocumentResponse mirrors admind.documentResponse (GET /documents/{resource}/{name}).
+export interface DocumentResponse {
+  resource: string;
+  name: string;
+  revisions: DocumentRevision[]; // newest first
+  skipped?: number;
+  // missing counts revisions between 1 and the latest that the store does not hold.
+  missing?: number;
+}
+
+// getDocuments fetches every document's latest revision for the Documents page.
+export const getDocuments = (apiBase: string): Promise<DocumentsResponse> =>
+  getJSON<DocumentsResponse>(`${apiBase}/documents`);
+
+// getDocument fetches one document's full history, newest revision first.
+// resource is "<type>:<id>"; both parts are URL-encoded into single path
+// segments (the server refuses '/' in either).
+export const getDocument = (apiBase: string, resource: string, name: string): Promise<DocumentResponse> =>
+  getJSON<DocumentResponse>(`${apiBase}/documents/${encodeURIComponent(resource)}/${encodeURIComponent(name)}`);
+
 // getMemory fetches the Memory browser payload: per-Kind rollups, plus an entry
 // list when `kind` (recent entries) or `q` (ranked search) is given.
 export const getMemory = (

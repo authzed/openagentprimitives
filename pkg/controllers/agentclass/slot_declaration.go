@@ -93,6 +93,15 @@ func validateSlotDeclarations(ac *spiceboxv1alpha1.AgentClass) ([]compiledSlot, 
 		}
 		seen[s.ResourceType] = struct{}{}
 
+		// A slot on a memory audience permission would make the schema
+		// composer fail for the whole cluster. Refused here, for this class
+		// alone, and before writeAgentSessionGrants publishes the class's slot
+		// pairs to that composition; checkDocumentAudience, its neighbour,
+		// runs later because it needs the resolved fragments.
+		if err := checkSlotNotAudience(s.EffectivePermissions()); err != nil {
+			return nil, spiceboxv1alpha1.ReasonSlotDeclarationInvalid, fmt.Sprintf("%s: %v", ref, err)
+		}
+
 		if reason, msg := validateEnumList(ref, "fillFrom", s.FillFrom, validFillFrom); reason != "" {
 			return nil, reason, msg
 		}

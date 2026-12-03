@@ -20,6 +20,7 @@ export type EntityKind =
   | "identity"
   | "provider"
   | "artifact"
+  | "document"
   | "user";
 
 export type Route =
@@ -45,6 +46,7 @@ const ENTITY_TO_VIEW: Record<EntityKind, ViewId> = {
   identity: "identity",
   provider: "identity",
   artifact: "artifacts",
+  document: "documents",
   user: "users",
 };
 

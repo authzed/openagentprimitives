@@ -288,3 +288,100 @@ func TestResolveStandingFor_VetoOnATypeWithNoApproverPermissionIsRefused(t *test
 	assert.Contains(t, err.Error(), "no approverPermission")
 	assert.Contains(t, err.Error(), "git_repo")
 }
+
+// dossierFragment is one session-only `dossier` resource that declares the
+// given permissions, in the fragment shape an MCPServer, toolkit or sidecar
+// contributes.
+func dossierFragment(permissions ...string) *spiceboxv1alpha1.SpiceDBSchemaFragment {
+	res := resourceDeclaring("dossier", spiceboxv1alpha1.StandingSessionOnly)
+	for _, p := range permissions {
+		res.Permissions = append(res.Permissions, spiceboxv1alpha1.SpiceDBPermission{Name: p, Expr: "nobody"})
+	}
+	return &spiceboxv1alpha1.SpiceDBSchemaFragment{Resources: []spiceboxv1alpha1.SpiceDBResource{res}}
+}
+
+// A write_document slot lets a session revise a resource's documents, and
+// view_document is who may READ them. A type that declares no view_document
+// has no audience for what the slot would let an agent write, so the class is
+// refused at admission rather than admitted with documents nobody can be
+// shown. The slot names write_document through Permission in one case and
+// through Permissions in the other: a check that read only one field would let
+// the other through.
+func TestResolveSlotValueKeying_WriteDocumentNeedsAViewDocumentOnTheType(t *testing.T) {
+	slots := map[string]spiceboxv1alpha1.AuthzSlot{
+		"in Permission": {
+			ResourceType: "dossier", Description: "a dossier", Permission: "write_document",
+		},
+		"in Permissions": {
+			ResourceType: "dossier", Description: "a dossier", Permission: "read",
+			Permissions: []string{"read", "write_document"},
+		},
+	}
+	for name, slot := range slots {
+		t.Run(name, func(t *testing.T) {
+			ac := classDeclaringSlots(slot)
+
+			t.Run("refused when the type declares no view_document", func(t *testing.T) {
+				srv := spiceboxv1alpha1.MCPServer{}
+				srv.Spec.SpiceDBSchema = dossierFragment("read", "view_memory", "write_memory")
+
+				got, reason, msg := resolveSlotValueKeying(ac, []spiceboxv1alpha1.MCPServer{srv}, nil, nil, nil)
+				assert.Nil(t, got, "a refused class publishes no resolved slots")
+				assert.Equal(t, spiceboxv1alpha1.ReasonSlotDeclarationInvalid, reason)
+				assert.Contains(t, msg, "authz.slots[dossier]", "the message must address the slot the author wrote")
+				assert.Contains(t, msg, "write_document")
+				assert.Contains(t, msg, "view_document")
+			})
+
+			t.Run("admitted when the type declares view_document", func(t *testing.T) {
+				srv := spiceboxv1alpha1.MCPServer{}
+				srv.Spec.SpiceDBSchema = dossierFragment("read", "view_document")
+
+				got, reason, msg := resolveSlotValueKeying(ac, []spiceboxv1alpha1.MCPServer{srv}, nil, nil, nil)
+				require.Empty(t, reason, "msg=%s", msg)
+				require.Len(t, got, 1)
+				assert.Equal(t, "dossier", got[0].ResourceType)
+			})
+		})
+	}
+}
+
+// view_document counts wherever the class reaches it: the check walks the same
+// three fragment kinds standing does, so a type whose standing comes from one
+// CR kind and whose view_document comes from another is admitted. Composition
+// is global, so the composed definition carries both.
+func TestResolveSlotValueKeying_ViewDocumentMayComeFromAnyReachableFragment(t *testing.T) {
+	ac := classDeclaringSlots(spiceboxv1alpha1.AuthzSlot{
+		ResourceType: "dossier", Description: "a dossier", Permission: "write_document",
+	})
+	srv := spiceboxv1alpha1.MCPServer{}
+	srv.Spec.SpiceDBSchema = dossierFragment("read")
+
+	tk := spiceboxv1alpha1.SpiceboxToolkit{}
+	tk.Spec.SpiceDBSchema = dossierFragment("view_document")
+	_, reason, msg := resolveSlotValueKeying(ac, []spiceboxv1alpha1.MCPServer{srv}, []spiceboxv1alpha1.SpiceboxToolkit{tk}, nil, nil)
+	assert.Empty(t, reason, "a toolkit fragment's view_document counts; msg=%s", msg)
+
+	sc := spiceboxv1alpha1.SidecarToolbox{}
+	sc.Spec.SpiceDBSchema = dossierFragment("view_document")
+	_, reason, msg = resolveSlotValueKeying(ac, []spiceboxv1alpha1.MCPServer{srv}, nil, []spiceboxv1alpha1.SidecarToolbox{sc}, nil)
+	assert.Empty(t, reason, "a sidecar fragment's view_document counts; msg=%s", msg)
+}
+
+// The rule is about write_document alone. A slot on any other permission is
+// admitted against a type with no view_document, so the classes that ship
+// today are untouched by it.
+func TestResolveSlotValueKeying_OtherSlotsDoNotNeedAViewDocument(t *testing.T) {
+	for _, perm := range []string{"read", "write_memory"} {
+		t.Run(perm, func(t *testing.T) {
+			ac := classDeclaringSlots(spiceboxv1alpha1.AuthzSlot{
+				ResourceType: "dossier", Description: "a dossier", Permission: perm,
+			})
+			srv := spiceboxv1alpha1.MCPServer{}
+			srv.Spec.SpiceDBSchema = dossierFragment("read", "view_memory", "write_memory")
+
+			_, reason, msg := resolveSlotValueKeying(ac, []spiceboxv1alpha1.MCPServer{srv}, nil, nil, nil)
+			assert.Empty(t, reason, "msg=%s", msg)
+		})
+	}
+}

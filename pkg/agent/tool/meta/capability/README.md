@@ -20,7 +20,7 @@ One file per capability otherwise. Registered names:
 
 `agent_builder` · `agent_ui_handoff` · `artifacts` · `attachments` ·
 `channel_history` · `channel_interaction` · `core` · `credential_update` ·
-`external_data` · `fine_grained_info_leakage` · `introspection` · `knowledge` ·
+`documents` · `external_data` · `fine_grained_info_leakage` · `introspection` · `knowledge` ·
 `memory` · `mention_lookup` · `planning` · `read_view` · `session_views` ·
 `set_view_params` · `skills` · `subagent_conversation` · `subagents` ·
 `thread_history` · `trigger_status` · `update_view` · `user_profile` ·

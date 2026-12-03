@@ -16,6 +16,10 @@ type SearchRequest struct {
 	Text string `json:"text,omitempty"`
 	// Kinds to restrict to; empty means all kinds.
 	Kinds []string `json:"kinds,omitempty"`
+	// ExcludeKinds are kinds a provider must never return. Local.Search sets it
+	// from SearchExcludedKinds, overwriting whatever the caller sent, so it is
+	// not a caller-tunable filter and carries no JSON tag.
+	ExcludeKinds []string `json:"-"`
 	// Tags an entry must ALL carry to match.
 	Tags []string `json:"tags,omitempty"`
 	// Fields are content predicates; providers lacking FieldFilters drop them.

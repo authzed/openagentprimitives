@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/documentrevision"
 	"github.com/authzed/openagentprimitives/pkg/memory/sentinel"
 	"github.com/authzed/openagentprimitives/pkg/platform/preferences"
 )
@@ -35,10 +36,19 @@ func (e *statusError) Error() string {
 // StatusCode reports the HTTP status of a non-2xx response err came from,
 // when it came from one. A caller whose server answers a domain refusal by
 // status (the goal server's 409 conflict) uses it to rebuild that refusal.
+//
+// A response rebuilt as a sentinel reports its status too, so one status can
+// cover refusals of which only some are sentinels: a document write answers
+// 409 for a stale revision (no sentinel) and for a skipped one
+// (ErrDocumentRevisionGap), and a caller treating both alike asks this.
 func StatusCode(err error) (int, bool) {
 	var se *statusError
 	if errors.As(err, &se) {
 		return se.code, true
+	}
+	var sent *sentinelError
+	if errors.As(err, &sent) && sent.status != 0 {
+		return sent.status, true
 	}
 	return 0, false
 }
@@ -65,6 +75,8 @@ func StatusCode(err error) (int, bool) {
 type sentinelError struct {
 	sentinel error
 	msg      string
+	// status is the response's HTTP status, for StatusCode.
+	status int
 }
 
 func (e *sentinelError) Error() string {
@@ -100,6 +112,7 @@ func (c *Client) WithBackend(backend string) *Client {
 var _ memory.Memory = (*Client)(nil)
 var _ memory.PoolWriter = (*Client)(nil)
 var _ memory.PoolReader = (*Client)(nil)
+var _ memory.DocumentReader = (*Client)(nil)
 
 // scopePath splits Scope.ID ("<ns>/<name>") into the two URL segments.
 func scopePath(s memory.Scope) (ns, name string) {
@@ -185,6 +198,51 @@ func (c *Client) QueryPool(ctx context.Context, sessionScope, poolScope memory.S
 	return out, err
 }
 
+// GetDocument reads one document from a RESOURCE pool: the latest revision
+// when revision is 0, that revision otherwise. Addressed like QueryPool: the
+// URL names the session the bearer authorizes, and the pool rides the request
+// line, where the server proves the session holds a slot on it.
+//
+// A missing document or revision is (Entry{}, false, nil). Only a 404 the
+// server stamped as documentrevision.ErrDocumentNotFound means that: any other
+// 404 (a server without this route, a proxy) says nothing about the document
+// and is returned as an error.
+func (c *Client) GetDocument(ctx context.Context, sessionScope, poolScope memory.Scope, name string, revision int) (memory.Entry, bool, error) {
+	if !memory.IsResourceScope(poolScope) {
+		return memory.Entry{}, false, fmt.Errorf("httpclient: GetDocument needs a resource scope, got %q", poolScope.Kind)
+	}
+	if revision < 0 {
+		return memory.Entry{}, false, fmt.Errorf("httpclient: GetDocument revision %d must be 0 (the latest) or positive", revision)
+	}
+	ns, sess := scopePath(sessionScope)
+	vals := url.Values{"pool": []string{poolScope.ID}, "name": []string{name}}
+	if revision > 0 {
+		vals.Set("revision", strconv.Itoa(revision))
+	}
+	var out memory.Entry
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/memory/_document/%s/%s?%s", ns, sess, vals.Encode()), nil, &out)
+	if errors.Is(err, documentrevision.ErrDocumentNotFound) {
+		return memory.Entry{}, false, nil
+	}
+	if err != nil {
+		return memory.Entry{}, false, err
+	}
+	return out, true, nil
+}
+
+// ListDocuments names the documents in a RESOURCE pool with each one's latest
+// revision, addressed like GetDocument.
+func (c *Client) ListDocuments(ctx context.Context, sessionScope, poolScope memory.Scope) ([]memory.DocumentSummary, error) {
+	if !memory.IsResourceScope(poolScope) {
+		return nil, fmt.Errorf("httpclient: ListDocuments needs a resource scope, got %q", poolScope.Kind)
+	}
+	ns, sess := scopePath(sessionScope)
+	vals := url.Values{"pool": []string{poolScope.ID}}
+	var out []memory.DocumentSummary
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/memory/_documents/%s/%s?%s", ns, sess, vals.Encode()), nil, &out)
+	return out, err
+}
+
 // isRich reports whether q needs the POST /_query route (anything beyond
 // a single-Kind scope listing).
 func isRich(q memory.Query) bool {
@@ -231,6 +289,7 @@ func (c *Client) Search(ctx context.Context, req memory.SearchRequest) (memory.M
 			return memory.MergedSearchResult{}, &sentinelError{
 				sentinel: memory.ErrNoSearchProviders,
 				msg:      strings.TrimSpace(se.msg),
+				status:   se.code,
 			}
 		}
 		return memory.MergedSearchResult{}, err
@@ -511,7 +570,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 			// unknown direction — it also means a server too old to stamp the
 			// header degrades to exactly the behavior that shipped before.
 			if s, ok := sentinel.ForCode(code); ok {
-				return &sentinelError{sentinel: s, msg: strings.TrimSpace(string(msg))}
+				return &sentinelError{sentinel: s, msg: strings.TrimSpace(string(msg)), status: resp.StatusCode}
 			}
 			return &statusError{code: resp.StatusCode, msg: string(msg)}
 		}

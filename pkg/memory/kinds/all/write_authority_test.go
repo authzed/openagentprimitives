@@ -35,6 +35,7 @@ var sessionWritable = map[string]string{
 	"artifact_revision":    "runner: written alongside its artifact head",
 	"authz_decision":       "runner: the authorization outcome of its own tool calls",
 	"contentguard_audit":   "runner: its own content-guard verdicts",
+	"document_revision":    "runner: revisions of a resource document, written under write_document; nothing reads one to authorize anything, a later session's own model reads it like any other tool result",
 	"infoleakage_audit":    "runner: its own info-leakage events",
 	"infoleakage_decision": "runner: the audience decisions its own hooks produce",
 	"infoleakage_taint":    "runner: taint marks on content its own tools read",

@@ -1,0 +1,355 @@
+export const meta = {
+  title: 'Resource documents',
+  section: 'Reference',
+  group: 'Memory',
+  order: 2525,
+  description:
+    'A named, revisable document an agent keeps on a SpiceDB resource: read by name, written only on top of the revision you read, every revision kept and signed.',
+}
+
+# Resource documents
+
+<div className="doc-lede">
+  A <strong>resource document</strong> is a named piece of text an agent keeps on a SpiceDB resource — a
+  dossier's running summary, a runbook, a plan. The agent reads it by name and writes a new revision of it. A
+  write succeeds only if nobody else has written since the revision it was based on, and every revision is kept,
+  signed, with its author.
+</div>
+
+## When to use a document instead of observations
+
+An [observation](/docs/facts-observations) is a single fact appended to a resource's memory pool. Observations
+accumulate; nothing merges them, and a reader has to read all of them to learn the current state.
+
+A document is the current state itself. There is one text per name, and a change is a new revision of the whole
+text. Use a document when several sessions, or one session over many days, should converge on one account of a
+resource and a later reader wants that account, not a log. Use observations for "this happened" notes.
+
+## What it is, in storage
+
+Each revision is one memory entry of kind `document_revision` in the resource's pool. Revisions are append-only:
+a change is a new revision, and no revision is edited or deleted. The current text is the highest revision
+present. There is no separate "head" entry to keep in step with the history. Each revision records its text, a
+one-line summary, and its author, and is signed like any other append-only entry.
+
+A document's name matches `^[a-z0-9][a-z0-9_-]{0,62}$`: lowercase letters, digits, `-` and `_`, starting with a
+letter or digit, at most 63 characters. Text is at most 256 KiB (262,144 bytes) and must not be blank. The
+summary is at most 512 bytes and the tool requires one.
+
+## Two permissions
+
+A resource type's [SpiceDB schema](/docs/authorization) says who may see documents and which permission lets
+an agent change them.
+
+| Permission       | Meaning                                                                                              | Slottable |
+| ---------------- | ---------------------------------------------------------------------------------------------------- | --------- |
+| `view_document`  | The **audience** of the type's documents: who may be shown a revision's text.                         | No        |
+| `write_document` | The permission an agent class slots to be allowed to write revisions on instances of the type.        | Yes       |
+
+- **A type hosts documents only if it declares `view_document`**, in the fragment's structured `resources`
+  form. A `view_document` that appears only in a fragment's `rawZed` is not seen, and a class that slots
+  `write_document` on that type is refused.
+- `view_document` can never be slotted. A slot composes the permission line it names, so slotting an audience
+  would replace who may read every revision. The same rule already covers `view_memory`.
+- **Reading needs a slot, but not `view_document`.** A class that only reads still needs some slottable
+  permission on the type, such as `read`, so that its sessions hold a slot grant on the resource. Any slot grant
+  on the resource lets the session read its documents, subject to the information-leakage rules below.
+- **`write_memory` does not allow document writes, and `write_document` does not allow appending
+  observations.** They are separate grants. A class that needs both names one as the slot's `permission` and the
+  other in its additional `permissions`.
+
+<Callout kind="note" title="Kinds written into a resource pool">
+  A resource pool now accepts exactly two kinds from a session: observations (under `write_memory`) and document
+  revisions (under `write_document`). Any other kind is refused with `kind "…" may not be written into a
+  resource pool`, whatever the session holds. Before documents, nothing but observations was written there in
+  practice; this makes it a rule.
+</Callout>
+
+## Set it up
+
+The examples below show only what documents need. They assume three things already exist in the namespace:
+
+- an [AgentIdentity](/docs/crd-agentidentity) (`dossier-identity` below), which holds the credentials the agent
+  acts with. The MCPServer's `auth.credential` (`dossier-mcp-bearer`) names a credential in that identity's
+  catalog. [Identity & credentials](/docs/identity) and [Giving an agent credentials](/docs/giving-credentials)
+  explain how to set them up;
+- a Secret holding the model provider's API key (`anthropic-key` below), referenced by the class's
+  `model.apiKey`. The [AgentClass reference](/docs/crd-agentclass) lists the model fields;
+- a reachable MCP endpoint for `server.url`, described in the [MCPServer reference](/docs/crd-mcpserver).
+
+Rename them to match your own.
+
+### 1. Declare the permissions on the resource type
+
+The type's schema fragment lives on an `MCPServer` (or a toolkit or sidecar toolbox). This one is the working
+fragment from the repository's end-to-end tests, trimmed to the document-relevant parts:
+
+```yaml
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: MCPServer
+metadata:
+  name: dossier-records
+  namespace: default
+spec:
+  name: dossier-records
+  version: v1
+  intent: "Dossier records."
+  server:
+    url: https://dossiers.example.com/mcp
+    transport: http
+  auth:
+    credential: dossier-mcp-bearer
+  spicedbSchema:
+    resources:
+      - name: dossier
+        standing: required
+        approverPermission: owner
+        relations:
+          - name: owner_ref
+            subjectType: user
+          - name: doc_audience
+            subjectType: user
+        permissions:
+          - name: owner
+            expr: owner_ref
+          # The audience of the dossier's documents. Not slottable.
+          - name: view_document
+            expr: doc_audience + owner_ref
+          # Slottable. The composer rewrites this line when a class slots it.
+          - name: write_document
+            expr: owner_ref
+          # Slottable; gives a class that only reads a grant on the dossier.
+          - name: read
+            expr: owner_ref
+  tools:
+    - name: get_dossier
+      intent: "Fetch a dossier by its id."
+      args:
+        allowedFields: [id]
+      permission:
+        stateImpact: stateless
+      effects:
+        readOnly: true
+        idempotent: true
+```
+
+`view_document` is built on its own relation (`doc_audience`) here so that who may read a dossier's documents
+can differ from who may read its observations (`view_memory`). They need not differ; `doc_audience + owner_ref`
+is one choice.
+
+### 2. Give a class the `documents` capability and a `write_document` slot
+
+The three tools come from the `documents` capability. It is off by default and is offered only when the session
+has a memory backend. Being offered the tools does not let the agent use them on a resource: that still needs a
+slot grant on the resource.
+
+```yaml
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata:
+  name: dossier-writer
+  namespace: default
+spec:
+  displayName: DossierWriter
+  description: "Keeps the running summary of a dossier."
+  model:
+    provider: anthropic
+    name: claude-sonnet-5
+    apiKey:
+      name: anthropic-key
+      key: api-key
+  systemPrompt:
+    inline: |
+      Keep a document called "summary" on each dossier you work on.
+      Read it before you change it.
+  agentIdentity: dossier-identity
+  mcpServers:
+    - name: dossier
+      ref: dossier-records
+  capabilities:
+    documents: {}
+  authz:
+    slots:
+      - resourceType: dossier
+        description: "A dossier whose documents the session may revise"
+        permission: write_document
+```
+
+At admission the class is refused if a slot grants `write_document` on a type that declares no
+`view_document`. Without an audience, nothing the agent wrote could ever be shown to anyone, and the error names
+the type and both permissions. The check reads only the permissions declared in the fragment's structured
+`resources`, which is why a `view_document` in `rawZed` does not count.
+
+A class that also appends observations holds both write permissions through one slot:
+
+```yaml
+  authz:
+    slots:
+      - resourceType: dossier
+        description: "A dossier the session may annotate and whose documents it may revise"
+        permission: write_document
+        permissions: [write_memory]
+```
+
+A class that only reads documents slots a permission such as `read` and also has the `documents` capability:
+
+```yaml
+  capabilities:
+    documents: {}
+  authz:
+    slots:
+      - resourceType: dossier
+        description: "A dossier the session may read"
+        permission: read
+```
+
+<Callout kind="note" title="Two classes, or one slot with two permissions">
+  An AgentClass admits at most one slot per resource type. To hold read, `write_memory` and `write_document` on
+  the same type, name the extra permissions in the one slot, as above, or use one class per slot.
+</Callout>
+
+## The tools
+
+All three take `resource` as `"<type>:<id>"`, the same form `record_observation` uses.
+
+### `read_document`
+
+| Argument   | Required | Meaning                                                      |
+| ---------- | -------- | ------------------------------------------------------------ |
+| `resource` | yes      | The resource the document is kept on.                        |
+| `name`     | yes      | The document's name.                                         |
+| `revision` | no       | A specific revision (1 or more). Omit it for the latest.     |
+
+It returns `resource`, `name`, `revision`, `created_at`, `summary` and `text`. A document that does not exist, or
+a revision number that does not exist, is not an error: the result has `"exists": false` and a note saying that
+`write_document` with `based_on_revision` 0 creates it. The text is untrusted content written by whichever
+session last revised the document, and is relayed as such.
+
+### `list_documents`
+
+Takes only `resource`. Returns `resource` and `documents`, a list of `name`, `revision` (the latest) and
+`created_at`, sorted by name. It carries no text. An empty resource gives an empty list.
+
+### `write_document`
+
+| Argument            | Required | Meaning                                                                                         |
+| ------------------- | -------- | ----------------------------------------------------------------------------------------------- |
+| `resource`          | yes      | The resource the document is kept on.                                                           |
+| `name`              | yes      | The document's name.                                                                            |
+| `text`              | yes      | The whole document at the new revision, not a diff.                                             |
+| `based_on_revision` | yes      | The revision the text was written from: what `read_document` returned, or `0` to create it.     |
+| `summary`           | yes      | One line saying what changed.                                                                   |
+
+The new revision is `based_on_revision + 1`. `based_on_revision` has no default: a call that omits it is refused,
+so a model that forgot it cannot create a document by accident. On success the result is `resource`, `name` and
+the new `revision`.
+
+#### The write rule and what a refusal looks like
+
+A write is accepted only if revision `based_on_revision + 1` does not already exist and revision
+`based_on_revision` does (or it is 0). If someone else has written since the agent read, the write is refused
+and nothing is stored. The agent sees:
+
+```text
+write_document: "lore" on dossier:dossier-1 has moved on and is now at revision 4. Read it again and base your change on that revision.
+```
+
+where `lore` is the document name, `dossier:dossier-1` the resource as `<type>:<id>` (the form the tool was
+given), and `4` the current revision. The same message
+covers a write that is behind and a write that skips ahead. Two other refusals are worded differently: a write
+ahead of a revision 1 nobody wrote says `… does not exist yet. Write it with based_on_revision 0 to create it.`,
+and if the latest revision cannot be read the message says so and tells the agent to read again.
+
+**A refusal never includes document text.** It names the current revision's number and nothing else, and a
+successful write returns no text either. That matters for [information leakage](#information-leakage): a
+write that could return text would bring data into the session without the audience check that a read gets.
+
+#### Who is recorded as the author
+
+Each revision records three things, and all three come from the session, never from a tool argument:
+
+- the **session** (`<namespace>/<name>`);
+- the **agent class**;
+- the **acting subject**: the person whose request the agent is working on, and if no person asked for it, the
+  subject the session runs as. The value is a subject reference such as `user:…`, `service:…` or
+  `agentsession:…`.
+
+A request belongs to a turn. A turn starts when the agent picks up new work while it is at rest: a session's
+opening prompt, a message that wakes it, or a message queued behind its `agent_work_complete`. The person who sent
+that message is the turn's requester, and every revision written until the agent completes its work again is
+recorded under them. That includes writes after the agent waited for an approval, received a tool result or got
+a delegated agent's answer to a call it was waiting on, and writes after someone else replied while the agent was
+still working: none of those starts a new turn.
+
+A turn that starts with no person in it, such as a schedule tick or a system notice, has no requester, so its
+writes are recorded under the subject the session runs as, not under whoever spoke last. For a group goal run
+that is the run's own `agentsession:` subject. Otherwise it is the person who started the session, and for a
+session no person started, the `service:` subject its input channel declares, or else the session's own
+`agentsession:` subject.
+
+A write by a session that cannot name all three is refused rather than stored with a gap. The memory server also checks that the recorded session is the one
+whose token is writing.
+
+## Not searchable
+
+Documents are not indexed. `search_memory` never returns a `document_revision`, and a revision's text is not
+sent to an embedding provider. A document is found by its resource and name, or by `list_documents`.
+
+## Information leakage
+
+Documents go through the same [information-leakage](/docs/authorization) gates as other resource memory, with
+`view_document` as the audience.
+
+- **Reads and listings** take on the resource's `view_document` audience. That includes reading or listing
+  something that is not there: a result of `"exists": false` or an empty list still tells the session something
+  about the resource's documents, so it counts as having read them.
+- **A write** is refused when the session has read something whose audience is narrower than the destination's
+  `view_document` audience, since writing would copy it to people who may not see it. It is refused outright,
+  without asking an approver. Approving a share would widen who may see the data it came from, which is not the
+  approver's decision for a destination whose audience is set by the schema.
+
+## In the admin console
+
+Under **Audit**, the **Documents** page lists every document on every resource, one row each: resource, name,
+latest revision, when it was written and by whom: the agent class, the acting subject, and the writing session,
+which links to that session's page. Selecting one opens its history.
+
+- The page is gated by the platform permission `view_audit`, like the other Audit pages.
+- **It is not filtered by `view_document`.** An admin with `view_audit` sees every document on every resource,
+  whatever the resource's own audience says.
+- The history lists every revision, newest first, with its time, author (agent class, acting subject and writing
+  session) and summary. A revision whose stored entry carries no signature is marked **unsigned**.
+- If any revision between 1 and the latest is missing from the store, the page says how many.
+- Selecting a revision shows a line diff against the revision before it, then the revision's text. The diff
+  shows only changed lines with context and at most 1,000 rows; past that it says so and the full text is shown
+  below it. Revision 1 is labelled the first revision. A revision whose immediate predecessor is missing or
+  could not be read is not diffed against an older one: the page says the previous revision is unavailable and
+  shows the text.
+- Text is rendered as plain text in the diff, and as Markdown elsewhere with no raw HTML, no `javascript:` or
+  `data:` links, and no images: an image is shown as its Markdown source, so a document cannot make the admin's
+  browser fetch a URL.
+
+<Callout kind="security" title="Admin reads bypass the audience">
+  The console reads documents as the operator, not as a subject on a resource. Holding `view_audit` is therefore
+  the permission to read every document in the install. Grant it as you would any audit-wide read.
+</Callout>
+
+## Known limits
+
+- **One operator replica makes the write check sound.** Whether revision `N + 1` already exists is decided
+  under a lock inside the operator process, and the operator is the only writer of the memory store. With two
+  operator replicas, two writers could both be told revision `N + 1` is free. The shipped Deployment is one
+  replica and a test fails if that is raised.
+- **History is never pruned, and each revision stores the full text.** A document revised often grows storage by
+  its size each time, up to 256 KiB a revision.
+- **A session's first write into a pool reads that pool's whole history.** The signer rebuilds its chain for a
+  scope from what is already stored, once per scope, so the first append-only write costs a read of the pool.
+  A write that fails, including one that loses a race to another writer, discards that chain, so the writer's
+  next write into the pool reads the whole history again.
+- **Listing reads every revision's text.** `list_documents` returns no text, but the server derives the latest
+  revision of each name by reading all the pool's revisions. A resource with many large documents lists slowly.
+- **The admin list is a bounded scan.** It reads at most 20,000 of the newest revisions. Past that the list is
+  built from those and marked truncated, so an old document that has not changed for a long time can be missing
+  from it. The history page for a document you name is not bounded this way.
+- **Revisions that cannot be decoded are skipped,** and the admin page says how many, as it does for revisions
+  missing from the store.
