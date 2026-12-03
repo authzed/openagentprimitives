@@ -37,6 +37,17 @@ describe("Markdown", () => {
     expect(a.getAttribute("href")).toBe("https://example.com");
   });
 
+  it("renders images by default", () => {
+    const { container } = render(<Markdown>{"![logo](https://example.com/a.png)"}</Markdown>);
+    expect(container.querySelector("img")?.getAttribute("src")).toBe("https://example.com/a.png");
+  });
+
+  it("with noImages, shows an image as plain text and loads nothing", () => {
+    const { container } = render(<Markdown noImages>{"see ![x](/admin/api/whatever) here"}</Markdown>);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain("![x](/admin/api/whatever)");
+  });
+
   it("does NOT render raw HTML (injection-safe)", () => {
     const { container } = render(
       <Markdown>

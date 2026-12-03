@@ -150,6 +150,12 @@ func (ui) Routes(deps webui.Deps) []webui.Route {
 		// specific than the /admin/{path...} SPA catch-all, so it proxies.
 		{Origin: webui.OriginTrusted, Pattern: "/admin/api/artifacts/", Methods: []string{http.MethodGet},
 			Auth: webui.AuthAuthorized, Authorize: authorize("view_audit"), Handler: px},
+		{Origin: webui.OriginTrusted, Pattern: "/admin/api/documents", Methods: []string{http.MethodGet},
+			Auth: webui.AuthAuthorized, Authorize: authorize("view_audit"), Handler: px},
+		// Subtree for /admin/api/documents/{resource}/{name} — one document's
+		// revision history. {resource} is "<type>:<id>" in a single segment.
+		{Origin: webui.OriginTrusted, Pattern: "/admin/api/documents/", Methods: []string{http.MethodGet},
+			Auth: webui.AuthAuthorized, Authorize: authorize("view_audit"), Handler: px},
 		{Origin: webui.OriginTrusted, Pattern: "/admin/api/memory", Methods: []string{http.MethodGet},
 			Auth: webui.AuthAuthorized, Authorize: authorize("view_audit"), Handler: px},
 		{Origin: webui.OriginTrusted, Pattern: "/admin/api/kg/", Methods: []string{http.MethodGet},
