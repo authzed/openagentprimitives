@@ -260,6 +260,43 @@ func (m *SigningMemory) PutToPool(ctx context.Context, sessionScope, poolScope m
 
 var _ memory.PoolWriter = (*SigningMemory)(nil)
 
+// GetDocument forwards a document read to the inner memory. Nothing is signed
+// on a read; the method exists because SigningMemory embeds Memory as an
+// interface field, so the concrete inner's DocumentReader is never promoted.
+//
+// FAILS LOUDLY, naming the concrete inner type, when the inner does not
+// implement memory.DocumentReader, for the reason PutToPool does: a quiet
+// "not found" would read as an empty document rather than a missing wire-up.
+func (m *SigningMemory) GetDocument(ctx context.Context, sessionScope, poolScope memory.Scope, name string, revision int) (memory.Entry, bool, error) {
+	dr, err := m.documentReader("GetDocument")
+	if err != nil {
+		return memory.Entry{}, false, err
+	}
+	return dr.GetDocument(ctx, sessionScope, poolScope, name, revision)
+}
+
+// ListDocuments forwards a document listing to the inner memory, failing
+// loudly the way GetDocument does.
+func (m *SigningMemory) ListDocuments(ctx context.Context, sessionScope, poolScope memory.Scope) ([]memory.DocumentSummary, error) {
+	dr, err := m.documentReader("ListDocuments")
+	if err != nil {
+		return nil, err
+	}
+	return dr.ListDocuments(ctx, sessionScope, poolScope)
+}
+
+func (m *SigningMemory) documentReader(method string) (memory.DocumentReader, error) {
+	dr, ok := m.Memory.(memory.DocumentReader)
+	if !ok {
+		return nil, fmt.Errorf(
+			"signingmem: %s: the memory behind this signing wrapper (%T) does not implement memory.DocumentReader — document reads are not wired for this backend",
+			method, m.Memory)
+	}
+	return dr, nil
+}
+
+var _ memory.DocumentReader = (*SigningMemory)(nil)
+
 // poolQuerier is a memory.Memory view whose Query addresses a RESOURCE pool
 // the way the transport underneath requires, so SeedFromMemory can keep taking
 // a plain memory.Memory and asking one question.

@@ -80,6 +80,12 @@ func deleteEntry(t *testing.T, srv *httptest.Server, token, kind, id, ns, name s
 	return do(t, authed(req, token))
 }
 
+// sessionScopeRefused names the session-written Kinds that are never written
+// into a session's own scope, so the sweep's bare POST to one is a 400 rather
+// than a 201. document_revision lives on a resource and must name its pool
+// (destinationFor).
+var sessionScopeRefused = map[string]bool{"document_revision": true}
+
 // TestSessionToken_MayAuthorOnlySessionWrittenKinds sweeps EVERY registered
 // Kind through the session-bearer POST path and requires the answer to be the
 // Kind's own declaration — 201 for SessionWritten, 403 for ComponentWritten.
@@ -102,6 +108,11 @@ func TestSessionToken_MayAuthorOnlySessionWrittenKinds(t *testing.T) {
 			sawComponent = true
 		} else {
 			sawSession = true
+			if sessionScopeRefused[k.Name()] {
+				// Authorable by the session, but not into its own scope: still
+				// not the authority refusal, which is what this sweep pins.
+				want = http.StatusBadRequest
+			}
 		}
 		t.Run(k.Name()+" ("+k.WriteAuthority().String()+"): POST by a session bearer", func(t *testing.T) {
 			resp := postKind(t, srv, authorityToken, k.Name(), authorityNS, authoritySession)
