@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	guardianschema "github.com/authzed/openagentprimitives/pkg/authz/guardian/schema"
+	"github.com/authzed/openagentprimitives/pkg/memory"
 )
 
 // resolveStandingFor decides how approval for a resource type is governed:
@@ -68,6 +70,77 @@ func resolveStandingFor(
 		return spiceboxv1alpha1.StandingRequired, approverPermission, nil
 	}
 	return standing, approverPermission, nil
+}
+
+// checkSlotNotAudience refuses a slot whose effective permissions include a
+// memory audience permission (view_memory, view_document;
+// guardianschema.IsMemoryAudiencePermission).
+//
+// The schema composer refuses the same slot, and keeps doing so as the
+// backstop, but it refuses by failing the GLOBAL schema composition: one class
+// declaring it stops every schema write in the cluster until it is fixed.
+// Refused at admission (validateSlotDeclarations, which runs before the
+// class's slot pairs are written to its AgentSessionGrants), the one class is
+// refused on its own, with the permission named, and composition never sees
+// the slot.
+func checkSlotNotAudience(permissions []string) error {
+	for _, p := range permissions {
+		if guardianschema.IsMemoryAudiencePermission(p) {
+			return fmt.Errorf(
+				"the slot names %q, which is a memory audience permission: it says who may read the resource's memory or documents, "+
+					"and a slot composes over the permission it names, so granting it would change that audience. "+
+					"Name the write side (write_memory or %s) instead",
+				p, memory.PermissionWriteDocument)
+		}
+	}
+	return nil
+}
+
+// checkDocumentAudience refuses a slot that grants write_document on a type no
+// reachable fragment gives a view_document permission.
+//
+// write_document lets a session revise the resource's documents, and
+// view_document is the only thing that says who may read them. Without it the
+// revisions an agent writes have no audience: nobody could ever be shown them,
+// and nothing would say so — the slot reads as a working capability while
+// every document it produces is unreadable. Refused at admission so the author
+// learns it here, with the type and both permissions named.
+//
+// permissions is the slot's EFFECTIVE set (AuthzSlot.EffectivePermissions), so
+// write_document named in either Permission or Permissions is caught.
+//
+// Walks the same fragments resolveStandingFor does, and any one of them
+// declaring view_document on the type is enough: composition is global, so
+// the composed definition carries a permission whichever fragment contributed
+// it. Like standing, only the STRUCTURED resources are read — a view_document
+// written solely in a fragment's rawZed is not seen here, and the class is
+// refused (the fail-closed direction).
+func checkDocumentAudience(
+	resourceType string,
+	permissions []string,
+	mcpServers []spiceboxv1alpha1.MCPServer,
+	toolkits []spiceboxv1alpha1.SpiceboxToolkit,
+	sidecarToolboxes []spiceboxv1alpha1.SidecarToolbox,
+) error {
+	if !containsString(permissions, memory.PermissionWriteDocument) {
+		return nil
+	}
+	for _, res := range standingSources(mcpServers, toolkits, sidecarToolboxes) {
+		if res.Name != resourceType {
+			continue
+		}
+		for _, p := range res.Permissions {
+			if p.Name == memory.PermissionViewDocument {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf(
+		"the slot grants %q but resource type %q declares no %q permission; %s is who may read the documents %s writes, "+
+			"so without it nothing an agent writes there could ever be shown to anyone. Declare %s on the type, or drop %s from the slot",
+		memory.PermissionWriteDocument, resourceType, memory.PermissionViewDocument,
+		memory.PermissionViewDocument, memory.PermissionWriteDocument,
+		memory.PermissionViewDocument, memory.PermissionWriteDocument)
 }
 
 // standingSources flattens every schema fragment reachable from this class.

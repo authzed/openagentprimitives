@@ -632,3 +632,49 @@ func TestAPoolWriteWithNoTaintReaderWiredIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestTheWriteDeclarationNamesTheAudienceItIsMeasuredAgainst pins how
+// ToolWritesDecl.AudiencePermission reaches the destination: a declaration
+// naming one is expanded under exactly that permission, and one naming none
+// keeps view_memory, which is what every pool write before documents meant.
+//
+// The lookup answers only "<resource>#<permission>" pairs it was given and
+// errors on anything else, so expanding the wrong permission cannot pass
+// vacuously as an empty audience.
+func TestTheWriteDeclarationNamesTheAudienceItIsMeasuredAgainst(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		declPerm string
+		wantPerm string
+	}{
+		{"named", memory.PermissionViewDocument, memory.PermissionViewDocument},
+		{"empty means view_memory", "", memory.PermissionViewMemory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen []string
+			audiences := map[string][]string{
+				"dossier:d-1#" + memory.PermissionViewMemory: {"user:ann"},
+				"ledger:l-9#" + tc.wantPerm:                  {"user:ann", "user:bo"},
+			}
+			d := poolWriteDeps(t, "enforcing", taint("dossier", "d-1", memory.PermissionViewMemory),
+				func(_ context.Context, resource, permission string) ([]string, error) {
+					key := resource + "#" + permission
+					seen = append(seen, key)
+					subs, ok := audiences[key]
+					if !ok {
+						return nil, fmt.Errorf("unexpected lookup %s", key)
+					}
+					return subs, nil
+				})
+			d.LookupWrites = func(string) *hooks.ToolWritesDecl {
+				return &hooks.ToolWritesDecl{DestinationArg: "resource", AudiencePermission: tc.declPerm}
+			}
+
+			dec := hooks.NewInfoLeakAudience(d).Eval(context.Background(), poolWriteCall("ledger:l-9", "x"))
+
+			assert.Equal(t, pipeline.Deny, dec.Verdict)
+			assert.Contains(t, dec.Reason, "user:bo", "refused for the audience it expanded, not for a failed lookup")
+			assert.Contains(t, seen, "ledger:l-9#"+tc.wantPerm)
+		})
+	}
+}
