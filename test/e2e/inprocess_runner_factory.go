@@ -1807,6 +1807,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		runner.WithPlanningNotes(runner.PlanningNotesOf(class)),
 		runner.WithUserProfileActive(profileActive),
 		runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)),
+		runner.WithDocsURL(runner.DocsURLOf(slog.Default(), class)),
 	}
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())

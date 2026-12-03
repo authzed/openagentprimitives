@@ -530,6 +530,9 @@ func reachable(agents []workshopthreadsrv.AgentInThread, ns, class string) bool 
 //     name differs from any workshop the source class might also live in,
 //     so a rehearsal save keys a distinct preference entry ID and can
 //     never collide with the real class's own saved values.
+//   - Docs — copied verbatim. It is a public https link that by rule
+//     carries no query string and no credentials, and it adds a section to
+//     the agent's prompt, so dropping it would rehearse a different agent.
 //
 // NEVER PROJECTED (left at zero value; the security boundary):
 //   - AgentIdentity, IdentityMode, CredentialLinkTimeout,
@@ -586,6 +589,7 @@ func projectStandin(source *spiceboxv1alpha1.AgentClass, workshopID, sourceNames
 		Spec: spiceboxv1alpha1.AgentClassSpec{
 			DisplayName:     source.Spec.DisplayName,
 			Description:     desc,
+			Docs:            source.Spec.Docs,
 			SystemPrompt:    source.Spec.SystemPrompt,
 			Skills:          append([]spiceboxv1alpha1.AgentSkill(nil), keptSkills...),
 			UserPreferences: deepCopyUserPreferences(source.Spec.UserPreferences),

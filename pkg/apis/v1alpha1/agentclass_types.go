@@ -60,6 +60,21 @@ type AgentClassSpec struct {
 	// +optional
 	Description string `json:"description,omitempty"`
 
+	// Docs is a link to documentation on how to use this agent. It is shown
+	// to users where the agent is presented (the Slack Home tab) and given to
+	// the agent itself, so it can share the link when asked how to use it.
+	//
+	// The link must be safe to follow as a plain GET: https only, a dotted DNS
+	// hostname (not an IP address or a bare name like "localhost") with an
+	// optional port, an optional path and #fragment — and no query string, no
+	// user:password@ portion. Path and fragment are plain URL characters;
+	// anything else must be percent-encoded. See ValidateAgentClassDocs, which
+	// enforces the same shape wherever the value is read.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https://([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?(#([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?$`
+	Docs string `json:"docs,omitempty"`
+
 	// Model is optional: when omitted, the class inherits the resolved tier
 	// default model (see status.effectiveSettings.model). At least one of the
 	// class or a settings tier must supply a model before a session runs.
