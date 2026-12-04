@@ -1,8 +1,10 @@
 package hooks_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -182,7 +184,57 @@ func TestUndispatchableCall_RefusesEvenWhenNothingCanBeRecorded(t *testing.T) {
 	}
 }
 
-// The hook judges only what it can read and only what a tool refuses.
+// Arguments the hook cannot read are not its to judge: it must not ask the tool
+// about a call it could not decode, and must not refuse on its own account. It
+// must also say so. Nothing downstream is guaranteed to — tool-call
+// authorization denies unreadable arguments, but it is not registered under
+// toolCalls.mode disabled, where the tool's own decoding at dispatch is the
+// only thing left to stop the call — so without the log line a malformed call
+// passes this hook with no trace of having been seen.
+func TestUndispatchableCall_UnreadableArgsAreNotJudgedAndAreLogged(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+		args string
+	}{
+		{name: "enforcing, broken JSON: not judged, logged", mode: "enforcing", args: `{not json`},
+		{name: "disabled, broken JSON: not judged, logged", mode: "disabled", args: `{not json`},
+		{name: "enforcing, JSON that is not an object: not judged, logged", mode: "enforcing", args: `["admin","purge"]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			refuseCalls, recorded := 0, 0
+			h := hooks.NewUndispatchableCall(hooks.ToolCallAuthzDeps{
+				Mode:   tc.mode,
+				Logger: slog.New(slog.NewJSONHandler(&logged, nil)),
+				RefuseCall: func(string, map[string]any) (string, bool) {
+					refuseCalls++
+					return "cannot run", true
+				},
+				RecordDecision: func(context.Context, string, authz.Permission, authz.Result, authz.Inputs) { recorded++ },
+			})
+
+			dec := h.Eval(context.Background(), pipeline.Input{
+				Point: pipeline.PreToolCall,
+				Tool:  &pipeline.ToolCallInfo{Name: "gitlike_gh", Args: json.RawMessage(tc.args)},
+			})
+
+			assert.Equal(t, pipeline.Decision{}, dec, "unreadable arguments are passed on, not refused")
+			assert.Zero(t, refuseCalls, "the tool must not be asked about arguments that did not decode")
+			assert.Zero(t, recorded, "nothing was decided, so nothing is recorded as an authz decision")
+
+			var line map[string]any
+			require.NoError(t, json.Unmarshal(logged.Bytes(), &line), "exactly one log line: %q", logged.String())
+			assert.Equal(t, "INFO", line["level"])
+			assert.Equal(t, "gitlike_gh", line["tool"])
+			assert.Equal(t, tc.mode, line["toolCallsMode"])
+			assert.NotEmpty(t, line["err"], "the decode error must be on the line")
+		})
+	}
+}
+
+// The hook judges only what a tool refuses.
 func TestUndispatchableCall_StandsAside(t *testing.T) {
 	refuses := func(string, map[string]any) (string, bool) { return "cannot run", true }
 	cases := []struct {
@@ -194,11 +246,6 @@ func TestUndispatchableCall_StandsAside(t *testing.T) {
 			name:   "no tool on the input: allowed through",
 			refuse: refuses,
 			in:     pipeline.Input{Point: pipeline.PreToolCall},
-		},
-		{
-			name:   "arguments that do not parse: allowed through, tool-call authorization denies them fail-closed",
-			refuse: refuses,
-			in:     pipeline.Input{Tool: &pipeline.ToolCallInfo{Name: "gitlike_gh", Args: json.RawMessage(`{not json`)}},
 		},
 		{
 			name: "no refuser wired: allowed through",

@@ -68,12 +68,19 @@ func (h *UndispatchableCall) Eval(ctx context.Context, in pipeline.Input) pipeli
 		return pipeline.Decision{}
 	}
 	// Arguments that do not parse are not this hook's to judge: it can say
-	// nothing about a call it cannot read. ToolCallAuthz denies them fail-closed
-	// and dispatch refuses them; a parse failure here must not become a pass
-	// that skips either, so it is simply not a refusal.
+	// nothing about a call it cannot read, so it stands aside and logs that it
+	// did. Standing aside is not what lets such a call run. Dispatch refuses
+	// unreadable arguments: the sandbox tool, the one tool that refuses calls
+	// through this hook, decodes the same bytes when it executes and returns an
+	// invalid-arguments error without running anything. ToolCallAuthz denies
+	// them fail-closed as well, when it is registered — which under
+	// toolCalls.mode disabled it is not, so there the tool's own decoding is
+	// what stops the call.
 	var argsMap map[string]any
 	if len(in.Tool.Args) > 0 {
 		if err := json.Unmarshal(in.Tool.Args, &argsMap); err != nil {
+			h.d.Logger.Info("authz: undispatchable_call could not read tool args; not judging",
+				"tool", in.Tool.Name, "toolCallsMode", h.d.Mode, "err", err.Error())
 			return pipeline.Decision{}
 		}
 	}
