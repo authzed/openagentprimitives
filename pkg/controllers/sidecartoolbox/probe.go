@@ -498,10 +498,12 @@ func sortNames(in []string) []string {
 	return out
 }
 
-// probePodLabelKey is the probe pod's one selector label (value = the CR
-// name), stamped by buildProbePod since the egress-external work: the
-// operator's own egress allowlist already matches it by KEY to dial probe
-// pods on :8080 (config/networkpolicy/egress-external.yaml, guarded by
+// probePodLabelKey is the probe pod's one selector label (value =
+// boundedname.LabelValue of the CR name: the name itself when it fits a label
+// value, a shortened form of it when it does not), stamped by buildProbePod
+// since the egress-external work: the operator's own egress allowlist already
+// matches it by KEY to dial probe pods on :8080
+// (config/networkpolicy/egress-external.yaml, guarded by
 // TestNetworkPolicyAllowsOperatorToReachSidecarProbe). That was HALF the data
 // path. Under a namespace default-deny floor (agentprimitives-system ships
 // one) the probe pod's INGRESS is also denied, and nothing admitted it — the

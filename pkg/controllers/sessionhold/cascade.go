@@ -110,10 +110,12 @@ func (r *Reconciler) cascadeHold(ctx context.Context, originating *spiceboxv1alp
 }
 
 // releaseCascade releases every SessionHold this controller cascaded from
-// originating (holds labelled v1alpha1.LabelCascadeOf == originating.Name) —
-// called from Decide once the originating hold's own release has been
-// decided, so ONE approval clears the whole subtree instead of requiring a
-// separate click per descendant.
+// originating (holds labelled v1alpha1.LabelCascadeOf ==
+// boundedname.LabelValue(originating.Name): the hold's name itself when it
+// fits a label value, a shortened form of it when it does not, and the same
+// expression cascadeHold stamps) — called from Decide once the originating
+// hold's own release has been decided, so ONE approval clears the whole
+// subtree instead of requiring a separate click per descendant.
 //
 // *** THIS IS THE ANTI-ONE-WAY-DOOR STEP; READ THIS BEFORE THE REST OF THE
 // FILE. *** A cascaded hold is owner-ref'd to its own child session (see
