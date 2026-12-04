@@ -148,6 +148,22 @@ type permissionSource struct {
 // this walk skips is therefore one no call is ever authorized against. The
 // validator remains the backstop behind it.
 //
+// That holds for a toolkit with a declarative parser, which is every toolkit
+// that can run today. RefuseCall stands aside for a toolkit whose parser.kind
+// is builtin, because the builtin parser and not the declarative lookup
+// decides which subcommand an argv selects; this walk does not, and skips an
+// excluded subcommand whatever the toolkit's parser. So for a builtin-parser
+// toolkit a skipped check is NOT one no call is authorized against: a class
+// could be found valid here and still dead-end on a call to an excluded
+// subcommand. No builtin parser is registered, so no call to such a toolkit
+// can succeed — the validator fails each one at dispatch — and a class binding
+// one is unusable whatever this walk concludes. Registering one requires
+// giving the parser abstraction (pkg/tools/toolspec/parser.Parser) a way to
+// say which subcommand an argv selects, having RefuseCall use it, and having
+// this walk treat a toolkit whose parser cannot say as not narrowed — every
+// subcommand reachable — rather than either site comparing the kind string.
+// See SandboxTool.RefuseCall.
+//
 // Per reachable subcommand, a call resolves to one of its argument variants or
 // to its fallback — its own permission, or the toolkit-wide default when it
 // declares none (SandboxTool.PermissionForCall). The default therefore counts
@@ -191,6 +207,8 @@ func permissionSources(
 			continue
 		}
 		for _, sub := range tk.Spec.Subcommands {
+			// Skipped whatever the toolkit's parser kind. That is sound only
+			// for a declarative parser; see the doc comment for the builtin gap.
 			if !toolspec.AllowsSubcommand(ts.Spec.AllowSubcommands, sub.Path) {
 				continue
 			}
