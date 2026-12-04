@@ -7,7 +7,9 @@ picks a provider, runs a flow to obtain the credential, verifies it live against
 the provider, and stores it.
 
 Two flow implementations sit behind one contract: hand-written Go flows for
-curated providers, and an LLM-driven agent for everything else.
+curated providers, and an LLM-driven agent for everything else. When that agent
+cannot start because no LLM provider is configured, a credential that is a
+single pasted value is asked for directly instead.
 
 ## Subpackages
 
@@ -22,6 +24,7 @@ curated providers, and an LLM-driven agent for everything else.
 | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `engine.go` | `Run` — the per-requirement loop, provider selection, the decline→re-prompt cycle (bounded by `maxVerifyAttempts`), and the builtin-vs-LLM branch. |
 | `store.go`  | `Store` — **the single chokepoint** that writes credential bytes and mutates the `AgentIdentity`.                                                  |
+| `paste.go`  | The ask-for-the-value flow the engine falls back to when a requirement has no builtin flow and the LLM-driven agent has no LLM provider.           |
 
 ## Constraints
 
@@ -33,5 +36,10 @@ curated providers, and an LLM-driven agent for everything else.
   store it; the engine then re-runs the flow so they can correct it.
 - **Credential material is masked in operator-visible output** via
   `pkg/x/credmask` (vendor prefix + last 4), never printed raw.
+- **The paste fallback is for single values only.** It runs for a bearer-shaped
+  provider or an inline-prompt requirement, and only on
+  `llmagent.ErrNoLLMProvider`. An OAuth bundle or a kubeconfig is never taken
+  from one pasted line, and a run told not to prompt is refused before either
+  the agent or the fallback is reached.
 - The engine describes flows as screens and lets `pkg/cli/tui` present them — no
   flow owns terminal I/O.
