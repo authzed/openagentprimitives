@@ -53,6 +53,32 @@ func TestHostnameFor_CutNeverLeavesAnInvalidLabel(t *testing.T) {
 	}
 }
 
+func TestHostnameFor_NeverExceedsADNSLabelAtAnyPodNameLength(t *testing.T) {
+	// The guarantee itself, rather than a sample of it: whatever a pod is
+	// named, the hostname it boots with is at most 63 bytes. Swept over every
+	// length a pod name can have, in the shapes that move where the cut lands
+	// (plain, dashes, dots, dash runs).
+	podNameOf := func(unit string, n int) string {
+		s := strings.Repeat(unit, n/len(unit)+1)[:n]
+		return s[:n-1] + "z" // a pod name ends alphanumeric
+	}
+	for _, unit := range []string{"a", "a-", "a.", "a--", "ab.c-"} {
+		for n := 1; n <= validation.DNS1123SubdomainMaxLength; n++ {
+			name := podNameOf(unit, n)
+			require.Empty(t, validation.IsDNS1123Subdomain(name), "fixture %q must be a valid pod name", name)
+
+			got := podspec.HostnameFor(name)
+			if got == "" {
+				// Unset: the kubelet uses the pod name, which must then fit.
+				assert.LessOrEqual(t, len(name), validation.DNS1123LabelMaxLength, "pod %q is left to the kubelet", name)
+				continue
+			}
+			assert.LessOrEqual(t, len(got), validation.DNS1123LabelMaxLength, "hostname %q for a %d-byte pod name", got, n)
+			assert.Empty(t, validation.IsDNS1123Label(got), "hostname %q for pod %q must be a DNS label", got, name)
+		}
+	}
+}
+
 func TestBuild_LongNameGetsADNSLabelHostname(t *testing.T) {
 	s := baseSession()
 	s.Name = "subreq-" + strings.Repeat("a", 60) + "-x7k2p-child-toolbelt"
