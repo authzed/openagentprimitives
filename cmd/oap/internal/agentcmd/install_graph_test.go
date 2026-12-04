@@ -812,9 +812,53 @@ func TestAgentInstallGraphSuccessfulApplyRetainsEndpointPrerequisites(t *testing
 	}, &corev1.Secret{}))
 }
 
+// TestAgentInstallGraphUnattendedWithoutATunnelCredentialInstallsAndSkips is
+// the install that could not complete on a desktop cluster: a bundle declaring
+// a webhook channel, nobody at the terminal, and no tunnel credential anywhere.
+// The run used to create webd's endpoint, wait out the whole bound for a tunnel
+// that had nothing to open with, and fail before applying anything — over an
+// address only a channel flow reads, on a run that enters no channel flow.
+//
+// The tunnel here never comes up, so a regression to waiting fails this test
+// the way the install failed: by running out the production bound.
+func TestAgentInstallGraphUnattendedWithoutATunnelCredentialInstallsAndSkips(t *testing.T) {
+	var out bytes.Buffer
+	root, kb, w, recording := graphEndpointWorkflowOver(t, "", tunnelNeverReady, &out)
+
+	plan, err := w.Plan(context.Background(), root, install.GraphAnswers{})
+	require.NoError(t, err)
+	_, err = w.Execute(context.Background(), plan)
+	require.NoErrorf(t, err, "a skipped channel is not a failed install; out=%s", out.String())
+
+	require.NoError(t, kb.Controller.Get(context.Background(), types.NamespacedName{
+		Namespace: w.Options.Namespace, Name: graphFixtureRoot,
+	}, &spiceboxv1alpha1.AgentClass{}), "the bundle itself must be installed")
+	assert.Zero(t, graphMutationCount(recording.records, "create:PublicEndpoint//webd"),
+		"an endpoint with no credential never leaves Pending, so none is created to wait on")
+	assert.Zero(t, graphMutationCount(recording.records, "create:Secret/agentprimitives-system/ngrok-authtoken"))
+
+	summary := out.String()
+	assert.Contains(t, summary, "fixture-github (github) — skipped; not wired, and not a failure")
+	assert.Contains(t, summary, "note: this cluster has no public address a webhook provider can deliver to",
+		"the summary must say why the finishing command cannot work yet")
+	assert.Contains(t, summary, "NGROK_AUTHTOKEN", "and what supplies the missing credential")
+	assert.Contains(t, summary, "oap channel create --kind github --name fixture-github",
+		"the command that finishes the channel is still printed")
+	assert.NotContains(t, summary, "waiting up to", "nothing is waited for")
+}
+
 func graphEndpointWorkflow(t *testing.T) (*oap.Bundle, *kube.Bundle, *install.Workflow, *graphMutationClient) {
 	t.Helper()
-	t.Setenv("NGROK_AUTHTOKEN", "resolution-token-that-must-stay-private")
+	return graphEndpointWorkflowOver(t, "resolution-token-that-must-stay-private", tunnelComesUp, io.Discard)
+}
+
+// graphEndpointWorkflowOver is an unattended install of a bundle declaring one
+// github channel onto a desktop cluster: ngrokToken is what NGROK_AUTHTOKEN
+// holds (empty for a machine with no tunnel configured), and tunnelUp is
+// whether a created endpoint goes Ready.
+func graphEndpointWorkflowOver(t *testing.T, ngrokToken string, tunnelUp bool, out io.Writer) (*oap.Bundle, *kube.Bundle, *install.Workflow, *graphMutationClient) {
+	t.Helper()
+	t.Setenv("NGROK_AUTHTOKEN", ngrokToken)
 	dir := graphInstallFixture(t, graphInstallFixtureOptions{rootManifest: `  channels:
     - kind: github
       role: input
@@ -822,7 +866,7 @@ func graphEndpointWorkflow(t *testing.T) (*oap.Bundle, *kube.Bundle, *install.Wo
 `})
 	root, err := oap.FromFolder(dir)
 	require.NoError(t, err)
-	wiring := endpointWiring(t, cloud.KeyDesktop, desktopLoopbackURL, tunnelComesUp)
+	wiring := endpointWiring(t, cloud.KeyDesktop, desktopLoopbackURL, tunnelUp)
 	kb := wiring.kube
 	recording := &graphMutationClient{Client: kb.Controller}
 	kb.Controller = recording
@@ -835,7 +879,7 @@ func graphEndpointWorkflow(t *testing.T) (*oap.Bundle, *kube.Bundle, *install.Wo
 	w := newCLIWorkflow(cliWorkflowConfig{
 		ctx: context.Background(), globals: graphGlobals(kb), kube: kb, root: root,
 		sourcePath: dir, source: &installSource{kind: installSourceKindFile},
-		in: strings.NewReader(""), out: io.Discard,
+		in: strings.NewReader(""), out: out,
 	})
 	return root, kb, w, recording
 }

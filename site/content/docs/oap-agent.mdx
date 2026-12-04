@@ -62,6 +62,19 @@ installs nothing and exits non-zero. --values/--set answer the bundle's
 install questions non-interactively; any question still unanswered when
 stdin isn't a TTY is a hard error naming it.
 
+A bundle that declares channels (requires.channels) has each one set up
+by its kind's own questions once the bundle is applied. With nobody at
+the terminal those questions cannot be asked: the bundle is installed,
+each channel is reported as skipped with the `oap channel create`
+command that finishes it, and the exit code is 0.
+
+On a cluster that opens its public tunnel on demand (OAP Desktop), a
+declared channel that receives webhooks needs an ngrok authtoken. It is
+read from the ngrok-authtoken Secret or NGROK_AUTHTOKEN, and asked for
+at a terminal when neither holds one. An unattended install that finds
+none opens no tunnel and waits for none; the skipped channel's summary
+says so, and re-running the install with a token supplied opens it.
+
 Registry credentials are read from OAP_REGISTRY_USERNAME,
 OAP_REGISTRY_PASSWORD and OAP_REGISTRY_HOST (set all three, or none
 for anonymous access). They are only sent to OAP_REGISTRY_HOST (e.g.

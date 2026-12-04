@@ -428,19 +428,92 @@ func TestPrepareWebdOnDemandRecordsDeclineWithoutKeepingTheLoopbackAnswer(t *tes
 	assert.False(t, planned.NeedsReadyURL())
 	assert.True(t, planned.ReplacesLocalURL(), "the channel wizard must ask for a reachable URL during planning")
 	assert.Empty(t, planned.SensitiveValues())
+	assert.Empty(t, planned.MissingCredential(), "an operator who was asked and declined is not missing anything")
 }
 
-func TestPrepareWebdOnDemandDoesNotTreatNoTerminalAsADecline(t *testing.T) {
+// TestPrepareWebdOnDemandWithNobodyToAsk is the unattended half of the plan. A
+// credential the run can reach still opens the tunnel, exactly as it does for
+// an operator who typed one. With none, no endpoint is planned — it would sit
+// at Pending for as long as it existed, and the bounded wait behind it could
+// only run out — but that is not recorded as a decline: nobody chose to stay
+// private, so the plan says what is missing for the caller to report.
+func TestPrepareWebdOnDemandWithNobodyToAsk(t *testing.T) {
+	tokenSecret := func(data map[string][]byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: NgrokAuthTokenSecret, Namespace: cloud.WebdServiceNamespace},
+			Data:       data,
+		}
+	}
+	cases := []struct {
+		name        string
+		env         string
+		objs        []client.Object
+		wantEnsure  bool
+		wantMissing bool
+	}{
+		{
+			name:        "no credential anywhere: no endpoint is planned, and the plan says what is missing",
+			wantMissing: true,
+		},
+		{
+			name:        "a Secret with no token key answers nothing: still missing",
+			objs:        []client.Object{tokenSecret(nil)},
+			wantMissing: true,
+		},
+		{
+			name:        "a Pending endpoint and no credential: nothing to wait for either",
+			objs:        []client.Object{&v1alpha1.PublicEndpoint{ObjectMeta: metav1.ObjectMeta{Name: WebdName}}},
+			wantMissing: true,
+		},
+		{
+			name:       "the environment holds a token: the tunnel is opened and waited for",
+			env:        "private-unattended-token",
+			wantEnsure: true,
+		},
+		{
+			name:       "the cluster holds a token: the tunnel is opened and waited for",
+			objs:       []client.Object{tokenSecret(map[string][]byte{NgrokAuthTokenKey: []byte("stored-token")})},
+			wantEnsure: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(ngrokAuthTokenEnv, tc.env)
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).
+				WithObjects(append([]client.Object{externalURLConfigMap(demoDesktopURL)}, tc.objs...)...).Build()
+
+			planned, err := PrepareWebdOnDemand(context.Background(), c, cloud.MustFor(cloud.KeyDesktop), nil)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantEnsure, planned.NeedsReadyURL())
+			assert.True(t, planned.ReplacesLocalURL(), "the loopback address is never a webhook address")
+			if !tc.wantMissing {
+				assert.Empty(t, planned.MissingCredential())
+				return
+			}
+			missing := planned.MissingCredential()
+			assert.Contains(t, missing, cloud.WebdServiceNamespace+"/"+NgrokAuthTokenSecret)
+			assert.Contains(t, missing, ngrokAuthTokenEnv, "it must name what supplies the credential")
+		})
+	}
+}
+
+// TestWebdOnDemandPlanWithNoCredentialAppliesNothing: the plan an unattended
+// run with no credential is handed executes to no write and no wait.
+func TestWebdOnDemandPlanWithNoCredentialAppliesNothing(t *testing.T) {
 	t.Setenv(ngrokAuthTokenEnv, "")
+	ctx := context.Background()
 	c := fake.NewClientBuilder().WithScheme(kube.Scheme).
 		WithObjects(externalURLConfigMap(demoDesktopURL)).Build()
-
-	planned, err := PrepareWebdOnDemand(context.Background(), c, cloud.MustFor(cloud.KeyDesktop), nil)
-
+	planned, err := PrepareWebdOnDemand(ctx, c, cloud.MustFor(cloud.KeyDesktop), nil)
 	require.NoError(t, err)
-	assert.True(t, planned.NeedsReadyURL(), "execution must preserve the existing bounded missing-credential failure")
-	assert.True(t, planned.ReplacesLocalURL())
-	assert.Empty(t, planned.SensitiveValues())
+
+	var out bytes.Buffer
+	_, err = planned.Apply(ctx, &out, c, cloud.MustFor(cloud.KeyDesktop), time.Millisecond)
+
+	require.NoError(t, err, "there is no endpoint to time out on")
+	assert.Empty(t, out.String())
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: WebdName}, &v1alpha1.PublicEndpoint{})))
 }
 
 func TestWebdOnDemandPlanRollbackDeletesOnlyPrerequisitesCreatedByThisApply(t *testing.T) {

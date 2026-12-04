@@ -49,7 +49,18 @@ func newAgentInstallCmd(g *apcmd.Globals) *cobra.Command {
 			"anything is pulled or installed (see `oap agent verify`); a failed check\n" +
 			"installs nothing and exits non-zero. --values/--set answer the bundle's\n" +
 			"install questions non-interactively; any question still unanswered when\n" +
-			"stdin isn't a TTY is a hard error naming it." +
+			"stdin isn't a TTY is a hard error naming it.\n\n" +
+			"A bundle that declares channels (requires.channels) has each one set up\n" +
+			"by its kind's own questions once the bundle is applied. With nobody at\n" +
+			"the terminal those questions cannot be asked: the bundle is installed,\n" +
+			"each channel is reported as skipped with the `oap channel create`\n" +
+			"command that finishes it, and the exit code is 0.\n\n" +
+			"On a cluster that opens its public tunnel on demand (OAP Desktop), a\n" +
+			"declared channel that receives webhooks needs an ngrok authtoken. It is\n" +
+			"read from the ngrok-authtoken Secret or NGROK_AUTHTOKEN, and asked for\n" +
+			"at a terminal when neither holds one. An unattended install that finds\n" +
+			"none opens no tunnel and waits for none; the skipped channel's summary\n" +
+			"says so, and re-running the install with a token supplied opens it." +
 			"\n\n" + registryAuthHelp,
 		Args: adoptAwareArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
