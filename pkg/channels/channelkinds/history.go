@@ -50,17 +50,21 @@ type HistoryPage struct {
 	// window (the window was Limit-capped). The pipeline surfaces this
 	// to the agent as an "earlier messages omitted" note.
 	HasMore bool
-	// NextCursor is a kind-native opaque pagination cursor for the next
-	// (older) page, set by cursor-paginating kinds (Slack conversations.history
-	// returns response_metadata.next_cursor). Empty when the kind paginates by
-	// message TS instead (the thread reader). Callers prefer NextCursor when
-	// non-empty, else fall back to the oldest message's TS.
+	// NextCursor is a kind-native opaque pagination cursor for the page that
+	// follows this one, set by a kind that paginates by cursor. Which way that
+	// page lies depends on the reader:
 	//
-	// A ConversationReader that pages a bounded read sets it alongside HasMore:
-	// passing it back as ReadHistoryOpts.Cursor returns the next page of the
-	// same window. Its pages run oldest-first as a whole — a following page
-	// holds LATER messages than the one before it — which is what lets a
-	// caller that stops early name the point it stopped at.
+	//   - Whole-channel history (ChannelHistoryReader) pages OLDER. Slack's
+	//     conversations.history returns response_metadata.next_cursor, and the
+	//     page it names holds the messages before this one. Empty when the
+	//     kind paginates by message TS instead: callers prefer NextCursor when
+	//     non-empty, else fall back to the oldest message's TS.
+	//   - A bounded thread read (ConversationReader) pages FORWARD,
+	//     oldest-first. It is set alongside HasMore, and passing it back as
+	//     ReadHistoryOpts.Cursor returns the next page of the same window. The
+	//     pages run oldest-first as a whole — a following page holds LATER
+	//     messages than the one before it — which is what lets a caller that
+	//     stops early name the point it stopped at.
 	NextCursor string
 	// AsidesUnknown is set when the kind could not tell which of the returned
 	// messages are asides, so every Aside flag on this page is false whether or
