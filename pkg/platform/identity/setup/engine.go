@@ -286,10 +286,7 @@ func runRequirement(
 			return err
 		}
 		req.step("→ " + r.SuggestedName + ": no builtin provider; using LLM-driven setup agent (inline prompt) …")
-		if err := llmagent.Run(ctx, llmAgentRequestFor(r, nil, kind, target, matchStr, req, c)); err != nil {
-			return handleLLMAgentErr(err, req, r, matchStr)
-		}
-		return nil
+		return runAssistedSetup(ctx, c, req, nil, kind, target, matchStr, r)
 	}
 	prov, ok := provider.ByID(r.ProviderID)
 	if !ok {
@@ -303,13 +300,53 @@ func runRequirement(
 			return err
 		}
 		req.step("→ " + r.SuggestedName + ": provider \"" + prov.ID + "\" has no builtin; using LLM-driven setup agent …")
-		if err := llmagent.Run(ctx, llmAgentRequestFor(r, prov, kind, target, matchStr, req, c)); err != nil {
-			return handleLLMAgentErr(err, req, r, matchStr)
-		}
-		return nil
+		return runAssistedSetup(ctx, c, req, prov, kind, target, matchStr, r)
 	}
 
 	req.step("→ setting up " + r.SuggestedName + " via provider " + prov.ID + " …")
+	return runFlowAndStore(ctx, c, req, flow, prov, kind, target, matchStr, r)
+}
+
+// runAssistedSetup hands a requirement with no builtin flow to the LLM-driven
+// setup agent, and asks for the value directly when there is no LLM to drive
+// it. prov is nil on the inline-prompt path.
+//
+// The second half is not a convenience. The agent needs a model API key in the
+// environment, and one of the credentials it is asked to set up IS a model API
+// key: without this, a user holding that key in their clipboard is told to
+// export it first so that an agent can ask them to paste it.
+func runAssistedSetup(
+	ctx context.Context, c client.Client, req RunRequest,
+	prov *provider.Provider, kind authkind.Kind, target authkind.Target, matchStr string,
+	r authkind.CredentialRequirement,
+) error {
+	err := llmagent.Run(ctx, llmAgentRequestFor(r, prov, kind, target, matchStr, req, c))
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, llmagent.ErrNoLLMProvider) || !canPaste(prov) {
+		return handleLLMAgentErr(err, req, r, matchStr)
+	}
+	req.caution("→ " + r.SuggestedName + ": the LLM-driven setup agent is unavailable (no LLM provider is configured " +
+		"in this environment); asking for the value directly …")
+	return runFlowAndStore(ctx, c, req, pasteFlow{caps: req.styles().Caps}, prov, kind, target, matchStr, r)
+}
+
+// runFlowAndStore presents one flow, live-verifies what it collected, stores
+// it, and prints the masked confirmation. prov is nil only for the paste
+// fallback of an inline-prompt requirement, which names no provider.
+func runFlowAndStore(
+	ctx context.Context, c client.Client, req RunRequest,
+	flow builtins.Flow, prov *provider.Provider,
+	kind authkind.Kind, target authkind.Target, matchStr string,
+	r authkind.CredentialRequirement,
+) error {
+	// The presenter titles its chrome with this. A requirement with no provider
+	// is titled by the one name the user does know it by.
+	providerID := r.SuggestedName
+	if prov != nil {
+		providerID = prov.ID
+	}
 	flowReq := builtinsRequestFor(r, prov, kind, target, matchStr, req, c)
 
 	// Live-verify the credential before it is persisted. The Store callback is the
@@ -359,7 +396,7 @@ func runRequirement(
 	}
 
 	for attempt := 1; ; attempt++ {
-		err := runFlow(ctx, flow, flowReq, req, prov.ID, r.SuggestedName)
+		err := runFlow(ctx, flow, flowReq, req, providerID, r.SuggestedName)
 		if err == nil {
 			break
 		}
