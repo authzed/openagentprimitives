@@ -61,25 +61,28 @@ func NewRestartPublisher(publish channelevents.PublishFunc, k8s client.Client, s
 
 		// 1. Patch AgentSession.Status.PendingRestart — the authoritative
 		//    trigger for the operator's restart reconciler.
-		var sess spiceboxv1alpha1.AgentSession
-		if err := k8s.Get(ctx, types.NamespacedName{Namespace: t.SessionRef.Namespace, Name: t.SessionRef.Name}, &sess); err != nil {
-			return fmt.Errorf("NewRestartPublisher: get session: %w", err)
-		}
-		patched := sess.DeepCopy()
-		patched.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
-			CutTurnIndex:      t.CutTurnIndex,
-			NewUserText:       t.NewUserText,
-			TriggeredBy:       canonical,
-			RequestedAt:       metav1.Now(),
-			TargetSessionName: target,
-		}
 		if signer == nil {
 			return fmt.Errorf("NewRestartPublisher: no restart-marker signer configured; refusing to write a marker the operator will reject")
 		}
-		if err := signer.Sign(patched, patched.Status.PendingRestart); err != nil {
-			return fmt.Errorf("NewRestartPublisher: sign marker: %w", err)
-		}
-		if err := applyApprovalStatus(ctx, k8s, patched, &sess); err != nil {
+		// Redone from a fresh read when the write collides with another writer
+		// (updateApprovalStatus): the user asked for this restart and nothing
+		// re-submits it. The marker is signed inside, against the session as read
+		// for that attempt.
+		requestedAt := metav1.Now()
+		key := types.NamespacedName{Namespace: t.SessionRef.Namespace, Name: t.SessionRef.Name}
+		if _, err := updateApprovalStatus(ctx, k8s, key, func(cur *spiceboxv1alpha1.AgentSession) error {
+			cur.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
+				CutTurnIndex:      t.CutTurnIndex,
+				NewUserText:       t.NewUserText,
+				TriggeredBy:       canonical,
+				RequestedAt:       requestedAt,
+				TargetSessionName: target,
+			}
+			if err := signer.Sign(cur, cur.Status.PendingRestart); err != nil {
+				return fmt.Errorf("sign marker: %w", err)
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("NewRestartPublisher: apply agentsession approval status: %w", err)
 		}
 

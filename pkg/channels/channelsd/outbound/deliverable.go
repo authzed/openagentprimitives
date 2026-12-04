@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 
+	"golang.org/x/sync/semaphore"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -65,6 +66,37 @@ func (r *Relay) noteDeliveryOutcome(ctx context.Context, ns string, binding *spi
 	}
 	key := ns + "/" + binding.Name
 
+	// The common case — the outcome already recorded — answers from the memo
+	// without queueing behind another session's write. Skipping here cannot
+	// leave the memo disagreeing with the live condition (the property the
+	// lock below exists for), because a skipped outcome writes neither. What
+	// it gives up is ordering between outcomes that overlap: a success that
+	// arrives while a failure is still being written is not recorded after
+	// it, and the condition reads False until the Channel's next success.
+	// Overlapping outcomes have no order worth preserving, and the lock never
+	// gave them one either — it recorded whichever happened to acquire last.
+	if r.deliveryOutcomeRecorded(key, desired) {
+		return
+	}
+
+	logger := log.FromContext(ctx)
+	// One WRITE per Channel at a time, held across the read, the patch and
+	// the memo write — deliberately across that I/O. Sessions sharing a
+	// Channel are relayed concurrently, and with only the memo locked a
+	// failure and a success could each patch and then record in opposite
+	// orders, leaving the memo disagreeing with the live condition, which
+	// then suppresses every later write that would fix it. Waiting is bounded
+	// by ctx, so a waiter cannot outlive its own delivery's budget.
+	unlock, err := r.lockDeliveryChannel(ctx, key)
+	if err != nil {
+		logger.Info("outbound relay: Deliverable condition not recorded; another write for the Channel was still in flight",
+			"channel", key, "err", err.Error())
+		return
+	}
+	defer unlock()
+
+	// Re-read under the lock: the write this one waited on may have recorded
+	// exactly this outcome.
 	r.delivMu.Lock()
 	prev, known := r.delivOutcomes[key]
 	r.delivMu.Unlock()
@@ -72,7 +104,6 @@ func (r *Relay) noteDeliveryOutcome(ctx context.Context, ns string, binding *spi
 		return
 	}
 
-	logger := log.FromContext(ctx)
 	// The Channel may come from a cache (channelsd's relay client serves it
 	// from an informer), and a merge patch replaces status.conditions whole —
 	// so a patch computed from a copy that predates another writer's condition
@@ -80,7 +111,7 @@ func (r *Relay) noteDeliveryOutcome(ctx context.Context, ns string, binding *spi
 	// refuse such a patch instead, and the retry re-reads: a conflict is what
 	// tells the relay client its cached copy is stale, so the second read is
 	// served live.
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var live spiceboxv1alpha1.Channel
 		if err := r.K8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: binding.Name}, &live); err != nil {
 			return fmt.Errorf("read Channel: %w", err)
@@ -116,4 +147,34 @@ func (r *Relay) rememberDeliveryOutcome(key string, o deliverableOutcome) {
 		r.delivOutcomes = make(map[string]deliverableOutcome)
 	}
 	r.delivOutcomes[key] = o
+}
+
+// deliveryOutcomeRecorded reports whether o is the outcome already recorded
+// for the Channel, from the memo alone.
+func (r *Relay) deliveryOutcomeRecorded(key string, o deliverableOutcome) bool {
+	r.delivMu.Lock()
+	defer r.delivMu.Unlock()
+	prev, known := r.delivOutcomes[key]
+	return known && prev == o
+}
+
+// lockDeliveryChannel serializes noteDeliveryOutcome's writes per Channel key,
+// giving up with ctx's error if ctx ends first. A weighted semaphore of one
+// rather than a sync.Mutex so that waiting can be abandoned. The lock map is
+// bounded like delivOutcomes, by the Channels actually routed through.
+func (r *Relay) lockDeliveryChannel(ctx context.Context, key string) (unlock func(), err error) {
+	r.delivMu.Lock()
+	if r.delivLocks == nil {
+		r.delivLocks = make(map[string]*semaphore.Weighted)
+	}
+	l, ok := r.delivLocks[key]
+	if !ok {
+		l = semaphore.NewWeighted(1)
+		r.delivLocks[key] = l
+	}
+	r.delivMu.Unlock()
+	if err := l.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { l.Release(1) }, nil
 }
