@@ -23,7 +23,8 @@
 //
 // A RUN WITH NOBODY AT THE TERMINAL IS NOT THAT. It cannot ask a kind's
 // questions at all, so it asks none, records every channel it would have set
-// up as SKIPPED, and exits 0 — see channelSkipped. "Cannot prompt" covers
+// up as SKIPPED, and exits 0 — see channelSkipped. Nor does it wait on a
+// tunnel it has no credential to open: see channelWiring.noWebhookAddress. "Cannot prompt" covers
 // exactly the channels a prompt would have wired; it is not a blanket over
 // verdicts that have nothing to do with prompting, and wireOne's guard order
 // is what keeps it from becoming one.
@@ -115,6 +116,14 @@ type channelWiring struct {
 	// a zero that would never wait at all; tests set a short one.
 	endpointReadyTimeout time.Duration
 
+	// noWebhookAddress is why this run opened no tunnel for the declared
+	// webhook channels, in publicendpoint's words, and is empty whenever it
+	// opened one or needed none. It is set only for a run with no driver and no
+	// tunnel credential — see prepareDeclaredChannels — and wireOne repeats it
+	// under each webhook channel it skips, so the summary says what has to
+	// happen before the finishing command can work.
+	noWebhookAddress string
+
 	// prepared is populated only by graph planning. Each entry has been fully
 	// resolved and sealed before graph-owned resources begin applying; drive
 	// may only retrieve and apply its manifests.
@@ -200,7 +209,9 @@ type channelOutcome struct {
 	// warnings are things that went wrong AFTER the Channel was already on the
 	// cluster, or that are worth saying about one that is. They do not make a
 	// wired channel unwired — the object exists either way — so they are
-	// reported rather than promoted to a failure.
+	// reported rather than promoted to a failure. A skipped channel carries
+	// one too when something besides its own setup questions stands between
+	// the operator and the finishing command (channelWiring.noWebhookAddress).
 	warnings []string
 }
 
@@ -508,6 +519,12 @@ func (w channelWiring) prepareDeclaredChannels(
 	if err != nil {
 		return preparedChannelPass{}, err
 	}
+	// Nobody to ask and no credential: no tunnel is opened and none is waited
+	// for. The channels this address is for are skipped on such a run anyway
+	// (wireOne), so gating the bundle on it would fail the whole install over
+	// an answer nothing in it reads. Carried to the summary rather than
+	// printed here, where it would scroll away above the install's own output.
+	w.noWebhookAddress = endpoint.MissingCredential()
 	if endpoint.ReplacesLocalURL() {
 		for i := range plans {
 			delete(plans[i].Seeded, wizardkeys.KeyExternalBaseURL)
@@ -1029,6 +1046,9 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 		o.status = channelSkipped
 		o.reason = errors.New("this install cannot prompt — nobody is at this terminal to answer this channel's setup questions — so it was not created")
 		o.remedy = "run it where you can answer: " + w.finishCommand(p)
+		if w.noWebhookAddress != "" && registry.NeedsWebhook(p.Required.Kind) {
+			o.warnings = append(o.warnings, w.noWebhookAddress)
+		}
 		return o
 	}
 

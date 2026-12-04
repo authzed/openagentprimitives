@@ -210,6 +210,14 @@ oap channel create --kind slack  --name demo-reviewbot-slack --namespace <ns> --
 (Do not run either with a different `--name` — see "Why `demo-reviewbot-gh` is
 not a free choice", below.)
 
+On OAP Desktop the github channel also needs the cluster's public tunnel, which
+`oap agent install` opens on demand and which needs an ngrok authtoken. A
+non-interactive install with no token to use — none in `NGROK_AUTHTOKEN`, none
+in the `ngrok-authtoken` Secret — opens no tunnel and does not wait for one: the
+agent is installed, and the github channel's entry in the summary says the
+tunnel is missing. Export `NGROK_AUTHTOKEN` and re-run the install (or re-run it
+at a terminal, where it asks) before running the github command above.
+
 `--role` is not decoration on the slack line. No channel wizard asks for a role,
 so a `oap channel create` without one leaves the Channel on `spec.role`'s `both`
 default — and a `both` Channel is deliberately not an output-binding candidate,
