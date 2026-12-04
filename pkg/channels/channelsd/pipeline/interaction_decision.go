@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -21,6 +22,13 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/parkedprompt"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 )
+
+// GroupGoalRunChecker answers, from the operator's occurrence record and never
+// from anything on the session a caller could write, whether ns/name is the
+// live run of a group-owned goal.
+type GroupGoalRunChecker interface {
+	GroupGoalRun(ctx context.Context, ns, name string) (bool, error)
+}
 
 // HandleInteractionDecision is the category-generic decision pipe: validate,
 // reject an already-resolved click, check standing per the category's
@@ -55,7 +63,7 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	if err := pl.Validate(); err != nil {
 		return fmt.Errorf("interaction decision: %w", err)
 	}
-	unlock := p.lockInteraction(env.Session.Namespace, env.Session.Name, pl.RequestRef)
+	unlock := sync.OnceFunc(p.lockInteraction(env.Session.Namespace, env.Session.Name, pl.RequestRef))
 	defer unlock()
 	ns, name := env.Session.Namespace, env.Session.Name
 	ref := ns + "/" + name
@@ -68,7 +76,9 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 			return fmt.Errorf("decision session trust lookup: %w", err)
 		}
 		if session.Spec.GoalExecution != nil {
-			return fmt.Errorf("bounded goal decisions require component-only ingress")
+			if err := p.admitGoalRunChannelDecision(ctx, ns, name); err != nil {
+				return err
+			}
 		}
 	}
 	cat, ok := channelinteractions.Get(pl.Category)
@@ -354,8 +364,42 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	// clear failure here must not read back as "the decision failed"; log
 	// with full context per AGENTS.md's no-silent-errors rule instead of
 	// returning an error at this point.
+	//
+	// The lock is released first: the outcome is retained, published and
+	// cached, so nothing is left to serialize, and the clear — locked on its own
+	// read, idempotent — can spend over a second redoing itself
+	// (approvalStatusBackoff) with every other request on this stripe behind it.
+	unlock()
 	if err := p.clearPendingInteraction(ctx, ns, name, pl.RequestRef); err != nil {
 		logger.Info("interaction decision: clear pending-interaction entry failed", "err", err.Error())
+	}
+	return nil
+}
+
+// admitGoalRunChannelDecision decides whether a decision on a goal run may
+// arrive on the session's ordinary inbound subject rather than the component
+// tree. A private goal's run may not. A group goal's run may: its approvals
+// (plan-gate phases, leakage shares, permission requests) are cards posted
+// into the group's conversation, and a manager's click there reaches this pipe
+// the way any transport click does. Admission says nothing about who may
+// decide — the category's decider policy below still runs unchanged, and for
+// a group run the session's approve set is the goal's managers. Participant-
+// policy categories (queued messages, provider-error retry) are therefore
+// decidable by the group's members on a group run, as on any session.
+//
+// Whether the run is a group run comes only from the operator's occurrence
+// record (GroupGoalRuns), never from the session's spec or annotations; with
+// no collaborator, or a failed lookup, the decision is refused.
+func (p *Pipeline) admitGoalRunChannelDecision(ctx context.Context, ns, name string) error {
+	if p.GroupGoalRuns == nil {
+		return fmt.Errorf("bounded goal decisions require component-only ingress")
+	}
+	group, err := p.GroupGoalRuns.GroupGoalRun(ctx, ns, name)
+	if err != nil {
+		return fmt.Errorf("goal run decision ingress (session %s/%s): %w", ns, name, err)
+	}
+	if !group {
+		return fmt.Errorf("bounded goal decisions require component-only ingress")
 	}
 	return nil
 }

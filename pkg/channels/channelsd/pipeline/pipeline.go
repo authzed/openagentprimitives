@@ -41,6 +41,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/notice"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/goalactor"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/parkedprompt"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/passthroughcatalog"
@@ -187,6 +188,9 @@ type MemTurn struct {
 	Author identity.Subject `json:"author,omitempty"`
 	// Signed view URN of the surface it arrived through; empty for the channel.
 	Via string `json:"via,omitempty"`
+	// InboundRef is the per-inbound ref the goal_actor attestation for this
+	// message also carries; empty for turns no attestation was recorded for.
+	InboundRef string `json:"inboundRef,omitempty"`
 }
 
 // MemContent is one content block within a MemTurn.
@@ -296,6 +300,11 @@ type Pipeline struct {
 	// a nil-interface panic — see preferenceCommitHandler's committer==nil check.
 	PreferenceCommitter  PreferenceCommitter
 	GoalConsentCommitter GoalConsentCommitter
+
+	// GroupGoalRuns tells the decision pipe whether a goal-execution session
+	// is a live group goal run, from the operator's occurrence record. Nil
+	// keeps every goal run on component-only decision ingress.
+	GroupGoalRuns GroupGoalRunChecker
 
 	// resolvedCache remembers recently-resolved interaction/approval decisions
 	// so a late spectator click (after the matching pending entry has been
@@ -882,7 +891,9 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			}
 		}
 		// Allow (or a service subject, which skips the check) means fall through.
-		if err := p.recordGoalActor(ctx, active, ev); err != nil {
+		// inboundRef ties the attestation to the inbox item appended below.
+		inboundRef := newInboundRef()
+		if err := p.recordGoalActor(ctx, active, ev, inboundRef); err != nil {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
 		}
 
@@ -1022,7 +1033,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// controls bytes, never awareness, but a denied sender gets neither.
 		content := p.attachmentContent(ctx, ev, active.Spec.Class, active.Namespace, active.Name)
 		if err := p.Memory.Append(ctx, active.Namespace, active.Name, MemTurn{
-			Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content,
+			Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef,
 		}); err != nil {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
 				fmt.Errorf("memory append: %w", err)
@@ -1676,12 +1687,17 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// those operator-owned fields directly. The error still propagates.
 		log.FromContext(ctx).Info("TouchStartedBy: authz write failed; setting startFailure signal",
 			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
-		failed := sess.DeepCopy()
-		failed.Status.StartFailure = &spiceboxv1alpha1.AgentSessionStartFailure{
-			Reason:  spiceboxv1alpha1.ReasonAgentSessionAuthzWriteFail,
-			Message: err.Error(),
-		}
-		if werr := applyApprovalStatus(ctx, p.K8s, failed, sess); werr != nil {
+		// Redone on a write conflict (updateApprovalStatus): the operator is
+		// writing this just-created session too, and the signal is the only
+		// thing that turns this failure into a Failed session.
+		authzFailure := err.Error()
+		if _, werr := updateApprovalStatus(ctx, p.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+			cur.Status.StartFailure = &spiceboxv1alpha1.AgentSessionStartFailure{
+				Reason:  spiceboxv1alpha1.ReasonAgentSessionAuthzWriteFail,
+				Message: authzFailure,
+			}
+			return nil
+		}); werr != nil {
 			log.FromContext(ctx).Info("set startFailure signal after authz write failure",
 				"session", sess.Namespace+"/"+sess.Name, "err", werr.Error())
 		}
@@ -1752,7 +1768,6 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 				slotSeedExpiration = class.Status.EffectiveSettings.Budget.SessionExpiration.Duration
 			}
 
-			patched := sess.DeepCopy()
 			// The EFFECTIVE policy — what the class declared, or what its
 			// reconciler derived onto status from the single role=output
 			// Channel's membership. Reading only the declared half snapshotted
@@ -1761,37 +1776,50 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			// session it announced.
 			interactPerm := class.EffectiveSessionInteractPermission()
 			appliedInteractPolicy = interactPerm
-			patched.Status.AppliedInteractPermission = interactPerm
 			now := metav1.NewTime(p.Now())
-			patched.Status.AppliedInteractPermissionAt = &now
 
-			if interactPerm == "" {
-				conditions.SetTrue(patched, &patched.Status.Conditions,
-					spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-					spiceboxv1alpha1.ReasonInteractPolicyNotConfigured)
-			} else {
-				writeErr := p.Engine.TouchInteractParticipant(ctx, authz.SessionRef{Namespace: sess.Namespace, Name: sess.Name}, interactPerm)
+			// The SpiceDB write runs once, here; its result is what the status
+			// write below records, however many times that write is redone.
+			var writeErr error
+			if interactPerm != "" {
+				writeErr = p.Engine.TouchInteractParticipant(ctx, authz.SessionRef{Namespace: sess.Namespace, Name: sess.Name}, interactPerm)
 				if writeErr != nil {
 					logger.Info("interact-policy participant write failed; condition recorded",
 						"session", sess.Name, "subject", interactPerm, "error", writeErr)
-					conditions.SetFalse(patched, &patched.Status.Conditions,
-						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-						spiceboxv1alpha1.ReasonInteractPolicySpiceDBWriteFailed,
-						writeErr.Error())
-				} else {
-					conditions.SetTrue(patched, &patched.Status.Conditions,
-						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-						spiceboxv1alpha1.ReasonInteractPolicyApplied)
 				}
 			}
 
-			besteffort.Log(log.FromContext(ctx).Info, "apply InteractPolicyApplied status", applyApprovalStatus(ctx, p.K8s, patched, sess),
+			// Redone from a fresh read on a write conflict (updateApprovalStatus):
+			// the operator is writing this just-created session at the same time.
+			_, applyErr := updateApprovalStatus(ctx, p.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+				cur.Status.AppliedInteractPermission = interactPerm
+				cur.Status.AppliedInteractPermissionAt = &now
+				switch {
+				case interactPerm == "":
+					conditions.SetTrue(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicyNotConfigured)
+				case writeErr != nil:
+					conditions.SetFalse(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicySpiceDBWriteFailed,
+						writeErr.Error())
+				default:
+					conditions.SetTrue(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicyApplied)
+				}
+				return nil
+			})
+			besteffort.Log(log.FromContext(ctx).Info, "apply InteractPolicyApplied status", applyErr,
 				"session", sess.Namespace+"/"+sess.Name)
 		}
 	}
 
 	if created {
-		if err := p.recordGoalActor(ctx, sess, ev); err != nil {
+		// The message is spec.prompt, the runner's turn 0, so it is named by
+		// the fixed initial-prompt ref rather than a minted one.
+		if err := p.recordGoalActor(ctx, sess, ev, goalactor.InitialPromptRef); err != nil {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
 		}
 	}
@@ -1836,7 +1864,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			}
 			content = append(content, blocks...)
 			if err := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-				Role: "inbox", Author: authorSubject(ev), Via: ev.Via, Content: content,
+				Role: "inbox", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: goalactor.InitialPromptRef,
 			}); err != nil {
 				// Best-effort: the session was already created — the expensive,
 				// hard-to-retry part — so failing the whole inbound is worse
@@ -2229,9 +2257,7 @@ func (p *Pipeline) writeInheritForkTrigger(ctx context.Context, parent *spicebox
 		return false, nil
 	}
 	target := deterministicInheritName(parent.Name, newText)
-	base := parent.DeepCopy()
-	patched := parent.DeepCopy()
-	patched.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
+	wrote, err := p.armForkTrigger(ctx, parent, spiceboxv1alpha1.PendingRestart{
 		Mode:        spiceboxv1alpha1.PendingRestartModeInherit,
 		NewUserText: newText,
 		// Subject form ("user:<canonical>"); the fork gate strips the prefix
@@ -2241,14 +2267,41 @@ func (p *Pipeline) writeInheritForkTrigger(ctx context.Context, parent *spicebox
 		TargetSessionName: target,
 		// CutTurnIndex is unused in inherit mode — the reconciler recomputes
 		// the cut as the parent's last turn so the whole transcript carries.
+	})
+	if err != nil {
+		return false, fmt.Errorf("inherit fork-trigger: %w", err)
 	}
-	if err := p.signMarker(patched, patched.Status.PendingRestart); err != nil {
-		return false, fmt.Errorf("sign inherit fork-trigger: %w", err)
+	return wrote, nil
+}
+
+// armForkTrigger writes marker as the parent's PendingRestart, signed, unless
+// one is already there, and reports whether it wrote.
+//
+// First-writer-wins is decided against the parent as it is AT THE WRITE, not as
+// the caller read it: the write is locked on its own read and redone from a
+// fresh one on a conflict (updateApprovalStatus), so of two inbounds racing to
+// arm a fork exactly one writes and the other finds the winner's marker. The
+// caller's own check on its (older) read is only the cheap early exit.
+func (p *Pipeline) armForkTrigger(ctx context.Context, parent *spiceboxv1alpha1.AgentSession, marker spiceboxv1alpha1.PendingRestart) (bool, error) {
+	wrote := false
+	if _, err := updateApprovalStatus(ctx, p.K8s, client.ObjectKeyFromObject(parent), func(cur *spiceboxv1alpha1.AgentSession) error {
+		wrote = false
+		if existing := cur.Status.PendingRestart; existing != nil {
+			log.FromContext(ctx).Info("fork-trigger already pending by the time of the write; not overwriting",
+				"session", cur.Namespace+"/"+cur.Name, "target", existing.TargetSessionName)
+			return nil
+		}
+		pending := marker
+		if err := p.signMarker(cur, &pending); err != nil {
+			return fmt.Errorf("sign: %w", err)
+		}
+		cur.Status.PendingRestart = &pending
+		wrote = true
+		return nil
+	}); err != nil {
+		return false, fmt.Errorf("apply status: %w", err)
 	}
-	if err := applyApprovalStatus(ctx, p.K8s, patched, base); err != nil {
-		return false, fmt.Errorf("apply inherit fork-trigger status: %w", err)
-	}
-	return true, nil
+	return wrote, nil
 }
 
 // writeTakeoverForkTrigger stamps a takeover PendingRestart on the terminal
@@ -2264,9 +2317,7 @@ func (p *Pipeline) writeTakeoverForkTrigger(ctx context.Context, parent *spicebo
 		return false, nil
 	}
 	target := deterministicTakeoverName(parent.Name, canonical.String(), ev.MessageText)
-	base := parent.DeepCopy()
-	patched := parent.DeepCopy()
-	patched.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
+	wrote, err := p.armForkTrigger(ctx, parent, spiceboxv1alpha1.PendingRestart{
 		Mode:        spiceboxv1alpha1.PendingRestartModeTakeover,
 		NewUserText: ev.MessageText,
 		// Subject form ("user:<canonical>"); the reconciler strips the prefix
@@ -2276,14 +2327,11 @@ func (p *Pipeline) writeTakeoverForkTrigger(ctx context.Context, parent *spicebo
 		InheritHistory:     inheritHistory,
 		RequestedAt:        metav1.NewTime(p.Now()),
 		TargetSessionName:  target,
+	})
+	if err != nil {
+		return false, fmt.Errorf("takeover fork-trigger: %w", err)
 	}
-	if err := p.signMarker(patched, patched.Status.PendingRestart); err != nil {
-		return false, fmt.Errorf("sign takeover fork-trigger: %w", err)
-	}
-	if err := applyApprovalStatus(ctx, p.K8s, patched, base); err != nil {
-		return false, fmt.Errorf("apply takeover fork-trigger status: %w", err)
-	}
-	return true, nil
+	return wrote, nil
 }
 
 // signMarker stamps the pipeline's attestation onto a freshly-built
@@ -3047,7 +3095,6 @@ func (p *Pipeline) handlePermissionDeny(
 	// an Approve button resolves against exists before the approver can see it.
 	// Publishing first would let a status-patch failure leave a live Approve
 	// button with nothing behind it.
-	updated := sess.DeepCopy()
 	now := metav1.NewTime(p.Now())
 	// Stash the message text + channel key so the approve path can replay it
 	// and the user need not retype. Deliberately NOT truncated: the approver
@@ -3060,28 +3107,49 @@ func (p *Pipeline) handlePermissionDeny(
 	if len(stashedText) > maxStashedText {
 		stashedText = "" // signal "too long, ask user to re-send"
 	}
-	updated.Status.PendingRequesters = append(updated.Status.PendingRequesters,
-		spiceboxv1alpha1.PendingRequester{
-			Kind:        ev.ExternalIDs.Kind.String(),
-			TeamScope:   ev.ExternalIDs.TeamScope.String(),
-			ExternalID:  ev.ExternalIDs.ExternalID.String(),
-			Email:       ev.ExternalIDs.Email.String(),
-			RequestRef:  requestRef, // matches the published interaction_request's RequestRef
-			RequestedAt: now,
-			MessageText: stashedText,
-			ChannelKey:  ev.ChannelKey,
+	// The entry is appended to the queue as it is at the write, and the count
+	// taken from that queue; a conflict redoes both from a fresh read
+	// (updateApprovalStatus), so another requester's entry stamped in the
+	// meantime is kept rather than overwritten. The dedup of step 2 is repeated
+	// against that read: sess may be older than a request this same user's
+	// previous message has just stamped, and a second entry for them would be a
+	// second card for the owner.
+	alreadyPending := false
+	stampCtx := log.IntoContext(ctx, log.FromContext(ctx).WithValues("requestRef", requestRef))
+	if _, err := updateApprovalStatus(stampCtx, p.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+		alreadyPending = pendingRequestersContains(cur.Status.PendingRequesters, ev.ExternalIDs.Kind.String(), ev.ExternalIDs.ExternalID.String())
+		if alreadyPending {
+			return nil
+		}
+		cur.Status.PendingRequesters = append(cur.Status.PendingRequesters,
+			spiceboxv1alpha1.PendingRequester{
+				Kind:        ev.ExternalIDs.Kind.String(),
+				TeamScope:   ev.ExternalIDs.TeamScope.String(),
+				ExternalID:  ev.ExternalIDs.ExternalID.String(),
+				Email:       ev.ExternalIDs.Email.String(),
+				RequestRef:  requestRef, // matches the published interaction_request's RequestRef
+				RequestedAt: now,
+				MessageText: stashedText,
+				ChannelKey:  ev.ChannelKey,
+			})
+		conditions.Set(cur, &cur.Status.Conditions, metav1.Condition{
+			Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
+			Status:  metav1.ConditionTrue,
+			Reason:  "RequesterPending",
+			Message: fmt.Sprintf("%d pending request(s)", len(cur.Status.PendingRequesters)),
 		})
-	conditions.Set(updated, &updated.Status.Conditions, metav1.Condition{
-		Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
-		Status:  metav1.ConditionTrue,
-		Reason:  "RequesterPending",
-		Message: fmt.Sprintf("%d pending request(s)", len(updated.Status.PendingRequesters)),
-	})
-	if err := applyApprovalStatus(ctx, p.K8s, updated, sess); err != nil {
+		return nil
+	}); err != nil {
 		log.FromContext(ctx).Error(err, "apply agentsession approval status",
-			"session", sess.Name, "requester", ev.ExternalIDs.ExternalID)
+			"session", sess.Name, "requester", ev.ExternalIDs.ExternalID, "requestRef", requestRef)
 		return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
-			fmt.Errorf("apply agentsession approval status on %s/%s: %w", sess.Namespace, sess.Name, err)
+			fmt.Errorf("apply agentsession approval status on %s/%s (requestRef %q): %w", sess.Namespace, sess.Name, requestRef, err)
+	}
+	if alreadyPending {
+		return channelkinds.InboundDecision{
+			Outcome: channelkinds.OutcomeDeniedByPermission,
+			Notice:  notice.Suppressed("requester already has a pending join request in this thread"),
+		}, nil
 	}
 	// Verify the patch actually persisted PendingRequesters. kube-apiserver
 	// SILENTLY prunes fields the CRD's OpenAPI schema does not declare, so a
@@ -3209,7 +3277,8 @@ func (p *Pipeline) handlePermissionDeny(
 // written and the matching PendingRequester confirmed removed. Otherwise this
 // smuggles an unauthorized message past the permission check.
 func (p *Pipeline) ResubmitAuthorized(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ev channelkinds.InboundEvent) error {
-	if err := p.recordGoalActor(ctx, sess, ev); err != nil {
+	inboundRef := newInboundRef()
+	if err := p.recordGoalActor(ctx, sess, ev, inboundRef); err != nil {
 		return err
 	}
 	if ev.MessageText == "" && len(ev.Attachments) == 0 {
@@ -3217,7 +3286,7 @@ func (p *Pipeline) ResubmitAuthorized(ctx context.Context, sess *spiceboxv1alpha
 	}
 	content := p.attachmentContent(ctx, ev, sess.Spec.Class, sess.Namespace, sess.Name)
 	if err := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content,
+		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef,
 	}); err != nil {
 		return fmt.Errorf("resubmit memory append: %w", err)
 	}
