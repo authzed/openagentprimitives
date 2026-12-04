@@ -1,6 +1,12 @@
 package v1alpha1
 
-import "github.com/authzed/openagentprimitives/pkg/x/boundedname"
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"strings"
+
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
+)
 
 // AgentSessionNameMaxLength is the longest name an AgentSession may have, and
 // with the no-dots rule beside it on the type it makes the name a DNS label.
@@ -17,10 +23,58 @@ import "github.com/authzed/openagentprimitives/pkg/x/boundedname"
 //
 // The CRD refuses such a name at admission instead (the XValidation rules on
 // AgentSession), and every place the platform composes a session name itself
-// keeps within the limit: SubagentRequestGenerateName for delegated children,
-// the fork/continuation/takeover names in channelsd, and the channel-minted
-// root names.
+// keeps within the limit: NewClassSessionName for a session started directly
+// (`oap chat`, `oap agent run`, the browser), SubagentRequestGenerateName for
+// delegated children, the fork/continuation/takeover names in channelsd, and
+// the channel-minted root names.
 const AgentSessionNameMaxLength = 63
+
+// SessionChannelNameSuffix is appended to a session's name to name the Channel
+// created alongside it when a person starts the session directly (`oap chat`,
+// the browser). That Channel's name is stamped on the session as
+// LabelChannelName, a label value, so the session's own name has to leave
+// room for the suffix.
+const SessionChannelNameSuffix = "-chan"
+
+const (
+	// classSessionRandomLen is how many random hex characters end a name from
+	// NewClassSessionName.
+	classSessionRandomLen = 8
+	// classSessionClassMaxLen is how much of the class name fits in a name
+	// from NewClassSessionName while leaving room for the random suffix and
+	// for SessionChannelNameSuffix on the Channel derived from the result:
+	// 63 - len("-chan") - len("-") - 8 = 49.
+	classSessionClassMaxLen = AgentSessionNameMaxLength - len(SessionChannelNameSuffix) - len("-") -
+		classSessionRandomLen
+)
+
+// NewClassSessionName returns a name for a new session of agentClass that is
+// started directly rather than minted by a channel: "<class>-<8 hex>", the hex
+// drawn at random on each call.
+//
+// An AgentClass may be named with up to 253 bytes and with dots; a session may
+// not (AgentSessionNameMaxLength). So the class's name is included whole only
+// while it fits, 49 bytes, and beyond that as a readable prefix plus a hash of
+// the whole name (boundedname.Shorten), and its dots become dashes. For every
+// class name that could be used before, the result has the same shape as
+// before. The session's spec.class, not its name, is what says which class it
+// runs.
+func NewClassSessionName(agentClass string) string {
+	var random [classSessionRandomLen / 2]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		// crypto/rand.Read does not fail in practice; if it does, the process
+		// is unrecoverable and panicking is the honest answer.
+		panic("v1alpha1.NewClassSessionName: crypto/rand.Read failed: " + err.Error())
+	}
+	return classSessionPrefix(agentClass) + hex.EncodeToString(random[:])
+}
+
+// classSessionPrefix is everything in a NewClassSessionName result but the
+// random characters: a pure function of the class name.
+func classSessionPrefix(agentClass string) string {
+	class := boundedname.Shorten(agentClass, classSessionClassMaxLen)
+	return strings.ReplaceAll(class, ".", "-") + "-"
+}
 
 const (
 	// DelegatedChildNameSuffix is appended to a SubagentRequest's name to name
