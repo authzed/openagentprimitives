@@ -169,7 +169,9 @@ func BuildChildSession(parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alph
 	// into the parent's transcript before it writes the fork trigger, so they
 	// arrive with the copied history, ahead of the forking message, and the
 	// cursor is already gone by the time this runs. What is still here is
-	// whatever that could not seed, and it reaches the child one message late.
+	// whatever that could not seed, or declined to — it appends nothing to a
+	// parent the idle sweep archived — and it reaches the child one message
+	// late.
 	//
 	// A takeover that inherits no history carries no cursor either. That child
 	// is fresh on purpose — it follows a policy halt — and the cursor would

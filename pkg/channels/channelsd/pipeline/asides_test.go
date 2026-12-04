@@ -954,3 +954,56 @@ func TestDeliver_AsidesAreNotSeededAheadOfAFork(t *testing.T) {
 		})
 	}
 }
+
+// A session the idle sweep archived is forked only when its transcript is gone,
+// and it stays wakeable until the operator has replaced it. Seeding the
+// background into it would give it a transcript of exactly one turn, so the
+// next message to arrive before the fork completes would find it resumable,
+// land in it, and wake it — leaving the fork it should have joined behind. The
+// marker stays on the parent for the child to carry instead.
+func TestDeliver_AsideSeedingDoesNotMakeASweptParentResumable(t *testing.T) {
+	const since = "1010.000000"
+	ch := newChannel("c1")
+	parent := existingSession(t, "c1-abc", "U_S", spiceboxv1alpha1.AgentSessionPhaseSucceeded)
+	parent.Status.Conditions = []metav1.Condition{{
+		Type: spiceboxv1alpha1.AgentSessionConditionIdle, Status: metav1.ConditionFalse,
+		Reason: spiceboxv1alpha1.ReasonAgentSessionArchived, LastTransitionTime: metav1.Now(),
+	}}
+	parent.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] = since
+	p, _, mem, nats, cli := newPipeline(t, ch, parent) // mem.seeded left empty: the transcript was reclaimed
+	reads := 0
+	p.ReadHistory = func(context.Context, *spiceboxv1alpha1.Channel, string, channelkinds.ReadHistoryOpts) (channelkinds.HistoryPage, error) {
+		reads++
+		return channelkinds.HistoryPage{Messages: []channelkinds.HistoryMessage{
+			aside("Alice", "<@U_BOB> can you take this one?", since),
+		}}, nil
+	}
+	ctx := context.Background()
+
+	first := routedEvent(ch, "1012.000000")
+	dec, err := p.Deliver(ctx, first)
+	require.NoError(t, err)
+	require.Equal(t, channelkinds.OutcomeForkPending, dec.Outcome, "no transcript to resume into, so the first message forks")
+	pr := pendingRestartOf(t, cli, parent.Name)
+	require.NotNil(t, pr)
+	require.Equal(t, first.MessageText, pr.NewUserText)
+	assert.Empty(t, mem.appends, "nothing is appended to a parent whose only turn it would be")
+	assert.Zero(t, reads, "the catch-up is left to the session that continues the thread")
+	assert.Equal(t, since, sessionNamed(t, cli, parent.Name).Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS],
+		"the marker stays for the child to carry")
+
+	second := routedEvent(ch, "1013.000000")
+	second.MessageText = "and who is doing it?"
+	dec, err = p.Deliver(ctx, second)
+	require.NoError(t, err)
+	assert.Equal(t, channelkinds.OutcomeForkPending, dec.Outcome, "the second message still meets the pending fork")
+	assert.Empty(t, dec.Session.Name, "and is not routed into the parent")
+
+	assert.Empty(t, mem.appends, "nothing is appended to the parent for the second message either")
+	assert.Empty(t, nats.subjects, "no wakeup is published to it")
+	got := sessionNamed(t, cli, parent.Name)
+	assert.NotContains(t, got.Annotations, spiceboxv1alpha1.AnnotationWakeRequestedAt, "and its reaped runner is not asked back")
+	require.NotNil(t, got.Status.PendingRestart)
+	assert.Equal(t, first.MessageText, got.Status.PendingRestart.NewUserText, "the first message's fork is the one still pending")
+	assert.Equal(t, since, got.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS])
+}

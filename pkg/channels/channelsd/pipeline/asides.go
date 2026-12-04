@@ -460,8 +460,24 @@ func (p *Pipeline) readAsideWindow(
 // to whatever this catch-up could not seed — a failed read, or the part of a
 // long thread it did not get through. Those arrive one message later, not
 // never.
+//
+// Skipped as well for a parent the idle sweep archived, for a different
+// reason. Deliver resumes such a session in place whenever it still has a
+// transcript, so one that reaches a fork is one whose transcript is gone or
+// could not be read — and it stays wakeable until the operator marks it
+// superseded. The background turn would be the first turn it has: the next
+// message to arrive before the fork completes would find a session with
+// history, be appended to it, and wake a runner that knows the asides and
+// nothing else, while the fork that message belonged behind is still pending.
+// There is no history here for the background to sit ahead of anyway, so the
+// marker is left for the child to carry.
 func (p *Pipeline) seedAsidesBeforeFork(ctx context.Context, parent *spiceboxv1alpha1.AgentSession, ev channelkinds.InboundEvent) {
 	if p.ReadHistory == nil || mentionOnly(parent) || parent.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] == "" {
+		return
+	}
+	if spiceboxv1alpha1.ArchivedBySweep(parent) {
+		log.FromContext(ctx).V(1).Info("aside catch-up left to the continuing session: this one was archived by the idle sweep, and a turn appended to it would make it look resumable while its fork is pending",
+			"session", parent.Namespace+"/"+parent.Name)
 		return
 	}
 	if parent.Status.PendingRestart != nil {
