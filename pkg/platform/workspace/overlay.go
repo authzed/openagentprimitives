@@ -7,6 +7,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 // overlayCutDeadlineSeconds bounds a stuck/unschedulable cut so it trips
@@ -17,11 +19,19 @@ const overlayCutDeadlineSeconds = 900 // 15m
 // OverlayCutJobName is the deterministic Job name for cutting a WorkspaceSource
 // base into the dst (session workspace) PVC.
 //
-// Bounded like the snapshot Jobs (boundedJobName): dst is "<session>-workspace",
-// so the bare concatenation passes the 63 bytes a Job name may have for a
-// session named with 43 or more, and the API server then refuses the Job on
-// every reconcile with nothing reported on the session.
-func OverlayCutJobName(dst PVCRef) string { return boundedJobName("ws-overlay-" + dst.Name) }
+// Bounded to the 63 bytes a Job name may have (the Job controller stamps the
+// name on the Job's pods as a label): dst is "<session>-workspace", so the
+// bare concatenation passes that for a session named with 43 or more, and the
+// API server then refuses the Job on every reconcile with nothing reported on
+// the session.
+//
+// Shortened by boundedname rather than by boundedJobName, which the snapshot
+// Jobs are held to for the names they already have: no overlay Job over 63
+// bytes could ever be created, so there is no existing name here to keep, and
+// boundedname also gives a valid name when the cut lands on a dot in dst.
+func OverlayCutJobName(dst PVCRef) string {
+	return boundedname.Shorten("ws-overlay-"+dst.Name, boundedname.LabelValueMaxLength)
+}
 
 // BuildOverlayCutJob constructs the one-shot Job that reflink-copies the
 // materialized checkout at <base>/<checkoutSubdir> into the dst PVC's root —
