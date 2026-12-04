@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -183,8 +185,43 @@ func sessionWithSharedWorkspace(t *testing.T, c client.Client) *v1alpha1.Spicebo
 // exercising the nil-guard on the emit path.
 func newTestRuntime(t *testing.T) (sandboxkinds.Runtime, client.Client) {
 	t.Helper()
-	rt, c, _ := newRuntime(t, nil)
+	rt, c, _ := newRuntime(t, nil, logr.Discard())
 	return rt, c
+}
+
+// newTestRuntimeWithLogs is newTestRuntime plus a recorder standing in for the
+// operator's log, for the decisions whose only trace is a log line.
+func newTestRuntimeWithLogs(t *testing.T) (sandboxkinds.Runtime, client.Client, *logRecorder) {
+	t.Helper()
+	logs := &logRecorder{}
+	rt, c, _ := newRuntime(t, nil, funcr.New(logs.write, funcr.Options{}))
+	return rt, c, logs
+}
+
+// logRecorder captures the lines a Runtime logs, each rendered as funcr does:
+// the message and its key/value pairs in one string.
+type logRecorder struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logRecorder) write(_, args string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, args)
+}
+
+// containing returns the recorded lines that include substr.
+func (l *logRecorder) containing(substr string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, line := range l.lines {
+		if strings.Contains(line, substr) {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // newTestRuntimeWithMonitoring is newTestRuntime plus a recorder standing in
@@ -192,19 +229,19 @@ func newTestRuntime(t *testing.T) (sandboxkinds.Runtime, client.Client) {
 func newTestRuntimeWithMonitoring(t *testing.T) (sandboxkinds.Runtime, client.Client, *monitoringRecorder) {
 	t.Helper()
 	mon := &monitoringRecorder{}
-	rt, c, _ := newRuntime(t, mon.publish)
+	rt, c, _ := newRuntime(t, mon.publish, logr.Discard())
 	return rt, c, mon
 }
 
 func newRuntime(
-	t *testing.T, publish channelevents.PublishFunc,
+	t *testing.T, publish channelevents.PublishFunc, logger logr.Logger,
 ) (sandboxkinds.Runtime, client.Client, *runtimepkg.Scheme) {
 	t.Helper()
 	s := newScheme(t) // defined in kind_test.go — same package
 	c := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapperWithSandbox(t, s)).
 		WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &sandboxextv1beta1.SandboxClaim{}).Build()
 	rt, err := agentsandbox.Kind{}.NewRuntime(sandboxkinds.Deps{
-		Client: c, ExecFor: execfake.New().For, MonitoringPublish: publish,
+		Client: c, ExecFor: execfake.New().For, MonitoringPublish: publish, Logger: logger,
 	})
 	require.NoError(t, err)
 	return rt, c, s
@@ -644,7 +681,12 @@ func TestEnsure_EligibleSessionClaimsAgainstTheClassWarmPool(t *testing.T) {
 // the same: whether a sandbox is ready cannot be known before the claim is
 // written, so a rule that read it would be racy. A name that fits is untouched
 // in both, a claim exactly as before.
+//
+// Staying out of the pool is logged, and only then: it is the one cold start
+// here that turns on the session's name, so the log line is the only way an
+// operator who provisioned the pool learns why it was not used.
 func TestEnsure_SessionClaimsOnlyUnderANameThatFitsAHostname(t *testing.T) {
+	const skipLogged = "not claiming a pre-warmed sandbox"
 	const podSuffixLen = len("-pod")
 	// The longest session name whose pod name is still a DNS label, and the
 	// shortest one past it.
@@ -659,19 +701,26 @@ func TestEnsure_SessionClaimsOnlyUnderANameThatFitsAHostname(t *testing.T) {
 		sessionName     string
 		sharedWorkspace bool
 		wantClaim       bool
+		wantSkipLogged  bool
 	}
 	rows := []row{
 		{name: "short name, class shape: claims", sessionName: "demo-session", wantClaim: true},
 		{name: "pod name of exactly 63 bytes, class shape: claims", sessionName: fitsName, wantClaim: true},
-		{name: "pod name of 64 bytes, class shape: direct Sandbox with a bounded hostname", sessionName: longName},
-		{name: "delegated-child name, class shape: direct Sandbox with a bounded hostname", sessionName: childName},
+		{
+			name:        "pod name of 64 bytes, class shape: direct Sandbox with a bounded hostname, logged",
+			sessionName: longName, wantSkipLogged: true,
+		},
+		{
+			name:        "delegated-child name, class shape: direct Sandbox with a bounded hostname, logged",
+			sessionName: childName, wantSkipLogged: true,
+		},
 		{
 			name:        "short name, shared workspace: direct Sandbox, the spec differs from the class",
 			sessionName: "demo-session", sharedWorkspace: true,
 		},
 		{
-			name:        "delegated-child name, shared workspace: direct Sandbox with a bounded hostname",
-			sessionName: childName, sharedWorkspace: true,
+			name:        "delegated-child name, shared workspace: direct Sandbox with a bounded hostname, logged",
+			sessionName: childName, sharedWorkspace: true, wantSkipLogged: true,
 		},
 	}
 	pools := []struct {
@@ -685,7 +734,7 @@ func TestEnsure_SessionClaimsOnlyUnderANameThatFitsAHostname(t *testing.T) {
 	for _, tc := range rows {
 		for _, pool := range pools {
 			t.Run(tc.name+" ("+pool.name+")", func(t *testing.T) {
-				rt, c := newTestRuntime(t)
+				rt, c, logs := newTestRuntimeWithLogs(t)
 				class := warmPoolFor(t, rt, "demo-class")
 				if pool.ready {
 					createAdoptedSandbox(t, c, adoptedSandboxName, []metav1.Condition{
@@ -703,6 +752,15 @@ func TestEnsure_SessionClaimsOnlyUnderANameThatFitsAHostname(t *testing.T) {
 				require.NoError(t, err)
 
 				assert.Equal(t, tc.wantClaim, h.Prewarmed)
+				skips := logs.containing(skipLogged)
+				if tc.wantSkipLogged {
+					require.Len(t, skips, 1, "staying out of the pool over the name must be logged, once")
+					assert.Contains(t, skips[0], `"session"="`+sess.Namespace+"/"+sess.Name+`"`)
+					assert.Contains(t, skips[0], `"class"="`+sess.Spec.Class+`"`)
+					assert.Contains(t, skips[0], fmt.Sprintf(`"podNameLength"=%d`, len(podName)))
+				} else {
+					assert.Empty(t, skips, "a session whose name fits was not kept out of the pool over its name")
+				}
 				var direct sandboxv1beta1.Sandbox
 				derr := c.Get(t.Context(), types.NamespacedName{Namespace: sess.Namespace, Name: podName}, &direct)
 

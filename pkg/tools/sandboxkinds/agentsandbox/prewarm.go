@@ -254,6 +254,11 @@ func (r *Runtime) SweepOrphanedPools(ctx context.Context, className string, clas
 	return nil
 }
 
+// prewarmSkippedForHostnameMsg is logged when a session is kept out of its
+// class's warm pool because its pod's name is too long to serve as a hostname.
+const prewarmSkippedForHostnameMsg = "pod name is too long to be a hostname and needs a bounded one; " +
+	"not claiming a pre-warmed sandbox, starting a cold one"
+
 // tryAdopt claims a pre-warmed sandbox for this session when it may safely
 // take one, reporting whether it did. p is the session's already-rendered pod
 // (podspec.Build) and claimName is the name Ensure resolves the handle to.
@@ -262,7 +267,8 @@ func (r *Runtime) SweepOrphanedPools(ctx context.Context, className string, clas
 // no prewarming CRDs, no pool for the class, a session whose rendered PodSpec
 // is not the class's, or a claim name too long to serve as a hostname. Each
 // still gets a correct sandbox, just not an instant one, so none sets a Failed
-// condition or logs at error level.
+// condition or logs at error level. The last is logged at INFO: it turns on the
+// session's name alone, which nothing about the class or its pool explains.
 func (r *Runtime) tryAdopt(
 	ctx context.Context, req sandboxkinds.EnsureRequest, p *corev1.Pod, claimName string,
 ) (bool, error) {
@@ -298,7 +304,17 @@ func (r *Runtime) tryAdopt(
 	// hostname is not in the class spec), but only as a side effect of how the
 	// hostname happens to be carried. This states the rule on the name it is
 	// actually about.
+	//
+	// Logged, because it is a decision about a session nobody would otherwise
+	// be told of: an operator who provisioned a warm pool for this class has
+	// to be able to find out why its long-named sessions still start cold.
+	// Once per sandbox, not per reconcile: Ensure returns on the direct
+	// Sandbox this pass goes on to create before it gets here again.
 	if podspec.HostnameFor(claimName) != "" {
+		r.deps.Logger.Info(prewarmSkippedForHostnameMsg,
+			"session", ns+"/"+req.Session.Name, "class", className,
+			"pod", claimName, "podNameLength", len(claimName),
+			"maxHostnameLength", validation.DNS1123LabelMaxLength)
 		return false, nil
 	}
 
