@@ -26,11 +26,15 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -150,11 +154,88 @@ func TestAgentSessionForkedFromImmutableCEL(t *testing.T) {
 	}
 }
 
+// agentSessionCRDName is the AgentSession CustomResourceDefinition's own name.
+const agentSessionCRDName = "agentsessions.agentprimitives.authzed.com"
+
+// eventually polls fn until it reports true, and fails the test if it has not
+// by the time d has passed.
+func eventually(t *testing.T, d time.Duration, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("condition never became true within %v", d)
+}
+
+// createBeforeNameRules creates sessions the way an install older than the
+// name rules admitted them: it takes the rules out of the installed CRD,
+// creates the sessions, and puts the rules back. Each session is created with
+// a finalizer, as the controller stamps one on every session it reconciles.
+//
+// It returns only once the API server is enforcing the rules again, so
+// everything the caller does next is judged by the CRD as it ships.
+func createBeforeNameRules(t *testing.T, env *testenv.Env, names ...string) {
+	t.Helper()
+	ctx := context.Background()
+
+	sch := apiruntime.NewScheme()
+	require.NoError(t, apiextensionsv1.AddToScheme(sch))
+	crds, err := client.New(env.Cfg, client.Options{Scheme: sch})
+	require.NoError(t, err, "client for the CRD itself")
+
+	// setRootRules swaps the object-level rules (the two name rules are the
+	// only ones there) and returns what they were. The API server writes the
+	// CRD's status on its own schedule, so the update retries on conflict.
+	setRootRules := func(rules apiextensionsv1.ValidationRules) apiextensionsv1.ValidationRules {
+		var was apiextensionsv1.ValidationRules
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var crd apiextensionsv1.CustomResourceDefinition
+			if err := crds.Get(ctx, client.ObjectKey{Name: agentSessionCRDName}, &crd); err != nil {
+				return err
+			}
+			root := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
+			was = root.XValidations
+			root.XValidations = rules
+			return crds.Update(ctx, &crd)
+		}), "rewriting the AgentSession CRD's object-level rules")
+		return was
+	}
+	// The API server swaps a changed schema in a moment after the CRD write,
+	// so each change is waited for with a dry-run create of a name over the
+	// limit, which stores nothing.
+	overLimitAdmitted := func() bool {
+		probe := newParentTestSession("name-rule-probe-" + strings.Repeat("a", 54))
+		return env.Client.Create(ctx, probe, client.DryRunAll) == nil
+	}
+
+	shipped := setRootRules(nil)
+	require.Len(t, shipped, 2, "the name rules are expected to be the only object-level rules on AgentSession")
+	eventually(t, 30*time.Second, overLimitAdmitted)
+
+	for _, name := range names {
+		sess := newParentTestSession(name)
+		sess.Finalizers = []string{v1alpha1.FinalizerAgentSession}
+		require.NoError(t, env.Client.Create(ctx, sess), "creating %q while the name rules are absent", name)
+	}
+
+	setRootRules(shipped)
+	eventually(t, 30*time.Second, func() bool { return !overLimitAdmitted() })
+}
+
 // A session's name is stamped as a label value on its pods, claims and network
 // policies, and is one token of its message subjects and authorization object
 // id. A name the API server would otherwise accept (253 bytes, dots) used to be
 // admitted and then never run. The CRD refuses it at creation instead, with a
 // message that states the rule, and admits everything up to the limit.
+//
+// The rules judge a name only when the session is created. A session admitted
+// before they existed keeps its name for life, and every later write to it (a
+// status update, a label, the finalizer coming off) has to go on being
+// accepted, or it could never finish or be deleted.
 func TestAgentSessionNameCEL(t *testing.T) {
 	env := testenv.Start(t)
 	ctx := context.Background()
@@ -212,5 +293,91 @@ func TestAgentSessionNameCEL(t *testing.T) {
 		require.NotNil(t, got.Spec.Parent)
 		assert.Equal(t, parent, got.Spec.Parent.Name,
 			"the child's name no longer spells its parent out, so spec.parent is what ties them")
+	})
+
+	t.Run("longest directly-started session name, with its Channel's label: admitted", func(t *testing.T) {
+		sess := newParentTestSession(v1alpha1.NewClassSessionName(strings.Repeat("team.agent", 25) + "abc")) // a 253-byte class
+		sess.Labels = map[string]string{v1alpha1.LabelChannelName: sess.Name + v1alpha1.SessionChannelNameSuffix}
+
+		require.NoError(t, env.Client.Create(ctx, sess))
+	})
+
+	// Declared last: it rewrites the installed CRD and restores it, and the
+	// cases above should all have run against the CRD untouched.
+	t.Run("a session that predates the rules", func(t *testing.T) {
+		longName := "name-rule-predates-" + strings.Repeat("l", 54) // 73 bytes
+		const dottedName = "name-rule-predates.dotted"
+		createBeforeNameRules(t, env, longName, dottedName)
+
+		for _, name := range []string{longName, dottedName} {
+			key := client.ObjectKey{Namespace: "default", Name: name}
+			get := func(t *testing.T) *v1alpha1.AgentSession {
+				t.Helper()
+				var sess v1alpha1.AgentSession
+				require.NoError(t, env.Client.Get(ctx, key, &sess))
+				return &sess
+			}
+
+			t.Run(name+": status update accepted", func(t *testing.T) {
+				sess := get(t)
+				sess.Status.Phase = v1alpha1.AgentSessionPhaseRunning
+				require.NoError(t, env.Client.Status().Update(ctx, sess))
+				assert.Equal(t, v1alpha1.AgentSessionPhaseRunning, get(t).Status.Phase)
+			})
+
+			t.Run(name+": label update accepted", func(t *testing.T) {
+				sess := get(t)
+				sess.Labels = map[string]string{"name-rule-test": "relabelled"}
+				require.NoError(t, env.Client.Update(ctx, sess))
+				assert.Equal(t, "relabelled", get(t).Labels["name-rule-test"])
+			})
+
+			// The order a real deletion takes: the delete only marks the
+			// session, and it is the finalizer's removal, an update like any
+			// other, that lets it go.
+			t.Run(name+": deleted once its finalizer is removed", func(t *testing.T) {
+				require.NoError(t, env.Client.Delete(ctx, get(t)))
+				sess := get(t)
+				require.False(t, sess.DeletionTimestamp.IsZero(), "the finalizer holds the session while it terminates")
+
+				sess.Finalizers = nil
+				require.NoError(t, env.Client.Update(ctx, sess), "removing the finalizer must not be refused over the name")
+
+				eventually(t, 10*time.Second, func() bool {
+					return apierrors.IsNotFound(env.Client.Get(ctx, key, &v1alpha1.AgentSession{}))
+				})
+			})
+		}
+
+		// Letting old names through must not have let new ones in.
+		refused := []struct {
+			name        string
+			sessionName string
+			wantErr     string
+		}{
+			{
+				name:        "a new 64-byte name: still refused",
+				sessionName: "name-rule-" + strings.Repeat("b", 54),
+				wantErr:     "metadata.name must be at most 63 characters",
+			},
+			{
+				name:        "a new dotted name: still refused",
+				sessionName: "name-rule.dotted-again",
+				wantErr:     "metadata.name must not contain a dot",
+			},
+			{
+				name:        "the deleted long name, created again: refused",
+				sessionName: longName,
+				wantErr:     "metadata.name must be at most 63 characters",
+			},
+		}
+		for _, tc := range refused {
+			t.Run(tc.name, func(t *testing.T) {
+				err := env.Client.Create(ctx, newParentTestSession(tc.sessionName))
+				require.Error(t, err)
+				assert.True(t, apierrors.IsInvalid(err), "want an Invalid admission error, got %v", err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
 	})
 }

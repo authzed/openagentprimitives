@@ -4711,11 +4711,13 @@ spec:
         - message: 'metadata.name must be at most 63 characters: a session''s name
             is stamped as a label on its pods, claims and network policies, and a
             label value cannot be longer'
-          rule: self.metadata.name.size() <= 63
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || self.metadata.name.size() <= 63
         - message: 'metadata.name must not contain a dot: a session''s name is one
             token of its message subjects and part of its authorization object id,
             and neither admits one'
-          rule: '!self.metadata.name.contains(''.'')'
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || !self.metadata.name.contains('.')
     served: true
     storage: true
     subresources:

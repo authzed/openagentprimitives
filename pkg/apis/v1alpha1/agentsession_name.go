@@ -27,6 +27,12 @@ import (
 // (`oap chat`, `oap agent run`, the browser), SubagentRequestGenerateName for
 // delegated children, the fork/continuation/takeover names in channelsd, and
 // the channel-minted root names.
+//
+// The rules judge a name at CREATION only (each is skipped when there is an
+// oldSelf). A session admitted before the rules existed keeps its name, and
+// the writes that let it finish and be deleted (status, labels, the finalizer
+// coming off) are updates: a rule that ran on those too would leave such a
+// session unable to be changed, and stuck terminating once deleted.
 const AgentSessionNameMaxLength = 63
 
 // SessionChannelNameSuffix is appended to a session's name to name the Channel
