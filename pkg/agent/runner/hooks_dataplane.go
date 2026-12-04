@@ -48,6 +48,16 @@ func init() {
 		return out
 	}})
 
+	// undispatchable_call is unconditional: it is registered in every tool-call
+	// mode and every plan-gate mode, because each gate behind it activates on
+	// its own setting and any of them can be the one that would otherwise act
+	// on a call that cannot run. Registered HERE, directly after content_guard,
+	// on purpose — the two share an order value and the registry keeps ties in
+	// registration order; see hooks.OrderUndispatchableCall.
+	RegisterHook(HookFactory{Name: "undispatchable_call", Order: hooks.OrderUndispatchableCall, Build: func(l *Loop) []pipeline.Hook {
+		return []pipeline.Hook{hooks.NewUndispatchableCall(l.toolCallAuthzDeps())}
+	}})
+
 	// plan_gate activates on its OWN resolved mode, independent of
 	// toolCalls.mode. Wiring it behind ToolCallAuthz would make it evaporate
 	// silently whenever tool-call authz is permissive or disabled.

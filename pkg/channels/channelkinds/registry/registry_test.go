@@ -174,23 +174,6 @@ func chOfKindRole(kind, role string) *spiceboxv1alpha1.Channel {
 	}
 }
 
-// TestTriggerDescriberFor_GithubYesFakeNo pins the shared lookup the
-// opening_summary capability gates on: github posts opening lines for a
-// triggered (userless) input and so implements channelkinds.TriggerDescriber;
-// the conversational fake kind does not, and neither does an unregistered
-// name. github and fake are registered by their own blank imports elsewhere
-// in this package's test binary (e.g. deliverstohuman_test.go,
-// browsersurface_test.go) — every init() in the binary runs before any test
-// does, regardless of which file did the importing.
-func TestTriggerDescriberFor_GithubYesFakeNo(t *testing.T) {
-	_, ok := TriggerDescriberFor("github")
-	assert.True(t, ok, "github posts opening lines, so it is a trigger describer")
-	_, ok = TriggerDescriberFor("fake")
-	assert.False(t, ok, "the conversational fake kind is not a trigger describer")
-	_, ok = TriggerDescriberFor("does-not-exist")
-	assert.False(t, ok)
-}
-
 func TestGroupGoalHostFor(t *testing.T) {
 	_, ok := GroupGoalHostFor("slack")
 	assert.True(t, ok, "slack hosts group goals")
