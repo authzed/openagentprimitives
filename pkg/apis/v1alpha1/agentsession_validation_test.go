@@ -177,7 +177,10 @@ func eventually(t *testing.T, d time.Duration, fn func() bool) {
 // a finalizer, as the controller stamps one on every session it reconciles.
 //
 // It returns only once the API server is enforcing the rules again, so
-// everything the caller does next is judged by the CRD as it ships.
+// everything the caller does next is judged by the CRD as it ships. The CRD is
+// shared by every test in the package, so the rules are also put back when this
+// fails partway: a failure here must not leave later tests running against a
+// CRD that admits any name.
 func createBeforeNameRules(t *testing.T, env *testenv.Env, names ...string) {
 	t.Helper()
 	ctx := context.Background()
@@ -213,6 +216,16 @@ func createBeforeNameRules(t *testing.T, env *testenv.Env, names ...string) {
 	}
 
 	shipped := setRootRules(nil)
+	restored := false
+	restore := func() {
+		if restored {
+			return
+		}
+		restored = true
+		setRootRules(shipped)
+		eventually(t, 30*time.Second, func() bool { return !overLimitAdmitted() })
+	}
+	t.Cleanup(restore)
 	require.Len(t, shipped, 2, "the name rules are expected to be the only object-level rules on AgentSession")
 	eventually(t, 30*time.Second, overLimitAdmitted)
 
@@ -222,8 +235,7 @@ func createBeforeNameRules(t *testing.T, env *testenv.Env, names ...string) {
 		require.NoError(t, env.Client.Create(ctx, sess), "creating %q while the name rules are absent", name)
 	}
 
-	setRootRules(shipped)
-	eventually(t, 30*time.Second, func() bool { return !overLimitAdmitted() })
+	restore()
 }
 
 // A session's name is stamped as a label value on its pods, claims and network

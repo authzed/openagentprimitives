@@ -267,8 +267,9 @@ const prewarmSkippedForHostnameMsg = "pod name is too long to be a hostname and 
 // no prewarming CRDs, no pool for the class, a session whose rendered PodSpec
 // is not the class's, or a claim name too long to serve as a hostname. Each
 // still gets a correct sandbox, just not an instant one, so none sets a Failed
-// condition or logs at error level. The last is logged at INFO: it turns on the
-// session's name alone, which nothing about the class or its pool explains.
+// condition or logs at error level. The last is logged at INFO when the class
+// has a pool: it turns on the session's name alone, which nothing about the
+// class or its pool explains.
 func (r *Runtime) tryAdopt(
 	ctx context.Context, req sandboxkinds.EnsureRequest, p *corev1.Pod, claimName string,
 ) (bool, error) {
@@ -310,11 +311,28 @@ func (r *Runtime) tryAdopt(
 	// to be able to find out why its long-named sessions still start cold.
 	// Once per sandbox, not per reconcile: Ensure returns on the direct
 	// Sandbox this pass goes on to create before it gets here again.
+	//
+	// Only when the class HAS a pool. Without one the session starts cold
+	// whatever it is named, so the line would report a decision that was never
+	// made, on every long-named session of every class that never asked for
+	// pre-warming. The lookup is for the log alone: the answer here is "do not
+	// claim" either way, so a lookup that fails is reported on the same line
+	// rather than failing a session that needs nothing from the pool.
 	if podspec.HostnameFor(claimName) != "" {
-		r.deps.Logger.Info(prewarmSkippedForHostnameMsg,
-			"session", ns+"/"+req.Session.Name, "class", className,
+		var pool sandboxextv1beta1.SandboxWarmPool
+		err := r.deps.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: poolNameFor(className)}, &pool)
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		kv := []any{
+			"session", ns + "/" + req.Session.Name, "class", className,
 			"pod", claimName, "podNameLength", len(claimName),
-			"maxHostnameLength", validation.DNS1123LabelMaxLength)
+			"maxHostnameLength", validation.DNS1123LabelMaxLength,
+		}
+		if err != nil {
+			kv = append(kv, "warmPoolLookupErr", err.Error())
+		}
+		r.deps.Logger.Info(prewarmSkippedForHostnameMsg, kv...)
 		return false, nil
 	}
 

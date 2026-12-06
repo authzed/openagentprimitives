@@ -612,6 +612,25 @@ func TestEnsure_WithoutAWarmPoolCreatesTheSandboxDirectly(t *testing.T) {
 	assert.Len(t, listSandboxes(t, c), 1, "the cold path still creates the Sandbox directly")
 }
 
+// A session named too long for a hostname is kept out of its class's warm
+// pool, and that is logged. A class with no pool has nothing to be kept out of:
+// its sessions start cold whatever they are named, so the line must not appear
+// for them, or it reports a decision nobody made on every long-named session of
+// every class that never asked for pre-warming.
+func TestEnsure_LongNameWithoutAWarmPoolLogsNoSkip(t *testing.T) {
+	rt, c, logs := newTestRuntimeWithLogs(t)
+	sess := newSession("subreq-" + strings.Repeat("a", validation.DNS1123LabelMaxLength))
+	require.NotEmpty(t, podspec.HostnameFor(podspec.PodNameFor(sess)), "fixture pod name must need a bounded hostname")
+
+	h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: testClass()})
+	require.NoError(t, err)
+
+	assert.False(t, h.Prewarmed)
+	assert.Empty(t, listClaims(t, c))
+	assert.Empty(t, logs.containing("not claiming a pre-warmed sandbox"),
+		"no pool exists for the class, so there was no warm start to give up")
+}
+
 // Case 2: eligibility is decided by comparing the session's rendered PodSpec
 // against podspec.BuildClassSpec(class), never by a hand-written list of
 // session-specific features. A shared workspace adds a volume + mount + a
