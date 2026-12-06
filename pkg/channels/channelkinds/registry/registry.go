@@ -302,38 +302,6 @@ func TriggerStatusReporterFor(kindName string) (channelkinds.TriggerStatusReport
 	return r, true
 }
 
-// TriggerDescriberFor resolves the kind registered under kindName to its
-// channelkinds.TriggerDescriber, when it has one.
-//
-// THE lookup the opening_summary capability gates on: "does this input kind
-// post an opening line of its own" is exactly "does it implement
-// TriggerDescriber", and this is the one place that question is asked. A kind
-// gains the capability by implementing the interface; nothing here or in any
-// consumer is edited for it, matching TriggerStatusReporterFor above.
-//
-// It takes a NAME for the same reason TriggerStatusReporterFor does: the
-// caller holds a denormalized AgentSession.spec.inputChannel.kind /
-// ChannelBinding.Kind string, not a Kind. An unregistered name reports
-// (nil, false) — "this build has no describer for that" — rather than an
-// error: a kind missing from a binary's blank imports is a wiring bug that
-// surfaces far more loudly at the channel controller's `unknown kind %q`.
-//
-// The bool, not just a nil interface, is what callers branch on: a kind that
-// does not implement the interface is a normal, silent state (every
-// human-typed kind, Slack included), and conflating it with a nil describer
-// would invite the typed-nil trap this repo has already been bitten by.
-func TriggerDescriberFor(kindName string) (channelkinds.TriggerDescriber, bool) {
-	k, ok := Get(kindName)
-	if !ok {
-		return nil, false
-	}
-	d, ok := k.(channelkinds.TriggerDescriber)
-	if !ok {
-		return nil, false
-	}
-	return d, true
-}
-
 // SessionRelationLinks is the union of every registered kind's
 // channelkinds.SessionRelationLinker declaration — the subject-set link types
 // ("slack_channel#member") this build's channel kinds add to the

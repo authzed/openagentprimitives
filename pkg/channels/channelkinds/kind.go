@@ -940,6 +940,12 @@ type OutboundAnchorProvider interface {
 // posts nothing at all: a thread rooted by the agent's first output is the
 // behaviour every kind has today, and an empty or placeholder opening is worse
 // than none.
+//
+// Implementing this is therefore NOT a statement that every session of the
+// kind has an opening line: the answer is per Channel and per key. Nothing may
+// decide what a session is offered from the kind alone; whether a given session
+// got its line is recorded on the session, and read back through
+// channelkinds/outputbind.HasSessionOpening.
 type TriggerDescriber interface {
 	DescribeTrigger(ch *spiceboxv1alpha1.Channel, channelKey, event string, body []byte) (text string, ok bool)
 }

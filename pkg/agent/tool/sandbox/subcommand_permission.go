@@ -3,10 +3,12 @@ package sandbox
 import (
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/parser"
+	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/spec"
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/toolkit"
 )
 
@@ -125,22 +127,115 @@ func (s *SandboxTool) PermissionForCall(args map[string]any) (authz.Permission, 
 	return *sc.Permission, true
 }
 
+// RefuseCall reports a call this tool's toolspec makes undispatchable, so it
+// can be refused before anything is authorized on its behalf (tool.CallRefuser).
+//
+// Two shapes, and both are ones the validator refuses at dispatch whoever is
+// asking:
+//
+//   - the argv selects a subcommand the toolspec's allowSubcommands excludes.
+//     PermissionForCall would still resolve that subcommand's own permission,
+//     because it identifies the subcommand without consulting the toolspec.
+//   - the argv selects no subcommand at all, which fails the validator's parse.
+//     PermissionForCall resolves that to the toolkit-wide default.
+//
+// With both refused, the toolkit default is reached only through an ALLOWED
+// subcommand that declares no permission of its own, and a subcommand's own
+// permission only when the toolspec allows it — the same set the AgentClass
+// controller reasons about at admission (permissionSources).
+//
+// The subcommand is identified by parser.IdentifySubcommand, the lookup
+// PermissionForCall uses, and the allow-list is read by spec.AllowsSubcommand,
+// the predicate the validator uses. It refuses nothing for a tool with no
+// toolspec (a test shape).
+//
+// # A builtin-parser toolkit is out of scope
+//
+// It refuses nothing for a toolkit with a builtin parser either. That parser,
+// not parser.IdentifySubcommand, decides which subcommand an argv selects at
+// dispatch, so a refusal derived from the declarative lookup could refuse a
+// call the validator would have run. Such a toolkit is therefore NOT narrowed
+// by this refusal: a call to a subcommand its toolspec excludes goes on to the
+// plan gate and tool-call authorization, which resolve a permission for it
+// (PermissionForCall, by the declarative lookup) and can ask about it, and
+// only the dispatch-time validator stops it.
+//
+// That is a known gap rather than a supported shape. No builtin parser is
+// registered (pkg/tools/toolspec/parser/builtin is an empty registry), so no
+// call to such a toolkit can succeed: the validator fails each one at dispatch
+// with "builtin parser not registered". The toolkit is unusable either way;
+// what the gap adds is that a call to an excluded subcommand can be asked
+// about before it fails. The AgentClass controller's admission walk
+// (permissionSources) does not make the same exception: it skips an excluded
+// subcommand's check whatever the toolkit's parser, on the strength of the
+// refusal here.
+//
+// Registering the first builtin parser therefore has to close this, and not by
+// a second comparison of the kind string. The parser abstraction
+// (parser.Parser) needs a way to answer "which subcommand, if any, does this
+// argv select" for the toolkit's own parser. RefuseCall and PermissionForCall
+// then ask that instead of calling the declarative lookup, the branch below
+// goes away, and admission treats a toolkit whose parser cannot answer as not
+// narrowed. TestSandboxTool_RefuseCall_BuiltinParserToolkitIsNotNarrowed pins
+// today's behaviour so that change has to be made on purpose.
+//
+// The reason names the subcommand by its declared path and never echoes the
+// argv: it is returned to the model and recorded, and an argv can carry a
+// credential. The bare command has an empty path and is named as such.
+func (s *SandboxTool) RefuseCall(args map[string]any) (string, bool) {
+	tk := s.opts.Toolkit
+	if tk == nil || s.opts.Spec == nil {
+		return "", false
+	}
+	// Out of scope until a builtin parser exists; see the doc comment for what
+	// registering one requires, which includes removing this comparison.
+	if tk.Parser.Kind == "builtin" {
+		return "", false
+	}
+	sc := parser.IdentifySubcommand(tk, argvFrom(args))
+	if sc == nil {
+		return fmt.Sprintf(
+			"%s: the arguments name no subcommand of %s, so this call cannot run. It was refused before "+
+				"any permission was checked; no approval can change that.",
+			s.Name(), tk.Name), true
+	}
+	if !s.allowsSubcommand(sc) {
+		return fmt.Sprintf(
+			"%s: subcommand %s of %s is not allowed by toolspec %q (it is not in allowSubcommands), so this "+
+				"call cannot run. It was refused before any permission was checked; no approval can change that.",
+			s.Name(), subcommandLabel(sc.Path), tk.Name, s.opts.Spec.Name), true
+	}
+	return "", false
+}
+
+// subcommandLabel names a subcommand for a refusal message: its path, quoted,
+// or "(bare command)" for the bare binary, whose empty path would otherwise
+// render as `subcommand ""`.
+//
+// The AgentClass controller words the bare command the same way in its own
+// messages (its subcommandLabel). The two are separate on purpose: this
+// package cannot import a controller, and three lines do not earn a shared
+// helper.
+func subcommandLabel(path []string) string {
+	if len(path) == 0 {
+		return "(bare command)"
+	}
+	return strconv.Quote(strings.Join(path, " "))
+}
+
 // allowsSubcommand reports whether the toolspec's narrowing admits sc.
 //
 // A subcommand the spec excluded cannot be called, so its permission is not on
 // this session's surface — listing it would invite a plan to declare authority
 // the agent could never exercise, and a human to approve it.
+//
+// The answer is spec.AllowsSubcommand's, the same one the validator gives when
+// the call is dispatched, so the surface cannot list what dispatch refuses.
 func (s *SandboxTool) allowsSubcommand(sc *toolkit.Subcommand) bool {
-	if s.opts.Spec == nil || len(s.opts.Spec.AllowSubcommands) == 0 {
-		return true // no narrowing declared: the whole toolkit is reachable
+	if s.opts.Spec == nil {
+		return true // no toolspec at all (a test shape): nothing narrows the toolkit
 	}
-	want := strings.Join(sc.Path, " ")
-	for _, a := range s.opts.Spec.AllowSubcommands {
-		if strings.TrimSpace(a) == want {
-			return true
-		}
-	}
-	return false
+	return spec.AllowsSubcommand(s.opts.Spec.AllowSubcommands, sc.Path)
 }
 
 // subcommandWhen renders the CEL that selects a subcommand from an argv.

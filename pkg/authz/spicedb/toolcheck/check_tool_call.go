@@ -52,8 +52,8 @@ type Checker struct {
 // the runner's permissive bypass honors the deny.
 func (c Checker) CheckToolCall(ctx context.Context, p authz.Permission, in authz.Inputs) authz.Result {
 	res := c.check(ctx, p, in)
-	if p.Check != nil && p.Check.EnforceMode == authz.EnforceAlways {
-		res.EnforceOverride = authz.EnforceAlways
+	if override := p.DeclaredEnforceOverride(); override != "" {
+		res.EnforceOverride = override
 	}
 	return res
 }
