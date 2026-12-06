@@ -1103,7 +1103,7 @@ func (l *slackListener) handleEventsAPI(ctx context.Context, api slackevents.Eve
 		// accompanying text, so rejecting it here would silently drop every
 		// DM/thread-reply attachment before an InboundEvent is ever built
 		// (see slackInboundAttachments below).
-		if ev.SubType != "" && ev.SubType != slackapi.MsgSubTypeFileShare {
+		if !routesMessageSubType(ev.SubType) {
 			return
 		}
 		// Who sent this? Our own posts and unattributed messages are refused in
@@ -1191,6 +1191,24 @@ func (l *slackListener) handleEventsAPI(ctx context.Context, api slackevents.Eve
 			if !l.seenEvts.Add(dedupKey) {
 				return
 			}
+			// A reply that opens by @-mentioning somebody else is addressed to
+			// them. In a thread the agent was brought into directly every plain
+			// reply routes, so without this the agent takes a turn on a message
+			// one person wrote to another. It is handed over as an ASIDE
+			// instead: the pipeline starts no turn for it, and only notes that
+			// it exists so the next message addressed to the agent can carry it
+			// as background. See addressedElsewhere for what counts — and for
+			// why another agent's message, admitted above only when cross-agent
+			// participation is on, is never one.
+			//
+			// After the dedup claim, so a redelivered event is handed over once;
+			// before the ambient trigger, which classifies what people say to
+			// the room, not what they say to each other.
+			if addressedElsewhere(msgOrigin, ev.Text, l.botUserID) {
+				l.handleAside(ctx, ev.User, ev.Channel, ev.ThreadTimeStamp, ev.TimeStamp, ev.Text,
+					slackInboundAttachments(slackMessageEventFiles(ev)))
+				return
+			}
 			l.handleChannelMessage(ctx,
 				ev.User, ev.Channel,
 				ev.ThreadTimeStamp, ev.TimeStamp,
@@ -1221,14 +1239,132 @@ func appMentionMissingSuspected(text, botUserID string, sawAppMention bool) bool
 	return mentionsUser(text, botUserID)
 }
 
-// mentionsUser reports whether text carries Slack's mention markup for userID.
+// routesMessageSubType reports whether a message event of this subtype is a
+// plain user message the listener routes at all. Everything else — edits,
+// deletions, membership churn, bot posts, a reply also broadcast to the channel
+// — is rejected before anything is decided about it. file_share is the one
+// admitted subtype: Slack tags ANY message carrying a file with it.
+//
+// A function rather than an inline condition because the history reader asks
+// the same question of a message read back (handedOverAsAside): a reply the
+// listener never looked at was not handed over as anything.
+func routesMessageSubType(subType string) bool {
+	return subType == "" || subType == slackapi.MsgSubTypeFileShare
+}
+
+// mentionsUser reports whether text carries Slack's mention markup for userID,
+// in either form Slack writes it: `<@U…>`, or `<@U…|label>` in older payloads.
+// The id must be followed by the `>` or `|` that ends it, so a different id
+// that merely begins with userID does not match.
+//
 // An empty userID never matches: without an id to compare against, "does this
 // mention us?" has no answer, and answering "yes" would route every message.
 func mentionsUser(text, userID string) bool {
 	if userID == "" {
 		return false
 	}
-	return strings.Contains(text, "<@"+userID+">")
+	return strings.Contains(text, "<@"+userID+">") || strings.Contains(text, "<@"+userID+"|")
+}
+
+// leadingUserMention returns the user id a message opens by @-mentioning, or ""
+// when it opens with anything else. Slack writes a mention as `<@U…>`, or
+// `<@U…|label>` in older payloads; leading whitespace is ignored. Only a user
+// mention counts — `<!here>`, a `<!subteam^…>` group and a `<#C…>` channel
+// link address nobody in particular.
+func leadingUserMention(text string) string {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(text), "<@")
+	if !ok {
+		return ""
+	}
+	id, _, closed := strings.Cut(rest, ">")
+	if !closed {
+		return ""
+	}
+	id, _, _ = strings.Cut(id, "|")
+	return id
+}
+
+// addressedElsewhere reports whether a message in a thread the agent is part of
+// was written by one person to another: a human wrote it, it opens by
+// @-mentioning a user, and it does not mention the agent anywhere. Such a
+// message is an aside — the agent takes no turn on it
+// (channelkinds.InboundEvent.Aside) and is shown it later only as background
+// (channelkinds.HistoryMessage.Aside).
+//
+// Only a HUMAN's message can be one. Another agent's message reaches this rule
+// only when cross-agent participation admitted it (admitsInbound), and that
+// feature's contract is that an admitted message always appends to the session
+// — seeing is free, and only the wake is bounded. An agent reporting back
+// routinely opens by naming the person it is answering ("<@U…> done, see the
+// PR"); treating that as an aside would withhold exactly the message
+// participation exists to deliver. With participation off the message was
+// never admitted, so it is not an aside then either: the agent is not shown
+// later, as background, a bot it was configured not to hear.
+//
+// This is the ONE statement of the rule. The listener applies it to a live
+// reply and the history reader applies it to the same reply read back, and the
+// background the agent is later shown is exactly the set both agree on — two
+// copies of the rule would drift, and the difference would be messages the
+// agent is either never handed or handed twice.
+//
+// "Never handed" is about delivery, not visibility. An aside stays in the
+// thread, and anything that reads the thread's history — the agent's own
+// history tool included — can still return it, marked or not.
+//
+// An empty botUserID is never an aside: without its own id the caller cannot
+// tell the agent's mention from someone else's, and guessing "someone else's"
+// would take the agent's own messages away from it.
+func addressedElsewhere(origin botOrigin, text, botUserID string) bool {
+	if origin != originHuman {
+		return false
+	}
+	if botUserID == "" || mentionsUser(text, botUserID) {
+		return false
+	}
+	return leadingUserMention(text) != ""
+}
+
+// handleAside hands a thread reply addressed to someone else to the pipeline as
+// an aside. Deliberately not handleChannelMessage: that path exists to start a
+// turn, and everything it does around Deliver is a side effect of one — the
+// "is starting…" status, the starter and join notices, the last-inbound stamp
+// that decides who the agent's tool calls act as, the refusal and
+// internal-error notices. None of them may fire for a message the agent was not
+// sent, so this path has none of them to suppress.
+//
+// The author's identity is not resolved (no users.info call): the pipeline
+// neither authorizes an aside nor attributes anything to its author.
+func (l *slackListener) handleAside(
+	ctx context.Context,
+	userID, channelID, threadTS, msgTS, text string,
+	attachments []channelkinds.InboundAttachment,
+) {
+	dec, err := l.deps.Inbound.Deliver(ctx, channelkinds.InboundEvent{
+		Channel:     l.deps.Channel,
+		ExternalIDs: channelkinds.ExternalIdentity{Kind: KindName, ExternalID: identity.RawExternalID(userID)},
+		ChannelKey:  "thread:" + channelID + ":" + threadTS,
+		MessageText: text,
+		Attachments: attachments,
+		ThreadEntry: channelkinds.ThreadEntryReply,
+		Aside:       true,
+		External: map[string]string{
+			"channel_id":  channelID,
+			"thread_ts":   threadTS,
+			"message_ts":  msgTS,
+			"bot_user_id": l.botUserID,
+		},
+	})
+	if err != nil {
+		// Logged, not surfaced: nobody is waiting on the agent for this
+		// message, so an error notice would answer a question nobody asked.
+		// What is lost is this reply as background for a later turn.
+		log.FromContext(ctx).Info("slack: handing a reply addressed to another user to the pipeline failed; it will not be available to the agent as background",
+			"channelID", channelID, "thread", threadTS, "ts", msgTS, "outcome", dec.Outcome, "err", err.Error())
+		return
+	}
+	log.FromContext(ctx).V(1).Info("slack: thread reply addressed to another user; no turn started",
+		"channelID", channelID, "thread", threadTS, "ts", msgTS,
+		"addressedTo", leadingUserMention(text), "outcome", dec.Outcome, "sessionName", dec.Session.Name)
 }
 
 // defaultAppMentionHintGrace is how long the listener waits for a racing
