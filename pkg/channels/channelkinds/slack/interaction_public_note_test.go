@@ -317,9 +317,10 @@ func TestSendRequestPostsPublicNoteAndRecordsInDelivery(t *testing.T) {
 	require.NoError(t, err, "Send")
 	assert.True(t, fc.postedToChannel, "public note posts to the channel")
 
-	prompt, publicNote, ok := s.delivery.get("r1")
+	prompts, publicNote, ok := s.delivery.get("r1")
 	require.True(t, ok, "delivery recorded")
-	assert.NotEmpty(t, prompt.TS, "prompt ref recorded")
+	require.Len(t, prompts, 1, "one recipient, one prompt recorded")
+	assert.NotEmpty(t, prompts[0].Ref.TS, "prompt ref recorded")
 	assert.Equal(t, "CHAN", publicNote.ChannelID, "public note ref recorded")
 }
 

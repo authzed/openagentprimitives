@@ -3214,14 +3214,14 @@ func (p *Pipeline) handlePermissionDeny(
 
 	// 4. Publish interaction_request(permission_request). The generic
 	// "interaction" sub-channel sender posts the public "awaiting approval" note
-	// and DMs the owner an Approve/Deny prompt. A publish failure must surface as
-	// an internal error, never as a parallel inline post — that would duplicate
+	// and sends the owner a private Approve/Deny prompt. A publish failure must
+	// surface as an internal error, never as a parallel inline post — that would duplicate
 	// the rejection once the bus recovers and the relay drains.
 	// Resolve AgentClass.Spec.IdentityMode so the sender can show an
 	// elevated-risk warning under userPassthrough, where approval grants the
 	// requester proxy use of the approver's connected accounts. A lookup miss
 	// falls back to the standard approval UX rather than blocking the approval
-	// DM on a transient API blip.
+	// prompt on a transient API blip.
 	var identityMode string
 	var ac spiceboxv1alpha1.AgentClass
 	acFound := false
@@ -3235,7 +3235,7 @@ func (p *Pipeline) handlePermissionDeny(
 		}
 	}
 	// Under userPassthrough, name the approver's linked services concretely in
-	// the warning DM. Any failing step degrades to the generic "your connected
+	// the warning prompt. Any failing step degrades to the generic "your connected
 	// accounts" phrasing — still effective, just a blunter signal.
 	var linkedServices []string
 	if identityMode == spiceboxv1alpha1.IdentityModeUserPassthrough && acFound {

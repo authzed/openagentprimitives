@@ -118,7 +118,8 @@ func TestPortalAndPermissionRegistered(t *testing.T) {
 	require.True(t, ok, "permission_request must be registered")
 	assert.Equal(t, "", perm.Park, "permission_request does not park the owner's session")
 	assert.Equal(t, channelinteractions.DecideOwner, perm.Deciders)
-	assert.Equal(t, channelinteractions.SurfaceDMOnly, perm.Surface)
+	assert.Equal(t, channelinteractions.SurfaceEphemeralDMFallback, perm.Surface,
+		"an owner in the session's channel is asked there; the DM is only the fallback")
 }
 
 func TestUserPreferenceConfirmRegistered(t *testing.T) {

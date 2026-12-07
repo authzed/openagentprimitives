@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	slackapi "github.com/slack-go/slack"
@@ -25,13 +26,40 @@ import (
 type deliveryRef struct {
 	ChannelID string // C… (ephemeral/channel) or D… (DM)
 	TS        string
+	// Ephemeral is true when the message was posted with chat.postEphemeral.
+	// It is what tells an in-channel private prompt from a DM or a public
+	// post, and it decides how the message can be settled later: Slack
+	// accepts a chat.update for a DM or a channel message, but an ephemeral
+	// can only be changed through the response_url of a click on it.
+	Ephemeral bool
 }
 
-// deliveryEntry is one interactionDeliveryStore row: where the prompt and
-// (optional) public note landed, plus the request's Details blob cached at
-// delivery time for the Show-Details modal.
+// promptDelivery is one prompt a request put in front of somebody: where it
+// landed and whose it is.
+type promptDelivery struct {
+	Ref deliveryRef
+	// SlackUserID is the recipient the prompt was delivered to. Empty for a
+	// broadcast, which is one public message addressed to nobody.
+	SlackUserID string
+}
+
+// promptIndexFor returns the index of the prompt recorded for slackUserID, or
+// -1 for an empty id and for a user no prompt was delivered to.
+func promptIndexFor(prompts []promptDelivery, slackUserID string) int {
+	if slackUserID == "" {
+		return -1
+	}
+	return slices.IndexFunc(prompts, func(d promptDelivery) bool { return d.SlackUserID == slackUserID })
+}
+
+// deliveryEntry is one interactionDeliveryStore row: where every recipient's
+// prompt and the (optional) public note landed, plus the request's Details
+// blob cached at delivery time for the Show-Details modal.
 type deliveryEntry struct {
-	prompt, publicNote deliveryRef
+	// prompts holds one entry per recipient the request was delivered to, so
+	// a resolution can settle every one of them and not only the clicker's.
+	prompts    []promptDelivery
+	publicNote deliveryRef
 	// details is the request payload's Details (channelevents.
 	// InteractionRequestPayload.Details, e.g. channelevents.
 	// ToolApprovalDetails json), cached so the listener's generic
@@ -49,8 +77,8 @@ type deliveryEntry struct {
 	hasRequest bool
 }
 
-// interactionDeliveryStore remembers, per interaction requestRef, where the
-// prompt and (optional) public note were posted, plus the request's Details
+// interactionDeliveryStore remembers, per interaction requestRef, where each
+// recipient's prompt and the (optional) public note were posted, plus the request's Details
 // blob. In-process + best-effort: a miss (channelsd restart, other replica)
 // is a graceful skip — handleInteractionDetailsAction falls back to the
 // durable memapproval record on a miss.
@@ -71,19 +99,22 @@ func newInteractionDeliveryStore() *interactionDeliveryStore {
 	return &interactionDeliveryStore{entries: map[string]deliveryEntry{}}
 }
 
-func (s *interactionDeliveryStore) record(requestRef string, prompt, publicNote deliveryRef) {
+// record remembers where a request's prompts and public note landed. It
+// REPLACES whatever was recorded for requestRef: a re-delivered request is
+// tracked by its latest delivery.
+func (s *interactionDeliveryStore) record(requestRef string, prompts []promptDelivery, publicNote deliveryRef) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.entries[requestRef]
-	e.prompt, e.publicNote = prompt, publicNote
+	e.prompts, e.publicNote = slices.Clone(prompts), publicNote
 	s.entries[requestRef] = e
 }
 
-func (s *interactionDeliveryStore) get(requestRef string) (prompt, publicNote deliveryRef, ok bool) {
+func (s *interactionDeliveryStore) get(requestRef string) (prompts []promptDelivery, publicNote deliveryRef, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.entries[requestRef]
-	return e.prompt, e.publicNote, ok
+	return slices.Clone(e.prompts), e.publicNote, ok
 }
 
 // recordDetails caches a request's Details blob, keyed by requestRef —
@@ -223,7 +254,8 @@ func (s *interactionSender) postBroadcast(ctx context.Context, sess channelkinds
 // deliverPrompt posts blocks to slackUserID per the category surface:
 // SurfaceDMOnly always opens a DM; the default (SurfaceEphemeralDMFallback)
 // posts ephemeral in the session's channel/thread and falls back to a DM on
-// user_not_in_channel. Returns where the message landed.
+// user_not_in_channel. Returns where the message landed, and whether it is an
+// ephemeral (deliveryRef.Ephemeral).
 func (s *interactionSender) deliverPrompt(ctx context.Context, sess channelkinds.SessionInfo, slackUserID string, surface channelinteractions.SurfaceType, blocks []slackapi.Block, notifyText string) (deliveryRef, error) {
 	channelID := ""
 	threadTS := ""
@@ -239,7 +271,7 @@ func (s *interactionSender) deliverPrompt(ctx context.Context, sess channelkinds
 		}
 		ts, err := s.client.PostEphemeralContext(ctx, channelID, slackUserID, opts...)
 		if err == nil {
-			return deliveryRef{ChannelID: channelID, TS: ts}, nil
+			return deliveryRef{ChannelID: channelID, TS: ts, Ephemeral: true}, nil
 		}
 		if !isUserNotInChannelErr(err) {
 			return deliveryRef{}, fmt.Errorf("PostEphemeral: %w", err)

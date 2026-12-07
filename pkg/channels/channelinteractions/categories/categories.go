@@ -231,7 +231,10 @@ func registerPrompts() {
 		Tone:      channelinteractions.ToneWaiting,
 		Deciders:  channelinteractions.DecideOwner, // the session owner (started_by) approves the join
 		Resurface: channelinteractions.ResurfaceNone,
-		Surface:   channelinteractions.SurfaceDMOnly, // the owner may not be in the requester's channel
+		// Surface = ephemeral-with-DM-fallback (default). An owner who is in
+		// the session's channel gets the prompt privately right there, next
+		// to the public "awaiting approval" note, instead of a DM that
+		// repeats it; an owner who is not in that channel still gets the DM.
 	})
 	channelinteractions.Register(channelinteractions.Category{
 		Name: StartApproval,
@@ -241,7 +244,10 @@ func registerPrompts() {
 		// guest must not be able to admit other guests.
 		Deciders:  channelinteractions.DecidePlatformAdmin,
 		Resurface: channelinteractions.ResurfaceNone,
-		Surface:   channelinteractions.SurfaceDMOnly, // an admin is rarely in the guest's channel
+		// Surface = ephemeral-with-DM-fallback (default). An admin is rarely
+		// in the guest's channel, and then gets the prompt by DM; one who is
+		// there gets it privately in the channel, next to the public note,
+		// instead of a DM that repeats it.
 	})
 	channelinteractions.Register(channelinteractions.Category{
 		Name: ProviderErrorRetry,

@@ -70,7 +70,21 @@ func slackStub(rec *recorder) *httptest.Server {
 		write(w, `{"ok":true,"channel":"C0DEMO","ts":"1700000000.000100","message_ts":"1700000000.000100"}`)
 	}
 	mux.HandleFunc("/api/chat.postMessage", record)
-	mux.HandleFunc("/api/chat.postEphemeral", record)
+	// The stub's recipient is never a member of the channel: the ephemeral is
+	// recorded (it carries the prompt's blocks) and then refused, so the
+	// sender falls back to a DM. That is the one delivery whose RESOLVED card
+	// is observable here. A DM is settled with chat.update, which this stub
+	// sees; an ephemeral can only be settled through the response_url of a
+	// click, which goes to Slack's hooks host and never reaches the stub.
+	mux.HandleFunc("/api/chat.postEphemeral", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		p := Post{Endpoint: r.URL.Path, Text: r.FormValue("text")}
+		if b := r.FormValue("blocks"); b != "" {
+			p.Blocks = json.RawMessage(b)
+		}
+		rec.add(p)
+		write(w, `{"ok":false,"error":"user_not_in_channel"}`)
+	})
 	mux.HandleFunc("/api/chat.update", record)
 	mux.HandleFunc("/api/conversations.open", func(w http.ResponseWriter, _ *http.Request) {
 		write(w, `{"ok":true,"channel":{"id":"D0DEMO"}}`)

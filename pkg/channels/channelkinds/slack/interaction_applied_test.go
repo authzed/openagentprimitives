@@ -278,7 +278,7 @@ func TestInteractionSender_Applied_ResponseURLCarriesTheRebuiltCard(t *testing.T
 func TestInteractionSender_Applied_RecordedPromptEditCarriesTheRebuiltCard(t *testing.T) {
 	c := &fakeSlackClient{}
 	s := &interactionSender{client: c, delivery: newInteractionDeliveryStore()}
-	s.delivery.record("req-tool-1", deliveryRef{ChannelID: "C01CHAN", TS: "111.222"}, deliveryRef{})
+	s.delivery.record("req-tool-1", soloPrompt(deliveryRef{ChannelID: "C01CHAN", TS: "111.222"}), deliveryRef{})
 	s.delivery.recordRequest("req-tool-1", approvedToolCallRequest())
 
 	_, err := s.Send(context.Background(), sessionWithChannel("C01CHAN", "ts"),
@@ -379,7 +379,7 @@ func TestInteractionSender_Applied_EditedSurfacesCarryTheInertPayload(t *testing
 			c := &fakeSlackClient{}
 			s := &interactionSender{client: c, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
 			s.delivery.record("req-tool-1",
-				deliveryRef{ChannelID: "C01CHAN", TS: "111.222"},
+				soloPrompt(deliveryRef{ChannelID: "C01CHAN", TS: "111.222"}),
 				deliveryRef{ChannelID: "C01CHAN", TS: "333.444"})
 			s.delivery.recordRequest("req-tool-1", lureShapedToolCallRequest())
 

@@ -7,7 +7,7 @@
 // agentclass#start_session; without it the session is created PARKED
 // (AnnotationStartApprovalRequestRef, phase AwaitingStartApproval via the
 // operator), no started_by tuple is written, and a start_approval
-// interaction_request is DM'd to the platform admins
+// interaction_request is sent privately to the platform admins
 // (platform#start_session holders). The admin's decision is applied by
 // decideStartApproval.
 //
