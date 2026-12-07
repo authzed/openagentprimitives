@@ -75,7 +75,11 @@ export function Markdown({
             </div>
           ),
           ...(noImages
-            ? { img: ({ alt, src }) => <span>{`![${alt ?? ""}](${typeof src === "string" ? src : ""})`}</span> }
+            ? {
+                img: ({ alt, src }) => (
+                  <span>{`![${alt ?? ""}](${typeof src === "string" ? src : ""})`}</span>
+                ),
+              }
             : {}),
         }}
       >
