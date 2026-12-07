@@ -199,6 +199,8 @@ func BuildRunnerPod(o PodSpecOpts) (*corev1.Pod, error) {
 			},
 		},
 	}
+	// "<session>-runner" passes 63 bytes for a session named with 57 or more.
+	podspec.ApplyHostname(pod)
 	if len(o.ResolvedSidecars) > 0 {
 		// Separate-pod sidecars (secret-gated) are handled by the controller in
 		// later tasks and must NOT be injected as containers into the agent pod.

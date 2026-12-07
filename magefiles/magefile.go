@@ -624,7 +624,7 @@ func (Test) Bronze() error {
 	// the whole-suite gate, not this tier's own signal.
 	return withSpicedbSweep("test:bronze", envs, func(envs map[string]string) error {
 		return sh.RunWithV(envs, "go", "test", "-count=1", "-tags=e2e",
-			"-timeout=10m", "-v", "./test/e2e/bronzethread/...", "./test/e2e/threadrun/...")
+			"-timeout="+e2ePackageTimeout, "-v", "./test/e2e/bronzethread/...", "./test/e2e/threadrun/...")
 	})
 }
 
@@ -661,6 +661,17 @@ func (Test) Steel() error {
 func (Test) E2E() error {
 	return withSuiteLock("test:e2e", testE2E)
 }
+
+// e2ePackageTimeout is the per-package -timeout for the e2e packages, and it is
+// sized by the bronzethread package: every bundle is a subtest of one test
+// binary, so each bundle added lengthens that one package. It ran about 19
+// minutes on an idle CI runner and 24 on a busy one when this was last raised,
+// one minute short of the 25m it had then. test:bronze runs the same package
+// and so takes the same value — it had been left at 10m.
+//
+// The SpiceDB fixture sizes its container's lifetime from this timeout
+// (test/testspicedb containerLifetime), so the two cannot drift apart again.
+const e2ePackageTimeout = "40m"
 
 func testE2E() error {
 	envs := map[string]string{
@@ -702,7 +713,7 @@ func testE2E() error {
 	// that test to verify the field mapping, and nothing in the gate ran it.
 	return withSpicedbSweep("test:e2e", envs, func(envs map[string]string) error {
 		err := sh.RunWithV(envs, "go", "test", "-count=1", "-tags=e2e",
-			"-timeout=25m", envtestParallel(), "./test/e2e/...", "./pkg/channels/channelsd/e2e/...", "./internal/cmd/authzd/...")
+			"-timeout="+e2ePackageTimeout, envtestParallel(), "./test/e2e/...", "./pkg/channels/channelsd/e2e/...", "./internal/cmd/authzd/...")
 		if err == nil {
 			// cmd/oap: run only the e2e-tagged tests (package compiles in full).
 			err = sh.RunWithV(envs, "go", "test", "-count=1", "-tags=e2e",
