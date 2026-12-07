@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
@@ -67,16 +68,16 @@ const subagentsCapabilityName = "subagents"
 // deliberate choice this check has no opinion about; only the OMITTED case
 // warns). Pure — safe to call from Reconcile.
 func subagentsCapabilityProblem(ac *spiceboxv1alpha1.AgentClass) (reason, message string) {
-	if len(ac.Spec.Subagents) == 0 {
+	if !ac.Spec.DelegatesAtAll() {
 		return "", ""
 	}
 	if _, ok := ac.Spec.Capabilities[subagentsCapabilityName]; ok {
 		return "", ""
 	}
 	return spiceboxv1alpha1.ReasonSubagentsCapabilityMissing, fmt.Sprintf(
-		"spec.subagents names %d agent(s) to delegate to, but spec.capabilities has no %q entry — "+
+		"spec.subagents or spec.subagentSelector declares agents to delegate to, but spec.capabilities has no %q entry — "+
 			"without it, the delegate tool is never offered and this class can never actually hand work to anyone on its roster",
-		len(ac.Spec.Subagents), subagentsCapabilityName)
+		subagentsCapabilityName)
 }
 
 // validateSubagentModes checks spec.subagentModes against spec.subagents,
@@ -118,4 +119,62 @@ func validateSubagentModes(ac *spiceboxv1alpha1.AgentClass) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// validateSubagentSelector refuses a selector that cannot be used: empty (it
+// would match every class, which is not a roster), malformed, or declaring a
+// mode that is not one. Same posture as validateSubagentModes: a manifest that
+// claims a delegation surface the class does not actually have is refused
+// rather than silently narrowed.
+func validateSubagentSelector(ac *spiceboxv1alpha1.AgentClass) (string, string) {
+	sel := ac.Spec.SubagentSelector
+	if sel == nil {
+		return "", ""
+	}
+	if _, err := sel.Compile(); err != nil {
+		return spiceboxv1alpha1.ReasonRosterInvalid, err.Error()
+	}
+	for _, m := range sel.Modes {
+		if !spiceboxv1alpha1.IsSubagentMode(m) {
+			return spiceboxv1alpha1.ReasonRosterInvalid,
+				fmt.Sprintf("spec.subagentSelector.modes declares %q, which is not a delegation mode; valid modes are %v",
+					m, spiceboxv1alpha1.SubagentModesAll())
+		}
+	}
+	return "", ""
+}
+
+// resolveSubagents builds status.resolvedSubagents: every member of roster
+// that exists in classes and can be delegated to, with its presentation and the
+// modes ac may use with it, sorted by name. A member missing from classes is
+// skipped (ValidateRoster already refused the class if a NAMED member is
+// missing); an ask/dynamic member is skipped because delegation to it is always
+// refused, and listing it would invite the agent to try.
+func resolveSubagents(ac *spiceboxv1alpha1.AgentClass, roster []string, classes []spiceboxv1alpha1.AgentClass) ([]spiceboxv1alpha1.ResolvedSubagent, error) {
+	byName := make(map[string]*spiceboxv1alpha1.AgentClass, len(classes))
+	for i := range classes {
+		byName[classes[i].Name] = &classes[i]
+	}
+	var out []spiceboxv1alpha1.ResolvedSubagent
+	for _, name := range roster {
+		child, ok := byName[name]
+		if !ok {
+			continue
+		}
+		if child.Spec.IdentityMode == spiceboxv1alpha1.IdentityModeAsk || child.Spec.IdentityMode == spiceboxv1alpha1.IdentityModeDynamic {
+			continue
+		}
+		selected, err := ac.SelectsSubagent(child)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, spiceboxv1alpha1.ResolvedSubagent{
+			Name:        name,
+			DisplayName: child.Spec.DisplayName,
+			Description: child.Spec.Description,
+			Modes:       ac.PermittedSubagentModesFor(name, selected),
+		})
+	}
+	slices.SortFunc(out, func(a, b spiceboxv1alpha1.ResolvedSubagent) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
 }

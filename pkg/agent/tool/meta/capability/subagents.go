@@ -2,13 +2,19 @@ package capability
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
+
+	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta"
 )
 
 func init() { Register(&subagentsCapability{}) }
+
+var _ SectionOfferer = subagentsCapability{}
 
 // subagentsCapability contributes the delegating side of a delegation:
 // delegate, which opens one, and reply_to_subagent, which answers a child
@@ -37,16 +43,30 @@ func (subagentsCapability) Infrastructural() bool { return false }
 // planning.go for the identical no-op shape.
 func (subagentsCapability) ParseConfig(json.RawMessage) (Config, error) { return nil, nil }
 
-func (subagentsCapability) Offer(o OfferContext) ([]tool.Tool, *SkipReason) {
+// Offer is the plain-Capability view of OfferWithSections: the same tools,
+// the same skip, the section dropped.
+func (c subagentsCapability) Offer(o OfferContext) ([]tool.Tool, *SkipReason) {
+	tools, _, skip := c.OfferWithSections(o)
+	return tools, skip
+}
+
+// OfferWithSections offers the delegating tools and, beside them, the list of
+// agents this one may delegate to — without it the model has to guess class
+// names, which a front door reaching specialists through a selector cannot
+// do at all.
+func (subagentsCapability) OfferWithSections(o OfferContext) ([]tool.Tool, []PromptSection, *SkipReason) {
 	if o.Env.SubagentCreate == nil || o.Env.SubagentPoll == nil {
-		return nil, &SkipReason{Capability: "subagents", Reason: "no subagent request client wired into the runner"}
+		return nil, nil, &SkipReason{Capability: "subagents", Reason: "no subagent request client wired into the runner"}
 	}
-	// A roster of zero means this class was never given anyone to delegate
-	// to -- offering delegate here would be a tool that can only ever be
-	// denied. Refusing it up front matches request_credential_update's own
-	// "would have nothing to do" skip reasoning.
-	if len(o.Class.Spec.RosterNames()) == 0 {
-		return nil, &SkipReason{Capability: "subagents", Reason: "spec.subagents declares no agents to delegate to"}
+	// A class that declares no roster and no selector was never given anyone
+	// to delegate to -- offering delegate here would be a tool that can only
+	// ever be denied. Refusing it up front matches
+	// request_credential_update's own "would have nothing to do" skip
+	// reasoning. A selector that matches nothing YET still offers the tools:
+	// specialists can be labelled in while this session runs, and the
+	// operator decides membership at delegation time.
+	if !o.Class.Spec.DelegatesAtAll() {
+		return nil, nil, &SkipReason{Capability: "subagents", Reason: "spec.subagents and spec.subagentSelector declare no agents to delegate to"}
 	}
 	cfg := meta.DelegateConfig{
 		Namespace:      o.Session.Namespace,
@@ -70,7 +90,7 @@ func (subagentsCapability) Offer(o OfferContext) ([]tool.Tool, *SkipReason) {
 	// a refusal at call time reaches the MODEL, in the turn it asked, with the
 	// reason attached. For a parent that will never have a bus that is the
 	// better of the two.
-	return []tool.Tool{
+	tools := []tool.Tool{
 		meta.NewDelegateTool(cfg),
 		meta.NewSubagentReplyTool(cfg),
 		// send_input is delegate's mid-flight counterpart: `inputs` hands data
@@ -82,5 +102,50 @@ func (subagentsCapability) Offer(o OfferContext) ([]tool.Tool, *SkipReason) {
 			Bind:           o.Env.SubagentBindDataSlot,
 			ResolveDataTag: o.Env.SubagentResolveDataTag,
 		}),
-	}, nil
+	}
+	return tools, subagentsSections(o.Class.Status.ResolvedSubagents), nil
+}
+
+// subagentsSectionTitle heads the roster section. A named constant so a bundle
+// can assert on it verbatim.
+const subagentsSectionTitle = "Agents you can delegate to"
+
+// maxSubagentDescription caps each member's description in the roster section.
+// The text is another class's spec.description, written by whoever may edit
+// that class, so it is bounded: enough to choose between specialists, not
+// room for a second set of instructions.
+const maxSubagentDescription = 200
+
+// oneLine collapses s onto one line and truncates it to limit runes, marking a
+// cut with an ellipsis.
+func oneLine(s string, limit int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > limit {
+		return strings.TrimSpace(string(r[:limit-1])) + "…"
+	}
+	return s
+}
+
+// subagentsSections renders the class's published roster. Nothing when the
+// roster is empty: the delegate tool's own refusal explains a miss, and an
+// empty list would only read as "you can delegate to nobody" while a selector
+// is waiting for its first match.
+func subagentsSections(members []v1.ResolvedSubagent) []PromptSection {
+	if len(members) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("Pass one of these names as `agent` to the delegate tool. Pick the one whose description fits the task; " +
+		"if none fits, do the work yourself or say so.\n")
+	for _, m := range members {
+		fmt.Fprintf(&b, "- `%s`", m.Name)
+		if m.DisplayName != "" && m.DisplayName != m.Name {
+			fmt.Fprintf(&b, " (%s)", m.DisplayName)
+		}
+		if d := oneLine(m.Description, maxSubagentDescription); d != "" {
+			fmt.Fprintf(&b, ": %s", d)
+		}
+		fmt.Fprintf(&b, " — modes: %s\n", strings.Join(m.Modes, ", "))
+	}
+	return []PromptSection{{Title: subagentsSectionTitle, Body: strings.TrimRight(b.String(), "\n")}}
 }

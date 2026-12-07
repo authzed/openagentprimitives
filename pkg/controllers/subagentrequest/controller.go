@@ -482,7 +482,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// R1 also has to relax: a class no roster names has no roster-declared
 	// modes either.
 	workshopChild := false
-	if !onRoster(parentClass, sr.Spec.Class) {
+	// selected: the parent's spec.subagentSelector matches the requested
+	// class, re-resolved here against the live child rather than read from
+	// the parent's status.resolvedSubagents, which may be stale. It makes the
+	// class a roster member on its own, and widens the mode ceiling below for
+	// a class that is also named.
+	selected, err := r.selectedByParent(ctx, parentClass, &sr)
+	if err != nil {
+		if errors.Is(err, errUnusableSelector) {
+			return r.deny(ctx, &sr, v1.ReasonRosterInvalid, err.Error())
+		}
+		return ctrl.Result{}, err
+	}
+	if !selected && !onRoster(parentClass, sr.Spec.Class) {
 		// R1: a workshop child's class is authored inside W at build time, so it can
 		// never be a literal member of the builder's fixed roster. Admit it iff
 		// the request was admitted as a workshop cross-namespace request AND the class
@@ -505,7 +517,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		if !inWorkshop {
 			return r.deny(ctx, &sr, "OffRoster",
-				fmt.Sprintf("%q is not in %q's subagents roster", sr.Spec.Class, parentClass.Name))
+				fmt.Sprintf("%q is not in %q's subagents roster and does not match its subagent selector", sr.Spec.Class, parentClass.Name))
 		}
 		workshopChild = true
 	}
@@ -527,6 +539,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	tierEff, _ := settings.Resolve(settings.Inputs{Cluster: clusterSpec, Namespace: nsSpec})
 	pins := parentClass.Spec.RosterPins()[sr.Spec.Class]
 	if tierEff.RequireSubagentDigestPins && len(pins) == 0 {
+		if !onRoster(parentClass, sr.Spec.Class) {
+			return r.deny(ctx, &sr, "DigestPinRequired",
+				fmt.Sprintf("settings require digest-pinned delegation, but %q reaches %q only through spec.subagentSelector, which pins nothing; name it with a pin in spec.subagents",
+					parentClass.Name, sr.Spec.Class))
+		}
 		return r.deny(ctx, &sr, "DigestPinRequired",
 			fmt.Sprintf("settings require digest-pinned delegation, but %q is unpinned on %q's roster", sr.Spec.Class, parentClass.Name))
 	}
@@ -592,7 +609,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// roster actually allows — because the delegate tool hands Determination
 	// verbatim to the parent's model, and that text is everything the agent
 	// gets to learn from a refusal.
-	permitted := parentClass.Spec.PermittedSubagentModes(sr.Spec.Class)
+	permitted := parentClass.PermittedSubagentModesFor(sr.Spec.Class, selected)
 	if workshopChild {
 		// R1, continued. The class was authored in W at build time, so no
 		// roster names it and PermittedSubagentModes answers nil — which
@@ -646,10 +663,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.List(ctx, &classes, client.InNamespace(sr.Namespace)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list agentclasses: %w", err)
 	}
-	rosters := make(map[string][]string, len(classes.Items))
+	// Effective rosters: a selector's matches are edges of the graph like any
+	// named member, so a selector that reaches back up the chain is a cycle.
+	rosters := v1.EffectiveRosters(classes.Items)
 	var childClass *v1.AgentClass
 	for i := range classes.Items {
-		rosters[classes.Items[i].Name] = classes.Items[i].Spec.RosterNames()
 		if classes.Items[i].Name == sr.Spec.Class {
 			childClass = &classes.Items[i]
 		}
@@ -667,7 +685,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// parentClass.Namespace == sr.Namespace), the List above already carries
 	// its own fresh entry and this is a no-op by construction.
 	if parentClass.Namespace != sr.Namespace {
-		rosters[parentClass.Name] = parentClass.Spec.RosterNames()
+		// Effective, like every other roster read; a cross-namespace parent's
+		// selector cannot match a class in sr.Namespace, so this is its named
+		// roster in practice.
+		roster, err := parentClass.EffectiveRoster(classes.Items)
+		if err != nil {
+			return r.deny(ctx, &sr, v1.ReasonRosterInvalid, err.Error())
+		}
+		rosters[parentClass.Name] = roster
 	}
 	if childClass == nil {
 		return r.deny(ctx, &sr, "ClassMissing",
@@ -2199,6 +2224,34 @@ func onRoster(pc *v1.AgentClass, class string) bool {
 		}
 	}
 	return false
+}
+
+// errUnusableSelector marks a parent whose spec.subagentSelector cannot be
+// compiled. The AgentClass controller already refuses such a class; a request
+// that reaches here anyway is denied, never retried.
+var errUnusableSelector = errors.New("unusable subagent selector")
+
+// selectedByParent reports whether pc's spec.subagentSelector matches the
+// requested class in sr's namespace. False without a read when pc has no
+// selector, so a parent with only a named roster takes exactly the path it
+// always did. A class that does not exist is not selected (the ClassMissing
+// denial below names it); any other read error is returned for a retry.
+func (r *Reconciler) selectedByParent(ctx context.Context, pc *v1.AgentClass, sr *v1.SubagentRequest) (bool, error) {
+	if pc.Spec.SubagentSelector == nil {
+		return false, nil
+	}
+	var child v1.AgentClass
+	if err := r.Get(ctx, types.NamespacedName{Namespace: sr.Namespace, Name: sr.Spec.Class}, &child); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get subagent class %s/%s for selector match: %w", sr.Namespace, sr.Spec.Class, err)
+	}
+	ok, err := pc.SelectsSubagent(&child)
+	if err != nil {
+		return false, fmt.Errorf("%w: %q: %w", errUnusableSelector, pc.Name, err)
+	}
+	return ok, nil
 }
 
 // childClassInWorkshop reports whether sr.Spec.Class resolves to an AgentClass in

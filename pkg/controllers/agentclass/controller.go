@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -513,7 +514,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return out
 	}
 	// Re-enqueue any AgentClass whose spec.subagents names the changed
-	// AgentClass. The roster DAG validation above (ValidateRoster) reads
+	// AgentClass, or whose spec.subagentSelector might match it. The roster DAG validation above (ValidateRoster) reads
 	// every sibling AgentClass on each reconcile and calls setInvalid when a
 	// named roster member does not exist yet, but setInvalid returns a bare
 	// ctrl.Result{} with no requeue -- so without this watch, applying a
@@ -530,17 +531,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 				"agentclass", o.GetName(), "namespace", o.GetNamespace(), "err", err.Error())
 			return nil
 		}
-		var out []reconcile.Request
-		for i := range list.Items {
-			ac := &list.Items[i]
-			for _, name := range ac.Spec.RosterNames() {
-				if name == o.GetName() {
-					out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ac)})
-					break
-				}
-			}
-		}
-		return out
+		return dependentClasses(list.Items, o.GetName())
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&spiceboxv1alpha1.AgentClass{}).
@@ -757,22 +748,40 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if reason, msg := validateSubagentModes(&ac); reason != "" {
 		return r.setInvalid(ctx, &ac, reason, msg)
 	}
+	if reason, msg := validateSubagentSelector(&ac); reason != "" {
+		return r.setInvalid(ctx, &ac, reason, msg)
+	}
 
 	// Roster DAG validation. An opted-in-but-invalid dependency marks the class
 	// not-ready rather than failing at delegation time, matching how every other
 	// declared dependency behaves here.
-	if len(ac.Spec.RosterNames()) > 0 {
+	//
+	// The graph is over EFFECTIVE rosters (spec.subagents plus selector
+	// matches), so a selector that reaches back to this class is a cycle like
+	// any other. The resolved roster is published to status for the runner's
+	// prompt; delegation itself re-resolves it live.
+	var resolvedSubagents []spiceboxv1alpha1.ResolvedSubagent
+	if ac.Spec.DelegatesAtAll() {
 		var classes spiceboxv1alpha1.AgentClassList
 		if err := r.Client.List(ctx, &classes, client.InNamespace(ac.Namespace)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("list agentclasses for roster validation: %w", err)
 		}
-		rosters := make(map[string][]string, len(classes.Items))
-		for i := range classes.Items {
-			rosters[classes.Items[i].Name] = classes.Items[i].Spec.RosterNames()
+		roster, err := ac.EffectiveRoster(classes.Items)
+		if err != nil {
+			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
+		rosters := spiceboxv1alpha1.EffectiveRosters(classes.Items)
+		rosters[ac.Name] = roster
 		if err := ValidateRoster(ac.Name, rosters, r.MaxDelegationDepth); err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
+		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items)
+		if err != nil {
+			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
+		}
+	}
+	if !reflect.DeepEqual(ac.Status.ResolvedSubagents, resolvedSubagents) {
+		ac.Status.ResolvedSubagents = resolvedSubagents
 	}
 
 	// Validate sidecarToolboxes (Phase 1 of SidecarToolbox), then gather the
@@ -1375,7 +1384,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		conditions.SetFalse(&ac, &ac.Status.Conditions,
 			spiceboxv1alpha1.AgentClassConditionSubagentsCapabilityGranted, reason, msg)
 		log.FromContext(ctx).Info("agentclass declares a roster with no subagents capability grant; delegate is never offered (graceful, not blocking readiness)",
-			"agentclass", ac.Namespace+"/"+ac.Name, "subagents", ac.Spec.Subagents)
+			"agentclass", ac.Namespace+"/"+ac.Name, "subagents", ac.Spec.Subagents, "subagentSelector", ac.Spec.SubagentSelector != nil)
 	}
 
 	// All references resolve.
@@ -1669,7 +1678,31 @@ func oapInstallEqual(a, b *spiceboxv1alpha1.OapInstallStatus) bool {
 		a.InstalledAt.Time.Equal(b.InstalledAt.Time)
 }
 
+// dependentClasses returns a reconcile request for every class whose roster
+// may depend on the class named changed: one that names it in spec.subagents,
+// and every class carrying a spec.subagentSelector.
+//
+// A selector-bearing class is re-enqueued on EVERY sibling change, not only
+// when it currently matches: the event carries only the new labels, so a class
+// that just stopped matching (label removed) looks identical to one that never
+// did, and its parent must still drop it from status.resolvedSubagents.
+// Selector bearers are front doors, so few per namespace.
+func dependentClasses(classes []spiceboxv1alpha1.AgentClass, changed string) []reconcile.Request {
+	var out []reconcile.Request
+	for i := range classes {
+		ac := &classes[i]
+		if ac.Spec.SubagentSelector != nil || slices.Contains(ac.Spec.RosterNames(), changed) {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ac)})
+		}
+	}
+	return out
+}
+
 func (r *Reconciler) setInvalid(ctx context.Context, ac *spiceboxv1alpha1.AgentClass, reason, msg string) (ctrl.Result, error) {
+	// An invalid class starts no sessions, so it delegates to nobody: a roster
+	// published while it was valid would otherwise outlive the edit that broke
+	// it (an emptied selector still listing what it used to match).
+	ac.Status.ResolvedSubagents = nil
 	return apreconcile.SetInvalid(ctx, ac, &ac.Status.ObservedGeneration, &ac.Status.Conditions,
 		spiceboxv1alpha1.AgentClassConditionValid, reason, msg,
 		func(ctx context.Context) error { return r.Client.Status().Update(ctx, ac) })
