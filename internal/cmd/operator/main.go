@@ -48,7 +48,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	_ "github.com/authzed/openagentprimitives/pkg/agent/harness/apnative"     // register the default harness
+	_ "github.com/authzed/openagentprimitives/pkg/agent/harness/apnative" // register the default harness
+	"github.com/authzed/openagentprimitives/pkg/agent/runner/leakagewiring"
 	_ "github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability" // register meta-tool capabilities for AgentClass validation
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/adoptguard"
@@ -59,6 +60,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 	blobstore "github.com/authzed/openagentprimitives/pkg/platform/artifactstore/blob"
+	"github.com/authzed/openagentprimitives/pkg/platform/bootstrap"
 	"github.com/authzed/openagentprimitives/pkg/web/admind"
 
 	// mcpui is registered ONLY here (the artifactrender controller's
@@ -90,6 +92,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/revocation"
 	"github.com/authzed/openagentprimitives/pkg/authz/spicedb"
 	_ "github.com/authzed/openagentprimitives/pkg/authz/spicedb/relsource/imports" // completes the relsource claim table before any guarded write (BootstrapSource, pttagmint, ...) is checked
+	spicedbschema "github.com/authzed/openagentprimitives/pkg/authz/spicedb/schema"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/mcpui"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/svg"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -100,8 +103,10 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"      // register github kind for channel-controller validation + WebhookURLDrift; the SAME import also runs relsync_kind.go's init(), registering github's relsync.Kind for the relationshipsource controller (relsync.Get) — also reachable transitively via the relsource/imports blank import above, but this is the explicit wiring site for THIS aspect, not an accident of that one
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"       // register local kind for channel-controller validation
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/onepassword" // register onepassword relsync.Kind for the relationshipsource controller (relsync.Get); also reachable transitively via the relsource/imports blank import above, but this is the explicit wiring site for THIS aspect, not an accident of that one
-	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack"       // register slack kind for channel-controller validation
+	channelregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack" // register slack kind for channel-controller validation
 	"github.com/authzed/openagentprimitives/pkg/cli/clikit"
+	accesstokenctrl "github.com/authzed/openagentprimitives/pkg/controllers/accesstoken"
 	agentclassctrl "github.com/authzed/openagentprimitives/pkg/controllers/agentclass"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentidentity"
 	agentsessionctrl "github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
@@ -855,6 +860,9 @@ func newCommand() *cobra.Command {
 			return nil
 		},
 	}
+	// Pre-start bootstrap Job entrypoint: `operator bootstrap-secrets` mints the
+	// internal Secrets and exits, without starting the manager.
+	cmd.AddCommand(newBootstrapSecretsCmd())
 	fs := cmd.Flags()
 	fs.StringVar(&cfg.metricsAddr, "metrics-bind-address", "127.0.0.1:8080",
 		"Address for the metrics endpoint. The endpoint is unauthenticated, so the default binds loopback-only; widen it (e.g. \":8080\") only behind an authenticating or network-policy-enforced scrape path.")
@@ -1665,6 +1673,21 @@ func run(cfg *config) {
 	}
 	log.Info("registered controller", "name", "UserIdentity")
 
+	// Registered here for the same reason the AgentIdentity and UserIdentity
+	// reconcilers above are: it needs the SpiceDB client to remove a revoked
+	// (or expired) token's tuples on finalization. spiceDBClient is a real,
+	// non-nil *spicedb.Client by this point (construction failure exits
+	// above), so assigning it into the TupleDeleter interface field cannot
+	// produce a typed-nil interface.
+	if err := (&accesstokenctrl.Reconciler{
+		Client:  mgr.GetClient(),
+		SpiceDB: spiceDBClient,
+	}).SetupWithManager(mgr); err != nil {
+		log.Error(err, "unable to create controller", "controller", "AccessToken")
+		os.Exit(1)
+	}
+	log.Info("registered controller", "name", "AccessToken")
+
 	// RelationshipSource — polls an upstream directory (Slack first) through
 	// the registered relsync.Kind and syncs the membership relationships it
 	// reports into SpiceDB. Registered here for the same reason AgentIdentity
@@ -2293,7 +2316,15 @@ func run(cfg *config) {
 			os.Exit(1)
 		}
 	}
-	goalService := &goalmodel.Service{Store: goalStore}
+	// Group-goal writes check every reader of the conversation against the
+	// goal's sources through the kind's AudienceResolver; the Slack kind's
+	// resolver needs this binary's SpiceDB client, as in channelsd and the
+	// runner. Without it a Slack group write is refused ("audience could not
+	// be resolved"), never let through.
+	if spiceDBClient != nil {
+		leakagewiring.WireChannelKindAudienceResolvers(spiceDBClient)
+	}
+	goalService := &goalmodel.Service{Store: goalStore, GroupLinks: channelregistry.GroupMemberLinks}
 	var goalAuth goalweb.Authority
 	if spiceDBClient != nil {
 		goalAuth = spiceDBClient
@@ -2341,7 +2372,7 @@ func run(cfg *config) {
 	var goalValidator agentsessionctrl.GoalSessionValidator
 	if occurrenceStore, ok := goalStore.(goalmodel.OccurrenceStore); ok && goalAuth != nil && monitoringPublish != nil {
 		goalService.ExecutionAuth = goalHandler
-		dispatcher := &goalctrl.Dispatcher{EventRouter: eventRouter, EventDispatcher: eventDispatcher, Service: goalService, Store: occurrenceStore, Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Worker: uuid.NewString(), DeliveryMemory: &goalReplyMemory{Memory: goalMemory, Writer: opSigned}}
+		dispatcher := &goalctrl.Dispatcher{EventRouter: eventRouter, EventDispatcher: eventDispatcher, Service: goalService, Store: occurrenceStore, Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Worker: uuid.NewString(), DeliveryMemory: &goalReplyMemory{Memory: goalMemory, Writer: opSigned}, RunGrants: goalHandler}
 		if eventHandler != nil {
 			dispatcher.EventIngester = eventHandler.Ingester
 		}
@@ -2959,7 +2990,12 @@ func run(cfg *config) {
 	// wiring. Claims nothing DELIBERATELY — the bootstrap surface's
 	// relations are arbitrary and operator-supplied, so it can own none of
 	// them: see pkg/authz/spicedb/relsource and pkg/authz/spicedb/writer.go.
-	var schemaIO guardianschema.SchemaIO = spicedb.SchemaIOFor(spiceDBClient)
+	//
+	// serialSchemaIO is shared with the leader-only bootstrap seed below, so the
+	// seed's read-then-write cannot interleave with a guardian composition write
+	// (bootstrap.SerializedSchemaIO).
+	serialSchemaIO := bootstrap.NewSerializedSchemaIO(spicedb.SchemaIOFor(spiceDBClient))
+	var schemaIO guardianschema.SchemaIO = serialSchemaIO
 	guardianReconciler := guardianctrl.NewReconciler(mgr.GetClient(), schemaIO, spiceDBClient.Writer(spicedb.BootstrapSource))
 	// Reader wires SpiceDBBootstrap drift detection's read-back. spiceDBClient
 	// is the same guaranteed-non-nil *spicedb.Client as above — assigned
@@ -3064,7 +3100,7 @@ func run(cfg *config) {
 	ws.Register(webtoolcall.Path, &admission.Webhook{Handler: webtoolcall.New(dec)})
 	ws.Register(webskill.PathClusterSkill, &admission.Webhook{Handler: newClusterSkillWebhook(mgr.GetClient(), dec, operatorSAUsername)})
 	ws.Register(websession.Path, &admission.Webhook{Handler: websession.New(dec)})
-	ws.Register(webgoalexecution.Path, &admission.Webhook{Handler: &webgoalexecution.Handler{Decoder: dec, OperatorSubject: "system:serviceaccount:" + systemNS + ":spicebox-operator"}})
+	ws.Register(webgoalexecution.Path, &admission.Webhook{Handler: &webgoalexecution.Handler{Decoder: dec, OperatorSubject: "system:serviceaccount:" + systemNS + ":spicebox-operator", ChannelsdSubject: "system:serviceaccount:" + systemNS + ":spicebox-channelsd"}})
 	ws.Register(websubagentreq.Path, &admission.Webhook{Handler: websubagentreq.New(dec)})
 	ws.Register(webworkspacejob.Path, &admission.Webhook{Handler: webworkspacejob.New(mgr.GetAPIReader(), dec)})
 	// spiceDBClient is a real, non-nil *spicedb.Client here (construction
@@ -3150,6 +3186,18 @@ func run(cfg *config) {
 			// *spicedb.Client here, so assigning it directly into the Scopes
 			// interface field cannot produce a typed-nil interface either.
 			Scopes: spiceDBClient,
+			// Same reasoning again: spiceDBClient is a real, non-nil
+			// *spicedb.Client here, so assigning it directly into the
+			// AccessTokenGrants interface field cannot produce a typed-nil
+			// interface either.
+			AccessTokenGrants: spiceDBClient,
+			// systemNS (computed above, operatorNamespace(cfg.podNamespace)) is
+			// the SAME namespace webd's own --accesstoken-namespace default
+			// ("agentprimitives-system") resolves to in a standard install — the
+			// AccessToken CRs the admin Tokens page lists are the ones webd's
+			// /mcp Minter creates there, not a second, independently-configured
+			// namespace that could silently drift from it.
+			AccessTokenNamespace: systemNS,
 		})
 		if err != nil {
 			log.Error(err, "admind: construction failed")
@@ -3161,6 +3209,22 @@ func run(cfg *config) {
 		log.Info("admind token file empty; admin API disabled", "path", admindTokenFile)
 	} else {
 		log.Info("admind token not present; admin API disabled", "path", admindTokenFile)
+	}
+
+	// Leader-only bootstrap: seed the SpiceDB base schema when the datastore has
+	// none, so a bare GitOps apply (Argo/Flux, no `oap install`) is not left
+	// schema-less. A populated schema is the guardian's and is never touched
+	// here, and an unreachable SpiceDB is retried rather than returned (an error
+	// would stop the manager). The internal Secrets are minted earlier, by the
+	// pre-start bootstrap Job. A plain RunnableFunc does not implement
+	// LeaderElectionRunnable, so controller-runtime runs it only on the leader.
+	// serialSchemaIO wraps the real, non-nil *spicedb.Client (construction
+	// failure exits above) and is the same instance the guardian writes through.
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		return bootstrap.RunBootstrap(ctx, log.WithName("bootstrap"), serialSchemaIO, spicedbschema.Schema)
+	})); err != nil {
+		log.Error(err, "registering bootstrap runnable")
+		os.Exit(1)
 	}
 
 	if adm != nil {
