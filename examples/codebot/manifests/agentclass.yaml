@@ -77,14 +77,30 @@ spec:
       # the same approval rather than prompting again.
       #
       # admin (merge) and create_repo are deliberately ABSENT. They are in the
-      # toolkit's schema, and leaving them out of this ceiling is what stops an
-      # approval on this slot ever binding them: a typo-fixing agent has no
-      # business merging its own PR or creating repositories.
+      # toolkit's schema, and leaving them out of this ceiling means no approval
+      # on this slot can bind them: `gh pr merge` and `gh repo create` check
+      # those two permissions, so neither is ever covered here.
+      #
+      # That is a statement about those two PERMISSIONS, not about merging or
+      # creating as such. `gh api` is checked as write on the repository its
+      # endpoint names unless the call is a plain GET, so a merge made as
+      # `gh api -X PUT repos/OWNER/NAME/pulls/N/merge`, or a repository created
+      # through a repo-scoped endpoint (a fork, a template instantiation), is a
+      # write — and is covered, with no further prompt, once a write approval
+      # is bound for that repository. An endpoint naming no repository
+      # (`user/repos`, `orgs/ORG/repos`) cannot be authorized at all. The
+      # toolkit's own title for write says "including direct API calls"; read
+      # an approval of write on this slot the same way.
       #
       # github_repo_url, not github_repo. Every gh check resolves against the
       # URL-keyed type; github_repo is the forge-keyed one the directory sync
       # writes, and a slot declared there composes a grant no gh call ever
       # reads — the class stays Valid and every gh write still asks per call.
+      #
+      # Declaring the slot here has a cost of its own: read and write on this
+      # type now resolve through the slot grant and `owner` ONLY, replacing the
+      # forge-synced access the toolkit writes for them — see the KNOWN
+      # LIMITATION block on github_repo_url's permissions in toolkits/gh.yaml.
       - resourceType: github_repo_url
         description: "GitHub repository the agent reads and opens pull requests against (owner/name)."
         permission: write
