@@ -17,11 +17,38 @@ export const meta = {
 
 ## A closed roster, not "any agent"
 
-An AgentClass declares the exact agents it may delegate to — a **subagent roster**. It can't summon an
+An AgentClass declares the agents it may delegate to — a **subagent roster**. It can't summon an
 arbitrary agent by name; it can hand work only to a member of that reviewed list. The roster is validated as a
 DAG (no delegation cycles), and each entry can be **pinned to an exact bundle digest** (`name@sha256:…`) so the
 subagent you approved is the subagent that runs — see [supply-chain pinning](/docs/supply-chain-pinning). A cluster
 can *require* those digest pins as a ratchet, so no one loosens it below.
+
+## A front door: selecting specialists by label
+
+A "front door" agent, the one people mention for anything, should not need editing every time a specialist is
+added. Instead of naming them, it can declare a **subagent selector**: every AgentClass in its namespace whose labels
+match joins its roster. Opt-in is two-sided. The specialist carries the label, and the front door selects on it.
+
+```yaml
+spec:
+  capabilities:
+    subagents: {}
+  subagentSelector:
+    selector:
+      matchLabels: {agentprimitives.authzed.com/delegable: "true"}
+    modes: [task]   # optional; single_turn is always allowed
+```
+
+The selector is part of the roster, not a way around it. It can't be empty, because one that matched every class
+would be "any agent" again. It never matches the front door itself, and whatever it matches is checked for
+cycles and depth like any named member. Membership is re-checked against the live class at the moment of
+delegation. Selected members carry no digest pin, so a cluster that requires pins refuses them until they are
+named with one. The front door's agent is told whom it can reach: each member's name, description and allowed
+modes appear in its instructions, and are published on its `status.resolvedSubagents`.
+
+A specialist that only runs for a list of people (`authz.session.allowedStarters`) keeps that list when it is
+delegated to. The child runs as the person who asked the front door, so someone who couldn't start the
+specialist directly can't reach it by going through the front door.
 
 ## Bounded by construction
 
