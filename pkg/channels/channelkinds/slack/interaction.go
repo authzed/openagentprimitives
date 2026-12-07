@@ -498,11 +498,13 @@ func (s *interactionSender) sendApplied(ctx context.Context, sess channelkinds.S
 //     no-op; a failed edit is logged, not fatal — the interaction is already
 //     resolved regardless of whether the note updates.
 //  2. Settle the prompt: prefer the clicker's response_url when the decision
-//     carried one. When the public note took the resolved card, the prompt is
-//     DELETED (delete_original:true) so the clicker does not read the same
-//     card twice in one thread; otherwise it is edited in place
-//     (replace_original:true). Best-effort either way, since an expired/5xx
-//     response_url is logged, not fatal, and falls through to the recorded
+//     carried one. When the public note took the resolved card AND sits in
+//     the same channel as the prompt, the prompt is DELETED
+//     (delete_original:true) so the clicker does not read the same card twice
+//     in one thread; otherwise — no note, a failed note edit, or a prompt
+//     delivered by DM while the note is in the session channel — it is edited
+//     in place (replace_original:true). Best-effort either way, since an
+//     expired/5xx response_url is logged, not fatal, and falls through to the recorded
 //     prompt ref rather than aborting the resolution bookkeeping below; else
 //     fall back to the recorded prompt ref via UpdateMessageContext, which
 //     covers a decision resolved without a click (a timeout) that still has
@@ -563,13 +565,25 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 	// leave editedPrompt false so those steps still run.
 	editedPrompt := false
 	if p.ResponseRef != "" {
-		// The public note now carries the resolved card, and it sits in the
-		// same thread as the clicker's prompt. Rewriting the prompt into that
-		// card too shows the clicker the identical card twice, one above the
-		// other, so the prompt is removed instead and the note stands as the
-		// one record everybody — the clicker included — reads.
+		// The prompt is removed only when the public note now carries the
+		// resolved card in the SAME channel as the prompt: there, rewriting the
+		// prompt into that card too shows the clicker the identical card twice,
+		// one above the other, so the note stands as the one record everybody —
+		// the clicker included — reads.
+		//
+		// A prompt delivered by DM (a DM-only category, or the
+		// user_not_in_channel fallback) is a different surface from the note,
+		// which is always in the session channel — a channel that approver is
+		// often not a member of. Deleting the DM would leave them no record of
+		// their own decision, so it is edited in place instead.
+		//
+		// The recorded prompt ref is the LAST recipient's (see sendRequest), so
+		// in a multi-approver fan-out this comparison describes the clicker's
+		// own surface exactly only when they were that recipient.
+		noteCoversPrompt := noteEdited && haveRecord &&
+			promptRef.ChannelID != "" && promptRef.ChannelID == noteRef.ChannelID
 		body := map[string]any{"delete_original": true}
-		if !noteEdited {
+		if !noteCoversPrompt {
 			// blocks, not text alone: a response_url body with no blocks replaces
 			// the clicker's whole card with one line of text, discarding the ask
 			// it was answering. text rides along as the notification preview.

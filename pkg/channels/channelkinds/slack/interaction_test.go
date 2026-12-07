@@ -3,6 +3,8 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -776,57 +778,136 @@ func TestDecisionAppliedEditsPromptAndPublicNote(t *testing.T) {
 }
 
 // TestDecisionAppliedClickRemovesPromptWhenPublicNoteTakesTheCard verifies a
-// clicked decision does not leave the clicker reading one resolved card twice.
-// The public note sits in the same thread as their prompt, so once the note
-// carries the card the prompt is deleted through the response_url; with no
-// note to carry it, the prompt is edited in place and stays.
+// clicked decision does not leave the clicker reading one resolved card twice,
+// and never loses them the only card they have. The prompt is deleted through
+// the response_url only when the public note carries the resolved card in the
+// SAME channel as the prompt. In every other case — no note, a note whose edit
+// failed, or a prompt delivered by DM while the note is in the session channel
+// — the prompt is edited in place and stays; and when the response_url cannot
+// be used at all, the recorded prompt ref is edited instead.
 func TestDecisionAppliedClickRemovesPromptWhenPublicNoteTakesTheCard(t *testing.T) {
+	var (
+		channelPrompt = deliveryRef{ChannelID: "CHAN", TS: "1.1"}
+		dmPrompt      = deliveryRef{ChannelID: "DOWNER", TS: "1.1"}
+		channelNote   = deliveryRef{ChannelID: "CHAN", TS: "2.2"}
+	)
 	cases := []struct {
-		name        string
-		note        deliveryRef
+		name   string
+		prompt deliveryRef
+		note   deliveryRef
+		// noResponseRef resolves the decision without a response_url (it did
+		// not round-trip, or nothing was clicked).
+		noResponseRef bool
+		// responseStatus is what the response_url server answers; zero is 200.
+		responseStatus int
+		// updateErrs are returned by successive UpdateMessageContext calls; the
+		// note edit is always the first one.
+		updateErrs []error
+		// wantPosts is how many response_url POSTs are attempted.
+		wantPosts int
+		// wantBody / wantNotBody are asserted against the POST body, when one
+		// is expected.
 		wantBody    string
 		wantNotBody string
 		wantUpdated []string
 	}{
 		{
-			name:        "public note recorded: note becomes the card, prompt is deleted",
-			note:        deliveryRef{ChannelID: "CHAN", TS: "2.2"},
+			name:        "public note in the prompt's channel: note becomes the card, prompt is deleted",
+			prompt:      channelPrompt,
+			note:        channelNote,
+			wantPosts:   1,
 			wantBody:    `"delete_original":true`,
 			wantNotBody: `"replace_original"`,
 			wantUpdated: []string{"CHAN:2.2"},
 		},
 		{
 			name:        "no public note: prompt is edited in place into the card",
+			prompt:      channelPrompt,
 			note:        deliveryRef{},
+			wantPosts:   1,
 			wantBody:    `"replace_original":true`,
 			wantNotBody: `"delete_original"`,
 			wantUpdated: nil,
 		},
+		{
+			name:        "prompt delivered by DM, public note in the session channel: DM is edited in place, not deleted",
+			prompt:      dmPrompt,
+			note:        channelNote,
+			wantPosts:   1,
+			wantBody:    `"replace_original":true`,
+			wantNotBody: `"delete_original"`,
+			wantUpdated: []string{"CHAN:2.2"},
+		},
+		{
+			name:        "public note edit fails: prompt is edited in place, not deleted",
+			prompt:      channelPrompt,
+			note:        channelNote,
+			updateErrs:  []error{errors.New("boom")},
+			wantPosts:   1,
+			wantBody:    `"replace_original":true`,
+			wantNotBody: `"delete_original"`,
+			wantUpdated: []string{"CHAN:2.2"}, // attempted, and failed
+		},
+		{
+			name:           "response_url returns 500 with a public note recorded: recorded prompt ref is edited instead",
+			prompt:         channelPrompt,
+			note:           channelNote,
+			responseStatus: http.StatusInternalServerError,
+			wantPosts:      1,
+			wantBody:       `"delete_original":true`,
+			wantNotBody:    `"replace_original"`,
+			wantUpdated:    []string{"CHAN:2.2", "CHAN:1.1"},
+		},
+		{
+			name:          "no response_url with a public note recorded: prompt and note both edited by recorded ref, nothing posted",
+			prompt:        channelPrompt,
+			note:          channelNote,
+			noResponseRef: true,
+			wantPosts:     0,
+			wantUpdated:   []string{"CHAN:2.2", "CHAN:1.1"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bodies, srv := newResponseURLServer(t)
-			defer srv.Close()
+			bodies := &capturedBodies{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if !assert.NoError(t, err, "read response_url request body") {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				bodies.add(string(b))
+				if tc.responseStatus != 0 {
+					w.WriteHeader(tc.responseStatus)
+				}
+			}))
+			t.Cleanup(srv.Close)
 
-			fc := &fakeSlackClient{}
+			fc := &fakeSlackClient{updateErrs: tc.updateErrs}
 			s := &interactionSender{client: fc, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
-			s.delivery.record("r1", deliveryRef{ChannelID: "CHAN", TS: "1.1"}, tc.note)
+			s.delivery.record("r1", tc.prompt, tc.note)
 
 			p := channelevents.InteractionAppliedPayload{
 				Category: "permission_request", RequestRef: "r1",
 				Outcome: channelevents.OutcomeApproved, OutcomeText: "approved",
-				ResponseRef: testResponseURL,
+			}
+			if !tc.noResponseRef {
+				p.ResponseRef = testResponseURL
 			}
 			_, err := s.Send(context.Background(), channelkinds.SessionInfo{Namespace: "default", Name: "s1"},
 				interactionEnvelope(t, channelevents.KindInteractionApplied, p))
 			require.NoError(t, err, "Send")
 
 			got := bodies.values()
-			require.Len(t, got, 1, "want one response_url POST")
-			assert.Contains(t, got[0], tc.wantBody)
-			assert.NotContains(t, got[0], tc.wantNotBody)
-			assert.ElementsMatch(t, tc.wantUpdated, fc.updatedRefs,
-				"the recorded prompt ref is never edited when the response_url POST succeeds")
+			require.Len(t, got, tc.wantPosts, "response_url POST count")
+			if tc.wantPosts > 0 {
+				assert.Contains(t, got[0], tc.wantBody)
+				assert.NotContains(t, got[0], tc.wantNotBody)
+			}
+			assert.Equal(t, tc.wantUpdated, fc.updatedRefs,
+				"the note is edited first; the recorded prompt ref is edited only when the response_url did not settle the prompt")
+			_, _, ok := s.delivery.get("r1")
+			assert.False(t, ok, "delivery record dropped once the interaction resolved")
 		})
 	}
 }

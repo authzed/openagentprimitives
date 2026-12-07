@@ -100,14 +100,14 @@ Approve=Primary / Deny=Danger under the default identity mode.
 
 Mapping of `(Category, Audience)` to surface, today:
 
-| Category / Audience              | Slack surface                                  |
-| -------------------------------- | ---------------------------------------------- |
-| decision_request → approvers     | ephemeral in-thread, DM fallback               |
-| decision_request → specific_user | DM only                                        |
-| pending_status → participants    | thread message (chat.update on tick / resolve) |
-| decision_outcome → participants  | edit the thread message                        |
-| decision_outcome → clicker       | `response_url` (replace_original)              |
-| Show Details (modal)             | `views.open`                                   |
+| Category / Audience              | Slack surface                                                                                                         |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| decision_request → approvers     | ephemeral in-thread, DM fallback                                                                                      |
+| decision_request → specific_user | DM only                                                                                                               |
+| pending_status → participants    | thread message (chat.update on tick / resolve)                                                                        |
+| decision_outcome → participants  | edit the thread message                                                                                               |
+| decision_outcome → clicker       | `response_url`: replace_original, or delete_original when a public note in the same channel carries the resolved card |
+| Show Details (modal)             | `views.open`                                                                                                          |
 
 ## Restart resilience — two strategies
 
