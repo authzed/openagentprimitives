@@ -221,8 +221,10 @@ func createBeforeNameRules(t *testing.T, env *testenv.Env, names ...string) {
 		if restored {
 			return
 		}
-		restored = true
+		// Marked only once the write has landed: setRootRules stops the test on
+		// a failed write, and the cleanup must then try again, not skip.
 		setRootRules(shipped)
+		restored = true
 		eventually(t, 30*time.Second, func() bool { return !overLimitAdmitted() })
 	}
 	t.Cleanup(restore)

@@ -3,6 +3,7 @@ package agentsandbox_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -629,6 +630,41 @@ func TestEnsure_LongNameWithoutAWarmPoolLogsNoSkip(t *testing.T) {
 	assert.Empty(t, listClaims(t, c))
 	assert.Empty(t, logs.containing("not claiming a pre-warmed sandbox"),
 		"no pool exists for the class, so there was no warm start to give up")
+}
+
+// The pool lookup behind that log line exists for the log alone: a long-named
+// session does not claim whatever the lookup says. So a lookup that fails for
+// any reason other than "no such pool" must neither fail the session nor go
+// unreported: the session starts cold and the skip is logged with the error.
+func TestEnsure_LongNameWithAFailingPoolLookupStillStartsCold(t *testing.T) {
+	s := newScheme(t)
+	c := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapperWithSandbox(t, s)).
+		WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &sandboxextv1beta1.SandboxClaim{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*sandboxextv1beta1.SandboxWarmPool); ok {
+					return errors.New("warm pool lookup refused for the test")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	logs := &logRecorder{}
+	rt, err := agentsandbox.Kind{}.NewRuntime(sandboxkinds.Deps{
+		Client: c, ExecFor: execfake.New().For, Logger: funcr.New(logs.write, funcr.Options{}),
+	})
+	require.NoError(t, err)
+	sess := newSession("subreq-" + strings.Repeat("a", validation.DNS1123LabelMaxLength))
+	require.NotEmpty(t, podspec.HostnameFor(podspec.PodNameFor(sess)), "fixture pod name must need a bounded hostname")
+
+	h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: testClass()})
+	require.NoError(t, err, "a failed lookup made only to decide a log line must not fail the session")
+
+	assert.False(t, h.Prewarmed)
+	assert.Empty(t, listClaims(t, c))
+	skips := logs.containing("not claiming a pre-warmed sandbox")
+	require.Len(t, skips, 1, "the skip is still reported, once")
+	assert.Contains(t, skips[0], "warmPoolLookupErr")
+	assert.Contains(t, skips[0], "warm pool lookup refused for the test")
 }
 
 // Case 2: eligibility is decided by comparing the session's rendered PodSpec
