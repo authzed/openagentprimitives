@@ -37,7 +37,10 @@ func ValidateRoster(root string, rosters map[string][]string, maxDepth int) erro
 		}
 		members, ok := rosters[name]
 		if !ok {
-			return fmt.Errorf("subagent %q is not an AgentClass in this namespace", name)
+			// The path, like the cycle and depth errors beside it: a member a
+			// selector matched is named nowhere in the root's spec, so the
+			// missing name alone does not say which member pulled it in.
+			return fmt.Errorf("subagent %q is not an AgentClass in this namespace (delegation path %v)", name, append(path, name))
 		}
 		onPath[name] = true
 		for _, m := range members {
@@ -78,6 +81,21 @@ func subagentsCapabilityProblem(ac *spiceboxv1alpha1.AgentClass) (reason, messag
 		"spec.subagents or spec.subagentSelector declares agents to delegate to, but spec.capabilities has no %q entry — "+
 			"without it, the delegate tool is never offered and this class can never actually hand work to anyone on its roster",
 		subagentsCapabilityName)
+}
+
+// subagentSelectorProblem reports (reason, message) for
+// AgentClassConditionSubagentSelectorEffective, or ("","") when there is
+// nothing to warn about: the class declares no selector, or settings do not
+// require digest-pinned delegation. Under that requirement a selector reaches
+// nobody, because a match carries no pin, and the class is otherwise fully
+// valid with nothing saying so. Pure — safe to call from Reconcile.
+func subagentSelectorProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) (reason, message string) {
+	if ac.Spec.SubagentSelector == nil || !requirePins {
+		return "", ""
+	}
+	return spiceboxv1alpha1.ReasonSubagentSelectorPinsRequired,
+		"settings require digest-pinned delegation, and a class matched by spec.subagentSelector carries no pin — " +
+			"the selector reaches no one until that requirement is lifted; name a class with a pin in spec.subagents to delegate to it"
 }
 
 // validateSubagentModes checks spec.subagentModes against spec.subagents,
@@ -150,11 +168,17 @@ func validateSubagentSelector(ac *spiceboxv1alpha1.AgentClass) (string, string) 
 // skipped (ValidateRoster already refused the class if a NAMED member is
 // missing); an ask/dynamic member is skipped because delegation to it is always
 // refused, and listing it would invite the agent to try.
-func resolveSubagents(ac *spiceboxv1alpha1.AgentClass, roster []string, classes []spiceboxv1alpha1.AgentClass) ([]spiceboxv1alpha1.ResolvedSubagent, error) {
+//
+// requirePins is the resolved RequireSubagentDigestPins setting. Under it a
+// member reached only through the selector is skipped for that same reason: a
+// match carries no digest pin, so every delegation to it is refused. A NAMED
+// member is listed whether or not it is pinned, as it always was.
+func resolveSubagents(ac *spiceboxv1alpha1.AgentClass, roster []string, classes []spiceboxv1alpha1.AgentClass, requirePins bool) ([]spiceboxv1alpha1.ResolvedSubagent, error) {
 	byName := make(map[string]*spiceboxv1alpha1.AgentClass, len(classes))
 	for i := range classes {
 		byName[classes[i].Name] = &classes[i]
 	}
+	named := ac.Spec.RosterNames()
 	var out []spiceboxv1alpha1.ResolvedSubagent
 	for _, name := range roster {
 		child, ok := byName[name]
@@ -167,6 +191,9 @@ func resolveSubagents(ac *spiceboxv1alpha1.AgentClass, roster []string, classes 
 		selected, err := ac.SelectsSubagent(child)
 		if err != nil {
 			return nil, err
+		}
+		if requirePins && !slices.Contains(named, name) {
+			continue
 		}
 		out = append(out, spiceboxv1alpha1.ResolvedSubagent{
 			Name:        name,

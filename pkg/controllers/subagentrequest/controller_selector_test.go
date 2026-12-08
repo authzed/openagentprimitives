@@ -35,6 +35,12 @@ func frontDoor(t *testing.T, name string, sel *v1.SubagentSelector, roster ...st
 	return pc
 }
 
+// naming gives a class a named roster of its own.
+func naming(ac *v1.AgentClass, names ...string) *v1.AgentClass {
+	ac.Spec.Subagents = names
+	return ac
+}
+
 // delegable labels a class into every delegableSelector.
 func delegable(ac *v1.AgentClass) *v1.AgentClass {
 	ac.Labels = map[string]string{v1.LabelDelegable: "true"}
@@ -114,6 +120,48 @@ func TestReconcile_SubagentSelector(t *testing.T) {
 				}
 			},
 			class: "demo-other", wantPhase: v1.SubagentRequestPhaseDenied, wantReason: v1.ReasonRosterInvalid, wantDeterm: "cycle",
+		},
+		{
+			// Fail closed for the whole front door: the request names the
+			// healthy member, and it is still refused, because another selected
+			// member's own roster makes the graph invalid.
+			name: "another selected member names a missing class: healthy member Denied/RosterInvalid naming the path",
+			objs: func(t *testing.T) []client.Object {
+				return []client.Object{
+					frontDoor(t, "demo-front", delegableSelector()),
+					naming(delegable(childClass(t, "demo-coder")), "demo-ghost"),
+					delegable(childClass(t, "demo-writer")),
+				}
+			},
+			class: "demo-writer", wantPhase: v1.SubagentRequestPhaseDenied, wantReason: v1.ReasonRosterInvalid,
+			wantDeterm: `subagent "demo-ghost" is not an AgentClass in this namespace (delegation path [demo-front demo-coder demo-ghost])`,
+		},
+		{
+			name: "another selected member's chain is too deep: healthy member Denied/RosterInvalid naming the path",
+			objs: func(t *testing.T) []client.Object {
+				return []client.Object{
+					frontDoor(t, "demo-front", delegableSelector()),
+					naming(delegable(childClass(t, "demo-coder")), "demo-level2"),
+					naming(childClass(t, "demo-level2"), "demo-level3"),
+					naming(childClass(t, "demo-level3"), "demo-level4"),
+					childClass(t, "demo-level4"),
+					delegable(childClass(t, "demo-writer")),
+				}
+			},
+			class: "demo-writer", wantPhase: v1.SubagentRequestPhaseDenied, wantReason: v1.ReasonRosterInvalid,
+			wantDeterm: "delegation path [demo-front demo-coder demo-level2 demo-level3 demo-level4] exceeds the maximum delegation depth of 3",
+		},
+		{
+			name: "selector with only an exclusion on the parent: Denied/RosterInvalid, an unlabelled class is not reached",
+			objs: func(t *testing.T) []client.Object {
+				return []client.Object{
+					frontDoor(t, "demo-front", &v1.SubagentSelector{Selector: metav1.LabelSelector{
+						MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "retired", Operator: metav1.LabelSelectorOpDoesNotExist}},
+					}}),
+					childClass(t, "demo-coder"),
+				}
+			},
+			class: "demo-coder", wantPhase: v1.SubagentRequestPhaseDenied, wantReason: v1.ReasonRosterInvalid, wantDeterm: "only excludes",
 		},
 		{
 			name: "unusable selector on the parent: Denied/RosterInvalid",

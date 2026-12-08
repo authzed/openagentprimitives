@@ -59,11 +59,18 @@ func TestValidateRoster(t *testing.T) {
 			maxDepth: 3,
 		},
 		{
-			name:     "unknown member names the missing class",
+			name:     "unknown member: names the missing class and the path to it",
 			root:     "demo-lead",
 			rosters:  map[string][]string{"demo-lead": {"demo-absent"}},
 			maxDepth: 3,
-			wantErr:  "demo-absent",
+			wantErr:  `subagent "demo-absent" is not an AgentClass in this namespace (delegation path [demo-lead demo-absent])`,
+		},
+		{
+			name:     "unknown member two hops down: the path names the member that reached it",
+			root:     "demo-lead",
+			rosters:  map[string][]string{"demo-lead": {"demo-writer", "demo-coder"}, "demo-writer": nil, "demo-coder": {"demo-absent"}},
+			maxDepth: 3,
+			wantErr:  `subagent "demo-absent" is not an AgentClass in this namespace (delegation path [demo-lead demo-coder demo-absent])`,
 		},
 	}
 	for _, tc := range cases {
@@ -249,6 +256,11 @@ func TestValidateSubagentSelector(t *testing.T) {
 			sel: &spiceboxv1alpha1.SubagentSelector{Selector: labelled, Modes: []string{spiceboxv1alpha1.SubagentModeTask, spiceboxv1alpha1.SubagentModeChat}}},
 		{name: "empty selector: refused, it would match every class",
 			sel: &spiceboxv1alpha1.SubagentSelector{}, wantMsg: "match every AgentClass"},
+		{name: "only NotIn and DoesNotExist: refused, it would match classes that carry no label",
+			sel: &spiceboxv1alpha1.SubagentSelector{Selector: metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "team", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"internal"}},
+				{Key: "retired", Operator: metav1.LabelSelectorOpDoesNotExist},
+			}}}, wantMsg: "only excludes"},
 		{name: "malformed expression: refused",
 			sel: &spiceboxv1alpha1.SubagentSelector{Selector: metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
 				{Key: "team", Operator: "Sometimes"},
@@ -301,7 +313,7 @@ func TestResolveSubagents(t *testing.T) {
 	assert.Equal(t, []string{"demo-writer", "demo-asker", "demo-coder"}, roster,
 		"named members first, then selector matches sorted; never the class itself or an unlabelled class")
 
-	got, err := resolveSubagents(&front, roster, classes)
+	got, err := resolveSubagents(&front, roster, classes, false)
 	require.NoError(t, err)
 	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
 		{Name: "demo-coder", DisplayName: "Coder", Description: "Fixes   code.\nRuns tests.",
@@ -309,6 +321,43 @@ func TestResolveSubagents(t *testing.T) {
 		{Name: "demo-writer", DisplayName: "Writer", Description: "Drafts prose.",
 			Modes: []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask}},
 	}, got, "sorted by name; an ask-mode member is omitted because delegation to it is always refused")
+
+	pinned, err := resolveSubagents(&front, roster, classes, true)
+	require.NoError(t, err)
+	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
+		{Name: "demo-writer", DisplayName: "Writer", Description: "Drafts prose.",
+			Modes: []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask}},
+	}, pinned, "pins required: a member reached only through the selector is omitted because it can never be pinned; a named member is still listed")
+}
+
+func TestSubagentSelectorProblem(t *testing.T) {
+	selector := &spiceboxv1alpha1.SubagentSelector{
+		Selector: metav1.LabelSelector{MatchLabels: map[string]string{spiceboxv1alpha1.LabelDelegable: "true"}},
+	}
+	cases := []struct {
+		name        string
+		selector    *spiceboxv1alpha1.SubagentSelector
+		requirePins bool
+		wantReason  string
+	}{
+		{name: "no selector, pins required: nothing to warn about", requirePins: true},
+		{name: "selector, pins not required: nothing to warn about", selector: selector},
+		{name: "selector, pins required: SubagentSelectorPinsRequired", selector: selector, requirePins: true,
+			wantReason: spiceboxv1alpha1.ReasonSubagentSelectorPinsRequired},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ac := &spiceboxv1alpha1.AgentClass{Spec: spiceboxv1alpha1.AgentClassSpec{SubagentSelector: tc.selector}}
+			reason, msg := subagentSelectorProblem(ac, tc.requirePins)
+			assert.Equal(t, tc.wantReason, reason)
+			if tc.wantReason == "" {
+				assert.Empty(t, msg)
+				return
+			}
+			assert.Contains(t, msg, "spec.subagentSelector", "the message must name the field that is inert")
+			assert.Contains(t, msg, "spec.subagents", "the message must say how a class can still be reached")
+		})
+	}
 }
 
 func TestDependentClasses(t *testing.T) {

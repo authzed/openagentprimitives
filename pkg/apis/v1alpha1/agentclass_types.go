@@ -273,7 +273,10 @@ type AgentClassSpec struct {
 	//
 	// An empty selector would match every class in the namespace and is
 	// refused (Valid=False/RosterInvalid): delegation to everything is not a
-	// roster.
+	// roster. So is a selector with no positive requirement. It must carry at
+	// least one matchLabels entry or one In or Exists expression, because
+	// NotIn and DoesNotExist alone match classes that were never labelled,
+	// and a class joins a roster only by carrying a label.
 	//
 	// Whoever may label an AgentClass in this namespace can add to this
 	// class's roster, and each match's displayName and description (both
@@ -282,7 +285,9 @@ type AgentClassSpec struct {
 	// this namespace.
 	//
 	// A matched class carries no digest pin. When settings require pinned
-	// delegation, delegation to a selector-only member is refused.
+	// delegation, delegation to a selector-only member is refused, the member
+	// is left off status.resolvedSubagents, and the class reports
+	// SubagentSelectorEffective=False.
 	// +optional
 	SubagentSelector *SubagentSelector `json:"subagentSelector,omitempty"`
 
@@ -663,8 +668,10 @@ type AgentClassStatus struct {
 	// (spec.subagents plus spec.subagentSelector matches), with each member's
 	// description and permitted modes, sorted by name. An OBSERVATION the
 	// runner renders into the delegating agent's prompt so it knows whom it
-	// may delegate to. Members that can never be delegated to (identityMode
-	// ask or dynamic) are omitted. Delegation itself never trusts this list:
+	// may delegate to. Members that can never be delegated to are omitted:
+	// identityMode ask or dynamic, and, when settings require digest-pinned
+	// delegation, any member reached only through the selector. Delegation
+	// itself never trusts this list:
 	// the SubagentRequest controller re-resolves the roster live.
 	// +optional
 	// +listType=atomic
@@ -806,7 +813,8 @@ func (ac *AgentClass) EffectiveSessionInteractPermission() string {
 // delegation-mode ceiling for every class it matches.
 type SubagentSelector struct {
 	// Selector matches AgentClass labels in this class's namespace. Must not
-	// be empty.
+	// be empty, and must include at least one matchLabels entry or one In or
+	// Exists expression.
 	Selector metav1.LabelSelector `json:"selector"`
 
 	// Modes widens the delegation-mode ceiling for every matched class,

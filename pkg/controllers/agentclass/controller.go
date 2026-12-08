@@ -45,6 +45,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/passthroughcatalog"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap/instance"
 	"github.com/authzed/openagentprimitives/pkg/platform/preferences"
+	"github.com/authzed/openagentprimitives/pkg/platform/settings"
 	"github.com/authzed/openagentprimitives/pkg/platform/settingswiring"
 	"github.com/authzed/openagentprimitives/pkg/tools/adoptkit"
 	embeddedtoolkits "github.com/authzed/openagentprimitives/toolkits"
@@ -760,6 +761,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// matches), so a selector that reaches back to this class is a cycle like
 	// any other. The resolved roster is published to status for the runner's
 	// prompt; delegation itself re-resolves it live.
+	//
+	// The settings tiers are read here, ahead of the full resolution further
+	// down that reuses them: whether delegation must be digest-pinned decides
+	// which members are worth publishing. The answer is folded from the two
+	// tiers alone, exactly as the SubagentRequest controller folds it when it
+	// enforces the requirement, so what is listed and what is admitted agree.
+	clusterTier, namespaceTier, err := settingswiring.FetchTiers(ctx, r.Client, ac.Namespace)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("fetch settings tiers: %w", err)
+	}
+	tierSettings, _ := settings.Resolve(settings.Inputs{Cluster: clusterTier, Namespace: namespaceTier})
+	requirePins := tierSettings.RequireSubagentDigestPins
 	var resolvedSubagents []spiceboxv1alpha1.ResolvedSubagent
 	if ac.Spec.DelegatesAtAll() {
 		var classes spiceboxv1alpha1.AgentClassList
@@ -775,7 +788,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := ValidateRoster(ac.Name, rosters, r.MaxDelegationDepth); err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
-		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items)
+		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items, requirePins)
 		if err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
@@ -1131,7 +1144,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// either field conditioned on Valid, so this is benign-to-better — the
 	// class carries its settings snapshot slightly earlier in its lifecycle —
 	// not a behavior change to treat as accidental.
-	if eff, vs, err := settingswiring.ResolveForClass(ctx, r.Client, &ac); err != nil {
+	if eff, vs, err := settingswiring.ResolveForClassWithTiers(ctx, r.Client, &ac, clusterTier, namespaceTier); err != nil {
 		return ctrl.Result{}, fmt.Errorf("resolve settings: %w", err)
 	} else {
 		ac.Status.EffectiveSettings = &eff
@@ -1385,6 +1398,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			spiceboxv1alpha1.AgentClassConditionSubagentsCapabilityGranted, reason, msg)
 		log.FromContext(ctx).Info("agentclass declares a roster with no subagents capability grant; delegate is never offered (graceful, not blocking readiness)",
 			"agentclass", ac.Namespace+"/"+ac.Name, "subagents", ac.Spec.Subagents, "subagentSelector", ac.Spec.SubagentSelector != nil)
+	}
+
+	// A selector that reaches nobody: settings require digest-pinned
+	// delegation, and a selector match is never pinned. The matches are left
+	// off status.resolvedSubagents above; this says why. Purely diagnostic,
+	// same posture as SubagentsCapabilityGranted: the class and any pinned
+	// member it names keep working.
+	if reason, msg := subagentSelectorProblem(&ac, requirePins); reason == "" {
+		conditions.SetTrue(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSubagentSelectorEffective, spiceboxv1alpha1.ReasonSubagentSelectorEffective)
+	} else {
+		conditions.SetFalse(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSubagentSelectorEffective, reason, msg)
+		log.FromContext(ctx).Info("agentclass declares a subagent selector while settings require digest-pinned delegation; the selector reaches no one (graceful, not blocking readiness)",
+			"agentclass", ac.Namespace+"/"+ac.Name)
 	}
 
 	// All references resolve.

@@ -27,7 +27,10 @@ can *require* those digest pins as a ratchet, so no one loosens it below.
 
 A "front door" agent, the one people mention for anything, should not need editing every time a specialist is
 added. Instead of naming them, it can declare a **subagent selector**: every AgentClass in its namespace whose labels
-match joins its roster. Opt-in is two-sided. The specialist carries the label, and the front door selects on it.
+match joins its roster. Opt-in is two-sided, and enforced: the specialist carries the label, and the front door
+selects on it. A selector must name at least one label a class has to carry (a `matchLabels` entry, or an `In` or
+`Exists` expression). One made only of `NotIn` or `DoesNotExist` would match classes nobody labelled, so it is
+refused.
 
 ```yaml
 spec:
@@ -42,9 +45,14 @@ spec:
 The selector is part of the roster, not a way around it. It can't be empty, because one that matched every class
 would be "any agent" again. It never matches the front door itself, and whatever it matches is checked for
 cycles and depth like any named member. Membership is re-checked against the live class at the moment of
-delegation. Selected members carry no digest pin, so a cluster that requires pins refuses them until they are
-named with one. The front door's agent is told whom it can reach: each member's name, description and allowed
-modes appear in its instructions, and are published on its `status.resolvedSubagents`.
+delegation. If a selected member's own roster is broken (it names a class that doesn't exist, loops back, or
+runs too deep), the front door is marked invalid until that is fixed, and the message gives the path to the
+problem. The front door's agent is told whom it can reach: each member's name, description and allowed modes
+appear in its instructions, and are published on its `status.resolvedSubagents`.
+
+Selected members carry no digest pin, so a cluster that requires pins refuses them until they are named with one.
+While that requirement is on they are also left out of the agent's instructions and `status.resolvedSubagents`,
+and the front door reports `SubagentSelectorEffective=False` so the reason is visible.
 
 A specialist that only runs for a list of people (`authz.session.allowedStarters`) keeps that list when it is
 delegated to. The child runs as the person who asked the front door, so someone who couldn't start the

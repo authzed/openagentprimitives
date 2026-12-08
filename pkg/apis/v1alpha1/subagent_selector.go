@@ -19,7 +19,13 @@ const LabelDelegable = "agentprimitives.authzed.com/delegable"
 // the namespace.
 var ErrEmptySubagentSelector = errors.New("spec.subagentSelector.selector is empty, which would match every AgentClass in the namespace; name the labels a delegable class carries")
 
-// Compile turns the selector into a labels.Selector, refusing an empty one.
+// ErrNegativeOnlySubagentSelector refuses a selector that only excludes. NotIn
+// and DoesNotExist both match a class that never carried the label, so such a
+// selector would add classes nobody opted in.
+var ErrNegativeOnlySubagentSelector = errors.New("spec.subagentSelector.selector only excludes (NotIn, DoesNotExist), which would match AgentClasses that carry no label at all; add a matchLabels entry or an In or Exists expression naming the label a delegable class carries")
+
+// Compile turns the selector into a labels.Selector, refusing an empty one and
+// one with no positive requirement.
 func (s *SubagentSelector) Compile() (labels.Selector, error) {
 	if s == nil {
 		return labels.Nothing(), nil
@@ -31,7 +37,23 @@ func (s *SubagentSelector) Compile() (labels.Selector, error) {
 	if err != nil {
 		return nil, fmt.Errorf("spec.subagentSelector.selector: %w", err)
 	}
+	if !s.requiresALabel() {
+		return nil, ErrNegativeOnlySubagentSelector
+	}
 	return sel, nil
+}
+
+// requiresALabel reports whether the selector has at least one requirement a
+// class can only meet by carrying a label: a matchLabels entry, or an In or
+// Exists expression. That requirement is the matched class's half of the
+// opt-in.
+func (s *SubagentSelector) requiresALabel() bool {
+	if len(s.Selector.MatchLabels) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(s.Selector.MatchExpressions, func(r metav1.LabelSelectorRequirement) bool {
+		return r.Operator == metav1.LabelSelectorOpIn || r.Operator == metav1.LabelSelectorOpExists
+	})
 }
 
 // DelegatesAtAll reports whether the spec declares any way to delegate: a
