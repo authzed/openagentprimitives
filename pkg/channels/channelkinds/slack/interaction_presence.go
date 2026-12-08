@@ -14,14 +14,20 @@
 //  1. Slack itself (conversations.members), when the app has been granted the
 //     permission to ask. Exact and current.
 //  2. The directory sync's record of the channel's members, when one exists.
-//     As current as the last sync.
+//     Only as current as the last sync.
 //  3. Nothing. Nobody is known to be present.
 //
 // Every failure falls through to the next source and none fails the
-// delivery, because the answer only ever removes a message: an approver who
-// is not POSITIVELY known to be in the conversation is sent a direct message
-// as well. Being wrong in that direction asks somebody twice; being wrong in
-// the other would ask them not at all.
+// delivery. An approver no source lists is sent a direct message as well, so
+// a MISSING answer only ever asks somebody twice.
+//
+// A WRONG answer is different, and only the directory can give one. Slack's
+// answer is exact. The directory's can be stale: an approver who has left the
+// channel since the last sync is still listed, is treated as present, and is
+// NOT sent a direct message — while no longer able to see the note either.
+// They are reached only if somebody else decides, or the request is raised
+// again after a sync. That is the price of the fallback, accepted for an app
+// that cannot ask Slack; granting it the permission removes it.
 package slack
 
 import (

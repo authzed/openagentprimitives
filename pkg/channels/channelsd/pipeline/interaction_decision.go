@@ -438,24 +438,24 @@ func rejectForRequestState(class, reason string, orig *channelevents.ExternalIde
 type admissionMode int
 
 const (
-	// admitToDecide is a decision click. A refusal is returned at the first
-	// check that fails, in the order the checks are written, and the
-	// admission may settle state it finds unsettled along the way: deliver a
-	// resolution that was recorded but not yet delivered, and retire a
-	// request found past its deadline.
+	// admitToDecide is a decision click. Once the clicker has passed the
+	// standing check, the admission may settle state it finds unsettled:
+	// deliver a resolution that was recorded but not yet delivered, and
+	// retire a request found past its deadline.
 	admitToDecide admissionMode = iota
-	// admitToReview is somebody asking to READ a request. It differs in
-	// exactly two ways, both because the person asking may be anybody who can
-	// see a public message:
-	//
-	//   - It writes nothing and publishes nothing. Unsettled state is left for
-	//     a decision click, or the runner's own report, to settle.
-	//   - Nothing about the request's state is returned until the clicker has
-	//     passed the standing check. A refusal that would say the request was
-	//     resolved, by whom, how, or that it expired is HELD while standing
-	//     is checked, and given only to a clicker who passed.
+	// admitToReview is somebody asking to READ a request. It writes nothing
+	// and publishes nothing, for any caller: unsettled state is left for a
+	// decision click, or the runner's own report, to settle.
 	admitToReview
 )
+
+// In BOTH modes nothing about the request's state is returned until the
+// clicker has passed the standing check. A refusal that would say the request
+// was resolved, by whom, how, or that it expired is HELD while standing is
+// checked, and given only to a clicker who passed; anybody else gets the
+// standing check's own refusal and learns nothing of what became of the
+// request. A decision button can sit on a public message just as a Review
+// button can, so the person pressing either may be anybody able to see it.
 
 // decisionAdmission is what admitDecision established about a click it let
 // through: the registered category, and the original request when a durable
@@ -477,9 +477,9 @@ type decisionAdmission struct {
 // which only reveals the request to somebody who could decide it. A second
 // copy of these checks for the reveal would be a second, drifting definition
 // of who may see a request's private detail. The two callers differ only in
-// mode (see admissionMode): admitToDecide behaves exactly as the decision
-// pipe always has, and admitToReview is read-only and keeps the request's
-// state from anybody who has not passed the standing check.
+// mode (see admissionMode): admitToReview is read-only, where admitToDecide
+// may settle unsettled state for a clicker who has standing. Neither tells a
+// clicker without standing anything about the request's state.
 //
 // A non-nil rejection means the click is refused and says why; an error means
 // the answer could not be established at all. Either way the caller must not
@@ -488,10 +488,14 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 	ns, name := session.Namespace, session.Name
 	ref := ns + "/" + name
 	review := mode == admitToReview
-	// held is the first refusal about the request's own state that a review
-	// came across. It is returned only once standing has passed, further
-	// down; a decision click never holds anything.
+	// held is the first refusal about the request's own state that the
+	// admission came across. It is returned only once standing has passed,
+	// further down.
 	var held *decisionRejection
+	// deliverHeld says the durable record holds a resolution that was
+	// recorded but never delivered, which a decision click by somebody with
+	// standing delivers before it is answered.
+	deliverHeld := false
 
 	if !channelevents.ComponentDecisionIngress(ctx) && p.K8s != nil {
 		var session spiceboxv1alpha1.AgentSession
@@ -514,11 +518,7 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 	// they applied, so it is consulted before the durable leg below.
 	if r, resolved := p.resolvedCache.get(pl.Category, pl.RequestRef); resolved {
 		logger.Info("interaction decision: already resolved; spectator")
-		rej := rejectForRequestState("already_resolved", "already resolved", &r.Approver, r.Decision)
-		if !review {
-			return decisionAdmission{}, rej, nil
-		}
-		held = rej
+		held = rejectForRequestState("already_resolved", "already resolved", &r.Approver, r.Decision)
 	}
 
 	// One durable read serves two jobs: the cross-restart already-resolved
@@ -542,12 +542,10 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 	// nil OriginalDecider as "someone else" rather than inventing an approver.
 	if rec != nil && rec.Resolved {
 		// Delivering a resolution that was recorded but never delivered is a
-		// publish, so a review leaves it for a decision click to do.
-		if rec.ResolutionPending && !review {
-			if err := p.deliverInteractionResolution(ctx, *rec); err != nil {
-				return decisionAdmission{}, nil, err
-			}
-		}
+		// publish. A review never does it; a decision click does, but only
+		// once the clicker has standing (below), and — as before — only when
+		// this durable record is what answered, not the warm cache.
+		deliverHeld = rec.ResolutionPending && !review && held == nil
 		// An expiry is nobody's decision: say so, rather than letting the
 		// surface render a nil decider as "resolved by someone else".
 		expired, err := resolvedAsExpired(*rec)
@@ -562,9 +560,6 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 			logger.Info("interaction decision: durably already resolved (parked-prompt tombstone); spectator")
 			rej = rejectForRequestState("already_resolved", "already resolved", nil, "")
 		}
-		if !review {
-			return decisionAdmission{}, rej, nil
-		}
 		// The warm leg's answer, when there was one, names who decided; keep
 		// it rather than this anonymous one.
 		if held == nil {
@@ -572,10 +567,11 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 		}
 	}
 	var req *channelevents.InteractionRequestPayload
-	// A review carries on past a resolved record to the standing check, and
-	// that record may no longer hold the request; there is then nothing to
-	// decode, which is not worth a log line.
-	if rec != nil && !(review && len(rec.Envelope) == 0) {
+	// The admission carries on past a resolved record to the standing check,
+	// which may need the request (who it was addressed to, which resources it
+	// named). A tombstone keeps the request it was noted with; one that holds
+	// none has nothing to decode, which is not worth a log line.
+	if rec != nil && !(rec.Resolved && len(rec.Envelope) == 0) {
 		var envelope channelevents.Envelope
 		if err := json.Unmarshal(rec.Envelope, &envelope); err != nil {
 			logger.Info("interaction decision: undecodable parked interaction request; skipping", "err", err.Error())
@@ -699,11 +695,17 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 		return decisionAdmission{}, nil, fmt.Errorf("interaction decision: category %q has unknown decider policy %q", pl.Category, cat.Deciders)
 	}
 
-	// Standing has passed. A review that was holding what it learned about
-	// the request's state may now say it: this clicker could have decided the
-	// request, so telling them it is already settled tells them nothing they
-	// were not entitled to.
+	// Standing has passed. What the admission was holding about the request's
+	// state may now be said: this clicker could have decided the request, so
+	// telling them it is already settled tells them nothing they were not
+	// entitled to. This is also where a legitimate approver's repeated click
+	// gets its idempotent answer.
 	if held != nil {
+		if deliverHeld {
+			if err := p.deliverInteractionResolution(ctx, *rec); err != nil {
+				return decisionAdmission{}, nil, err
+			}
+		}
 		return decisionAdmission{}, held, nil
 	}
 
@@ -760,7 +762,13 @@ func (p *Pipeline) ReviewInteraction(ctx context.Context, q channelkinds.Interac
 	if _, ok := channelinteractions.Get(q.Category); !ok {
 		return channelkinds.InteractionReviewAnswer{}, fmt.Errorf("interaction review: unknown category %q (session %s/%s)", q.Category, q.Session.Namespace, q.Session.Name)
 	}
-	unlock := p.lockInteraction(q.Session.Namespace, q.Session.Name, q.RequestRef)
+	// Bounded by the caller's deadline: a review that cannot get the lock in
+	// time is an error the surface turns into "try again", not a late answer.
+	unlock, err := p.lockInteractionCtx(ctx, q.Session.Namespace, q.Session.Name, q.RequestRef)
+	if err != nil {
+		return channelkinds.InteractionReviewAnswer{}, fmt.Errorf("interaction review: waiting for request %q (session %s/%s): %w",
+			q.RequestRef, q.Session.Namespace, q.Session.Name, err)
+	}
 	defer unlock()
 	logger := log.FromContext(ctx).WithValues(
 		"session", q.Session.Namespace+"/"+q.Session.Name, "category", q.Category, "requestRef", q.RequestRef, "review", true)
@@ -785,7 +793,7 @@ func (p *Pipeline) ReviewInteraction(ctx context.Context, q channelkinds.Interac
 			logger.Info("interaction review: clicker may not review this request", "class", rej.class, "reason", rej.reason)
 			return channelkinds.InteractionReviewAnswer{Class: "not_authorized", Reason: reviewRefusedReason}, nil
 		}
-		// Reached only after standing passed (admitToReview holds these).
+		// Reached only after standing passed (admitDecision holds these).
 		return channelkinds.InteractionReviewAnswer{
 			Class: rej.class, Reason: rej.reason,
 			OriginalDecider: rej.originalDecider, OriginalOutcome: rej.originalOutcome,

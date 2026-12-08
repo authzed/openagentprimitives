@@ -59,6 +59,43 @@ func (f reviewFixture) appliedEnvelope(t *testing.T, outcome string, by *channel
 	return env
 }
 
+// newReviewFixture builds a pipeline over an approver-policy category whose
+// bound handler approves and counts its calls, with the approver holding
+// standing. A test flips the returned fake to act as somebody without it.
+func newReviewFixture(t *testing.T) (reviewFixture, *fakeAuthz, *int) {
+	t.Helper()
+	registerInteractionCategory(t, channelinteractions.DecideApprovers)
+	calls := new(int)
+	channelinteractions.Bind(fixtureInteractionCategory,
+		trackingHandler(calls, channelinteractions.Outcome{Result: channelevents.OutcomeApproved}, nil))
+
+	authzFake := &fakeAuthz{checkApproveResult: true}
+	f := reviewFixture{
+		nats:     &fakeNATS{},
+		mem:      newTestMemory(t),
+		sessKey:  sessKeyForFixture(),
+		approver: channelevents.ExternalIdentity{Kind: "slack", ExternalID: "U_APPROVER", Email: "approver@example.com"},
+		// The resolved cache compares against the wall clock; see
+		// TestHandleInteractionDecision_SecondDecision_IsSpectator.
+		now: time.Now(),
+	}
+	f.p = newTestPipeline(t, newFakeK8sClientWithExistingSession(t, "U_APPROVER"), authzFake, f.nats)
+	f.p.Now = func() time.Time { return f.now }
+	f.p.Mem = f.mem
+	return f, authzFake, calls
+}
+
+// restarted returns the fixture as a fresh process sees it: a new pipeline
+// with an empty resolved cache over the same durable memory.
+func (f reviewFixture) restarted(t *testing.T, authzFake *fakeAuthz) reviewFixture {
+	t.Helper()
+	f.nats = &fakeNATS{}
+	f.p = newTestPipeline(t, newFakeK8sClientWithExistingSession(t, "U_APPROVER"), authzFake, f.nats)
+	f.p.Now = func() time.Time { return f.now }
+	f.p.Mem = f.mem
+	return f
+}
+
 var (
 	reviewStatePending = reviewState{
 		name:    "pending",
@@ -156,24 +193,7 @@ func TestReviewInteraction(t *testing.T) {
 			tc.want = refused
 		}
 		t.Run(who+", request "+tc.state.name+": "+tc.outcome, func(t *testing.T) {
-			registerInteractionCategory(t, channelinteractions.DecideApprovers)
-			calls := 0
-			channelinteractions.Bind(fixtureInteractionCategory,
-				trackingHandler(&calls, channelinteractions.Outcome{Result: channelevents.OutcomeApproved}, nil))
-
-			authzFake := &fakeAuthz{checkApproveResult: true}
-			f := reviewFixture{
-				nats:     &fakeNATS{},
-				mem:      newTestMemory(t),
-				sessKey:  sessKeyForFixture(),
-				approver: channelevents.ExternalIdentity{Kind: "slack", ExternalID: "U_APPROVER", Email: "approver@example.com"},
-				// The resolved cache compares against the wall clock; see
-				// TestHandleInteractionDecision_SecondDecision_IsSpectator.
-				now: time.Now(),
-			}
-			f.p = newTestPipeline(t, newFakeK8sClientWithExistingSession(t, "U_APPROVER"), authzFake, f.nats)
-			f.p.Now = func() time.Time { return f.now }
-			f.p.Mem = f.mem
+			f, authzFake, calls := newReviewFixture(t)
 			tc.state.arrange(t, f)
 
 			clicker := f.approver
@@ -184,7 +204,7 @@ func TestReviewInteraction(t *testing.T) {
 			scope := promptScope(f.sessKey.Namespace, f.sessKey.Name)
 			recordBefore, foundBefore, err := parkedprompt.Find(context.Background(), f.mem, scope, "req-1")
 			require.NoError(t, err)
-			callsBefore, publishedBefore := calls, len(f.nats.subjects)
+			callsBefore, publishedBefore := *calls, len(f.nats.subjects)
 
 			got, err := f.p.ReviewInteraction(context.Background(), channelkinds.InteractionReviewQuery{
 				Session:    channelevents.SessionRef{Namespace: f.sessKey.Namespace, Name: f.sessKey.Name},
@@ -205,7 +225,7 @@ func TestReviewInteraction(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 
 			// Read-only, for every caller and every state.
-			assert.Equal(t, callsBefore, calls, "a review never runs the decision handler")
+			assert.Equal(t, callsBefore, *calls, "a review never runs the decision handler")
 			assert.Equal(t, publishedBefore, len(f.nats.subjects), "a review publishes nothing")
 			recordAfter, foundAfter, err := parkedprompt.Find(context.Background(), f.mem, scope, "req-1")
 			require.NoError(t, err)
@@ -332,4 +352,168 @@ func TestDecisionButtonOnAPublicNoteRefusesANonAdmin(t *testing.T) {
 		"and carries the click's response handle, so the surface can answer that person privately")
 	assert.Nil(t, rej.OriginalDecider)
 	assert.Empty(t, rej.OriginalOutcome)
+}
+
+// TestDecisionClickLearnsTheRequestsStateOnlyWithStanding verifies a decision
+// click is told what became of a request only if the clicker could have
+// decided it. Decision buttons can sit on a public message, so somebody
+// without standing gets the standing check's refusal — never who decided,
+// never how, never that it expired — and causes nothing: no handler run, no
+// outcome published, no change to the request's record. Somebody with
+// standing gets the same answers as before, and the settling a real decision
+// click does on the way still happens for them.
+func TestDecisionClickLearnsTheRequestsStateOnlyWithStanding(t *testing.T) {
+	cases := []struct {
+		state reviewState
+		// afterRestart clicks in a fresh process, where only the durable
+		// record says the request was resolved.
+		afterRestart bool
+		standing     bool
+		outcome      string
+		wantClass    string
+		// wantDecider says the rejection names the approver who resolved it.
+		wantDecider bool
+		// wantDelivered says the click delivers the recorded resolution.
+		wantDelivered bool
+	}{
+		{state: reviewStateResolved, standing: true, outcome: "told it is already resolved, by whom and how",
+			wantClass: "already_resolved", wantDecider: true},
+		{state: reviewStateResolved, afterRestart: true, standing: true, outcome: "told it is already resolved",
+			wantClass: "already_resolved"},
+		{state: reviewStateDurablyExpired, standing: true, outcome: "told it expired",
+			wantClass: "expired"},
+		{state: reviewStateResolutionUndelivered, standing: true, outcome: "told it is already resolved, and the recorded resolution is delivered",
+			wantClass: "already_resolved", wantDelivered: true},
+
+		{state: reviewStateResolved, outcome: "not authorized, naming no approver and no outcome", wantClass: "not_authorized"},
+		{state: reviewStateResolved, afterRestart: true, outcome: "not authorized, not that it was resolved", wantClass: "not_authorized"},
+		{state: reviewStateDurablyExpired, outcome: "not authorized, not that it expired", wantClass: "not_authorized"},
+		{state: reviewStateResolutionUndelivered, outcome: "not authorized, and the recorded resolution is not delivered", wantClass: "not_authorized"},
+		{state: reviewStatePastDeadline, outcome: "not authorized, and the request is not retired", wantClass: "not_authorized"},
+	}
+	for _, tc := range cases {
+		who, where := "clicker without standing", ""
+		if tc.standing {
+			who = "clicker with standing"
+		}
+		if tc.afterRestart {
+			where = " (after a restart)"
+		}
+		t.Run(who+", request "+tc.state.name+where+": "+tc.outcome, func(t *testing.T) {
+			f, authzFake, calls := newReviewFixture(t)
+			tc.state.arrange(t, f)
+			if tc.afterRestart {
+				f = f.restarted(t, authzFake)
+			}
+
+			clicker := channelevents.ExternalIdentity{Kind: "slack", ExternalID: "U_SECOND", Email: "second@example.com"}
+			authzFake.checkApproveResult = tc.standing
+			scope := promptScope(f.sessKey.Namespace, f.sessKey.Name)
+			recordBefore, _, err := parkedprompt.Find(context.Background(), f.mem, scope, "req-1")
+			require.NoError(t, err)
+			callsBefore := *calls
+			f.nats.subjects, f.nats.payloads = nil, nil
+
+			require.NoError(t, f.p.HandleInteractionDecision(context.Background(),
+				mustBuildInteractionDecision(t, f.sessKey, fixtureInteractionCategory, "req-1", "approve", clicker)),
+				"a refused click is a rejection, not a pipeline error")
+
+			assert.Equal(t, callsBefore, *calls, "the handler never runs for a request that is already settled, or for somebody without standing")
+			rej := findInteractionDecisionRejected(t, f.nats)
+			assert.Equal(t, tc.wantClass, rej.Class)
+			assert.Equal(t, clicker.ExternalID, rej.Clicker.ExternalID, "the answer is addressed to the clicker")
+			if tc.wantDecider {
+				require.NotNil(t, rej.OriginalDecider)
+				assert.Equal(t, f.approver.ExternalID, rej.OriginalDecider.ExternalID)
+				assert.Equal(t, channelevents.OutcomeApproved, rej.OriginalOutcome)
+			} else {
+				assert.Nil(t, rej.OriginalDecider, "nobody is named")
+				assert.Empty(t, rej.OriginalOutcome, "no outcome is given")
+			}
+
+			recordAfter, _, err := parkedprompt.Find(context.Background(), f.mem, scope, "req-1")
+			require.NoError(t, err)
+			if tc.wantDelivered {
+				assert.True(t, sawPublishedKind(f.nats, channelevents.KindInteractionApplied), "the recorded resolution is delivered")
+				assert.False(t, recordAfter.ResolutionPending, "and marked delivered")
+				return
+			}
+			assert.False(t, sawPublishedKind(f.nats, channelevents.KindInteractionApplied), "no outcome is published")
+			assert.Len(t, f.nats.subjects, 1, "the refusal is the only thing published")
+			assert.Equal(t, recordBefore, recordAfter, "the request's record is exactly as it was")
+			if !tc.standing {
+				assert.NotContains(t, rej.Reason, "resolved", "the refusal does not say the request was resolved")
+				assert.NotContains(t, rej.Reason, "expired", "or that it expired")
+			}
+		})
+	}
+}
+
+// TestRetriedClickByTheApproverGetsTheIdempotentAnswer verifies the original
+// approver pressing the button again — a double click, a retry after a slow
+// reply — is still told the request is already resolved, by them, and that
+// the handler does not run a second time.
+func TestRetriedClickByTheApproverGetsTheIdempotentAnswer(t *testing.T) {
+	cases := []struct {
+		name         string
+		afterRestart bool
+		wantDecider  bool
+	}{
+		{name: "same process: already resolved, naming them", wantDecider: true},
+		{name: "after a restart: already resolved", afterRestart: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, authzFake, calls := newReviewFixture(t)
+			reviewStateResolved.arrange(t, f)
+			require.Equal(t, 1, *calls, "the first click runs the handler")
+			if tc.afterRestart {
+				f = f.restarted(t, authzFake)
+			}
+			f.nats.subjects, f.nats.payloads = nil, nil
+
+			require.NoError(t, f.p.HandleInteractionDecision(context.Background(),
+				mustBuildInteractionDecision(t, f.sessKey, fixtureInteractionCategory, "req-1", "approve", f.approver)))
+
+			assert.Equal(t, 1, *calls, "the handler does not run again")
+			assert.False(t, sawPublishedKind(f.nats, channelevents.KindInteractionApplied), "no second outcome is published")
+			rej := findInteractionDecisionRejected(t, f.nats)
+			assert.Equal(t, "already_resolved", rej.Class)
+			assert.Equal(t, tc.wantDecider, rej.OriginalDecider != nil)
+		})
+	}
+}
+
+// TestReviewInteractionGivesUpWaitingAtItsDeadline verifies a review does not
+// queue indefinitely behind a slow decision on the same request lock: when its
+// caller's deadline passes first it returns that deadline's error promptly,
+// so the surface can tell the clicker to try again while that still helps.
+func TestReviewInteractionGivesUpWaitingAtItsDeadline(t *testing.T) {
+	f, _, _ := newReviewFixture(t)
+	reviewStatePending.arrange(t, f)
+	query := channelkinds.InteractionReviewQuery{
+		Session:    channelevents.SessionRef{Namespace: f.sessKey.Namespace, Name: f.sessKey.Name},
+		Category:   fixtureInteractionCategory,
+		RequestRef: "req-1",
+		Clicker:    f.approver,
+	}
+
+	// Somebody else holds the request's lock, as a decision in flight would.
+	release := f.p.lockInteraction(f.sessKey.Namespace, f.sessKey.Name, "req-1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	got, err := f.p.ReviewInteraction(ctx, query)
+	waited := time.Since(started)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, got.Allowed, "a review that could not be completed allows nothing")
+	assert.Less(t, waited, 2*time.Second, "it gives up at its deadline rather than waiting for the lock")
+
+	// Once the lock is free the same review goes through.
+	release()
+	got, err = f.p.ReviewInteraction(context.Background(), query)
+	require.NoError(t, err)
+	assert.True(t, got.Allowed)
 }

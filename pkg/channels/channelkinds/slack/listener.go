@@ -879,14 +879,14 @@ func (l *slackListener) handleInteractionDecisionClick(ctx context.Context, cb s
 		// message or falling back to the session-initiator notice. A click
 		// inside the review modal has no response_url of its own and borrows
 		// the one its Review click arrived with (decisionResponseRef).
-		ResponseRef: decisionResponseRef(cb),
+		ResponseRef: decisionResponseRef(ctx, cb),
 	}
 	if err := channelevents.PublishIn(l.deps.NATSPublish, ns, name,
 		channelevents.KindInteractionDecision, pl); err != nil {
 		// The publish failed: the runner's awaited interaction decision never
 		// arrives and the paused session hangs. Tell the clicker their choice
 		// didn't register so they can retry.
-		l.surfaceClickFailure(ctx, decisionResponseRef(cb), cb.Container.ChannelID, cb.User.ID,
+		l.surfaceClickFailure(ctx, decisionResponseRef(ctx, cb), cb.Container.ChannelID, cb.User.ID,
 			"⚠️ Couldn't record your choice — the agent wasn't reachable. Please try clicking again.")
 		return true, fmt.Errorf("interaction decision: publish: %w", err)
 	}

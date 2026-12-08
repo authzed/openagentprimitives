@@ -39,7 +39,10 @@
 //   - KindInteractionApplied for any other category (a decision-kind category's
 //     outcome — approved/denied/expired): edits the public note, the message
 //     that was clicked, and every card sent by direct message, into the
-//     resolved card. Nothing is deleted. The clicked message is reached
+//     resolved card — the full card on a message only its recipient reads,
+//     and on the public note only what the conversation may see (the verdict
+//     and the publisher's note text, unless the category's card is public).
+//     Nothing is deleted. The clicked message is reached
 //     through the response_url that round-tripped from the decision
 //     (listener.go's handleInteractionDecisionClick sets
 //     InteractionDecisionPayload.ResponseRef; the decision pipe copies it
@@ -585,7 +588,12 @@ func (s *interactionSender) sendApplied(ctx context.Context, sess channelkinds.S
 // pairing is what keeps the in-process store bounded.
 //
 //  1. Edit the recorded public note (best-effort) into the resolved card,
-//     which takes its buttons off. A miss (nothing recorded, e.g. no public
+//     which takes its buttons off. The note is read by the whole
+//     conversation, so it gets the PUBLIC form of the card
+//     (buildInteractionAppliedPublicBlocks): the full card only when the
+//     category declares its card public, otherwise the verdict, who decided
+//     and the publisher's note text. The full card stays on the copies that
+//     were sent privately (step 3). A miss (nothing recorded, e.g. no public
 //     note was posted) is a silent no-op; a failed edit is logged, not fatal
 //     — the interaction is already resolved regardless of whether the note
 //     updates.
@@ -630,6 +638,11 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 		}
 	}
 	appliedBlocks := buildInteractionAppliedBlocks(p, cachedReq)
+	// The same outcome for a reader the card was never sent to. Identical to
+	// appliedBlocks when the category's card is public; otherwise the verdict
+	// and the publisher's public sentence only. Every write below picks one of
+	// the two by WHO can read the message it lands on, never by convenience.
+	publicBlocks := buildInteractionAppliedPublicBlocks(p, cachedReq)
 
 	// A miss (channelsd restarted, another replica delivered the request)
 	// leaves both empty, and every by-ref step below degrades to a skip.
@@ -639,12 +652,13 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 		prompts, noteRef, _ = s.delivery.get(p.RequestRef)
 	}
 
-	// 1. Edit the public note (best-effort) into the resolved card.
+	// 1. Edit the public note (best-effort) into the resolved card — the
+	//    public form of it: the whole conversation reads this message.
 	noteEdited := false
 	if noteRef.TS != "" {
 		if _, _, _, err := s.client.UpdateMessageContext(ctx, noteRef.ChannelID, noteRef.TS,
 			notifyOption(outcomeText),
-			slackapi.MsgOptionBlocks(appliedBlocks...)); err != nil {
+			slackapi.MsgOptionBlocks(publicBlocks...)); err != nil {
 			logger.Info("interaction sender: edit public note failed (best-effort)", "requestRef", p.RequestRef, "err", err.Error())
 		} else {
 			noteEdited = true
@@ -669,8 +683,22 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 		// interactionOutcomeText). The chat.update sinks reach the same door
 		// through notifyOption; this one has no MsgOption to carry it, so it
 		// escapes here.
+		//
+		// WHICH card depends on what the click may have been on. With a public
+		// note in play it may have been the note — pressed directly, or
+		// through the review modal, which borrows the note's response_url —
+		// so the body must be fit for the whole conversation. If the click was
+		// in fact on a direct message, step 3 edits that message by ref
+		// straight afterwards and restores the full card there. With no note,
+		// the click can only have been on a card sent to the clicker.
+		// With nothing recorded at all the click's origin is simply unknown,
+		// and unknown is treated as public.
+		clickedBlocks := appliedBlocks
+		if noteRef.TS != "" || len(prompts) == 0 {
+			clickedBlocks = publicBlocks
+		}
 		body := map[string]any{
-			"replace_original": true, "text": escapeSlackText(outcomeText), "blocks": appliedBlocks,
+			"replace_original": true, "text": escapeSlackText(outcomeText), "blocks": clickedBlocks,
 		}
 		if err := postToResponseURL(ctx, s.httpCli(), p.ResponseRef, body); err != nil {
 			logger.Info("interaction sender: post response_url failed (best-effort)", "requestRef", p.RequestRef, "err", err.Error())
@@ -748,8 +776,16 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 		if err != nil {
 			return fmt.Errorf("interaction sender: resolve session initiator (decision applied, requestRef=%s): %w", p.RequestRef, err)
 		}
+		// The initiator gets the full card only if the card was sent to them
+		// in the first place (identity_choice asks the initiator; an approval
+		// usually asks somebody else). Otherwise they are a reader like any
+		// other and get the public form.
+		noticeBlocks := publicBlocks
+		if promptIndexFor(prompts, slackUserID) >= 0 {
+			noticeBlocks = appliedBlocks
+		}
 		if _, err := s.deliverPrompt(ctx, sess, slackUserID, channelinteractions.SurfaceEphemeralDMFallback,
-			appliedBlocks, outcomeText); err != nil {
+			noticeBlocks, outcomeText); err != nil {
 			return fmt.Errorf("interaction sender: %w (decision applied, requestRef=%s)", err, p.RequestRef)
 		}
 	}

@@ -3471,8 +3471,42 @@ type InboundAssetMember struct {
 // lockInteraction bounds lock storage while serializing competing outcomes for
 // the same request, including recovery.
 func (p *Pipeline) lockInteraction(namespace, session, request string) func() {
-	digest := sha256.Sum256([]byte(namespace + "/" + session + "/" + request))
-	lock := &p.interactionTransitions[int(digest[0])%len(p.interactionTransitions)]
+	lock := p.interactionLock(namespace, session, request)
 	lock.Lock()
 	return lock.Unlock
+}
+
+func (p *Pipeline) interactionLock(namespace, session, request string) *sync.Mutex {
+	digest := sha256.Sum256([]byte(namespace + "/" + session + "/" + request))
+	return &p.interactionTransitions[int(digest[0])%len(p.interactionTransitions)]
+}
+
+// interactionLockPoll is how often lockInteractionCtx retries a held lock.
+const interactionLockPoll = 5 * time.Millisecond
+
+// lockInteractionCtx is lockInteraction for a caller that cannot wait
+// indefinitely: it gives up with ctx's error once ctx is done, instead of
+// blocking behind whatever holds the lock.
+//
+// The locks are striped, so the holder may be a slow decision handler for an
+// unrelated request. A review has only as long as its caller's deadline —
+// past that the surface can no longer open what it asked for — so it must
+// hear "not in time" rather than an answer that arrives too late to use.
+func (p *Pipeline) lockInteractionCtx(ctx context.Context, namespace, session, request string) (func(), error) {
+	lock := p.interactionLock(namespace, session, request)
+	if lock.TryLock() {
+		return lock.Unlock, nil
+	}
+	ticker := time.NewTicker(interactionLockPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if lock.TryLock() {
+				return lock.Unlock, nil
+			}
+		}
+	}
 }

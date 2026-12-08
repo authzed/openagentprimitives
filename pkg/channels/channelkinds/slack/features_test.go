@@ -89,10 +89,18 @@ func TestApproverPresenceScopesAreRequestedButNeverRequired(t *testing.T) {
 			for _, scope := range presence {
 				assert.NotContains(t, required, scope)
 			}
-			// What an app installed before this was granted: exactly the
-			// required set. Nothing is reported missing.
-			assert.Empty(t, missingScopes(strings.Join(required, ","), required),
-				"an existing install lacking the presence scopes is still valid")
+			// An app installed before the presence scopes were requested
+			// was granted what its features required and no more. Measured
+			// against what a NEW setup for the same features asks for, it is
+			// short of exactly the presence scopes — and measured against
+			// what is REQUIRED, which is what ScopesValid reports, it is
+			// short of nothing.
+			granted := strings.Join(required, ",")
+			requestedByNewSetup := channelkinds.ScopesFor(&Kind{}, append(features, channelfeatures.Recommended()...))
+			assert.Equal(t, presence, missingScopes(granted, requestedByNewSetup),
+				"precondition: the existing install really does lack the presence scopes")
+			assert.Empty(t, missingScopes(granted, required),
+				"and is still reported valid, because recommended scopes are never required")
 		})
 	}
 }

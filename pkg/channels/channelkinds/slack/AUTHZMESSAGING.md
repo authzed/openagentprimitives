@@ -137,18 +137,29 @@ A request that sets `Audience.PublicNote` (`tool_approval`,
   resolved, expired or gone — never who decided or how. Only a clicker who could
   have decided is told that it is already resolved or expired. The review check
   itself is read-only: it never writes or publishes, whatever it finds.
-- **Every click is authorized when it is made.** A decision — from the note, the
-  modal or a DM — goes through the decision pipe, which refuses a clicker
-  without standing with a reply only they see and leaves the note as it is.
+- **Every click is authorized when it is made, before anything is said about the
+  request.** A decision — from the note, the modal or a DM — goes through the
+  decision pipe. A clicker without standing gets a not-authorized reply only
+  they see, the note is left as it is, and they are not told whether the request
+  was already decided, by whom, or expired. Only a clicker who could have
+  decided is told that.
 - **Approvers outside the conversation get the card by DM.** Who is inside is
   resolved once per request (`interaction_presence.go`): Slack's
   `conversations.members` when the app may ask, else the directory sync's
-  recorded members for the channel, else nobody. An approver not positively
-  known to be inside gets a DM, so a wrong or missing answer asks someone twice
-  rather than not at all. A 1:1 or group DM session never asks: every approver
-  there is messaged directly.
-- **On resolution** the note and every DM are edited to the resolved card, and
-  the buttons go with them.
+  recorded members for the channel, else nobody. An approver no source lists
+  gets a DM. Slack's answer is exact; the directory's can be stale, so an
+  approver who left the channel since the last sync is treated as present and is
+  not messaged. A 1:1 or group DM session never asks: every approver there is
+  messaged directly.
+- **On resolution the note shows only what the conversation may see.** The note
+  is edited to the public form of the resolved card
+  (`buildInteractionAppliedPublicBlocks`): the full card when the category
+  declares `CardIsPublic`, otherwise the verdict, who decided and the
+  publisher's `PublicNoteBody` — none of the card's body, fields, excerpt or
+  details. The same form is what a click's `response_url` is edited with
+  whenever the click may have been on the note (including a decision made in the
+  review modal). Every DM is edited to the full resolved card. The buttons go in
+  every case.
 
 | Category             | `CardIsPublic` | The note carries | Why                                                                         |
 | -------------------- | -------------- | ---------------- | --------------------------------------------------------------------------- |

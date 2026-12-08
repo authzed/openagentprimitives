@@ -248,6 +248,12 @@ func TestInteractionSender_Applied_ResponseURLCarriesTheRebuiltCard(t *testing.T
 		httpClient: responseURLClient(srv),
 		delivery:   newInteractionDeliveryStore(),
 	}
+	// The card was sent privately to one recipient and there is no public
+	// note, so the click can only have been on that card and the full
+	// resolved card is what replaces it. (With nothing recorded as delivered
+	// the click's origin is unknown, and it gets the public form instead —
+	// see TestResolvedNoteOfAPrivateCardCarriesOnlyTheOutcome.)
+	s.delivery.record("req-tool-1", soloPrompt(deliveryRef{ChannelID: "C01CHAN", TS: "111.222", Ephemeral: true}), deliveryRef{})
 	s.delivery.recordRequest("req-tool-1", approvedToolCallRequest())
 
 	p := approvedToolCallApplied()

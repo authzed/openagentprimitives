@@ -119,7 +119,8 @@ func TestPortalAndPermissionRegistered(t *testing.T) {
 	assert.Equal(t, "", perm.Park, "permission_request does not park the owner's session")
 	assert.Equal(t, channelinteractions.DecideOwner, perm.Deciders)
 	assert.Equal(t, channelinteractions.SurfaceEphemeralDMFallback, perm.Surface,
-		"an owner in the session's channel is asked there; the DM is only the fallback")
+		"permission_request no longer forces a direct message: it is offered from its public note, "+
+			"and only an owner outside the conversation is messaged directly")
 }
 
 // TestOnlyStartApprovalDeclaresItsCardPublic pins which categories let a

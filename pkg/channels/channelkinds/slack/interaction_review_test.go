@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	slackapi "github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
@@ -291,7 +294,8 @@ func TestDecisionFromTheReviewModal(t *testing.T) {
 }
 
 // TestDecisionResponseRef verifies where a decision click's response_url comes
-// from, and that a view other than the review modal can never supply one.
+// from, that a view other than the review modal can never supply one, and
+// that metadata which cannot be read is logged rather than silently dropped.
 func TestDecisionResponseRef(t *testing.T) {
 	md, err := json.Marshal(interactionReviewMetadata{ResponseURL: testResponseURL})
 	require.NoError(t, err)
@@ -301,48 +305,92 @@ func TestDecisionResponseRef(t *testing.T) {
 		callbackID string
 		metadata   string
 		want       string
+		// wantLogged must appear in the log; empty means nothing is logged.
+		wantLogged []string
 	}{
 		{name: "click on a message: its own response_url", clickURL: "https://hooks.slack.com/actions/own", want: "https://hooks.slack.com/actions/own"},
 		{name: "click in the review modal: the note click's response_url", callbackID: interactionReviewModalCallbackID, metadata: string(md), want: testResponseURL},
 		{name: "click in some other modal: none", callbackID: "some_other_view", metadata: string(md), want: ""},
-		{name: "review modal with unreadable metadata: none", callbackID: interactionReviewModalCallbackID, metadata: "not json", want: ""},
+		{name: "review modal with malformed metadata: none, and the failure is logged with the view and the clicker",
+			callbackID: interactionReviewModalCallbackID, metadata: "{not json", want: "",
+			wantLogged: []string{"modal metadata is unreadable", `"callbackID"="` + interactionReviewModalCallbackID + `"`, `"clicker"="U_CLICKER"`, `"err"=`}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cb := slackapi.InteractionCallback{ResponseURL: tc.clickURL}
+			var logged strings.Builder
+			ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+				logged.WriteString(args)
+				logged.WriteString("\n")
+			}, funcr.Options{}))
+
+			cb := slackapi.InteractionCallback{ResponseURL: tc.clickURL, User: slackapi.User{ID: "U_CLICKER"}}
 			cb.View.CallbackID = tc.callbackID
 			cb.View.PrivateMetadata = tc.metadata
-			assert.Equal(t, tc.want, decisionResponseRef(cb))
+			assert.Equal(t, tc.want, decisionResponseRef(ctx, cb))
+			if len(tc.wantLogged) == 0 {
+				assert.Empty(t, logged.String(), "nothing to report")
+			}
+			for _, want := range tc.wantLogged {
+				assert.Contains(t, logged.String(), want)
+			}
 		})
 	}
 }
 
-// TestReviewModalSplitsAnOversizedCard verifies a card longer than Slack's
-// per-section limit still opens: one oversized section fails the whole modal,
-// and an approver who cannot open the card cannot decide.
+// TestReviewModalSplitsAnOversizedCard verifies a card too long for Slack
+// still opens. One oversized section, or one block too many, fails the whole
+// modal — and an approver who cannot open the card cannot decide — so a long
+// section is split, and a request too long even then is shortened with a
+// notice, never at the cost of the buttons.
 func TestReviewModalSplitsAnOversizedCard(t *testing.T) {
 	withRealCategories(t)
-	request := noteCarryingRequest(t, categories.ToolApproval, "U_APPROVER")
-	long := make([]byte, 0, 3*slackSectionMaxRunes)
-	for len(long) < 3*slackSectionMaxRunes {
-		long = append(long, "word "...)
-	}
-	request.Body = string(long)
-
-	view, err := buildInteractionReviewModal(request, "default/sess-1", testResponseURL)
-	require.NoError(t, err)
-
-	sections := 0
-	for _, b := range view.Blocks.BlockSet {
-		sec, ok := b.(*slackapi.SectionBlock)
-		if !ok || sec.Text == nil {
-			continue
+	wordsOf := func(runes int) string {
+		var b strings.Builder
+		for b.Len() < runes {
+			b.WriteString("word ")
 		}
-		sections++
-		assert.LessOrEqual(t, len([]rune(sec.Text.Text)), slackSectionTextLimit, "every section fits Slack's limit")
+		return b.String()
 	}
-	assert.Greater(t, sections, 3, "the long body is spread over several sections")
-	assert.LessOrEqual(t, len(view.Blocks.BlockSet), 100, "and the modal stays within Slack's block limit")
+	cases := []struct {
+		name string
+		// bodyRunes is how long the card's body is.
+		bodyRunes     int
+		wantShortened bool
+	}{
+		{name: "body of a few sections: split across sections, nothing left out", bodyRunes: 3 * slackSectionMaxRunes},
+		{name: "body of more than a hundred sections: shortened to fit, with a notice, buttons kept last",
+			bodyRunes: 130 * slackSectionMaxRunes, wantShortened: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			request := noteCarryingRequest(t, categories.ToolApproval, "U_APPROVER")
+			request.Body = wordsOf(tc.bodyRunes)
+
+			view, err := buildInteractionReviewModal(request, "default/sess-1", testResponseURL)
+			require.NoError(t, err)
+			blocks := view.Blocks.BlockSet
+
+			require.LessOrEqual(t, len(blocks), slackModalMaxBlocks, "the modal stays within Slack's block limit")
+			sections := 0
+			for _, b := range blocks {
+				sec, ok := b.(*slackapi.SectionBlock)
+				if !ok || sec.Text == nil {
+					continue
+				}
+				sections++
+				assert.LessOrEqual(t, len([]rune(sec.Text.Text)), slackSectionTextLimit, "every section fits Slack's limit")
+			}
+			assert.Greater(t, sections, 3, "the long body is spread over several sections")
+
+			last, ok := blocks[len(blocks)-1].(*slackapi.ActionBlock)
+			require.True(t, ok, "the action buttons are the last block")
+			assert.Len(t, last.Elements.ElementSet, 2, "Approve and Deny are both still offered")
+
+			rendered := blocksJSON(t, blocks)
+			assert.Equal(t, tc.wantShortened, strings.Contains(rendered, "too long to show in full"), "shortened notice")
+			assert.Contains(t, rendered, privateArgs, "the details are kept")
+		})
+	}
 }
 
 // TestNonApproverClickOnANoteDecisionButton follows a decision button that

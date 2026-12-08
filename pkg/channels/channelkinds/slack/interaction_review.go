@@ -17,7 +17,9 @@
 //     open nothing.
 //
 // Nothing private is ever posted into the conversation: the card exists only
-// inside the modal, for the one person who opened it. So there is no message
+// inside the modal, for the one person who opened it, and when the request is
+// resolved the note is edited to the verdict and the publisher's note text
+// alone (buildInteractionAppliedPublicBlocks). So there is no private message
 // to settle afterwards, and nothing is lost on a reload — Review can simply
 // be clicked again.
 //
@@ -30,6 +32,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,7 +73,11 @@ type interactionReviewMetadata struct {
 // decisionResponseRef returns the response_url a decision click should carry:
 // the click's own, or — for a click inside the review modal, which has none —
 // the one the modal was opened with.
-func decisionResponseRef(cb slackapi.InteractionCallback) string {
+//
+// Unreadable metadata is logged, not swallowed: without the response_url a
+// refused decision cannot be answered privately and the note cannot be
+// reached through the click, and nothing else would say why.
+func decisionResponseRef(ctx context.Context, cb slackapi.InteractionCallback) string {
 	if cb.ResponseURL != "" {
 		return cb.ResponseURL
 	}
@@ -79,6 +86,8 @@ func decisionResponseRef(cb slackapi.InteractionCallback) string {
 	}
 	var md interactionReviewMetadata
 	if err := json.Unmarshal([]byte(cb.View.PrivateMetadata), &md); err != nil {
+		log.FromContext(ctx).Info("interaction review: modal metadata is unreadable; the decision carries no response_url",
+			"callbackID", cb.View.CallbackID, "viewID", cb.View.ID, "clicker", cb.User.ID, "err", err.Error())
 		return ""
 	}
 	return md.ResponseURL
@@ -219,23 +228,25 @@ func buildInteractionReviewModal(req channelevents.InteractionRequestPayload, se
 	actions := card.Actions
 	card.Actions = nil
 
-	var blocks []slackapi.Block
+	var cardBlocks []slackapi.Block
 	for _, b := range buildNoticeFallbackBlocks(card, cat.Tone, cat.Terminal, sessRef) {
-		blocks = append(blocks, splitOversizeSection(b)...)
+		cardBlocks = append(cardBlocks, splitOversizeSection(b)...)
 	}
+	var detailBlocks []slackapi.Block
 	if len(details) > 0 {
-		detailBlocks, err := renderRawInteractionDetailsModal(details, req.RequestRef, sessRef)
+		rendered, err := renderRawInteractionDetailsModal(details, req.RequestRef, sessRef)
 		if err != nil {
 			return slackapi.ModalViewRequest{}, fmt.Errorf("render details: %w", err)
 		}
-		blocks = append(blocks, slackapi.NewDividerBlock())
-		blocks = append(blocks, detailBlocks...)
+		detailBlocks = append([]slackapi.Block{slackapi.NewDividerBlock()}, rendered...)
 	}
+	var actionBlocks []slackapi.Block
 	if elements := interactionActionElements(channelevents.InteractionRequestPayload{
 		RequestRef: req.RequestRef, Category: req.Category, Actions: actions,
 	}, sessRef); len(elements) > 0 {
-		blocks = append(blocks, slackapi.NewActionBlock("interaction_actions", elements...))
+		actionBlocks = []slackapi.Block{slackapi.NewActionBlock("interaction_actions", elements...)}
 	}
+	blocks := fitReviewModalBlocks(cardBlocks, detailBlocks, actionBlocks)
 
 	md, err := json.Marshal(interactionReviewMetadata{ResponseURL: responseURL})
 	if err != nil {
@@ -249,6 +260,38 @@ func buildInteractionReviewModal(req channelevents.InteractionRequestPayload, se
 		Close:           slackapi.NewTextBlockObject(slackapi.PlainTextType, "Close", true, false),
 		Blocks:          slackapi.Blocks{BlockSet: blocks},
 	}, nil
+}
+
+// slackModalMaxBlocks is the most blocks Slack accepts in one modal view. A
+// view over it is refused whole.
+const slackModalMaxBlocks = 100
+
+// reviewModalShortenedNotice is shown in place of whatever was cut from a
+// request too long for one modal.
+const reviewModalShortenedNotice = "_This request is too long to show in full here, so part of it has been left out. " +
+	"Ask the requester for the rest before you decide._"
+
+// fitReviewModalBlocks assembles the review modal's body — card, then
+// details, then the action buttons — within Slack's block limit.
+//
+// Over the limit, Slack refuses the whole view, and an approver who cannot
+// open the card cannot decide at all. So an over-long request is shortened
+// rather than failed: the card's sections are cut from the end first, since
+// they are what grows without bound, then the details if the card alone was
+// not enough; a notice says so where the cut was made. The action buttons are
+// never cut and always come last, because a modal that shows the request but
+// offers no way to answer it is the same dead end.
+func fitReviewModalBlocks(card, details, actions []slackapi.Block) []slackapi.Block {
+	if len(card)+len(details)+len(actions) <= slackModalMaxBlocks {
+		return slices.Concat(card, details, actions)
+	}
+	notice := slackapi.NewContextBlock("",
+		slackapi.NewTextBlockObject(slackapi.MarkdownType, reviewModalShortenedNotice, false, false))
+	// Room for everything except the buttons and the notice itself.
+	room := max(slackModalMaxBlocks-len(actions)-1, 0)
+	keepDetails := min(len(details), room)
+	keepCard := min(len(card), room-keepDetails)
+	return slices.Concat(card[:keepCard], []slackapi.Block{notice}, details[:keepDetails], actions)
 }
 
 // splitOversizeSection returns b unchanged unless it is a text section longer

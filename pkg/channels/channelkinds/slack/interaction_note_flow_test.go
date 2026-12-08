@@ -1,7 +1,9 @@
 package slack
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -404,4 +406,177 @@ func TestRejectedClickRepliesPrivatelyAndLeavesTheMessage(t *testing.T) {
 	assert.Empty(t, fc.updatedRefs, "a refused click edits nothing")
 	_, _, ok := s.delivery.get("r1")
 	assert.True(t, ok, "a refused click resolves nothing: the request is still pending")
+}
+
+// TestResolvedNoteOfAPrivateCardCarriesOnlyTheOutcome verifies what resolving a
+// request leaves on its public note, by every route a resolution can take.
+//
+// For a category whose card is private the note becomes the verdict, who
+// decided and the publisher's own note text — nothing the review step was
+// hiding — while every copy sent by direct message keeps the full resolved
+// card. For a category whose card is public the note keeps the full card. An
+// unregistered category is treated as private.
+func TestResolvedNoteOfAPrivateCardCarriesOnlyTheOutcome(t *testing.T) {
+	const (
+		present = "U_PRESENT"
+		absent  = "U_ABSENT"
+	)
+	withRealCategories(t)
+
+	// What only a recipient of the card may read once it is resolved.
+	cardOnly := []string{privateBody, privateField, privateExcerpt}
+	cases := []struct {
+		name     string
+		category string
+		// clicker resolved the request by a click; empty is a timeout.
+		clicker string
+		// wantNoteCard says the note keeps the full resolved card.
+		wantNoteCard bool
+	}{
+		{name: "private card, decided from the note or its review modal: note is trimmed, direct message keeps the card",
+			category: categories.ToolApproval, clicker: present},
+		{name: "private card, decided from a direct message: note is trimmed, direct message keeps the card",
+			category: categories.ToolApproval, clicker: absent},
+		{name: "private card, timed out: note is trimmed, direct message keeps the card",
+			category: categories.ToolApproval},
+		{name: "join request (private card), decided from the note: note is trimmed",
+			category: categories.PermissionRequest, clicker: present},
+		{name: "unregistered category, decided from the note: treated as private, note is trimmed",
+			category: "category_nobody_registered", clicker: present},
+		{name: "start request (public card), decided from the note: note keeps the full card",
+			category: categories.StartApproval, clicker: present, wantNoteCard: true},
+		{name: "start request (public card), timed out: note keeps the full card",
+			category: categories.StartApproval, wantNoteCard: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bodies, srv := newResponseURLServer(t)
+			defer srv.Close()
+			fc := &fakeSlackClient{}
+			s := &interactionSender{
+				client: fc, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore(),
+				members: &fakeChannelMembers{members: []string{present}}, membersFingerprint: t.Name(),
+			}
+			sess := sessionWithChannel("CHAN", "1700000000.000001")
+			request := noteCarryingRequest(t, tc.category, present, absent)
+			_, err := s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionRequest, request))
+			require.NoError(t, err, "send the request")
+			require.Equal(t, []string{absent}, fc.openConvCalls, "precondition: only the absent approver was sent the card")
+
+			applied := channelevents.InteractionAppliedPayload{
+				Category: tc.category, RequestRef: request.RequestRef, Outcome: channelevents.OutcomeExpired,
+			}
+			if tc.clicker != "" {
+				applied.Outcome = channelevents.OutcomeApproved
+				applied.DecidedBy = &channelevents.ExternalIdentity{Kind: identity.KindSlack, ExternalID: identity.RawExternalID(tc.clicker)}
+				applied.ResponseRef = testResponseURL
+			}
+			_, err = s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionApplied, applied))
+			require.NoError(t, err, "resolve the request")
+
+			var note, dm string
+			for _, call := range fc.snapshotUpdateCalls() {
+				rendered := unescapedBlocksJSON(t, call.opts)
+				text := msgOptionText(t, call.channelID, call.opts)
+				for _, private := range privateCardStrings {
+					assert.NotContains(t, text, private, "the notification text of an edit carries nothing from the card")
+				}
+				switch call.channelID {
+				case "CHAN":
+					note = rendered
+				case "DU_ABSENT":
+					dm = rendered
+				}
+			}
+			require.NotEmpty(t, note, "the note is edited")
+			require.NotEmpty(t, dm, "the direct message is edited")
+
+			// Whatever a click's response_url reached may have been the note.
+			publicSurfaces := map[string]string{"the note": note}
+			for _, body := range bodies.values() {
+				var decoded any
+				require.NoError(t, json.Unmarshal([]byte(body), &decoded), "response_url body is JSON")
+				var plain bytes.Buffer
+				enc := json.NewEncoder(&plain)
+				enc.SetEscapeHTML(false)
+				require.NoError(t, enc.Encode(decoded))
+				publicSurfaces["the response_url edit"] = plain.String()
+			}
+			if tc.clicker != "" {
+				require.Len(t, publicSurfaces, 2, "a click's response_url is edited too")
+			}
+			for where, rendered := range publicSurfaces {
+				if tc.clicker != "" {
+					assert.Contains(t, rendered, "Approved", "%s shows the verdict", where)
+					assert.Contains(t, rendered, "<@"+tc.clicker+">", "%s names who decided", where)
+				} else {
+					assert.Contains(t, rendered, "Expired", "%s shows the verdict", where)
+				}
+				if !tc.wantNoteCard {
+					assert.Contains(t, rendered, publicNoteCopy, "%s keeps the publisher's note text", where)
+				}
+				assert.NotContains(t, rendered, privateArgs, "%s never carries the details", where)
+				assert.NotContains(t, rendered, `"action_id"`, "%s has no buttons left", where)
+				for _, private := range cardOnly {
+					if tc.wantNoteCard {
+						assert.Contains(t, rendered, private, "%s keeps a public card in full", where)
+					} else {
+						assert.NotContains(t, rendered, private, "%s shows nothing the review step was hiding", where)
+					}
+				}
+			}
+
+			for _, private := range cardOnly {
+				assert.Contains(t, dm, private, "a copy sent by direct message keeps the full resolved card")
+			}
+		})
+	}
+}
+
+// TestInitiatorNoticeIsPublicFormUnlessTheCardWasTheirs verifies the fallback
+// notice a session's initiator gets when nothing else could be settled: they
+// see the full resolved card only if the card had been sent to them, and the
+// public form otherwise.
+func TestInitiatorNoticeIsPublicFormUnlessTheCardWasTheirs(t *testing.T) {
+	withRealCategories(t)
+	const email, initiatorID = "initiator@example.com", "U_INITIATOR"
+	cases := []struct {
+		name      string
+		recipient string
+		wantCard  bool
+	}{
+		{name: "card was sent to somebody else: the initiator gets the verdict only", recipient: "U_APPROVER"},
+		{name: "card was sent to the initiator: they get the full resolved card", recipient: initiatorID, wantCard: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := fakeClientWithUser(email, initiatorID)
+			s := &interactionSender{client: fc, delivery: newInteractionDeliveryStore()}
+			request := noteCarryingRequest(t, categories.PreconditionWaiver, tc.recipient)
+			request.Audience.PublicNote, request.Audience.PublicNoteBody = false, ""
+			// Recorded as a private in-channel prompt nobody clicked: nothing
+			// can be edited, so the resolution falls back to the notice.
+			s.delivery.record(request.RequestRef, []promptDelivery{{
+				SlackUserID: tc.recipient, Ref: deliveryRef{ChannelID: "CHAN", TS: "1.1", Ephemeral: true},
+			}}, deliveryRef{})
+			s.delivery.recordRequest(request.RequestRef, request)
+
+			sess := sessionWithChannel("CHAN", "1700000000.000001")
+			sess.SessionInitiator = identity.CanonicalFromTrusted(emailCanonical(email), "test fixture")
+			_, err := s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionApplied,
+				channelevents.InteractionAppliedPayload{
+					Category: request.Category, RequestRef: request.RequestRef, Outcome: channelevents.OutcomeExpired,
+				}))
+			require.NoError(t, err, "Send")
+
+			calls := fc.snapshotEphemeralCalls()
+			require.Len(t, calls, 1, "the initiator is sent one notice")
+			assert.Equal(t, initiatorID, calls[0].userID)
+			notice := unescapedBlocksJSON(t, calls[0].options)
+			assert.Contains(t, notice, "Expired")
+			for _, private := range []string{privateBody, privateField, privateExcerpt} {
+				assert.Equal(t, tc.wantCard, strings.Contains(notice, private))
+			}
+		})
+	}
 }

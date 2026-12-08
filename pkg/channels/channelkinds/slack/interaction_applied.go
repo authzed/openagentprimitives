@@ -171,3 +171,36 @@ func buildInteractionAppliedBlocks(
 	return buildInteractionBlocks(pl,
 		channelinteractions.Category{Tone: outcomeTone(p.Outcome)}, "")
 }
+
+// buildInteractionAppliedPublicBlocks renders a resolved decision for a reader
+// who was never shown the request's card: everybody in a conversation, on the
+// public note, or a person the card was not sent to.
+//
+// What such a reader may see is the category's CardIsPublic, the same
+// property that decided what the pending note could offer. When the card is
+// public this is the full resolved card. Otherwise — the zero value, and so
+// an unregistered category too — it is the verdict, who decided, and the
+// publisher's own PublicNoteBody: the one piece of the request that was
+// written to be read by the whole conversation. Nothing of the card's lead,
+// body, fields, excerpt or details is carried over, because resolving a
+// request must not publish what its review step existed to keep private.
+//
+// req is the cached request, or nil when the delivery store has lost it; with
+// nil both forms degrade to the verdict alone.
+func buildInteractionAppliedPublicBlocks(
+	p channelevents.InteractionAppliedPayload,
+	req *channelevents.InteractionRequestPayload,
+) []slackapi.Block {
+	if cat, ok := channelinteractions.Get(p.Category); ok && cat.CardIsPublic {
+		return buildInteractionAppliedBlocks(p, req)
+	}
+	if req == nil {
+		return buildInteractionAppliedBlocks(p, nil)
+	}
+	// A fresh payload holding only the public sentence, handed to the same
+	// builder so it is swept and composed exactly as a full card's body is.
+	return buildInteractionAppliedBlocks(p, &channelevents.InteractionRequestPayload{
+		AgentSessionRef: req.AgentSessionRef,
+		Body:            req.Audience.PublicNoteBody,
+	})
+}
