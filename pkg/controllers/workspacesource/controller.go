@@ -197,6 +197,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// status.lastRefreshedAt on success. The base stays Ready=True throughout
 	// — a refresh in progress (or a failed one) leaves the prior checkout
 	// usable; only the next scheduled attempt is affected.
+	//
+	// recordedRefreshJob is the succeeded refresh Job whose completion this
+	// reconcile stamped onto status. Deleting it is deferred until that status
+	// write has landed: the write can lose a resourceVersion conflict (this
+	// reconcile may have read the source from a cache that had not yet caught
+	// up with its own previous status write), and a Job deleted ahead of a
+	// write that then fails takes the only record of the refresh with it — the
+	// retry finds a stale lastRefreshedAt and no Job, and runs the refresh all
+	// over again.
+	var recordedRefreshJob *batchv1.Job
 	refresh := func(ctx context.Context) apreconcile.Outcome {
 		ready := meta.FindStatusCondition(ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady)
 		if ready == nil || ready.Status != metav1.ConditionTrue {
@@ -244,9 +254,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			ws.Status.LastRefreshedAt = &now
 			conditions.SetTrue(&ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady,
 				spiceboxv1alpha1.ReasonWorkspaceSourceMaterialized)
-			if derr := r.Client.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); derr != nil && !apierrors.IsNotFound(derr) {
-				log.FromContext(ctx).Info("delete succeeded refresh Job errored", "workspacesource", ws.Name, "err", derr.Error())
-			}
+			// The Job is the only record that this refresh succeeded until
+			// status.lastRefreshedAt is persisted, so it is deleted after the
+			// status write below, not here.
+			recordedRefreshJob = &job
 			return apreconcile.Continue()
 		}
 		for _, c := range job.Status.Conditions {
@@ -278,6 +289,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if err := apreconcile.RunPhases(ctx, r.Client, &ws, []apreconcile.Phase{validate, materialize, refresh, finalizeStatus}); err != nil {
 		return ctrl.Result{}, err
+	}
+	if recordedRefreshJob != nil {
+		if derr := r.Client.Delete(ctx, recordedRefreshJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); derr != nil && !apierrors.IsNotFound(derr) {
+			log.FromContext(ctx).Info("delete succeeded refresh Job errored", "workspacesource", ws.Name, "err", derr.Error())
+		}
 	}
 	requeue := r.interval()
 	if iv, ok := parseRefresh(ws.Spec.Base.Refresh); ok && iv < requeue {
