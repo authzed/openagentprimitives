@@ -127,6 +127,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"    // register fake kind (tests/e2e)
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"  // register github kind: input-only, but its INPUT binding is what the trigger-status capability resolves
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"   // register local (TUI) kind
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack" // register slack kind
@@ -2586,6 +2587,7 @@ func run(cfg *config) error {
 	if sess.Spec.InputChannel != nil {
 		loop.ChannelKind = sess.Spec.InputChannel.Kind
 	}
+	loop.HasSessionOpening = outputbind.HasSessionOpening(&sess)
 	// Same closure-over-the-stamped-value the capability.RunnerEnv.WebdBaseURL
 	// above uses (the address can arrive after this process started); consulted
 	// only when the per-turn pinned-message recompute has a concluded trigger

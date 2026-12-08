@@ -15,10 +15,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
 )
 
@@ -197,6 +199,65 @@ func TestBuildProbePod_Image(t *testing.T) {
 	}
 	if pod.Spec.ActiveDeadlineSeconds == nil || *pod.Spec.ActiveDeadlineSeconds <= 0 {
 		t.Errorf("ActiveDeadlineSeconds must be set")
+	}
+}
+
+// A probe pod is named "probe-<toolbox>-<timestamp>", and a hostname is one DNS
+// label of at most 63 bytes: left unset past that, the kubelet truncates the
+// name into it. The probe boots the same image a session's sidecar runs, so it
+// is held to the same rule as the sidecar pod.
+func TestBuildProbePod_HostnameFitsADNSLabel(t *testing.T) {
+	podNameFor := func(toolbox string) string { return "probe-" + toolbox + "-20260102-030405" }
+	fits := strings.Repeat("a", validation.DNS1123LabelMaxLength-len(podNameFor("")))
+	cases := []struct {
+		name    string
+		toolbox string
+		wantSet bool
+	}{
+		{name: "short name: hostname left to the kubelet", toolbox: "echo"},
+		{name: "pod name of exactly 63 bytes: hostname left to the kubelet", toolbox: fits},
+		{name: "pod name of 64 bytes: explicit hostname that fits", toolbox: fits + "b", wantSet: true},
+		{
+			name:    "name at the label limit: explicit hostname that fits",
+			toolbox: strings.Repeat("a", validation.LabelValueMaxLength), wantSet: true,
+		},
+		{
+			name:    "name past the label limit: explicit hostname, and a label that is still valid",
+			toolbox: strings.Repeat("a", validation.LabelValueMaxLength+1), wantSet: true,
+		},
+		{
+			name:    "long dotted name: explicit hostname, and a label that is still valid",
+			toolbox: "team.fixture." + strings.Repeat("a", 120), wantSet: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := &spiceboxv1alpha1.SidecarToolbox{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.toolbox, Namespace: "default"},
+				Spec: spiceboxv1alpha1.SidecarToolboxSpec{
+					Source: spiceboxv1alpha1.SidecarToolboxSource{Image: "ghcr.io/x/y:v1"},
+				},
+			}
+			pod := (&Reconciler{}).buildProbePod(cr, podNameFor(tc.toolbox))
+
+			assert.Equal(t, podspec.HostnameFor(pod.Name), pod.Spec.Hostname,
+				"the hostname must be derived from the pod's own name")
+			for k, v := range pod.Labels {
+				assert.Empty(t, validation.IsValidLabelValue(v), "label %s=%q must be a valid label value", k, v)
+			}
+			assert.Equal(t, pod.Labels[probePodLabelKey],
+				buildProbeNetworkPolicy(cr, "spicebox-system").Spec.PodSelector.MatchLabels[probePodLabelKey],
+				"the probe's NetworkPolicy must select the value the pod is actually labelled with")
+			if !tc.wantSet {
+				assert.Empty(t, pod.Spec.Hostname)
+				assert.NotContains(t, pod.Labels, spiceboxv1alpha1.LabelPodHostname)
+				assert.NotContains(t, pod.Annotations, spiceboxv1alpha1.AnnotationPodHostnameSource)
+				return
+			}
+			assert.Empty(t, validation.IsDNS1123Label(pod.Spec.Hostname))
+			assert.Equal(t, pod.Spec.Hostname, pod.Labels[spiceboxv1alpha1.LabelPodHostname])
+			assert.Equal(t, pod.Name, pod.Annotations[spiceboxv1alpha1.AnnotationPodHostnameSource])
+		})
 	}
 }
 

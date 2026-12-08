@@ -31,6 +31,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/platform/podstatus"
 )
 
@@ -294,6 +295,9 @@ func BuildSidecarPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 			Volumes:                      volumes,
 		},
 	}
+	// "<session>-sidecar-<ref>" passes the 63-byte hostname limit with quite
+	// ordinary session and toolbox names.
+	podspec.ApplyHostname(pod)
 	return pod, nil
 }
 

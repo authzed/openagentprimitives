@@ -940,6 +940,12 @@ type OutboundAnchorProvider interface {
 // posts nothing at all: a thread rooted by the agent's first output is the
 // behaviour every kind has today, and an empty or placeholder opening is worse
 // than none.
+//
+// Implementing this is therefore NOT a statement that every session of the
+// kind has an opening line: the answer is per Channel and per key. Nothing may
+// decide what a session is offered from the kind alone; whether a given session
+// got its line is recorded on the session, and read back through
+// channelkinds/outputbind.HasSessionOpening.
 type TriggerDescriber interface {
 	DescribeTrigger(ch *spiceboxv1alpha1.Channel, channelKey, event string, body []byte) (text string, ok bool)
 }
@@ -1098,6 +1104,27 @@ type InboundEvent struct {
 	// a genuine agent message is not a leak, it is the unbounded loop the
 	// budget exists to stop.
 	FromAgent bool
+
+	// Aside marks a message that belongs to the conversation but was
+	// addressed to someone other than the agent — one person talking to
+	// another in a thread the agent is part of. The listener sets it from raw
+	// transport facts (the kind's own mention markup) and decides nothing
+	// else; a kind with no notion of "addressed to" leaves it false.
+	//
+	// The pipeline starts NO turn for an aside and wakes nothing: no memory
+	// append, no publish to the session, no session created or continued, no
+	// permission request, and no requester stamp — the author did not speak
+	// to the agent and must not become the subject its tool calls act as. It
+	// only notes that asides exist, on the conversation's session — the one
+	// being served or, once that has finished, the one the next message would
+	// continue — so the next message that IS addressed to the agent can carry
+	// them as background (see HistoryMessage.Aside). The decision comes back as
+	// OutcomeAside, and the listener shows the user nothing for it.
+	//
+	// Only ChannelKey and External's message cursor are read for an aside;
+	// ExternalIDs is not resolved to a canonical user and no reply hook is
+	// called.
+	Aside bool
 
 	// PreTurnAnnotations are session annotations that must be in place BEFORE
 	// the turn this inbound starts, because the turn's own output depends on
@@ -1378,6 +1405,17 @@ const (
 	// the thread before delivering must withdraw that registration on THIS
 	// outcome only.
 	OutcomeThreadOwnedByAnotherAgent
+
+	// OutcomeAside means the inbound was an aside (InboundEvent.Aside): a
+	// message in the conversation addressed to someone other than the agent.
+	// Nothing was routed, no turn was started and no session was created or
+	// continued. At most the pipeline noted on the conversation's session
+	// that asides exist; with no session to note it on it did not even do
+	// that, and Session is then empty.
+	//
+	// Normal, not an error, and nobody is waiting on the agent: listeners
+	// post no Notice and set no "starting…" status.
+	OutcomeAside
 
 	// outcomeSentinel is NOT an outcome. It marks the end of the declared set
 	// so TestEveryOutcomeHasADistinctLabelAndRoundTrips can iterate every

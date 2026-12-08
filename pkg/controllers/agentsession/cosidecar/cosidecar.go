@@ -11,6 +11,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -315,6 +316,9 @@ func BuildPod(sess *spiceboxv1alpha1.AgentSession, s Spec) (*corev1.Pod, []corev
 			ImagePullSecrets:             PullSecretRefs(s.ImagePullSecret),
 		},
 	}
+	// Derived from the name the pod actually carries, which passes 63 bytes
+	// with quite ordinary session and inspector names.
+	podspec.ApplyHostname(pod)
 	return pod, vols, nil
 }
 

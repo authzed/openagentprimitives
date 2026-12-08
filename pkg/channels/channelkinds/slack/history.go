@@ -52,32 +52,82 @@ func (k *Kind) ReadHistory(
 		return channelkinds.HistoryPage{}, fmt.Errorf("slack ReadHistory: no API client (credentials Secret missing bot-token?)")
 	}
 
-	raw, hasMore, _, err := cli.GetConversationRepliesContext(ctx, &slackapi.GetConversationRepliesParameters{
+	// conversations.replies returns a thread oldest-first and pages forward, so
+	// the cursor it hands back names the next, LATER, page of the same window.
+	raw, hasMore, nextCursor, err := cli.GetConversationRepliesContext(ctx, &slackapi.GetConversationRepliesParameters{
 		ChannelID: channelID,
 		Timestamp: threadTS,
 		Oldest:    opts.AfterTS,
 		Latest:    opts.BeforeTS,
 		Limit:     opts.Limit,
-		Inclusive: false,
+		Inclusive: opts.Inclusive,
+		Cursor:    opts.Cursor,
 	})
 	if err != nil {
 		return channelkinds.HistoryPage{}, fmt.Errorf("slack conversations.replies: %w", err)
 	}
 
-	out := resolveAuthors(ctx, cli, raw, selfBotUserID(deps), k.resolveInstalledTeamID(ctx, cli))
-	return channelkinds.HistoryPage{Messages: out, HasMore: hasMore}, nil
+	selfID := selfBotUserID(ctx, deps, cli)
+	out := resolveAuthors(ctx, cli, raw, selfID, k.resolveInstalledTeamID(ctx, cli))
+	return channelkinds.HistoryPage{
+		Messages:   out,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+		// Without the bot's own id no reply can be judged an aside
+		// (addressedElsewhere), so every Aside above is false whatever the
+		// message says. The page is still worth returning — a thread backfill
+		// wants the messages either way — but a caller looking for asides must
+		// be told this read could not find them, or it takes "none marked" for
+		// "none there" and drops the ones it was sent to fetch.
+		AsidesUnknown: selfID == "",
+	}, nil
 }
 
 // selfBotUserID returns the Slack user id of THIS channel's bot, or "" when it
-// has not been resolved yet. Only the kind can answer "is this message mine?",
+// cannot be established. Only the kind can answer "is this message mine?",
 // which is why HistoryMessage.FromSelf is set here rather than inferred by the
 // pipeline. An empty id means nothing is marked FromSelf — the safe direction:
 // the agent may re-read its own reply, but no third-party content is dropped.
-func selfBotUserID(deps channelkinds.Deps) string {
-	if deps.Channel == nil || deps.Channel.Spec.Slack == nil {
+// It also means nothing is marked Aside, which is NOT safe to read as "there
+// were none": ReadHistory reports it as HistoryPage.AsidesUnknown.
+//
+// Resolved the way the listener resolves its own (Start): the Channel's
+// recorded botUserId wins, and auth.test answers when the Channel records none.
+// The two must agree, not merely each be reasonable. The listener decides which
+// replies are asides with ITS id; a reader that fell back to "" where the
+// listener had asked Slack would mark none of them (addressedElsewhere), and
+// the replies withheld from the agent as asides would never come back as
+// background. The lookup is per read and uncached — a Kind serves every Slack
+// Channel in the process, each with its own bot — and only a Channel with no
+// recorded id pays for it.
+func selfBotUserID(ctx context.Context, deps channelkinds.Deps, cli historyClient) string {
+	if id := recordedBotUserID(deps); id != "" {
+		return id
+	}
+	at, ok := cli.(authTester)
+	if !ok {
 		return ""
 	}
-	return deps.Channel.Spec.Slack.BotUserID
+	resp, err := at.AuthTestContext(ctx)
+	if err != nil {
+		log.FromContext(ctx).Info("slack: auth.test failed; this read cannot tell the bot's own messages, or replies addressed to others, apart",
+			"channel", channelLogRef(deps), "err", err.Error())
+		return ""
+	}
+	if resp == nil || resp.UserID == "" {
+		log.FromContext(ctx).Info("slack: auth.test returned no bot user id; this read cannot tell the bot's own messages, or replies addressed to others, apart",
+			"channel", channelLogRef(deps))
+		return ""
+	}
+	return resp.UserID
+}
+
+// channelLogRef names deps' Channel for a log line, or "" when there is none.
+func channelLogRef(deps channelkinds.Deps) string {
+	if deps.Channel == nil {
+		return ""
+	}
+	return deps.Channel.Namespace + "/" + deps.Channel.Name
 }
 
 // resolveAuthors turns raw slack messages into channelkinds.HistoryMessages,
@@ -105,6 +155,7 @@ func resolveAuthors(ctx context.Context, cli historyClient, raw []slackapi.Messa
 			Text:             messageText(m),
 			TS:               m.Timestamp,
 			FromApp:          fromApp,
+			Aside:            handedOverAsAside(m, selfBotUserID),
 			// Slack stamps our own bot's posts with its user id; a third-party
 			// webhook carries none at all. Guard on a non-empty selfBotUserID so
 			// an unresolved bot id can never make every app message "ours".
@@ -197,6 +248,49 @@ func resolveBotName(ctx context.Context, cli historyClient, cache map[string]str
 	}
 	cache[botID] = name
 	return name
+}
+
+// handedOverAsAside reports whether the listener, seeing m arrive live, would
+// have handed it to the pipeline as an aside. It replays the listener's own
+// decisions in the listener's own order, with the listener's own functions and
+// over the same inputs — the subtype gate, who sent it, then the one rule
+// (addressedElsewhere) applied to the message's top-level text, not the
+// block-derived fallback — so the two agree about any reply whose text has not
+// changed since it was posted.
+//
+// That is the whole guarantee, and an edit is outside it. The listener judged
+// the text as first posted and takes no notice of a later edit; this reader is
+// given the text as it stands when read. A reply edited to open with a mention
+// of someone else was delivered to the agent live and is marked here, so it
+// reaches the agent a second time as background. A reply edited to drop that
+// mention was withheld live and is not marked here, so the agent is never shown
+// it. Slack says THAT a message was edited, never what it said before, so the
+// original judgement cannot be recovered from the flag — and treating every
+// edited reply as not-an-aside would withhold for good each aside somebody
+// merely fixed a typo in, which trades a duplicate for a loss.
+//
+// The sender matters as much as the text. A bot's post that opens with a user
+// mention is not an aside whatever the bound class says about cross-agent
+// participation: with it on the listener delivered that message as an ordinary
+// one, and marking it here would seed it a second time; with it off the
+// listener ignored it, and marking it here would show the agent a bot it was
+// configured not to hear. Either way the answer does not depend on the setting,
+// which is why this reader does not need to know it.
+func handedOverAsAside(m slackapi.Message, selfBotUserID string) bool {
+	if !routesMessageSubType(m.SubType) {
+		return false
+	}
+	return addressedElsewhere(classifyOrigin(m.User, m.BotID, selfBotUserID), m.Text, selfBotUserID)
+}
+
+// recordedBotUserID returns the bot user id the Channel itself records, or ""
+// when it records none. It asks Slack nothing; see selfBotUserID for the
+// resolution a thread read needs.
+func recordedBotUserID(deps channelkinds.Deps) string {
+	if deps.Channel == nil || deps.Channel.Spec.Slack == nil {
+		return ""
+	}
+	return deps.Channel.Spec.Slack.BotUserID
 }
 
 // parseThreadKey splits "thread:<channel_id>:<thread_ts>". The channel id
