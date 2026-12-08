@@ -72,8 +72,10 @@ On a cluster that opens its public tunnel on demand (OAP Desktop), a
 declared channel that receives webhooks needs an ngrok authtoken. It is
 read from the ngrok-authtoken Secret or NGROK_AUTHTOKEN, and asked for
 at a terminal when neither holds one. An unattended install that finds
-none opens no tunnel and waits for none; the skipped channel's summary
-says so, and re-running the install with a token supplied opens it.
+none opens no tunnel and waits for none, and the skipped channel's
+summary says so. Re-running the install with a token supplied opens the
+tunnel; the channel itself is still finished with the printed
+`oap channel create` command, or by re-running at a terminal.
 
 Registry credentials are read from OAP_REGISTRY_USERNAME,
 OAP_REGISTRY_PASSWORD and OAP_REGISTRY_HOST (set all three, or none

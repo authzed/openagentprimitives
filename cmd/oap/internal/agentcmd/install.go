@@ -59,8 +59,10 @@ func newAgentInstallCmd(g *apcmd.Globals) *cobra.Command {
 			"declared channel that receives webhooks needs an ngrok authtoken. It is\n" +
 			"read from the ngrok-authtoken Secret or NGROK_AUTHTOKEN, and asked for\n" +
 			"at a terminal when neither holds one. An unattended install that finds\n" +
-			"none opens no tunnel and waits for none; the skipped channel's summary\n" +
-			"says so, and re-running the install with a token supplied opens it." +
+			"none opens no tunnel and waits for none, and the skipped channel's\n" +
+			"summary says so. Re-running the install with a token supplied opens the\n" +
+			"tunnel; the channel itself is still finished with the printed\n" +
+			"`oap channel create` command, or by re-running at a terminal." +
 			"\n\n" + registryAuthHelp,
 		Args: adoptAwareArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

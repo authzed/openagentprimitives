@@ -215,8 +215,10 @@ On OAP Desktop the github channel also needs the cluster's public tunnel, which
 non-interactive install with no token to use — none in `NGROK_AUTHTOKEN`, none
 in the `ngrok-authtoken` Secret — opens no tunnel and does not wait for one: the
 agent is installed, and the github channel's entry in the summary says the
-tunnel is missing. Export `NGROK_AUTHTOKEN` and re-run the install (or re-run it
-at a terminal, where it asks) before running the github command above.
+tunnel is missing. Exporting `NGROK_AUTHTOKEN` and re-running the install opens
+the tunnel and nothing more: the github channel is still not created until you
+run the github command above (or re-run the install at a terminal, where it asks
+for the token and the channel's answers both).
 
 `--role` is not decoration on the slack line. No channel wizard asks for a role,
 so a `oap channel create` without one leaves the Channel on `spec.role`'s `both`

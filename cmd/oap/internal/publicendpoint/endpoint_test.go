@@ -444,6 +444,9 @@ func TestPrepareWebdOnDemandWithNobodyToAsk(t *testing.T) {
 			Data:       data,
 		}
 	}
+	// An endpoint with no status is one that has not reached Ready: the shape
+	// a previous run leaves behind when it created one with no credential.
+	pendingEndpoint := &v1alpha1.PublicEndpoint{ObjectMeta: metav1.ObjectMeta{Name: WebdName}}
 	cases := []struct {
 		name        string
 		env         string
@@ -462,7 +465,18 @@ func TestPrepareWebdOnDemandWithNobodyToAsk(t *testing.T) {
 		},
 		{
 			name:        "a Pending endpoint and no credential: nothing to wait for either",
-			objs:        []client.Object{&v1alpha1.PublicEndpoint{ObjectMeta: metav1.ObjectMeta{Name: WebdName}}},
+			objs:        []client.Object{pendingEndpoint},
+			wantMissing: true,
+		},
+		{
+			name:        "a whitespace-only token in the environment is no token: still missing",
+			env:         " \t ",
+			wantMissing: true,
+		},
+		{
+			name:        "a Pending endpoint and a whitespace-only token: still missing",
+			env:         "  ",
+			objs:        []client.Object{pendingEndpoint},
 			wantMissing: true,
 		},
 		{
@@ -494,6 +508,14 @@ func TestPrepareWebdOnDemandWithNobodyToAsk(t *testing.T) {
 			missing := planned.MissingCredential()
 			assert.Contains(t, missing, cloud.WebdServiceNamespace+"/"+NgrokAuthTokenSecret)
 			assert.Contains(t, missing, ngrokAuthTokenEnv, "it must name what supplies the credential")
+			assert.Contains(t, missing, "no usable tunnel credential")
+			assert.Contains(t, missing, ngrokAuthTokenEnv+" is empty or unset",
+				"a whitespace-only value is set, and is still no credential")
+			// The same plan is returned whether or not an endpoint already
+			// exists, so the message may not say that none does.
+			for _, claim := range []string{"no tunnel was opened", "was opened", "is not set"} {
+				assert.NotContains(t, missing, claim)
+			}
 		})
 	}
 }

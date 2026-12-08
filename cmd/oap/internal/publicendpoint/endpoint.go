@@ -205,6 +205,12 @@ func (p WebdOnDemandPlan) ReplacesLocalURL() bool { return p.replacesLocalURL }
 // declined: they made a choice, and the wizard asks them for an address
 // instead.
 //
+// It reports the credential and nothing about the endpoint. This plan is also
+// what a run gets when a PublicEndpoint already exists and is not Ready, so
+// "no tunnel was opened" would be a claim about an object the message has not
+// looked at. And the environment variable is "empty or unset" rather than
+// "not set": a whitespace-only value is trimmed to nothing before it is used.
+//
 // A caller with nobody at the terminal reports it rather than waiting. An
 // endpoint with no credential sits at Pending/AuthTokenSecretMissing for as
 // long as it exists, so the bounded wait could only ever run out, and it would
@@ -213,9 +219,10 @@ func (p WebdOnDemandPlan) MissingCredential() string {
 	if !p.noCredential {
 		return ""
 	}
-	return fmt.Sprintf("this cluster has no public address a webhook provider can deliver to, and no tunnel "+
-		"was opened for one: Secret %s/%s holds no %q, %s is not set, and nobody is at this terminal to "+
-		"ask. Export %s and re-run this install, or re-run it at a terminal, where it asks",
+	return fmt.Sprintf("this cluster has no public address a webhook provider can deliver to, and this run has "+
+		"no usable tunnel credential: Secret %s/%s holds no %q and %s is empty or unset, and nobody is at this "+
+		"terminal to ask. Export %s and re-run this install to open the tunnel, or re-run it at a terminal, "+
+		"where it asks",
 		cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv, ngrokAuthTokenEnv)
 }
 
