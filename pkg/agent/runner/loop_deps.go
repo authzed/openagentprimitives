@@ -642,6 +642,12 @@ type Loop struct {
 	ChannelKind           string
 	LastInboundExternalID string
 
+	// HasSessionOpening reports whether this session was created with an opening
+	// line of its own (outputbind.HasSessionOpening). It decides whether the
+	// per-turn status.pinnedMessage projection exists; false, and so no
+	// projection, for a human-started or kubectl-driven session.
+	HasSessionOpening bool
+
 	// OutboundChannelKind is the kind of the channel a human actually reads —
 	// the session's OutputChannel when it has one, else ChannelKind. Use it
 	// whenever addressing a PERSON (approvers, recipients); use ChannelKind

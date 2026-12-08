@@ -29,6 +29,17 @@ type ReadHistoryOpts struct {
 	AfterTS  string
 	BeforeTS string
 	Limit    int
+	// Inclusive widens both cursors to include the messages AT them. The
+	// default is exclusive on both sides, which suits a cursor naming the last
+	// message already handled; a cursor naming the first message still WANTED
+	// needs this, and no caller can step a kind-opaque cursor back by one to
+	// get the same effect.
+	Inclusive bool
+	// Cursor continues a read that a previous page left unfinished: the
+	// NextCursor that page returned, passed back with the same bounds. It is
+	// kind-opaque. Empty starts at the beginning of the window, and a kind
+	// that does not page by cursor ignores it.
+	Cursor string
 }
 
 // HistoryPage is the result of ReadHistory.
@@ -39,12 +50,29 @@ type HistoryPage struct {
 	// window (the window was Limit-capped). The pipeline surfaces this
 	// to the agent as an "earlier messages omitted" note.
 	HasMore bool
-	// NextCursor is a kind-native opaque pagination cursor for the next
-	// (older) page, set by cursor-paginating kinds (Slack conversations.history
-	// returns response_metadata.next_cursor). Empty when the kind paginates by
-	// message TS instead (the thread reader). Callers prefer NextCursor when
-	// non-empty, else fall back to the oldest message's TS.
+	// NextCursor is a kind-native opaque pagination cursor for the page that
+	// follows this one, set by a kind that paginates by cursor. Which way that
+	// page lies depends on the reader:
+	//
+	//   - Whole-channel history (ChannelHistoryReader) pages OLDER. Slack's
+	//     conversations.history returns response_metadata.next_cursor, and the
+	//     page it names holds the messages before this one. Empty when the
+	//     kind paginates by message TS instead: callers prefer NextCursor when
+	//     non-empty, else fall back to the oldest message's TS.
+	//   - A bounded thread read (ConversationReader) pages FORWARD,
+	//     oldest-first. It is set alongside HasMore, and passing it back as
+	//     ReadHistoryOpts.Cursor returns the next page of the same window. The
+	//     pages run oldest-first as a whole — a following page holds LATER
+	//     messages than the one before it — which is what lets a caller that
+	//     stops early name the point it stopped at.
 	NextCursor string
+	// AsidesUnknown is set when the kind could not tell which of the returned
+	// messages are asides, so every Aside flag on this page is false whether or
+	// not the message was one. It separates "none of these were asides" from
+	// "this read could not judge": a caller acting on the absence of asides
+	// must treat the second as a read that did not answer, and try again. The
+	// messages themselves are still good.
+	AsidesUnknown bool
 }
 
 // HistoryMessage is one prior message. The reader returns raw facts;
@@ -64,6 +92,16 @@ type HistoryMessage struct {
 	// app — an alerting webhook, a CI bot — is posting content the agent has
 	// never seen and must not be dropped.
 	FromSelf bool
+	// Aside marks a message that was addressed to someone other than the
+	// agent — the same judgement the kind's listener makes when it sets
+	// InboundEvent.Aside, made by the same rule. It is judged on the message
+	// as it reads NOW, so the two agree about any message that has not been
+	// edited since it was posted, and can differ in either direction about one
+	// that has. Only the kind can tell: "addressed to" is written in the
+	// transport's own mention markup. A kind with no such notion leaves it
+	// false; one that has the notion but could not apply it to this read says
+	// so on the page (HistoryPage.AsidesUnknown).
+	Aside bool
 }
 
 // ChannelHistoryReader is implemented by channel kinds that can read the prior

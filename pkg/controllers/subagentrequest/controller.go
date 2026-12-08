@@ -1044,8 +1044,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// fix, one CRD later: wrapping and returning ANY Create error here
 			// backs off exponentially and retries forever, but neither of
 			// these is something a retry can fix. IsInvalid is a permanently
-			// malformed object -- e.g. sr.Name+"-child" exceeding the
-			// 253-character name limit for a long session name; IsForbidden is
+			// malformed object -- e.g. a hand-written request whose name
+			// leaves sr.Name+"-child" past the 63 characters a session name
+			// may have (v1.AgentSessionNameMaxLength); IsForbidden is
 			// an RBAC denial of the controller's own identity, not a
 			// transient API hiccup. Route both through fail() so the request
 			// reaches a phase (and the parent's delegate tool call returns)
@@ -1319,7 +1320,10 @@ func attendedChildBinding(rb *v1.ChannelBinding, subjectPrefix string) *v1.Chann
 // the SAME object and gets AlreadyExists instead of a second child -- the
 // property the tree-ceiling exclusion above depends on to be exact rather than
 // approximate.
-func childName(sr *v1.SubagentRequest) string { return sr.Name + "-child" }
+//
+// Within AgentSessionNameMaxLength for every request the delegate tool
+// creates: SubagentRequestGenerateName leaves room for the suffix.
+func childName(sr *v1.SubagentRequest) string { return sr.Name + v1.DelegatedChildNameSuffix }
 
 // agentChannelNameFor is the name of the `agent` Channel a conversational
 // child talks over, and "" for a mode that gets no Channel at all. One
@@ -1358,7 +1362,7 @@ func childName(sr *v1.SubagentRequest) string { return sr.Name + "-child" }
 func agentChannelNameFor(sr *v1.SubagentRequest) string {
 	switch sr.EffectiveMode() {
 	case v1.SubagentModeTask, v1.SubagentModeChat:
-		return sr.Name + "-inbox"
+		return sr.Name + v1.DelegatedInboxNameSuffix
 	default:
 		return ""
 	}
