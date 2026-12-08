@@ -4,6 +4,8 @@ package workspacesource_test
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +30,17 @@ import (
 
 func startWSManager(t *testing.T, env *testenv.Env) {
 	t.Helper()
+	startWSManagerWith(t, env, func(c client.Client) client.Client { return c })
+}
+
+// startWSManagerWith starts the WorkspaceSource controller with its client
+// passed through wrap, so a test can watch what the reconciler reads and
+// writes. Cleanup stops the manager and waits for it to have stopped: it is
+// registered after testenv.Shared's reset and so runs before it, which keeps a
+// reconcile still in flight from acting on the reset — or on the next test's
+// objects.
+func startWSManagerWith(t *testing.T, env *testenv.Env, wrap func(client.Client) client.Client) {
+	t.Helper()
 	mgr, err := ctrl.NewManager(env.Cfg, ctrl.Options{
 		Scheme:     env.Scheme,
 		Metrics:    metricsserver.Options{BindAddress: "0"},
@@ -35,14 +48,76 @@ func startWSManager(t *testing.T, env *testenv.Env) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, (&workspacesource.Reconciler{
-		Client:                    mgr.GetClient(),
+		Client:                    wrap(mgr.GetClient()),
 		BaseStorageClass:          "standard",
 		MaterializeImage:          "busybox:1.36",
 		MaterializeServiceAccount: "ap-snapshotter",
 	}).SetupWithManager(mgr))
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = mgr.Start(ctx) }()
+	stopped := make(chan error, 1)
+	go func() { stopped <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Logf("WorkspaceSource manager exited with an error: %v", err)
+			}
+		case <-time.After(time.Minute):
+			t.Errorf("WorkspaceSource manager did not stop within 1m of being cancelled")
+		}
+	})
+}
+
+// refreshFailureObserver wraps the reconciler's client to report when the
+// controller has finished a reconcile in which it saw the named refresh Job
+// failed. A failed refresh deliberately changes nothing the API shows, so there
+// is no object to poll for "the failure was handled"; the reconcile itself is
+// the only signal. Reconciles of one object never overlap, so a status write
+// that follows a read of the failed Job closes the reconcile that read it —
+// and everything that reconcile decided to do about the Job is done by then.
+type refreshFailureObserver struct {
+	client.Client
+	jobName string
+
+	sawFailed atomic.Bool
+	once      sync.Once
+	handled   chan struct{}
+}
+
+func newRefreshFailureObserver(c client.Client, jobName string) *refreshFailureObserver {
+	return &refreshFailureObserver{Client: c, jobName: jobName, handled: make(chan struct{})}
+}
+
+func (o *refreshFailureObserver) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := o.Client.Get(ctx, key, obj, opts...)
+	if job, ok := obj.(*batchv1.Job); ok && err == nil && key.Name == o.jobName {
+		for _, c := range job.Status.Conditions {
+			if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+				o.sawFailed.Store(true)
+			}
+		}
+	}
+	return err
+}
+
+func (o *refreshFailureObserver) Status() client.SubResourceWriter {
+	return &refreshFailureStatusWriter{SubResourceWriter: o.Client.Status(), o: o}
+}
+
+type refreshFailureStatusWriter struct {
+	client.SubResourceWriter
+	o *refreshFailureObserver
+}
+
+func (w *refreshFailureStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	err := w.SubResourceWriter.Update(ctx, obj, opts...)
+	// A write that failed is retried by a fresh reconcile, which reads the
+	// failed Job again; only a write that landed ends the handling.
+	if _, ok := obj.(*spiceboxv1alpha1.WorkspaceSource); ok && err == nil && w.o.sawFailed.Load() {
+		w.o.once.Do(func() { close(w.o.handled) })
+	}
+	return err
 }
 
 func TestWorkspaceSource_MaterializesAndReports(t *testing.T) {
@@ -262,7 +337,11 @@ func TestWorkspaceSource_ScheduledRefresh(t *testing.T) {
 // elapsed since the failure).
 func TestWorkspaceSource_RefreshFailureDoesNotAdvanceOrThrash(t *testing.T) {
 	env := testenv.Shared(t)
-	startWSManager(t, env)
+	var observer *refreshFailureObserver
+	startWSManagerWith(t, env, func(c client.Client) client.Client {
+		observer = newRefreshFailureObserver(c, "ws-refresh-refresh-fail-source")
+		return observer
+	})
 	ctx := context.Background()
 
 	ws := &spiceboxv1alpha1.WorkspaceSource{
@@ -316,8 +395,15 @@ func TestWorkspaceSource_RefreshFailureDoesNotAdvanceOrThrash(t *testing.T) {
 	}
 	require.NoError(t, env.Client.Status().Update(ctx, &refreshJob))
 
-	// give the controller a few reconciles to process the failure
-	time.Sleep(2 * time.Second)
+	// Wait until the controller has handled the failure. The assertions below
+	// are all negatives — nothing advanced, nothing deleted — and they are
+	// only worth making once the reconcile that could have done either has
+	// run to completion.
+	select {
+	case <-observer.handled:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the controller never completed a reconcile that saw the failed refresh Job")
+	}
 
 	// (a) status.lastRefreshedAt is NOT advanced — still the pre-aged value
 	var got spiceboxv1alpha1.WorkspaceSource
@@ -329,8 +415,12 @@ func TestWorkspaceSource_RefreshFailureDoesNotAdvanceOrThrash(t *testing.T) {
 	// (b) the failed Job is NOT immediately deleted — backoff, since less
 	// than the 1m interval has elapsed since the failure
 	var stillThere batchv1.Job
-	assert.NoError(t, env.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "ws-refresh-refresh-fail-source"}, &stillThere),
+	require.NoError(t, env.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "ws-refresh-refresh-fail-source"}, &stillThere),
 		"a freshly-failed refresh Job must not be deleted before a full refresh interval has elapsed")
+	// The Job is created by stable name, so a delete followed by a re-create
+	// leaves a Job of that name in place. Only the UID says it is the same one.
+	assert.Equal(t, refreshJob.UID, stillThere.UID,
+		"the failed refresh Job must be the one still there, not a replacement created after deleting it")
 }
 
 func eventually(t *testing.T, within time.Duration, cond func() bool) {
