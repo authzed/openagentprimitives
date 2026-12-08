@@ -108,3 +108,134 @@ func TestPasteGuidanceFitsTheNoteWidth(t *testing.T) {
 		})
 	}
 }
+
+// TestPasteFlowResultRequiresTheLineBreakAnswer is the store-side half of the
+// follow-up. The screens decide what is asked; Result must refuse on its own a
+// value that needed the answer and arrived without it.
+func TestPasteFlowResultRequiresTheLineBreakAnswer(t *testing.T) {
+	const spaced = "one two three"
+	bearer := &provider.Provider{ID: "some-api-key", Shape: "bearer"}
+
+	cases := []struct {
+		name      string
+		provider  *provider.Provider
+		multiline bool // whether the run could read several lines
+		answers   map[string]string
+		want      string // "" means refused
+	}{
+		{
+			name:      "spaces, follow-up never answered: refused, nothing stored",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: spaced},
+		},
+		{
+			name:      "spaces, an answer no choice offered: refused, nothing stored",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: spaced, keyValueLines: "yes"},
+		},
+		{
+			name:      "spaces, kept: stored exactly as entered",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: spaced, keyValueLines: linesKeep},
+			want:      spaced,
+		},
+		{
+			name:      "spaces, re-entered: the multi-line value is stored, not the flattened one",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: spaced, keyValueLines: linesReenter, keyMultilineValue: "one\ntwo\nthree"},
+			want:      "one\ntwo\nthree\n",
+		},
+		{
+			name:      "spaces, re-entry chosen but never made: refused, nothing stored",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: spaced, keyValueLines: linesReenter},
+		},
+		{
+			name:      "spaces, re-entry blank: refused, nothing stored",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: spaced, keyValueLines: linesReenter, keyMultilineValue: " \n\n"},
+		},
+		{
+			name:      "no whitespace, nothing else answered: stored",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: "onetwothree"},
+			want:      "onetwothree",
+		},
+		{
+			name:      "no whitespace, a stray re-entered value: ignored, the entered value is stored",
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: "onetwothree", keyValueLines: linesReenter, keyMultilineValue: "other"},
+			want:      "onetwothree",
+		},
+		{
+			name:      "spaces on a line-oriented run: stored as one line, there being no follow-up to answer",
+			multiline: false,
+			answers:   map[string]string{keyPastedValue: spaced},
+			want:      spaced,
+		},
+		{
+			name:      "spaces with a provider that declares no format: stored, the follow-up is not for it",
+			provider:  bearer,
+			multiline: true,
+			answers:   map[string]string{keyPastedValue: spaced},
+			want:      spaced,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := tui.NewState()
+			st.SetBool(tui.KeyMultilineInput, tc.multiline)
+			for k, v := range tc.answers {
+				st.Set(k, v)
+			}
+			var stored []string
+			req := builtins.Request{
+				Provider:     tc.provider,
+				IdentityName: "demo-bot",
+				Store: func(_ context.Context, v builtins.StoreValue) error {
+					stored = append(stored, v.Bearer)
+					return nil
+				},
+			}
+			err := pasteFlow{}.Result(context.Background(), req, st)
+			if tc.want == "" {
+				require.Error(t, err)
+				assert.Empty(t, stored)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{tc.want}, stored)
+		})
+	}
+}
+
+// TestMultilineValue pins the ends of a re-entered value; see multilineValue
+// for why a value of several lines ends in exactly one newline.
+func TestMultilineValue(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "several lines, no final newline: one added", in: "a\nb", want: "a\nb\n"},
+		{name: "several lines, several final newlines: one kept", in: "a\nb\n\n\n", want: "a\nb\n"},
+		{name: "several lines, trailing spaces: removed before the newline", in: "a\nb  \n", want: "a\nb\n"},
+		{name: "interior blank line and indentation: untouched", in: "a\n\n  b\n", want: "a\n\n  b\n"},
+		{name: "one line after all: no newline", in: "  a b \n", want: "a b"},
+		{name: "nothing but whitespace: empty", in: " \n\t\n", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, multilineValue(tc.in))
+		})
+	}
+}
+
+// TestPasteFollowUpGuidanceFitsTheNoteWidth guards the two blocks the follow-up
+// screens show, and that the one saying the value will be visible says so.
+func TestPasteFollowUpGuidanceFitsTheNoteWidth(t *testing.T) {
+	assert.Empty(t, tui.RailedNoteBudget().Overflows(linesGuidance))
+	assert.Empty(t, tui.RailedNoteBudget().Overflows(multilineGuidance))
+	assert.Contains(t, linesGuidance, "shows it on screen")
+	assert.Contains(t, multilineGuidance, "VISIBLE ON SCREEN")
+}

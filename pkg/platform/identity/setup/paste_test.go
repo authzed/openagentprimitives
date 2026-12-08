@@ -3,9 +3,11 @@ package setup_test
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/cli/tui"
+	"github.com/authzed/openagentprimitives/pkg/cli/tui/tuitest"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/setup"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/setup/builtins"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/setup/llmagent"
@@ -35,6 +39,53 @@ func withoutLLMProvider(t *testing.T) *int {
 	t.Cleanup(func() { llmagent.LLMProviderFactory = llmagent.DefaultProviderFactory })
 	return &calls
 }
+
+// inlinePrompt is what the fixture toolkit says to the setup AGENT. It is never
+// for the user.
+const inlinePrompt = "Ask the user to paste their MY_SECRET from settings."
+
+// promptOnlyToolkit is a toolkit whose one sensitive env var names a prompt and
+// no provider: the requirement nothing describes the format of.
+func promptOnlyToolkit() *spiceboxv1alpha1.SpiceboxToolkit {
+	return &spiceboxv1alpha1.SpiceboxToolkit{
+		ObjectMeta: metav1.ObjectMeta{Name: "prompt-only-tool"},
+		Spec: spiceboxv1alpha1.SpiceboxToolkitSpec{
+			Name:            "prompt-only-tool",
+			Version:         "1.0.0",
+			ToolkitRevision: "1",
+			Target:          spiceboxv1alpha1.ToolkitTarget{Binary: "mytool"},
+			Parser:          spiceboxv1alpha1.ToolkitParserConfig{Kind: "declarative"},
+			Env: spiceboxv1alpha1.ToolkitEnv{
+				Allowed: []spiceboxv1alpha1.ToolkitEnvVar{{
+					Name:       "MY_SECRET",
+					Sensitive:  true,
+					Prompt:     inlinePrompt,
+					Credential: "my-secret",
+				}},
+			},
+		},
+	}
+}
+
+// presentWithKeys presents a flow the way a terminal does — keys and pastes
+// rather than lines — which is the only mode a multi-line value can be entered
+// in. Otherwise it is presentPlainly: screens, Commit, summary.
+func presentWithKeys(out io.Writer, keys *tuitest.Keys) setup.FlowPresenter {
+	theme := tui.NewTheme(tui.Caps{})
+	return func(ctx context.Context, run setup.FlowRun) error {
+		st, err := tui.Run(ctx, run.Screens, tui.Options{Theme: theme, Driver: keys})
+		if err != nil {
+			return err
+		}
+		if err := run.Commit(ctx, st); err != nil {
+			return err
+		}
+		return tui.RenderSummary(out, theme, st.Notes())
+	}
+}
+
+// answer is the script for one presented screen: its keys, then enter.
+func answer(keys ...tea.Msg) []tea.Msg { return append(keys, tuitest.Enter()) }
 
 // secretValue reads one key of a Secret, or "" when either is absent.
 func secretValue(t *testing.T, c client.Client, name, key string) string {
@@ -153,26 +204,7 @@ func TestEnginePasteFallbackCoversInlinePromptRequirements(t *testing.T) {
 	builtins.Reset()
 	withoutLLMProvider(t)
 
-	const inlinePrompt = "Ask the user to paste their MY_SECRET from settings."
-	sbtk := &spiceboxv1alpha1.SpiceboxToolkit{
-		ObjectMeta: metav1.ObjectMeta{Name: "prompt-only-tool"},
-		Spec: spiceboxv1alpha1.SpiceboxToolkitSpec{
-			Name:            "prompt-only-tool",
-			Version:         "1.0.0",
-			ToolkitRevision: "1",
-			Target:          spiceboxv1alpha1.ToolkitTarget{Binary: "mytool"},
-			Parser:          spiceboxv1alpha1.ToolkitParserConfig{Kind: "declarative"},
-			Env: spiceboxv1alpha1.ToolkitEnv{
-				Allowed: []spiceboxv1alpha1.ToolkitEnvVar{{
-					Name:       "MY_SECRET",
-					Sensitive:  true,
-					Prompt:     inlinePrompt,
-					Credential: "my-secret",
-				}},
-			},
-		},
-	}
-	c := newClient(t, sbtk)
+	c := newClient(t, promptOnlyToolkit())
 
 	const value = "a-plain-static-secret-value"
 	out := &strings.Builder{}
@@ -233,4 +265,136 @@ func TestEngineNonInteractiveStillRefusesACredentialWithNoBuiltin(t *testing.T) 
 	assert.Contains(t, err.Error(), "Re-run without asking to skip prompts", "the refusal must say what to do")
 	assert.Zero(t, *calls, "refused before the agent is tried")
 	assert.Empty(t, secretValue(t, c, "my-bot-anthropic-api-key", "token"))
+}
+
+// A private key as it is on disk, and as a one-line field leaves it: every line
+// break a space. Not a real key.
+const (
+	multilineKey = "-----BEGIN PRIVATE KEY-----\nbm90LWEtcmVhbC1rZXk=\nbm90LWEtcmVhbC1rZXk=\n-----END PRIVATE KEY-----\n"
+	flattenedKey = "-----BEGIN PRIVATE KEY----- bm90LWEtcmVhbC1rZXk= bm90LWEtcmVhbC1rZXk= -----END PRIVATE KEY-----"
+)
+
+// TestEnginePasteFallbackAsksAboutLineBreaks covers a requirement with no
+// provider on a run that can read several lines. Nothing describes the value's
+// format there, and the hidden field flattens a multi-line paste, so a value
+// with whitespace in it is stored only once the user has said how.
+//
+// Each case asserts on the Secret and on WHICH screens were presented: the
+// follow-up must not appear for a value that could not have been flattened.
+func TestEnginePasteFallbackAsksAboutLineBreaks(t *testing.T) {
+	cases := []struct {
+		name      string
+		answers   [][]tea.Msg
+		presented []string
+		stored    string
+		errSubstr string
+	}{
+		{
+			name:      "no whitespace: stored as entered, no follow-up",
+			answers:   [][]tea.Msg{answer(tuitest.Type("a-plain-static-secret-value"))},
+			presented: []string{"value"},
+			stored:    "a-plain-static-secret-value",
+		},
+		{
+			name: "a value with spaces, kept: stored exactly as entered",
+			answers: [][]tea.Msg{
+				answer(tuitest.Type("correct horse battery staple")),
+				answer(tuitest.Down()),
+			},
+			presented: []string{"value", "lines"},
+			stored:    "correct horse battery staple",
+		},
+		{
+			name: "a flattened paste, re-entered by taking the default: stored with its line breaks",
+			answers: [][]tea.Msg{
+				// One paste message, as a terminal delivers it: the one-line
+				// field is what turns its line breaks into spaces.
+				answer(tuitest.Paste(multilineKey)),
+				answer(),
+				answer(tuitest.Paste(multilineKey)),
+			},
+			presented: []string{"value", "lines", "multiline"},
+			stored:    multilineKey,
+		},
+		{
+			name: "re-entered without its final newline: stored with exactly one",
+			answers: [][]tea.Msg{
+				answer(tuitest.Type(flattenedKey)),
+				answer(),
+				answer(tuitest.Paste("\n" + strings.TrimSuffix(multilineKey, "\n"))),
+			},
+			presented: []string{"value", "lines", "multiline"},
+			stored:    multilineKey,
+		},
+		{
+			name: "re-entry left empty: refused, nothing stored",
+			answers: [][]tea.Msg{
+				answer(tuitest.Type(flattenedKey)),
+				answer(),
+				answer(),
+			},
+			presented: []string{"value", "lines", "multiline"},
+			errSubstr: "nothing was supplied",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			builtins.Reset()
+			withoutLLMProvider(t)
+			c := newClient(t, promptOnlyToolkit())
+
+			keys := &tuitest.Keys{Answers: tc.answers}
+			out := &strings.Builder{}
+			req := newRunRequest("my-bot", []string{"cli:prompt-only-tool"}, strings.NewReader(""), out)
+			req.Present = presentWithKeys(out, keys)
+			err := setup.Run(context.Background(), c, req)
+
+			assert.Equal(t, tc.presented, keys.Presented)
+			if tc.errSubstr != "" {
+				require.Error(t, err, "output:\n%s", out.String())
+				assert.Contains(t, err.Error(), tc.errSubstr)
+				assert.Empty(t, secretValue(t, c, "my-bot-my-secret", "token"), "nothing may be stored on a refusal")
+				return
+			}
+			require.NoError(t, err, "output:\n%s", out.String())
+			assert.Equal(t, tc.stored, secretValue(t, c, "my-bot-my-secret", "token"))
+			assert.NotContains(t, out.String(), "PRIVATE KEY", "the value must not reach the summary")
+			assert.NotContains(t, out.String(), "horse", "the value must not reach the summary")
+		})
+	}
+}
+
+// TestEnginePasteFallbackLeavesProviderBackedCredentialsAlone: a provider's
+// declared format already refuses a flattened value, so its credential gets the
+// one question it always did — on a run that could have asked more.
+func TestEnginePasteFallbackLeavesProviderBackedCredentialsAlone(t *testing.T) {
+	builtins.Reset()
+	withoutLLMProvider(t)
+	c := newClient(t)
+
+	keys := &tuitest.Keys{Answers: [][]tea.Msg{answer(tuitest.Type(pastedAPIKey))}}
+	out := &strings.Builder{}
+	req := newRunRequest("my-bot", []string{"cli:claude"}, strings.NewReader(""), out)
+	req.Present = presentWithKeys(out, keys)
+	require.NoError(t, setup.Run(context.Background(), c, req), "output:\n%s", out.String())
+
+	assert.Equal(t, []string{"value"}, keys.Presented, "no follow-up for a credential with a provider")
+	assert.Equal(t, pastedAPIKey, secretValue(t, c, "my-bot-anthropic-api-key", "token"))
+}
+
+// TestEnginePasteFallbackOnALineOrientedRunStoresOneLine: off a terminal a
+// multi-line field reads a single line, so the re-entry is not offered there
+// and a value with spaces in it is stored as the line it was given on.
+func TestEnginePasteFallbackOnALineOrientedRunStoresOneLine(t *testing.T) {
+	builtins.Reset()
+	withoutLLMProvider(t)
+	c := newClient(t, promptOnlyToolkit())
+
+	out := &strings.Builder{}
+	err := setup.Run(context.Background(), c,
+		newRunRequest("my-bot", []string{"cli:prompt-only-tool"}, strings.NewReader("correct horse battery staple\n"), out))
+	require.NoError(t, err, "output:\n%s", out.String())
+
+	assert.Equal(t, "correct horse battery staple", secretValue(t, c, "my-bot-my-secret", "token"))
+	assert.NotContains(t, out.String(), "How should this value be stored", "the follow-up is not offered where it cannot be honored")
 }

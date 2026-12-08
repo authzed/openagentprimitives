@@ -41,5 +41,17 @@ single pasted value is asked for directly instead.
   `llmagent.ErrNoLLMProvider`. An OAuth bundle or a kubeconfig is never taken
   from one pasted line, and a run told not to prompt is refused before either
   the agent or the fallback is reached.
+- **A value nothing describes is not stored flattened without being asked
+  about.** The fallback's field is hidden and holds one line, so a multi-line
+  paste arrives with its line breaks turned into spaces. A provider's declared
+  format catches that; an inline-prompt requirement has none. There, a value
+  containing whitespace is followed by one question — keep it as one line, or
+  enter it again in a multi-line field, which shows the value on screen — and
+  `pasteFlow.Result` refuses to store such a value without that answer. The
+  question defaults to re-entering, which cannot store anything unnoticed. A
+  re-entered value keeps its interior line breaks and ends in exactly one
+  newline. Off a terminal the re-entry is not offered, because a multi-line
+  field reads a single line there: the value is stored as the one line it
+  arrived on.
 - The engine describes flows as screens and lets `pkg/cli/tui` present them — no
   flow owns terminal I/O.
