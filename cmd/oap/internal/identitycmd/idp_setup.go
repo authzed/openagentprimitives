@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	// Blank imports register the idp kinds.
@@ -287,19 +288,29 @@ func ApplySecret(ctx context.Context, c client.Client, secret *corev1.Secret) er
 }
 
 // ApplyClusterIdentityProvider creates or replaces-spec on ClusterIdentityProvider "default".
+//
+// The update is a read-modify-write, and the provider's own controller writes
+// status conditions to the same object whenever it validates it — which is
+// exactly when a setup is being re-run. Either write can land between this
+// function's read and its update, so a resourceVersion conflict re-reads the
+// object and re-applies the spec rather than failing the command with "object
+// was modified". The spec written is the caller's on every attempt; only the
+// resourceVersion (and whatever status the controller wrote) is refreshed.
 func ApplyClusterIdentityProvider(ctx context.Context, c client.Client, spec spiceboxv1alpha1.ClusterIdentityProviderSpec) error {
 	name := spiceboxv1alpha1.ClusterIdentityProviderName
-	existing := &spiceboxv1alpha1.ClusterIdentityProvider{}
-	err := c.Get(ctx, types.NamespacedName{Name: name}, existing)
-	if apierrors.IsNotFound(err) {
-		return c.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec:       spec,
-		})
-	}
-	if err != nil {
-		return err
-	}
-	existing.Spec = spec
-	return c.Update(ctx, existing)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing := &spiceboxv1alpha1.ClusterIdentityProvider{}
+		err := c.Get(ctx, types.NamespacedName{Name: name}, existing)
+		if apierrors.IsNotFound(err) {
+			return c.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec:       spec,
+			})
+		}
+		if err != nil {
+			return err
+		}
+		existing.Spec = spec
+		return c.Update(ctx, existing)
+	})
 }
