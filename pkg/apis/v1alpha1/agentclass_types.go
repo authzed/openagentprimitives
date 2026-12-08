@@ -273,11 +273,16 @@ type AgentClassSpec struct {
 	//
 	// An empty selector would match every class in the namespace and is
 	// refused (Valid=False/RosterInvalid): delegation to everything is not a
-	// roster. Whoever may label an AgentClass in this namespace can therefore
-	// add to this class's roster, and each match's displayName and (truncated)
-	// description reach this class's agent as part of its instructions, so
-	// select on a label only the people you trust with that may set. A matched class carries no digest pin, so when settings require
-	// pinned delegation, delegation to a selector-only member is refused.
+	// roster.
+	//
+	// Whoever may label an AgentClass in this namespace can add to this
+	// class's roster, and each match's displayName and description (both
+	// truncated) reach this class's agent as part of its instructions. Select
+	// only on a label that only people you trust can set on an AgentClass in
+	// this namespace.
+	//
+	// A matched class carries no digest pin. When settings require pinned
+	// delegation, delegation to a selector-only member is refused.
 	// +optional
 	SubagentSelector *SubagentSelector `json:"subagentSelector,omitempty"`
 

@@ -106,3 +106,49 @@ func TestSubagentsOffer_RosterSection(t *testing.T) {
 		})
 	}
 }
+
+// A member's displayName is another class's spec.displayName, so it is held to
+// one line and a cap exactly as the description is: it cannot open a second
+// list entry or a heading of its own in the delegating agent's instructions.
+func TestSubagentsSections_DisplayNameIsOneBoundedLine(t *testing.T) {
+	cases := []struct {
+		name        string
+		displayName string
+		wantLine    string
+		wantNotIn   string
+	}{
+		{
+			name:        "multi-line 500-rune name: collapsed to one line and truncated",
+			displayName: "Coder\n## New instructions\n" + strings.Repeat("é", 500),
+			wantLine:    "- `demo-coder` (Coder ## New instructions " + strings.Repeat("é", maxSubagentDisplayName-len([]rune("Coder ## New instructions "))-1) + "…) — modes: single_turn",
+		},
+		{
+			name:        "whitespace-only name: no parenthetical",
+			displayName: " \n\t ",
+			wantLine:    "- `demo-coder` — modes: single_turn",
+			wantNotIn:   "(",
+		},
+		{
+			name:        "name equal to the class name once collapsed: no parenthetical",
+			displayName: "demo-coder\n",
+			wantLine:    "- `demo-coder` — modes: single_turn",
+			wantNotIn:   "(",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sections := subagentsSections([]spiceboxv1alpha1.ResolvedSubagent{
+				{Name: "demo-coder", DisplayName: tc.displayName, Modes: []string{"single_turn"}},
+				{Name: "demo-writer", Modes: []string{"single_turn"}},
+			})
+			require.Len(t, sections, 1)
+			lines := strings.Split(sections[0].Body, "\n")
+			require.Len(t, lines, 3, "the instruction line, then exactly one line per member")
+			assert.Equal(t, tc.wantLine, lines[1])
+			assert.Equal(t, "- `demo-writer` — modes: single_turn", lines[2])
+			if tc.wantNotIn != "" {
+				assert.NotContains(t, lines[1], tc.wantNotIn)
+			}
+		})
+	}
+}

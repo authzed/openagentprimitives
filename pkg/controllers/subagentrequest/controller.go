@@ -539,7 +539,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	tierEff, _ := settings.Resolve(settings.Inputs{Cluster: clusterSpec, Namespace: nsSpec})
 	pins := parentClass.Spec.RosterPins()[sr.Spec.Class]
 	if tierEff.RequireSubagentDigestPins && len(pins) == 0 {
-		if !onRoster(parentClass, sr.Spec.Class) {
+		// The selector is only to blame for a class it actually matched. A
+		// workshop child is off the roster too, but R1 admitted it, not a
+		// selector, and the parent may not declare one at all.
+		if selected && !onRoster(parentClass, sr.Spec.Class) {
 			return r.deny(ctx, &sr, "DigestPinRequired",
 				fmt.Sprintf("settings require digest-pinned delegation, but %q reaches %q only through spec.subagentSelector, which pins nothing; name it with a pin in spec.subagents",
 					parentClass.Name, sr.Spec.Class))

@@ -116,6 +116,12 @@ const subagentsSectionTitle = "Agents you can delegate to"
 // room for a second set of instructions.
 const maxSubagentDescription = 200
 
+// maxSubagentDisplayName caps each member's display name in the roster section,
+// for the same reason: it is another class's spec.displayName, and the CRD puts
+// no length on it. A name is a label, so it gets far less room than a
+// description.
+const maxSubagentDisplayName = 60
+
 // oneLine collapses s onto one line and truncates it to limit runes, marking a
 // cut with an ellipsis.
 func oneLine(s string, limit int) string {
@@ -139,8 +145,8 @@ func subagentsSections(members []v1.ResolvedSubagent) []PromptSection {
 		"if none fits, do the work yourself or say so.\n")
 	for _, m := range members {
 		fmt.Fprintf(&b, "- `%s`", m.Name)
-		if m.DisplayName != "" && m.DisplayName != m.Name {
-			fmt.Fprintf(&b, " (%s)", m.DisplayName)
+		if dn := oneLine(m.DisplayName, maxSubagentDisplayName); dn != "" && dn != m.Name {
+			fmt.Fprintf(&b, " (%s)", dn)
 		}
 		if d := oneLine(m.Description, maxSubagentDescription); d != "" {
 			fmt.Fprintf(&b, ": %s", d)
