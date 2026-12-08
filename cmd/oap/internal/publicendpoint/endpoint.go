@@ -92,6 +92,9 @@ type createdPrerequisite struct {
 	kind            string
 	name, namespace string
 	uid             types.UID
+	// resourceVersion is the version observed when the object was recorded, and
+	// is set only for a kind that pinsResourceVersion. Empty means rollback
+	// identifies the object by UID alone.
 	resourceVersion string
 }
 
@@ -120,9 +123,10 @@ func (a *AppliedWebdOnDemand) recordObserved(ctx context.Context, c client.Clien
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
-		// Retain the identity Create returned. Its resourceVersion may be stale,
-		// but that only makes the guarded rollback refuse to delete; it can
-		// never widen cleanup to a replacement object.
+		// Retain the identity Create returned. Its UID is what rollback's
+		// precondition is made of, so cleanup still cannot widen to a
+		// replacement object; a stale resourceVersion, where one is pinned,
+		// only makes that rollback refuse.
 		a.record(kind, created)
 		return fmt.Errorf("observe created %s %s/%s for rollback: %w",
 			kind, created.GetNamespace(), created.GetName(), err)
@@ -139,11 +143,34 @@ func (a *AppliedWebdOnDemand) record(kind string, obj client.Object) {
 	if a == nil || obj == nil {
 		return
 	}
-	a.created = append(a.created, createdPrerequisite{
-		kind: kind, name: obj.GetName(), namespace: obj.GetNamespace(),
-		uid: obj.GetUID(), resourceVersion: obj.GetResourceVersion(),
-	})
+	created := createdPrerequisite{kind: kind, name: obj.GetName(), namespace: obj.GetNamespace(), uid: obj.GetUID()}
+	if pinsResourceVersion(kind) {
+		created.resourceVersion = obj.GetResourceVersion()
+	}
+	a.created = append(a.created, created)
 }
+
+// pinsResourceVersion reports whether rollback also requires a prerequisite of
+// this kind to be UNCHANGED since it was recorded, on top of being the same
+// object.
+//
+// UID is the identity check, and it is sufficient on its own to keep cleanup
+// from ever touching an object this run did not create. A resourceVersion
+// precondition asks a second, different question — has anybody written to it
+// since — and whether that is worth asking depends on who writes.
+//
+// A PublicEndpoint is written by its own controller as a matter of course: it
+// adds a finalizer, and it rewrites status on every transition, including each
+// retry of a tunnel the provider will not open. Pinning the version there made
+// rollback succeed only when the controller happened to be idle between the
+// receipt and the delete, and a failed install is exactly when it is not. The
+// loser of that race left the half-created endpoint on the cluster.
+//
+// The credential Secret has no controller. A write to it after this run created
+// it is a person's — a token rotated by hand — and deleting that would discard
+// a credential somebody deliberately supplied, so the change is refused and
+// reported instead.
+func pinsResourceVersion(kind string) bool { return kind == "Secret" }
 
 func prerequisiteObject(kind, namespace, name string) (client.Object, error) {
 	switch kind {
@@ -157,8 +184,9 @@ func prerequisiteObject(kind, namespace, name string) (client.Object, error) {
 }
 
 // Rollback deletes only prerequisites created by the Apply that produced this
-// receipt. UID and resourceVersion preconditions prevent cleanup from deleting
-// an object another actor replaced or changed after it was observed.
+// receipt. A UID precondition on every delete keeps cleanup from removing an
+// object another actor put there under the same name; see pinsResourceVersion
+// for which kinds must also be unchanged since they were recorded.
 func (a *AppliedWebdOnDemand) Rollback(ctx context.Context, c client.Client) error {
 	if a == nil {
 		return nil
@@ -171,8 +199,11 @@ func (a *AppliedWebdOnDemand) Rollback(ctx context.Context, c client.Client) err
 			errs = append(errs, fmt.Errorf("rollback endpoint prerequisite: %w", err))
 			continue
 		}
-		uid, rv := created.uid, created.resourceVersion
-		err = c.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+		preconditions := client.Preconditions{UID: &created.uid}
+		if created.resourceVersion != "" {
+			preconditions.ResourceVersion = &created.resourceVersion
+		}
+		err = c.Delete(ctx, obj, preconditions)
 		if err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("rollback endpoint prerequisite: delete %s %s/%s: %w",
 				created.kind, created.namespace, created.name, err))
@@ -596,8 +627,9 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 		timeout.Round(time.Second), WebdName)
 
 	// What the last poll saw, so the refusal can say what did not happen rather
-	// than only that it did not happen in time.
-	lastSeen := "the endpoint was never read"
+	// than only that it did not happen in time, and so its advice follows the
+	// reason the controller gave rather than a guess at the usual one.
+	lastSeen, lastReason := "the endpoint was never read", ""
 	pollErr := wait.PollUntilContextTimeout(ctx, publicEndpointPollInterval, timeout, true,
 		func(ctx context.Context) (bool, error) {
 			var pe v1alpha1.PublicEndpoint
@@ -607,12 +639,12 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 					// Keep polling and let the bound speak: something else is
 					// writing this cluster, and a hard failure here would name
 					// the wrong cause.
-					lastSeen = "the endpoint is no longer on the cluster"
+					lastSeen, lastReason = "the endpoint is no longer on the cluster", ""
 					return false, nil
 				}
 				return false, fmt.Errorf("get PublicEndpoint %s: %w", WebdName, err)
 			}
-			lastSeen = describePublicEndpointState(&pe)
+			lastSeen, lastReason = describePublicEndpointState(&pe), notReadyReason(&pe)
 			if pe.Status.Phase == v1alpha1.PublicEndpointPhaseReady && pe.Status.URL != "" {
 				cliout.Info(out, "  PublicEndpoint %s is Ready at %s", WebdName, pe.Status.URL)
 				return true, nil
@@ -626,11 +658,50 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 		return pollErr
 	}
 	return fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
-		"without one this cluster has no address a webhook provider can deliver to. "+
-		"Most often the tunnel has no credential yet: put an ngrok authtoken in Secret %s/%s under key %q "+
-		"(or export %s and re-run), then check `kubectl get publicendpoint %s -o yaml`",
-		WebdName, timeout.Round(time.Second), lastSeen,
-		cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv, WebdName)
+		"without one this cluster has no address a webhook provider can deliver to. %s",
+		WebdName, timeout.Round(time.Second), lastSeen, notReadyAdvice(lastReason))
+}
+
+// notReadyReason is the reason the controller recorded for the endpoint not
+// being Ready, or empty when it has recorded none.
+func notReadyReason(pe *v1alpha1.PublicEndpoint) string {
+	cond := meta.FindStatusCondition(pe.Status.Conditions, v1alpha1.PublicEndpointConditionReady)
+	if cond == nil || cond.Status == metav1.ConditionTrue {
+		return ""
+	}
+	return cond.Reason
+}
+
+// notReadyAdvice is what to do about a wait that ran out, chosen by the reason
+// the controller recorded when the wait ended.
+//
+// It reads the REASON and never the message. The reason is the controller's own
+// closed vocabulary; the message under TunnelStartFailed is the provider's
+// error text, which is not ours to parse and changes without notice.
+//
+// That is also why a provider turning the credential down is not told apart
+// from a provider outage or a session limit here: the controller reports all
+// three as TunnelStartFailed, and retries all three. The advice says what is
+// known — a credential was presented and the tunnel did not open — and leaves
+// the provider's own sentence, already quoted in the refusal, to say which.
+// What it must not do is tell an operator who supplied a credential that the
+// tunnel has none.
+func notReadyAdvice(reason string) string {
+	look := fmt.Sprintf("check `kubectl get publicendpoint %s -o yaml`", WebdName)
+	switch reason {
+	case v1alpha1.ReasonPublicEndpointAuthTokenMissing:
+		return fmt.Sprintf("The tunnel has no credential: put an ngrok authtoken in Secret %s/%s under key %q "+
+			"(or export %s and re-run), then %s",
+			cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv, look)
+	case v1alpha1.ReasonPublicEndpointTunnelFailed:
+		return fmt.Sprintf("The tunnel has a credential and the provider did not open it; the message above is "+
+			"the provider's. If it turns the credential down, supply a valid ngrok authtoken and re-run: in Secret "+
+			"%s/%s under key %q when that Secret holds one, because a stored token is used in preference to %s, "+
+			"and in %s otherwise. For anything else, %s and the operator's logs",
+			cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv, ngrokAuthTokenEnv, look)
+	default:
+		return fmt.Sprintf("The state above is as far as the endpoint got; %s and the operator's logs", look)
+	}
 }
 
 // describePublicEndpointState renders what an endpoint's status says, for a

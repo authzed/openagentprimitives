@@ -19,6 +19,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -561,25 +562,132 @@ func TestWebdOnDemandPlanRollbackDeletesOnlyPrerequisitesCreatedByThisApply(t *t
 	}, &corev1.Secret{})))
 }
 
-func TestWebdOnDemandPlanRollbackRefusesAChangedPrerequisite(t *testing.T) {
-	t.Setenv(ngrokAuthTokenEnv, "private-precondition-token")
-	ctx := context.Background()
-	c := fake.NewClientBuilder().WithScheme(kube.Scheme).
-		WithObjects(externalURLConfigMap(demoDesktopURL)).Build()
-	planned, err := PrepareWebdOnDemand(ctx, c, cloud.MustFor(cloud.KeyDesktop), nil)
-	require.NoError(t, err)
-	receipt, err := planned.Apply(ctx, &bytes.Buffer{}, c, cloud.MustFor(cloud.KeyDesktop), time.Millisecond)
-	require.Error(t, err)
+// apiserverIdentity gives the fake client the two halves of object identity an
+// apiserver has and it lacks: every created object gets a distinct UID, and a
+// delete carrying a UID precondition is refused when the object under that name
+// is a different one. Rollback's whole safety argument is about identity, so a
+// fixture in which every UID is empty and every UID precondition passes cannot
+// tell "the object this run created" from "an object of the same name".
+func apiserverIdentity() interceptor.Funcs {
+	var n int
+	return interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			n++
+			obj.SetUID(types.UID(fmt.Sprintf("fixture-uid-%d", n)))
+			return c.Create(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			var applied client.DeleteOptions
+			applied.ApplyOptions(opts)
+			if applied.Preconditions != nil && applied.Preconditions.UID != nil {
+				current, ok := obj.DeepCopyObject().(client.Object)
+				if !ok {
+					return fmt.Errorf("fixture: %T is not a client.Object", obj)
+				}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+					return err
+				}
+				if current.GetUID() != *applied.Preconditions.UID {
+					return apierrors.NewConflict(schema.GroupResource{Resource: "fixture"}, obj.GetName(),
+						fmt.Errorf("Precondition failed: UID in precondition: %s, UID in object meta: %s",
+							*applied.Preconditions.UID, current.GetUID()))
+				}
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	}
+}
 
-	var changed v1alpha1.PublicEndpoint
-	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: WebdName}, &changed))
-	changed.Annotations = map[string]string{"changed-after-resolution": "true"}
-	require.NoError(t, c.Update(ctx, &changed))
+// TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn is what a failed install
+// leaves behind. The receipt is taken when the wait ends; the rollback runs
+// later, and in between the endpoint's own controller keeps writing to it.
+//
+// The endpoint is identified by UID alone. Its controller adds a finalizer and
+// rewrites status on every transition — a failed open retries, and each retry
+// passes through TunnelOpening and back — so a resourceVersion precondition on
+// it is a precondition that the controller happened to be idle, and losing that
+// race leaked the half-created endpoint. The credential Secret has no
+// controller writing to it, so a change there is a person's, and it is kept.
+func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
+	endpointKey := types.NamespacedName{Name: WebdName}
+	secretKey := types.NamespacedName{Namespace: cloud.WebdServiceNamespace, Name: NgrokAuthTokenSecret}
 
-	err = receipt.Rollback(ctx, c)
-	require.ErrorContains(t, err, "ResourceVersion")
-	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: WebdName}, &v1alpha1.PublicEndpoint{}),
-		"a prerequisite changed after observation is never an authorized rollback target")
+	cases := []struct {
+		name string
+		// between is what happens on the cluster after Apply returned its
+		// receipt and before Rollback runs.
+		between        func(t *testing.T, ctx context.Context, c client.Client)
+		wantErr        string
+		endpointRemain bool
+		secretRemain   bool
+	}{
+		{
+			name: "the controller wrote status to the endpoint: the endpoint and the Secret are both removed",
+			between: func(t *testing.T, ctx context.Context, c client.Client) {
+				var pe v1alpha1.PublicEndpoint
+				require.NoError(t, c.Get(ctx, endpointKey, &pe))
+				pe.Status.Phase = v1alpha1.PublicEndpointPhaseFailed
+				pe.Status.Conditions = []metav1.Condition{{
+					Type:    v1alpha1.PublicEndpointConditionReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  v1alpha1.ReasonPublicEndpointTunnelFailed,
+					Message: "open ngrok tunnel: the provider refused the session",
+				}}
+				require.NoError(t, c.Update(ctx, &pe))
+			},
+		},
+		{
+			name: "the endpoint was deleted and recreated by someone else: the replacement is refused and left alone",
+			between: func(t *testing.T, ctx context.Context, c client.Client) {
+				var pe v1alpha1.PublicEndpoint
+				require.NoError(t, c.Get(ctx, endpointKey, &pe))
+				require.NoError(t, c.Delete(ctx, &pe))
+				require.NoError(t, c.Create(ctx, &v1alpha1.PublicEndpoint{
+					ObjectMeta: metav1.ObjectMeta{Name: WebdName},
+					Spec:       pe.Spec,
+				}))
+			},
+			wantErr:        "UID",
+			endpointRemain: true,
+		},
+		{
+			name: "the credential Secret was edited after this run created it: the edit is refused and kept",
+			between: func(t *testing.T, ctx context.Context, c client.Client) {
+				var sec corev1.Secret
+				require.NoError(t, c.Get(ctx, secretKey, &sec))
+				sec.Data[NgrokAuthTokenKey] = []byte("rotated-by-hand")
+				require.NoError(t, c.Update(ctx, &sec))
+			},
+			wantErr:      "ResourceVersion",
+			secretRemain: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(ngrokAuthTokenEnv, "private-precondition-token")
+			ctx := context.Background()
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).
+				WithObjects(externalURLConfigMap(demoDesktopURL)).
+				WithInterceptorFuncs(apiserverIdentity()).Build()
+			planned, err := PrepareWebdOnDemand(ctx, c, cloud.MustFor(cloud.KeyDesktop), nil)
+			require.NoError(t, err)
+			receipt, err := planned.Apply(ctx, &bytes.Buffer{}, c, cloud.MustFor(cloud.KeyDesktop), time.Millisecond)
+			require.Error(t, err, "nothing in this fixture publishes a URL")
+
+			tc.between(t, ctx, c)
+			err = receipt.Rollback(ctx, c)
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr, "a refused cleanup is reported, never dropped")
+			}
+			assert.Equal(t, tc.endpointRemain, c.Get(ctx, endpointKey, &v1alpha1.PublicEndpoint{}) == nil,
+				"whether webd's PublicEndpoint is still on the cluster")
+			assert.Equal(t, tc.secretRemain, c.Get(ctx, secretKey, &corev1.Secret{}) == nil,
+				"whether the tunnel credential Secret is still on the cluster")
+		})
+	}
 }
 
 func TestWebdOnDemandPlanRollbackNeverTargetsPreexistingObjects(t *testing.T) {
@@ -738,29 +846,83 @@ func TestEnsureWebdOnDemand_RefusesWhenTheConfigMapIsMissing(t *testing.T) {
 // only half of it: a refusal that says "it did not become ready" and stops has
 // told the operator nothing they could act on. The Ready condition's reason and
 // message are where the controller puts the actionable half.
+//
+// The advice follows the REASON the controller recorded, and the rows that
+// matter are the ones where a credential was supplied. Telling an operator
+// whose token the provider turned down that "the tunnel has no credential yet"
+// sends them to add the thing they already added.
+//
+// Every row runs out the bound rather than ending early: the controller retries
+// each of these states and reports none of them as final.
 func TestAwaitWebdReady_TimesOutSayingWhatTheEndpointWasLeftDoing(t *testing.T) {
-	ctx := context.Background()
-	pending := &v1alpha1.PublicEndpoint{
-		ObjectMeta: metav1.ObjectMeta{Name: WebdName},
-		Status: v1alpha1.PublicEndpointStatus{
-			Phase: v1alpha1.PublicEndpointPhasePending,
+	const missingCredentialClaim = "has no credential"
+	notReady := func(phase, reason, message string) v1alpha1.PublicEndpointStatus {
+		return v1alpha1.PublicEndpointStatus{
+			Phase: phase,
 			Conditions: []metav1.Condition{{
-				Type:    v1alpha1.PublicEndpointConditionReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  v1alpha1.ReasonPublicEndpointAuthTokenMissing,
-				Message: "no token in the referenced Secret key",
+				Type: v1alpha1.PublicEndpointConditionReady, Status: metav1.ConditionFalse,
+				Reason: reason, Message: message,
 			}},
+		}
+	}
+	cases := []struct {
+		name        string
+		status      v1alpha1.PublicEndpointStatus
+		contains    []string
+		notContains []string
+	}{
+		{
+			name: "no credential resolves: times out saying so, and where one goes",
+			status: notReady(v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointAuthTokenMissing,
+				"no token in the referenced Secret key"),
+			contains: []string{
+				v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointAuthTokenMissing,
+				missingCredentialClaim, NgrokAuthTokenSecret, ngrokAuthTokenEnv,
+			},
+		},
+		{
+			name: "the provider did not open the tunnel: times out with the provider's message and no missing-credential claim",
+			status: notReady(v1alpha1.PublicEndpointPhaseFailed, v1alpha1.ReasonPublicEndpointTunnelFailed,
+				"open ngrok tunnel to webd: fixture provider refusal"),
+			contains: []string{
+				v1alpha1.PublicEndpointPhaseFailed, v1alpha1.ReasonPublicEndpointTunnelFailed,
+				"fixture provider refusal", "the provider did not open", NgrokAuthTokenSecret, ngrokAuthTokenEnv,
+			},
+			notContains: []string{missingCredentialClaim},
+		},
+		{
+			name: "the tunnel is still opening: waits out the bound and makes no claim about the credential",
+			status: notReady(v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointTunnelOpening,
+				"another reconcile is already opening this endpoint's tunnel"),
+			contains:    []string{v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointTunnelOpening},
+			notContains: []string{missingCredentialClaim, "the provider did not open"},
+		},
+		{
+			name:        "the controller has not reconciled it yet: waits out the bound and makes no claim about the credential",
+			status:      v1alpha1.PublicEndpointStatus{},
+			contains:    []string{"not yet reconciled"},
+			notContains: []string{missingCredentialClaim, "the provider did not open"},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(pending).Build()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pe := &v1alpha1.PublicEndpoint{ObjectMeta: metav1.ObjectMeta{Name: WebdName}, Status: tc.status}
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(pe).Build()
 
-	err := awaitWebdReady(ctx, &bytes.Buffer{}, c, 50*time.Millisecond)
+			err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, 50*time.Millisecond)
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "public endpoint")
-	assert.Contains(t, err.Error(), v1alpha1.PublicEndpointPhasePending, "the phase it was left in")
-	assert.Contains(t, err.Error(), v1alpha1.ReasonPublicEndpointAuthTokenMissing, "and why")
-	assert.Contains(t, err.Error(), NgrokAuthTokenSecret, "and where to put the thing that fixes it")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "public endpoint")
+			assert.Contains(t, err.Error(), "did not publish a URL within")
+			assert.Contains(t, err.Error(), "kubectl get publicendpoint "+WebdName, "every refusal says where to look")
+			for _, want := range tc.contains {
+				assert.Contains(t, err.Error(), want)
+			}
+			for _, unwanted := range tc.notContains {
+				assert.NotContains(t, err.Error(), unwanted)
+			}
+		})
+	}
 }
 
 // TestAwaitWebdReady_ReturnsAsSoonAsTheURLIsPublished, so the bound above is

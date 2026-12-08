@@ -724,7 +724,8 @@ func clusterKindOrWarn(ctx context.Context, kb *kube.Bundle, out io.Writer) clou
 // install that was about to work.
 //
 // It is a bound rather than an absence of one because the OTHER outcome is
-// permanent: a cluster with no tunnel credential never reaches Ready at all.
+// open-ended: a tunnel the provider will not open is retried by the endpoint's
+// controller for as long as the endpoint exists, and never reaches Ready.
 const publicEndpointReadyTimeout = 3 * time.Minute
 
 // prepareWebhookAddress decides whether this cluster's tunnel is opened for
