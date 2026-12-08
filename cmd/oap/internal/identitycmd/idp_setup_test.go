@@ -432,6 +432,55 @@ func TestApplyClusterIdentityProvider_StatusWriteBetweenReadAndUpdate_Retries(t 
 	assert.Equal(t, spiceboxv1alpha1.ConditionIdPValid, got.Status.Conditions[0].Type)
 }
 
+// TestApplySecret_AdoptionWriteBetweenReadAndUpdate_Retries: the provider's
+// controller adopts the client-secret Secret its spec references, which is a
+// metadata write to the very Secret a re-run of setup is updating. Staged here
+// between the command's read and its update, that write must be absorbed: the
+// new secret material lands, the adoption survives, and the caller sees no
+// "object was modified".
+func TestApplySecret_AdoptionWriteBetweenReadAndUpdate_Retries(t *testing.T) {
+	const adoptedLabel = "example.test/adopted-by"
+	key := types.NamespacedName{Name: "idp-oidc", Namespace: externalurl.Namespace}
+	existing := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"client_secret": []byte("old-secret")},
+	}
+	var updates int
+	c := fake.NewClientBuilder().
+		WithScheme(aptest.Scheme(t)).
+		WithObjects(existing).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					updates++
+					if updates == 1 {
+						// The controller's adoption wins the race: the Secret
+						// this update was built from is now stale.
+						var adopted corev1.Secret
+						require.NoError(t, cl.Get(ctx, key, &adopted))
+						adopted.Labels = map[string]string{adoptedLabel: "default"}
+						require.NoError(t, cl.Update(ctx, &adopted), "the staged adoption write must land")
+					}
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	require.NoError(t, ApplySecret(context.Background(), c, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"client_secret": []byte("new-secret")},
+	}), "a concurrent metadata write must be retried, not surfaced as a conflict")
+	assert.Equal(t, 2, updates, "the first update conflicts; the retry re-reads and succeeds")
+
+	var got corev1.Secret
+	require.NoError(t, c.Get(context.Background(), key, &got))
+	assert.Equal(t, []byte("new-secret"), got.Data["client_secret"], "the caller's secret material must be the one applied")
+	assert.Equal(t, "default", got.Labels[adoptedLabel], "the controller's adoption must survive the retried update")
+}
+
 // TestIdpSetup_SecretProbeError_Returns verifies that a non-NotFound error
 // probing the existing client-secret Secret is surfaced (not swallowed as
 // "secret absent").
