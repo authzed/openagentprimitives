@@ -281,11 +281,13 @@ func runRequirement(
 			return fmt.Errorf("setup: requirement %q has no provider and no inline prompt", r.SuggestedName)
 		}
 		// Inline-prompt path: no builtin provider, use the LLM-driven agent with
-		// the toolkit's inline prompt as system-prompt context.
+		// the toolkit's inline prompt as system-prompt context. The step line
+		// says "trying", here and below: whether the agent can start is not
+		// known until runAssistedSetup has asked for an LLM provider.
 		if err := refuseAssistedSetup(req, r); err != nil {
 			return err
 		}
-		req.step("→ " + r.SuggestedName + ": no builtin provider; using LLM-driven setup agent (inline prompt) …")
+		req.step("→ " + r.SuggestedName + ": no builtin provider; trying the LLM-driven setup agent (inline prompt) …")
 		return runAssistedSetup(ctx, c, req, nil, kind, target, matchStr, r)
 	}
 	prov, ok := provider.ByID(r.ProviderID)
@@ -299,7 +301,7 @@ func runRequirement(
 		if err := refuseAssistedSetup(req, r); err != nil {
 			return err
 		}
-		req.step("→ " + r.SuggestedName + ": provider \"" + prov.ID + "\" has no builtin; using LLM-driven setup agent …")
+		req.step("→ " + r.SuggestedName + ": provider \"" + prov.ID + "\" has no builtin; trying the LLM-driven setup agent …")
 		return runAssistedSetup(ctx, c, req, prov, kind, target, matchStr, r)
 	}
 

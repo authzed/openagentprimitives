@@ -33,9 +33,9 @@ func TestPasteFlowResultFailsClosed(t *testing.T) {
 		name string
 		st   *tui.State
 	}{
-		{name: "nil State", st: nil},
-		{name: "unanswered State", st: tui.NewState()},
-		{name: "blank answer", st: blank},
+		{name: "nil State: refused, nothing stored", st: nil},
+		{name: "unanswered State: refused, nothing stored", st: tui.NewState()},
+		{name: "blank answer: refused, nothing stored", st: blank},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,27 +56,55 @@ func TestPasteFlowResultFailsClosed(t *testing.T) {
 }
 
 // TestPasteGuidanceFitsTheNoteWidth guards the lines this package composes.
-// The provider's own instructions are exempt, which is why the request here
-// carries a provider with none.
+// The provider's own instructions are exempt, which is why the provider here
+// carries none.
 func TestPasteGuidanceFitsTheNoteWidth(t *testing.T) {
-	req := builtins.Request{
-		Provider: &provider.Provider{ID: "some-api-key", Shape: "bearer"},
-		Requirement: authkind.CredentialRequirement{
-			SuggestedName: "a-credential-with-a-long-name",
-			Inject:        authkind.Injection{EnvVar: "A_RATHER_LONG_ENVIRONMENT_VARIABLE_NAME"},
-		},
-		IdentityName: "demo-bot",
-	}
-	screens, err := pasteFlow{}.Screens(context.Background(), req)
-	require.NoError(t, err)
+	const sourceHint = "whoever supplied this"
 
-	var out bytes.Buffer
-	_, err = tui.Run(context.Background(), screens, tui.Options{
-		Theme: tui.NewTheme(tui.Caps{}),
-		In:    strings.NewReader("a-value\n"),
-		Out:   &out,
-	})
-	require.NoError(t, err)
-	assert.Empty(t, tui.RailedNoteBudget().Overflows(out.String()))
-	assert.Contains(t, out.String(), "A_RATHER_LONG_ENVIRONMENT_VARIABLE_NAME")
+	cases := []struct {
+		name     string
+		provider *provider.Provider
+		check    func(t *testing.T, out string)
+	}{
+		{
+			name:     "a provider with no instructions: fits, and no source hint is invented for it",
+			provider: &provider.Provider{ID: "some-api-key", Shape: "bearer"},
+			check: func(t *testing.T, out string) {
+				assert.NotContains(t, out, sourceHint)
+			},
+		},
+		{
+			name:     "no provider: fits, and says where the value comes from",
+			provider: nil,
+			check: func(t *testing.T, out string) {
+				assert.Contains(t, out, sourceHint)
+				assert.Contains(t, out, "documentation")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := builtins.Request{
+				Provider: tc.provider,
+				Requirement: authkind.CredentialRequirement{
+					SuggestedName: "a-credential-with-a-long-name",
+					Inject:        authkind.Injection{EnvVar: "A_RATHER_LONG_ENVIRONMENT_VARIABLE_NAME"},
+				},
+				IdentityName: "demo-bot",
+			}
+			screens, err := pasteFlow{}.Screens(context.Background(), req)
+			require.NoError(t, err)
+
+			var out bytes.Buffer
+			_, err = tui.Run(context.Background(), screens, tui.Options{
+				Theme: tui.NewTheme(tui.Caps{}),
+				In:    strings.NewReader("a-value\n"),
+				Out:   &out,
+			})
+			require.NoError(t, err)
+			assert.Empty(t, tui.RailedNoteBudget().Overflows(out.String()))
+			assert.Contains(t, out.String(), "A_RATHER_LONG_ENVIRONMENT_VARIABLE_NAME")
+			tc.check(t, out.String())
+		})
+	}
 }

@@ -104,7 +104,9 @@ func (pasteFlow) Verify(context.Context, builtins.VerifyRequest) (builtins.Verif
 
 // pasteGuidance is what the user reads above the field: which credential this
 // is and what reads it, followed by the provider's own verbatim instructions
-// for obtaining one when it has any.
+// for obtaining one when it has any. A requirement with no provider has nobody
+// to supply instructions, and its InlinePrompt is not for the user (see
+// Screens), so it gets one line saying where such a value comes from.
 //
 // The provider's instructions are prose we do not author and do not reflow — a
 // line that wraps is untidy, not broken. What this function composes itself is
@@ -116,7 +118,10 @@ func pasteGuidance(req builtins.Request) string {
 		// The name on a line of its own: it is as long as its toolkit made it.
 		fmt.Fprintf(&b, "The agent's tools read it as:\n  %s\n", env)
 	}
-	if req.Provider != nil && strings.TrimSpace(req.Provider.Instructions) != "" {
+	switch {
+	case req.Provider == nil:
+		b.WriteString("\nGet the value from whoever supplied this\ntoolkit, or from its documentation.\n")
+	case strings.TrimSpace(req.Provider.Instructions) != "":
 		b.WriteString("\n")
 		b.WriteString(strings.TrimRight(req.Provider.Instructions, "\n"))
 		b.WriteString("\n")

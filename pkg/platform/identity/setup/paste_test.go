@@ -90,6 +90,15 @@ func TestEnginePastesWhenThereIsNoLLMProvider(t *testing.T) {
 		"no second Secret under the convention name")
 
 	assert.Contains(t, out.String(), "asking for the value directly", "the run must say why it is asking")
+	// The agent is announced as an attempt, so the line saying it is
+	// unavailable does not contradict the one before it.
+	tried := strings.Index(out.String(), "trying the LLM-driven setup agent")
+	unavailable := strings.Index(out.String(), "the LLM-driven setup agent is unavailable")
+	require.NotEqual(t, -1, tried, "the attempt is announced\n%s", out.String())
+	require.NotEqual(t, -1, unavailable, "the fallback is announced\n%s", out.String())
+	assert.Less(t, tried, unavailable, "the attempt is announced before the fallback")
+	assert.NotContains(t, out.String(), "using LLM-driven setup agent",
+		"the run must not claim to be using an agent that never started")
 	assert.Contains(t, out.String(), "sk-ant-api", "the provider's own instructions are shown")
 	assert.NotContains(t, out.String(), pastedAPIKey, "the value must never be written to the terminal")
 }
@@ -173,6 +182,7 @@ func TestEnginePasteFallbackCoversInlinePromptRequirements(t *testing.T) {
 
 	assert.Equal(t, value, secretValue(t, c, "my-bot-my-secret", "token"))
 	assert.Contains(t, out.String(), "MY_SECRET", "the user is told what the value is for")
+	assert.Contains(t, out.String(), "whoever supplied this", "the user is told where such a value comes from")
 	assert.NotContains(t, out.String(), inlinePrompt, "the inline prompt is written for the agent, not the user")
 	assert.NotContains(t, out.String(), value, "the value must never be written to the terminal")
 }
