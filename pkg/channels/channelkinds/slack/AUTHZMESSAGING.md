@@ -130,8 +130,13 @@ A request that sets `Audience.PublicNote` (`tool_approval`,
 - **Review opens a modal, and only for someone who may decide.** The listener
   asks the decision pipe (`channelkinds.InteractionReviewer`), which runs the
   same checks a decision click meets. An eligible clicker gets the full card,
-  its details and the decision buttons in a modal; anyone else gets a private
-  refusal and no part of the card. Nothing private is posted in the thread.
+  its details and the decision buttons in a modal. Nothing private is posted in
+  the thread.
+- **Review tells anyone else nothing, and changes nothing.** A clicker without
+  standing gets one fixed private refusal whether the request is pending,
+  resolved, expired or gone — never who decided or how. Only a clicker who could
+  have decided is told that it is already resolved or expired. The review check
+  itself is read-only: it never writes or publishes, whatever it finds.
 - **Every click is authorized when it is made.** A decision — from the note, the
   modal or a DM — goes through the decision pipe, which refuses a clicker
   without standing with a reply only they see and leaves the note as it is.

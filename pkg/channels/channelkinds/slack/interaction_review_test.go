@@ -106,7 +106,10 @@ func TestReviewClick(t *testing.T) {
 		wantModals int
 		// wantReply must appear in the private reply to a refused clicker.
 		wantReply string
-		wantErr   bool
+		// wantNoRequestState says the reply must say nothing about what
+		// became of the request: no person, no outcome.
+		wantNoRequestState bool
+		wantErr            bool
 	}{
 		{
 			name:     "eligible clicker, request cached: the card opens in a modal",
@@ -129,15 +132,15 @@ func TestReviewClick(t *testing.T) {
 			clicks:   1, wantReply: "no longer available",
 		},
 		{
-			name: "ineligible clicker: refused privately, no modal",
+			name: "clicker without standing: the generic refusal, privately, no modal and nothing about the request",
 			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{
-				Class: "not_authorized", Reason: "you are not an owner of the affected resource",
+				Class: "not_authorized", Reason: "you can't review this request",
 			}},
 			cached: &request,
-			clicks: 1, wantReply: "you are not an owner of the affected resource",
+			clicks: 1, wantReply: "you can't review this request", wantNoRequestState: true,
 		},
 		{
-			name: "request already resolved: told who resolved it, no modal",
+			name: "clicker with standing, request already resolved: told who resolved it, no modal",
 			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{
 				Class: "already_resolved", Reason: "already resolved", OriginalOutcome: "approved",
 				OriginalDecider: &channelevents.ExternalIdentity{Kind: identity.KindSlack, ExternalID: "U_EARLIER"},
@@ -219,6 +222,11 @@ func TestReviewClick(t *testing.T) {
 			assert.Contains(t, text, tc.wantReply)
 			for _, private := range privateCardStrings {
 				assert.NotContains(t, text, private, "a refusal reveals none of the card")
+			}
+			if tc.wantNoRequestState {
+				for _, leak := range []string{"<@", "resolved", "approved", "denied", "expired"} {
+					assert.NotContains(t, text, leak, "a clicker without standing learns nothing of the request's state")
+				}
 			}
 		})
 	}
@@ -335,4 +343,83 @@ func TestReviewModalSplitsAnOversizedCard(t *testing.T) {
 	}
 	assert.Greater(t, sections, 3, "the long body is spread over several sections")
 	assert.LessOrEqual(t, len(view.Blocks.BlockSet), 100, "and the modal stays within Slack's block limit")
+}
+
+// TestNonApproverClickOnANoteDecisionButton follows a decision button that
+// sits on a public note through the Slack kind when somebody who may not
+// decide presses it: the click is published as that person's decision
+// carrying the note's own response_url, and the decision pipe's refusal comes
+// back to them alone — the note, which everybody else still needs, is neither
+// replaced nor edited, and the request stays pending. (That the pipe does
+// refuse such a click, and resolves nothing, is covered beside the pipe.)
+func TestNonApproverClickOnANoteDecisionButton(t *testing.T) {
+	withRealCategories(t)
+	const (
+		admin     = "U_ADMIN"
+		bystander = "U_BYSTANDER"
+	)
+
+	// The note goes up, carrying Approve and Deny for the conversation.
+	bodies, srv := newResponseURLServer(t)
+	defer srv.Close()
+	fc := &fakeSlackClient{}
+	sender := &interactionSender{
+		client: fc, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore(),
+		members: &fakeChannelMembers{members: []string{admin, bystander}}, membersFingerprint: t.Name(),
+	}
+	request := noteCarryingRequest(t, categories.StartApproval, admin)
+	_, err := sender.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"),
+		interactionEnvelope(t, channelevents.KindInteractionRequest, request))
+	require.NoError(t, err, "send the request")
+	require.Len(t, publicPosts(t, fc, "CHAN"), 1, "the note is posted")
+
+	var approveValue string
+	for _, el := range notePromptActions(request, "default/sess-1") {
+		if btn, ok := el.(*slackapi.ButtonBlockElement); ok && btn.ActionID == "approve" {
+			approveValue = btn.Value
+		}
+	}
+	require.NotEmpty(t, approveValue, "the note carries an Approve button")
+
+	// A bystander presses it.
+	l, _, _ := newReviewListener(t, nil)
+	pub := &recordingNATSPub{}
+	l.deps.NATSPublish = pub.Publish
+	click := slackapi.InteractionCallback{
+		Type:        slackapi.InteractionTypeBlockActions,
+		ResponseURL: testResponseURL,
+		User:        slackapi.User{ID: bystander},
+		ActionCallback: slackapi.ActionCallbacks{BlockActions: []*slackapi.BlockAction{
+			{ActionID: "approve", Value: approveValue},
+		}},
+	}
+	handled, err := l.handleInteractionDecisionClick(context.Background(), click)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Len(t, pub.published, 1, "the click is handed to the decision pipe, which is what checks standing")
+	var env channelevents.Envelope
+	require.NoError(t, json.Unmarshal(pub.published[0].body, &env))
+	var decision channelevents.InteractionDecisionPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &decision))
+	assert.Equal(t, identity.RawExternalID(bystander), decision.Decider.ExternalID, "as the decision of whoever clicked")
+	assert.Equal(t, categories.StartApproval, decision.Category)
+
+	// The pipe refuses it, addressed to that clicker and that click.
+	_, err = sender.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"),
+		interactionEnvelope(t, channelevents.KindInteractionDecisionRejected, channelevents.InteractionDecisionRejectedPayload{
+			RequestRef: decision.RequestRef, Category: decision.Category,
+			Clicker: decision.Decider, ResponseRef: decision.ResponseRef,
+			Class: "not_authorized", Reason: "only a platform admin can decide this request",
+		}))
+	require.NoError(t, err, "render the refusal")
+
+	replies := bodies.values()
+	require.Len(t, replies, 1, "one reply, to the clicker")
+	assert.Contains(t, replies[0], `"response_type":"ephemeral"`, "visible to them only")
+	assert.Contains(t, replies[0], `"replace_original":false`, "the note is not replaced")
+	assert.Contains(t, replies[0], "only a platform admin can decide this request")
+	assert.Empty(t, fc.updatedRefs, "the note is not edited")
+	_, noteRef, ok := sender.delivery.get(request.RequestRef)
+	require.True(t, ok, "the request is still pending")
+	assert.Equal(t, "CHAN", noteRef.ChannelID, "and its note is still the one a real admin acts from")
 }
