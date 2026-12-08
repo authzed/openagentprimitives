@@ -18,8 +18,16 @@
 //     decision buttons or a Review button, per the category's CardIsPublic
 //     (interaction_public_note.go, interaction_review.go). An approver known
 //     to be in the conversation (interaction_presence.go) is sent nothing
-//     else; every other approver is sent the full card by direct message. No
-//     private in-channel prompt is posted.
+//     else — unless the card is private and no durable copy of the request
+//     is kept, when the note alone could strand them after a restart and
+//     they are sent the card too. Every other approver is sent the full card
+//     by direct message. No private in-channel prompt is posted.
+//
+//     A request shown again posts a new note and retires the one before it,
+//     so one note at a time carries live controls. Its "Interrupt & Send Now"
+//     button never goes on the note: it rides the direct message, and is
+//     offered in a private in-channel message to an approver the note
+//     reaches.
 //
 //     Any other request is delivered per the category's
 //     channelinteractions.Surface hint (SurfaceDMOnly always opens a DM; the
@@ -343,6 +351,16 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 	if offeredFromNote {
 		presence = s.presenceFor(ctx, sess, p.RequestRef, logger)
 	}
+	// alsoDirect sends the card by direct message even to an approver the
+	// note reaches. It is for the one case where the note alone can strand
+	// them: the card is private, so the note offers only Review, and no
+	// durable copy of the request is kept, so after a restart Review has
+	// nothing to open. The direct message does not depend on that copy — a
+	// decision made from it needs only the click. Both facts are the
+	// registry's; a category nobody registered has neither and is treated the
+	// same, which errs toward asking twice.
+	noteCategory, _ := channelinteractions.Get(p.Category)
+	alsoDirect := !noteCategory.CardIsPublic && !noteCategory.KeepsRequest()
 
 	// One entry per recipient the card was sent to privately, so the
 	// resolution can settle every one of them — not only the prompt of
@@ -403,10 +421,16 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		// p.Lead is validated non-empty by InteractionRequestPayload.Validate, so
 		// deliverPrompt always has a non-empty DM thread title — which is what
 		// keeps mobile agent_view titling meaningful.
-		if offeredFromNote && presence.has(slackUserID, canon) {
+		if offeredFromNote && presence.has(slackUserID, canon) && !alsoDirect {
 			// Positively known to be in the conversation: the note is their
-			// prompt, and it names them. Nothing private is sent.
+			// prompt, and it names them. The card is not sent to them.
 			delivered = true
+			// The one thing they would otherwise lose is the interrupt button
+			// of a request being shown again, which lives on the private card
+			// and never on the note.
+			if env.ResurfaceInterruptRequestID != "" {
+				s.offerInterruptPrivately(ctx, sess, slackUserID, env, sessRef, p.RequestRef, logger)
+			}
 			continue
 		}
 		recipientSurface := surface
@@ -443,20 +467,20 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 	// this sender never writes when nothing delivered.
 	var publicNoteBody string
 	// What the note offers the conversation: the decision itself, or a
-	// private review step, per the category (notePromptActions). A resurfaced
-	// interruptible request carries its interrupt button on the note too, for
-	// the same reason it rides the private card: the note is that card, for
-	// whoever is in the conversation.
+	// private review step, per the category (notePromptActions). Never the
+	// interrupt button of a request being shown again — that goes only on a
+	// privately-sent card, or privately to an approver the note reaches (see
+	// offerInterruptPrivately).
 	var noteActions []slackapi.BlockElement
 	if offeredFromNote {
 		noteActions = notePromptActions(p, sessRef)
-		if env.ResurfaceInterruptRequestID != "" {
-			noteActions = append(noteActions, slackapi.NewButtonBlockElement(
-				interactionResurfaceInterruptActionID,
-				encodeInteractionButtonValue(env.ResurfaceInterruptRequestID, interactionResurfaceInterruptActionID, categories.QueuedMessages, sessRef),
-				slackapi.NewTextBlockObject(slackapi.PlainTextType, "Interrupt & Send Now", true, false),
-			))
-		}
+	}
+	// A request shown again posts a NEW note, lower in the conversation where
+	// it will be seen. The note it posted before is found here, before the
+	// record is replaced, and retired once the new one is up.
+	var earlierNoteRef deliveryRef
+	if s.delivery != nil {
+		_, earlierNoteRef, _ = s.delivery.get(p.RequestRef)
 	}
 	if delivered {
 		if p.Audience.PublicNote {
@@ -481,6 +505,17 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 				return fmt.Errorf("interaction sender: %w", err)
 			}
 			publicNote = nref
+			// Exactly one note for a request carries live controls. With the
+			// new one up, the earlier one's ticker is stopped FIRST — its next
+			// tick would re-render the note with its buttons — and then the
+			// note is edited to a line saying it was superseded.
+			if earlierNoteRef.TS != "" && earlierNoteRef != publicNote && publicNote.TS != "" {
+				s.cancelExpiryTicker(p.RequestRef)
+				retired := s.retireEarlierNote(ctx, p.RequestRef, earlierNoteRef, logger)
+				if s.delivery != nil {
+					s.delivery.noteSuperseded(p.RequestRef, earlierNote{Ref: earlierNoteRef, Retired: retired})
+				}
+			}
 		}
 		// Record the delivery ONLY when a later interaction_applied will need to
 		// edit it — i.e. the prompt carries a decision action or a public note.
@@ -662,6 +697,24 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 			logger.Info("interaction sender: edit public note failed (best-effort)", "requestRef", p.RequestRef, "err", err.Error())
 		} else {
 			noteEdited = true
+		}
+	}
+
+	// An earlier note for this request that could not be retired when a newer
+	// one replaced it may still read as pending; settle it now, in the public
+	// form. One that was retired already says it was superseded and is left
+	// alone. Best-effort.
+	if s.delivery != nil {
+		for _, earlier := range s.delivery.earlierNotes(p.RequestRef) {
+			if earlier.Retired || earlier.Ref.TS == "" {
+				continue
+			}
+			if _, _, _, err := s.client.UpdateMessageContext(ctx, earlier.Ref.ChannelID, earlier.Ref.TS,
+				notifyOption(outcomeText),
+				slackapi.MsgOptionBlocks(publicBlocks...)); err != nil {
+				logger.Info("interaction sender: edit earlier public note failed (best-effort)",
+					"requestRef", p.RequestRef, "channel", earlier.Ref.ChannelID, "ts", earlier.Ref.TS, "err", err.Error())
+			}
 		}
 	}
 

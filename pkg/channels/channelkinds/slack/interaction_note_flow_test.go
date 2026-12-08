@@ -162,10 +162,10 @@ func TestNoteCarryingRequestIsOfferedFromTheNote(t *testing.T) {
 			wantDMs: []string{absent}, wantReview: true, wantSlackAsked: true,
 		},
 		{
-			name:     "join request (private card), owner in the channel: note carries only Review, no direct message",
+			name:     "join request (private card, no durable copy), owner in the channel: note carries Review, and the owner is also sent the card directly",
 			category: categories.PermissionRequest, channelID: "CHAN", approvers: []string{present},
-			slack:      &fakeChannelMembers{members: []string{present}},
-			wantReview: true, wantSlackAsked: true,
+			slack:   &fakeChannelMembers{members: []string{present}},
+			wantDMs: []string{present}, wantReview: true, wantSlackAsked: true,
 		},
 		{
 			name:     "start request (public card), admin in the channel: note carries Approve and Deny, no direct message",
@@ -461,7 +461,7 @@ func TestResolvedNoteOfAPrivateCardCarriesOnlyTheOutcome(t *testing.T) {
 			request := noteCarryingRequest(t, tc.category, present, absent)
 			_, err := s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionRequest, request))
 			require.NoError(t, err, "send the request")
-			require.Equal(t, []string{absent}, fc.openConvCalls, "precondition: only the absent approver was sent the card")
+			require.Contains(t, fc.openConvCalls, absent, "precondition: the absent approver was sent the card")
 
 			applied := channelevents.InteractionAppliedPayload{
 				Category: tc.category, RequestRef: request.RequestRef, Outcome: channelevents.OutcomeExpired,
@@ -577,6 +577,293 @@ func TestInitiatorNoticeIsPublicFormUnlessTheCardWasTheirs(t *testing.T) {
 			for _, private := range []string{privateBody, privateField, privateExcerpt} {
 				assert.Equal(t, tc.wantCard, strings.Contains(notice, private))
 			}
+		})
+	}
+}
+
+// TestInChannelApproverIsAlsoMessagedOnlyWhenTheNoteCouldStrandThem verifies
+// which approvers the note reaches are sent the card directly as well. The
+// note alone can strand an approver only when it offers Review (the card is
+// private) AND no durable copy of the request is kept, since Review then has
+// nothing to open after a restart. A direct copy is settled like any other.
+func TestInChannelApproverIsAlsoMessagedOnlyWhenTheNoteCouldStrandThem(t *testing.T) {
+	const approver = "U_PRESENT"
+	withRealCategories(t)
+	cases := []struct {
+		name     string
+		category string
+		wantDM   bool
+	}{
+		{name: "join request (private card, no durable copy): note plus a direct message", category: categories.PermissionRequest, wantDM: true},
+		{name: "tool approval (private card, durable copy kept): note only", category: categories.ToolApproval},
+		{name: "start request (public card): note only", category: categories.StartApproval},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeSlackClient{}
+			s := &interactionSender{
+				client: fc, delivery: newInteractionDeliveryStore(),
+				members: &fakeChannelMembers{members: []string{approver}}, membersFingerprint: t.Name(),
+			}
+			sess := sessionWithChannel("CHAN", "1700000000.000001")
+			request := noteCarryingRequest(t, tc.category, approver)
+			_, err := s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionRequest, request))
+			require.NoError(t, err, "Send")
+
+			require.Len(t, publicPosts(t, fc, "CHAN"), 1, "the note is posted either way")
+			assert.Empty(t, fc.postEphemeralCalls, "never a private in-channel prompt")
+			assert.Equal(t, tc.wantDM, fc.openedDM, "direct message to an approver the note reaches")
+			prompts, _, ok := s.delivery.get(request.RequestRef)
+			require.True(t, ok)
+			if !tc.wantDM {
+				assert.Empty(t, prompts)
+				return
+			}
+			require.Len(t, prompts, 1, "the direct copy is recorded")
+			assert.Equal(t, approver, prompts[0].SlackUserID)
+
+			// Resolution settles the direct copy with everything else.
+			_, err = s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionApplied,
+				channelevents.InteractionAppliedPayload{Category: tc.category, RequestRef: request.RequestRef, Outcome: channelevents.OutcomeExpired}))
+			require.NoError(t, err, "resolve")
+			assert.Contains(t, fc.updatedRefs, prompts[0].Ref.ChannelID+":"+prompts[0].Ref.TS, "the direct copy is edited to the outcome")
+		})
+	}
+}
+
+// TestJoinRequestIsDecidableFromItsDirectMessageAfterARestart follows the case
+// the direct copy exists for. An owner in the conversation is sent the join
+// request directly; the process then loses everything it remembered. The
+// button on that message still publishes the owner's decision, and the
+// outcome that comes back is still rendered — through the click's
+// response_url, the one handle that did not depend on the lost record.
+// (That the decision pipe decides a join request with no stored copy of it is
+// covered beside the pipe: TestHandleInteractionDecision_NoDurablePromptRecord_StillDecides.)
+func TestJoinRequestIsDecidableFromItsDirectMessageAfterARestart(t *testing.T) {
+	const owner = "U_OWNER"
+	withRealCategories(t)
+	sess := sessionWithChannel("CHAN", "1700000000.000001")
+	request := noteCarryingRequest(t, categories.PermissionRequest, owner)
+
+	// Before the restart: the owner, who is in the conversation, gets the card directly.
+	before := &fakeSlackClient{}
+	sender := &interactionSender{
+		client: before, delivery: newInteractionDeliveryStore(),
+		members: &fakeChannelMembers{members: []string{owner}}, membersFingerprint: t.Name(),
+	}
+	_, err := sender.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionRequest, request))
+	require.NoError(t, err, "send the request")
+	dms := publicPosts(t, before, "D"+owner)
+	require.Len(t, dms, 1, "the owner has the card in a direct message")
+	require.Contains(t, dms[0], `"action_id":"approve"`, "with the decision on it")
+
+	// After the restart: a listener and a sender that remember nothing.
+	l, _, _ := newReviewListener(t, nil)
+	pub := &recordingNATSPub{}
+	l.deps.NATSPublish = pub.Publish
+	handled, err := l.handleInteractionDecisionClick(context.Background(), slackapi.InteractionCallback{
+		Type:        slackapi.InteractionTypeBlockActions,
+		ResponseURL: testResponseURL,
+		User:        slackapi.User{ID: owner},
+		ActionCallback: slackapi.ActionCallbacks{BlockActions: []*slackapi.BlockAction{{
+			ActionID: "approve",
+			Value:    encodeInteractionButtonValue(request.RequestRef, "approve", request.Category, "default/sess-1"),
+		}}},
+	})
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Len(t, pub.published, 1, "the click on the direct message is published as a decision")
+	var env channelevents.Envelope
+	require.NoError(t, json.Unmarshal(pub.published[0].body, &env))
+	var decision channelevents.InteractionDecisionPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &decision))
+	assert.Equal(t, identity.RawExternalID(owner), decision.Decider.ExternalID)
+	assert.Equal(t, request.RequestRef, decision.RequestRef)
+
+	bodies, srv := newResponseURLServer(t)
+	defer srv.Close()
+	after := &fakeSlackClient{}
+	restarted := &interactionSender{client: after, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
+	_, err = restarted.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionApplied,
+		channelevents.InteractionAppliedPayload{
+			Category: decision.Category, RequestRef: decision.RequestRef, Outcome: channelevents.OutcomeApproved,
+			DecidedBy: &decision.Decider, ResponseRef: decision.ResponseRef,
+		}))
+	require.NoError(t, err, "render the outcome with nothing remembered")
+
+	replies := bodies.values()
+	require.Len(t, replies, 1, "the clicked message is edited through its response_url")
+	assert.Contains(t, replies[0], `"replace_original":true`)
+	assert.Contains(t, replies[0], "Approved")
+	assert.Empty(t, after.postEphemeralCalls, "and nobody needs a fallback notice")
+}
+
+// TestReshownRequestOffersInterruptPrivately verifies where the "Interrupt &
+// Send Now" button of a request that is shown again goes: never on the public
+// note, on the direct message of an approver who gets one, and in a private
+// in-channel message — a line of context and the button, nothing of the card —
+// for an approver the note reaches.
+func TestReshownRequestOffersInterruptPrivately(t *testing.T) {
+	const (
+		present = "U_PRESENT"
+		absent  = "U_ABSENT"
+	)
+	withRealCategories(t)
+	interrupt := `"action_id":"` + interactionResurfaceInterruptActionID + `"`
+
+	fc := &fakeSlackClient{}
+	s := &interactionSender{
+		client: fc, delivery: newInteractionDeliveryStore(),
+		members: &fakeChannelMembers{members: []string{present}}, membersFingerprint: t.Name(),
+	}
+	request := noteCarryingRequest(t, categories.ToolApproval, present, absent)
+	env := interactionEnvelope(t, channelevents.KindInteractionRequest, request)
+	env.ResurfaceInterruptRequestID = "interrupt-1"
+	_, err := s.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"), env)
+	require.NoError(t, err, "Send")
+
+	notes := publicPosts(t, fc, "CHAN")
+	require.Len(t, notes, 1)
+	assert.NotContains(t, notes[0], interrupt, "the public note never carries the interrupt button")
+	assert.Contains(t, notes[0], `"action_id":"`+noteReviewActionID+`"`, "it still offers Review")
+
+	dms := publicPosts(t, fc, "D"+absent)
+	require.Len(t, dms, 1, "the approver outside the conversation gets the card directly")
+	assert.Contains(t, dms[0], interrupt, "and the interrupt button rides it, as before")
+
+	ephemerals := fc.snapshotEphemeralCalls()
+	require.Len(t, ephemerals, 1, "one private in-channel message, for the approver the note reaches")
+	assert.Equal(t, "CHAN", ephemerals[0].channelID)
+	assert.Equal(t, present, ephemerals[0].userID)
+	private := unescapedBlocksJSON(t, ephemerals[0].options)
+	assert.Contains(t, private, interrupt, "it carries the interrupt button")
+	for _, notWanted := range append([]string{`"action_id":"approve"`, `"action_id":"deny"`, noteReviewActionID, interactionDetailsActionID}, privateCardStrings...) {
+		assert.NotContains(t, private, notWanted, "and nothing of the card or its decision")
+	}
+
+	// Pressing it is an ordinary decision under the queued-messages category,
+	// so the decision pipe's participant check still decides who may.
+	var value string
+	for _, b := range appendInteractionResurfaceInterrupt(nil, env, "default/sess-1") {
+		for _, el := range b.(*slackapi.ActionBlock).Elements.ElementSet {
+			value = el.(*slackapi.ButtonBlockElement).Value
+		}
+	}
+	l, _, _ := newReviewListener(t, nil)
+	pub := &recordingNATSPub{}
+	l.deps.NATSPublish = pub.Publish
+	handled, err := l.handleInteractionDecisionClick(context.Background(), slackapi.InteractionCallback{
+		Type: slackapi.InteractionTypeBlockActions, ResponseURL: testResponseURL, User: slackapi.User{ID: present},
+		ActionCallback: slackapi.ActionCallbacks{BlockActions: []*slackapi.BlockAction{
+			{ActionID: interactionResurfaceInterruptActionID, Value: value},
+		}},
+	})
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Len(t, pub.published, 1)
+	var published channelevents.Envelope
+	require.NoError(t, json.Unmarshal(pub.published[0].body, &published))
+	require.Equal(t, channelevents.KindInteractionDecision, published.Kind)
+	var decision channelevents.InteractionDecisionPayload
+	require.NoError(t, json.Unmarshal(published.Payload, &decision))
+	assert.Equal(t, categories.QueuedMessages, decision.Category, "a participant-policy category, checked at click time")
+	assert.Equal(t, "interrupt-1", decision.RequestRef)
+	assert.Equal(t, identity.RawExternalID(present), decision.Decider.ExternalID)
+}
+
+// TestFirstShowingOffersNoInterrupt verifies a request that is not being
+// shown again sends nobody a private in-channel message.
+func TestFirstShowingOffersNoInterrupt(t *testing.T) {
+	withRealCategories(t)
+	fc := &fakeSlackClient{}
+	s := &interactionSender{
+		client: fc, delivery: newInteractionDeliveryStore(),
+		members: &fakeChannelMembers{members: []string{"U_PRESENT"}}, membersFingerprint: t.Name(),
+	}
+	_, err := s.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"),
+		interactionEnvelope(t, channelevents.KindInteractionRequest, noteCarryingRequest(t, categories.ToolApproval, "U_PRESENT")))
+	require.NoError(t, err)
+	assert.Empty(t, fc.postEphemeralCalls)
+}
+
+// TestReshownRequestSupersedesItsEarlierNote verifies a request shown again
+// leaves exactly one note with live controls: the new note carries them, and
+// each earlier note is edited to a fixed line saying it was superseded, with
+// no button and none of the request's text. Resolution then edits the live
+// note and leaves the superseded ones as they are — unless superseding one
+// had failed, in which case it is settled then, so nothing stays "pending".
+func TestReshownRequestSupersedesItsEarlierNote(t *testing.T) {
+	const approver = "U_PRESENT"
+	withRealCategories(t)
+	cases := []struct {
+		name string
+		// shows is how many times the request is delivered.
+		shows int
+		// retireErrs are returned by successive attempts to supersede a note.
+		retireErrs []error
+		// wantSuperseded are the notes edited to the superseded line, in order.
+		wantSuperseded []string
+		// wantResolved are the notes edited to the outcome on resolution.
+		wantResolved []string
+	}{
+		{name: "shown once: nothing is superseded, the note is resolved",
+			shows: 1, wantResolved: []string{"CHAN:10.1"}},
+		{name: "shown twice: the first note is superseded, only the second is resolved",
+			shows: 2, wantSuperseded: []string{"CHAN:10.1"}, wantResolved: []string{"CHAN:10.2"}},
+		{name: "shown three times: the first and second are superseded in turn, only the third is resolved",
+			shows: 3, wantSuperseded: []string{"CHAN:10.1", "CHAN:10.2"}, wantResolved: []string{"CHAN:10.3"}},
+		{name: "shown twice, superseding the first fails: the live note and the first are both resolved",
+			shows: 2, retireErrs: []error{errors.New("boom")},
+			wantSuperseded: []string{"CHAN:10.1"}, wantResolved: []string{"CHAN:10.2", "CHAN:10.1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeSlackClient{postedTSs: []string{"10.1", "10.2", "10.3"}, updateErrs: tc.retireErrs}
+			s := &interactionSender{
+				client: fc, delivery: newInteractionDeliveryStore(),
+				members: &fakeChannelMembers{members: []string{approver}}, membersFingerprint: t.Name(),
+			}
+			sess := sessionWithChannel("CHAN", "1700000000.000001")
+			request := noteCarryingRequest(t, categories.ToolApproval, approver)
+			for range tc.shows {
+				_, err := s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionRequest, request))
+				require.NoError(t, err, "show the request")
+			}
+
+			notes := publicPosts(t, fc, "CHAN")
+			require.Len(t, notes, tc.shows, "each showing posts a note")
+			for _, note := range notes {
+				assert.Contains(t, note, `"action_id":"`+noteReviewActionID+`"`, "a note is posted with its controls")
+			}
+
+			retired := fc.snapshotUpdateCalls()
+			require.Len(t, retired, len(tc.wantSuperseded), "one edit per earlier note")
+			for i, call := range retired {
+				assert.Equal(t, tc.wantSuperseded[i], call.channelID+":"+call.ts)
+				rendered := unescapedBlocksJSON(t, call.opts)
+				assert.Contains(t, rendered, "posted again later", "it says it was superseded")
+				assert.NotContains(t, rendered, `"action_id"`, "and carries no button")
+				assert.NotContains(t, rendered, publicNoteCopy, "nor the request's note text")
+				for _, private := range privateCardStrings {
+					assert.NotContains(t, rendered, private)
+				}
+			}
+			_, live, ok := s.delivery.get(request.RequestRef)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantResolved[0], live.ChannelID+":"+live.TS, "the newest note is the live one")
+
+			_, err := s.Send(context.Background(), sess, interactionEnvelope(t, channelevents.KindInteractionApplied,
+				channelevents.InteractionAppliedPayload{Category: request.Category, RequestRef: request.RequestRef, Outcome: channelevents.OutcomeExpired}))
+			require.NoError(t, err, "resolve")
+
+			var resolved []string
+			for _, call := range fc.snapshotUpdateCalls()[len(retired):] {
+				resolved = append(resolved, call.channelID+":"+call.ts)
+				assert.Contains(t, unescapedBlocksJSON(t, call.opts), "Expired")
+			}
+			assert.ElementsMatch(t, tc.wantResolved, resolved,
+				"resolution edits the live note, and an earlier one only if it could not be superseded")
+			assert.Empty(t, s.delivery.earlierNotes(request.RequestRef), "the record is dropped with everything it remembered")
 		})
 	}
 }

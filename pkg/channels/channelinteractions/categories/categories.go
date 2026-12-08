@@ -238,8 +238,11 @@ func registerPrompts() {
 		// shown. So the public note offers only Review, and the card opens
 		// privately for somebody who may decide.
 		//
-		// An owner who is not in the session's channel gets the full card by
-		// direct message instead.
+		// ResurfaceNone above also means no durable copy of the request is
+		// kept, so after a restart Review would have nothing to open. For
+		// that reason an owner is sent the card by direct message whether or
+		// not they are in the session's channel: a decision made from the
+		// message needs no stored copy.
 	})
 	channelinteractions.Register(channelinteractions.Category{
 		Name: StartApproval,

@@ -44,6 +44,16 @@ type promptDelivery struct {
 	SlackUserID string
 }
 
+// earlierNote is a public note that a later note for the same request
+// replaced.
+type earlierNote struct {
+	Ref deliveryRef
+	// Retired is true once the note was edited to say it was superseded. False
+	// means that edit failed and the note may still read as pending, so the
+	// resolution must settle it.
+	Retired bool
+}
+
 // promptIndexFor returns the index of the prompt recorded for slackUserID, or
 // -1 for an empty id and for a user no prompt was delivered to.
 func promptIndexFor(prompts []promptDelivery, slackUserID string) int {
@@ -61,6 +71,11 @@ type deliveryEntry struct {
 	// a resolution can settle every one of them and not only the clicker's.
 	prompts    []promptDelivery
 	publicNote deliveryRef
+	// earlierNotes are public notes this request posted before the current
+	// one — a request that is shown again posts a new note and retires the
+	// old. They are kept so that nothing the request ever posted can be left
+	// saying "pending" once it is resolved.
+	earlierNotes []earlierNote
 	// details is the request payload's Details (channelevents.
 	// InteractionRequestPayload.Details, e.g. channelevents.
 	// ToolApprovalDetails json), cached so the listener's generic
@@ -101,14 +116,32 @@ func newInteractionDeliveryStore() *interactionDeliveryStore {
 }
 
 // record remembers where a request's prompts and public note landed. It
-// REPLACES whatever was recorded for requestRef: a re-delivered request is
-// tracked by its latest delivery.
+// REPLACES the prompts and the current note recorded for requestRef: a
+// re-delivered request is tracked by its latest delivery. Notes it posted
+// earlier are kept separately (noteSuperseded).
 func (s *interactionDeliveryStore) record(requestRef string, prompts []promptDelivery, publicNote deliveryRef) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.entries[requestRef]
 	e.prompts, e.publicNote = slices.Clone(prompts), publicNote
 	s.entries[requestRef] = e
+}
+
+// noteSuperseded remembers that note was replaced by a later note for the
+// same request, and whether it was successfully retired.
+func (s *interactionDeliveryStore) noteSuperseded(requestRef string, note earlierNote) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[requestRef]
+	e.earlierNotes = append(e.earlierNotes, note)
+	s.entries[requestRef] = e
+}
+
+// earlierNotes returns the notes a request posted before its current one.
+func (s *interactionDeliveryStore) earlierNotes(requestRef string) []earlierNote {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.entries[requestRef].earlierNotes)
 }
 
 func (s *interactionDeliveryStore) get(requestRef string) (prompts []promptDelivery, publicNote deliveryRef, ok bool) {

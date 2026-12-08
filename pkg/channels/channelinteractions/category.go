@@ -217,6 +217,12 @@ type Category struct {
 	Glyph Glyph
 }
 
+// KeepsRequest reports whether a durable copy of this category's request is
+// kept while it is pending — which is what lets a surface show the request
+// again after it has lost its own copy (a restart). Only a ResurfaceCached
+// category's request is stored; see the outbound relay's notePendingPrompt.
+func (c Category) KeepsRequest() bool { return c.Resurface == ResurfaceCached }
+
 // Validate reports whether the category is well-formed. Registration panics
 // on invalid categories: a malformed category is a programmer error that
 // must surface at process start, never at dispatch time.

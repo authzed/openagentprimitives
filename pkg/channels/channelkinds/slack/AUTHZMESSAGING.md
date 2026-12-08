@@ -151,6 +151,22 @@ A request that sets `Audience.PublicNote` (`tool_approval`,
   approver who left the channel since the last sync is treated as present and is
   not messaged. A 1:1 or group DM session never asks: every approver there is
   messaged directly.
+- **An approver the note reaches is also messaged only when the note could
+  strand them.** That is when the card is private (so the note offers Review)
+  and the category keeps no durable copy of the request (`Category.KeepsRequest`
+  is false), because after a restart Review then has nothing to open. Today that
+  is `permission_request`: its owner gets the note and a DM. A decision from the
+  DM needs no stored copy.
+- **A request shown again supersedes its earlier note.** Re-delivery posts a new
+  note with the controls and edits the previous one to a fixed, button-less line
+  saying it was posted again. One note per request carries live controls.
+  Earlier notes are remembered until resolution; one that could not be
+  superseded is edited to the outcome then.
+- **"Interrupt & Send Now" is never on the note.** For a request shown again
+  with an interrupt id, the button rides each DM, and an approver the note
+  reaches gets it in a private in-channel (ephemeral) message carrying one line
+  of context and the button — not the card, not the decision. Who may interrupt
+  is still checked when it is pressed (participant standing).
 - **On resolution the note shows only what the conversation may see.** The note
   is edited to the public form of the resolved card
   (`buildInteractionAppliedPublicBlocks`): the full card when the category

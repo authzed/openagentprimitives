@@ -147,6 +147,68 @@ func publicNoteFallbackBlocks(body string, actions ...slackapi.BlockElement) []s
 	return blocks
 }
 
+// supersededNoteText is what an earlier note for a request becomes when the
+// request is shown again further down the conversation. Fixed copy: it says
+// nothing of the request, carries no button and points at nothing clickable.
+const supersededNoteText = "_This approval request was posted again later in this conversation. Use the newer one._"
+
+// supersededNoteBlocks renders supersededNoteText.
+func supersededNoteBlocks() []slackapi.Block {
+	return []slackapi.Block{slackapi.NewContextBlock("",
+		slackapi.NewTextBlockObject(slackapi.MarkdownType, supersededNoteText, false, false))}
+}
+
+// retireEarlierNote takes the controls off a request's previous public note
+// once a newer note for the same request is up, so exactly one note carries
+// live controls at a time. It reports whether the edit landed; a failure is
+// logged and remembered by the caller, so the resolution can settle the note
+// instead.
+func (s *interactionSender) retireEarlierNote(ctx context.Context, requestRef string, note deliveryRef, logger logr.Logger) bool {
+	if _, _, _, err := s.client.UpdateMessageContext(ctx, note.ChannelID, note.TS,
+		slackapi.MsgOptionText(supersededNoteText, false),
+		slackapi.MsgOptionBlocks(supersededNoteBlocks()...)); err != nil {
+		logger.Info("interaction sender: retiring the earlier public note failed; it will be settled when the request resolves",
+			"requestRef", requestRef, "channel", note.ChannelID, "ts", note.TS, "err", err.Error())
+		return false
+	}
+	return true
+}
+
+// offerInterruptPrivately gives one person in the conversation the "Interrupt
+// & Send Now" button of a re-shown interruptible request, as a private
+// in-channel message.
+//
+// The button is never put on the public note. It rides the privately-sent
+// card for an approver who gets one; an approver the note reaches gets no
+// card, so they get this instead: one line of context and the button, with
+// none of the request's card and no decision buttons. It is deliberately an
+// ephemeral — interrupting is a thing to do now or not at all, so a message
+// that does not survive a reload loses nothing worth keeping. Who may
+// actually interrupt is still decided when the button is pressed.
+//
+// Best-effort: the request itself has been delivered, so a failure here is
+// logged with the request and the user and nothing more.
+func (s *interactionSender) offerInterruptPrivately(ctx context.Context, sess channelkinds.SessionInfo, slackUserID string, env channelevents.Envelope, sessRef, requestRef string, logger logr.Logger) {
+	channelID := ""
+	if sess.Channel != nil {
+		channelID = sess.Channel.External["channel_id"]
+	}
+	if channelID == "" || env.ResurfaceInterruptRequestID == "" {
+		return
+	}
+	const text = "An approval here is still pending. You can interrupt it to send your queued message now."
+	blocks := appendInteractionResurfaceInterrupt([]slackapi.Block{slackapi.NewSectionBlock(
+		slackapi.NewTextBlockObject(slackapi.MarkdownType, text, false, false), nil, nil)}, env, sessRef)
+	opts := []slackapi.MsgOption{slackapi.MsgOptionBlocks(blocks...), slackapi.MsgOptionText(text, false)}
+	if ts := effectiveOutboundThreadTS(sess); ts != "" {
+		opts = append(opts, slackapi.MsgOptionTS(ts))
+	}
+	if _, err := s.client.PostEphemeralContext(ctx, channelID, slackUserID, opts...); err != nil {
+		logger.Info("interaction sender: offering the interrupt button privately failed (best-effort)",
+			"requestRef", requestRef, "user", slackUserID, "channel", channelID, "err", err.Error())
+	}
+}
+
 // noteReviewActionID is the block action_id of a public note's Review button.
 const noteReviewActionID = "interaction_review"
 

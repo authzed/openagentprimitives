@@ -152,6 +152,13 @@ func TestReviewClick(t *testing.T) {
 			clicks: 1, wantReply: "already resolved by <@U_EARLIER>",
 		},
 		{
+			name: "stale button on a superseded note, nothing remembered, request since resolved: told it is resolved, nothing opens or changes",
+			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{
+				Class: "already_resolved", Reason: "already resolved",
+			}},
+			clicks: 1, wantReply: "already resolved",
+		},
+		{
 			name:     "eligibility check fails: told to try again, no modal, error returned",
 			reviewer: &fakeReviewer{err: errors.New("authorization service unreachable")}, cached: &request,
 			clicks: 1, wantReply: "click Review again", wantErr: true,
