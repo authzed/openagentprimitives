@@ -17,6 +17,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	memapproval "github.com/authzed/openagentprimitives/pkg/memory/kinds/approval"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/parkedprompt"
@@ -70,212 +71,14 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	logger := log.FromContext(ctx).WithValues(
 		"session", ref, "category", pl.Category, "requestRef", pl.RequestRef, "actionId", pl.ActionID)
 
-	if !channelevents.ComponentDecisionIngress(ctx) && p.K8s != nil {
-		var session spiceboxv1alpha1.AgentSession
-		if err := p.K8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &session); err != nil {
-			return fmt.Errorf("decision session trust lookup: %w", err)
-		}
-		if session.Spec.GoalExecution != nil {
-			if err := p.admitGoalRunChannelDecision(ctx, ns, name); err != nil {
-				return err
-			}
-		}
-	}
-	cat, ok := channelinteractions.Get(pl.Category)
-	if !ok {
-		return fmt.Errorf("interaction decision: unknown category %q (session %s)", pl.Category, ref)
-	}
-
-	// Idempotency, warm leg: first writer wins within this process; later clicks
-	// are spectators. This leg is the one that can name WHO decided and what
-	// they applied, so it is consulted before the durable leg below.
-	if r, resolved := p.resolvedCache.get(pl.Category, pl.RequestRef); resolved {
-		logger.Info("interaction decision: already resolved; spectator")
-		return p.publishDecisionRejected(ctx, env.Session, pl, "already_resolved", "already resolved", &r.Approver, r.Decision)
-	}
-
-	// One durable read serves two jobs: the cross-restart already-resolved
-	// verdict, and the original request handed to the standing check + handler.
-	// Nil-tolerant on both: a ResurfaceRegenerate category stores nothing, and
-	// the callers below already handle a nil req.
-	rec, perr := p.parkedPromptFor(ctx, ns, name, pl.RequestRef)
-	if perr != nil {
-		return fmt.Errorf("interaction decision: cannot establish durable decision state: %w", perr)
-	}
-	// Idempotency, durable leg: the tombstone survives the restart that empties
-	// resolvedCache. Without it a second approver's click re-ran the bound
-	// handler in full — for tool_approval a FRESH grant tuple (TTL=0 for a
-	// non-external tool is a session-wide backstop that silently auto-approves
-	// the next identical call) plus a second, possibly contradicting, Applied.
-	// The same guard covers the gate-side timeout path, which resolves the
-	// prompt without ever touching resolvedCache.
-	//
-	// The clicker is told, but not by whom: the tombstone records that the
-	// interaction was resolved, not who resolved it, and the surfaces render a
-	// nil OriginalDecider as "someone else" rather than inventing an approver.
-	if rec != nil && rec.Resolved {
-		if rec.ResolutionPending {
-			if err := p.deliverInteractionResolution(ctx, *rec); err != nil {
-				return err
-			}
-		}
-		// An expiry is nobody's decision: say so, rather than letting the
-		// surface render a nil decider as "resolved by someone else".
-		expired, err := resolvedAsExpired(*rec)
-		if err != nil {
-			logger.Info("interaction decision: undecodable retained resolution; reporting as already resolved", "err", err.Error())
-		}
-		if expired {
-			logger.Info("interaction decision: durably resolved as expired; rejecting as expired")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "expired", expiredDecisionReason, nil, "")
-		}
-		logger.Info("interaction decision: durably already resolved (parked-prompt tombstone); spectator")
-		return p.publishDecisionRejected(ctx, env.Session, pl, "already_resolved", "already resolved", nil, "")
-	}
-	var req *channelevents.InteractionRequestPayload
-	if rec != nil {
-		var envelope channelevents.Envelope
-		if err := json.Unmarshal(rec.Envelope, &envelope); err != nil {
-			logger.Info("interaction decision: undecodable parked interaction request; skipping", "err", err.Error())
-		} else {
-			var rp channelevents.InteractionRequestPayload
-			if err := json.Unmarshal(envelope.Payload, &rp); err == nil {
-				req = &rp
-			} else {
-				logger.Info("interaction decision: undecodable parked interaction payload; skipping", "err", err.Error())
-			}
-		}
-	}
-
-	// Integrity: a decision must not resolve a pending request of a different
-	// category. The category is what selects the standing check below, and the
-	// CLICK supplies it — so without this tie a decision naming the weakest
-	// policy in the registry resolves any RequestRef it likes under that
-	// policy, and the strict gate the request was raised behind never runs.
-	//
-	// requestCategoryWitness reads the category off whichever durable record
-	// the request was required to leave. Both are written before the prompt can
-	// be seen, and neither is the click.
-	if raised, ok := p.requestCategoryWitness(ctx, ns, name, pl.RequestRef, rec, req); ok && raised != pl.Category {
-		logger.Info("interaction decision: category mismatches the request as raised; rejecting", "raisedCategory", raised)
-		return p.publishDecisionRejected(ctx, env.Session, pl, "category_mismatch", "this action no longer matches the pending request", nil, "")
-	}
-
-	if identity.Kind(pl.Decider.Kind).SelfAsserted() && requiresChannelDecider(cat, req) {
-		logger.Info("interaction decision: self-asserted decider refused for a channel-decision-only request", "deciderKind", pl.Decider.Kind)
-		return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "this request must be decided in the channel where it was raised", nil, "")
-	}
-
-	deciderCanon, err := identity.FromExternal(identity.Kind(pl.Decider.Kind), identity.TeamScope(pl.Decider.TeamScope), identity.RawExternalID(pl.Decider.ExternalID), identity.Email(pl.Decider.Email)).Canonical()
+	adm, rej, err := p.admitDecision(ctx, env.Session, pl, logger)
 	if err != nil {
-		logger.Info("interaction decision: decider has no canonical identity; rejecting", "err", err.Error())
-		return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "your identity could not be verified", nil, "")
+		return err
 	}
-
-	switch cat.Deciders {
-	case channelinteractions.DecideOwner, channelinteractions.DecideApprovers:
-		// Both policies resolve through the unified approver seam today: nil
-		// resources = session approve-set (owner-derived).
-		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, nil, deciderCanon)
-		if err != nil {
-			return fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !authorized {
-			logger.Info("interaction decision: decider lacks standing; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "you are not authorized to decide this request", nil, "")
-		}
-	case channelinteractions.DecideRequester:
-		// Canonicalization here does not opt into AllowSynthetic, so an
-		// email-less requester (a guest or foreign-workspace identity) can never
-		// canonicalize and can therefore never decide their own prompt — a
-		// fail-closed default. A future guest-addressed category that needs this
-		// must opt into synthetic identity explicitly, here.
-		if req == nil || req.Audience.Requester == nil {
-			logger.Info("interaction decision: no cached request/requester for requester-policy check; fail-closed reject")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "the original request is no longer available; your standing could not be verified", nil, "")
-		}
-		reqCanon, err := identity.FromExternal(identity.Kind(req.Audience.Requester.Kind), identity.TeamScope(req.Audience.Requester.TeamScope),
-			identity.RawExternalID(req.Audience.Requester.ExternalID), identity.Email(req.Audience.Requester.Email)).Canonical()
-		if err != nil || reqCanon != deciderCanon {
-			logger.Info("interaction decision: decider is not the addressee; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "this request was addressed to someone else", nil, "")
-		}
-	case channelinteractions.DecideParticipant:
-		allowed, err := p.Engine.CheckSessionInteract(ctx,
-			authz.SessionRef{Namespace: ns, Name: name}, deciderCanon, true)
-		if err != nil {
-			return fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !allowed {
-			logger.Info("interaction decision: decider lacks interact standing; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "you are not a participant of this session", nil, "")
-		}
-	case channelinteractions.DecidePlatformAdmin:
-		// Asked of the platform singleton's start_session area (can_admin
-		// arm) with full consistency — an admin may have been granted
-		// moments before their click. Deliberately NOT the class's own
-		// agentclass#start_session: its `starter` relation is the per-guest
-		// start override, and a guest allowed to start must not thereby
-		// admit other guests.
-		authorized, err := p.Authz.CheckOnResource(ctx, "platform", "platform", "start_session", deciderCanon, true)
-		if err != nil {
-			return fmt.Errorf("interaction decision: platform-admin standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !authorized {
-			logger.Info("interaction decision: decider is not a platform admin; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "only a platform admin can decide this request", nil, "")
-		}
-	case channelinteractions.DecideResourceOwners:
-		// The decider must be an #owner of at least one resource named in the
-		// request. Resolve that resource set from the in-process request cache
-		// when warm, else from the durable memapproval record (cross-restart).
-		resources, ok := p.resolveDecisionResources(ctx, ns, name, pl.RequestRef, req)
-		if !ok {
-			// The resource set is genuinely unrecoverable — neither the cached
-			// request nor the durable record has it. Fail closed (deny +
-			// non-silent reject); NEVER fall through with an empty set here,
-			// which CheckApproverAuthorized would fold into the session-approve
-			// gate and let a session owner self-approve access to a resource
-			// they don't own (the 2026-07-02 wrong-fallback regression). This is
-			// distinct from a warm cache whose Resources are legitimately empty
-			// (resolveDecisionResources returns ok=true with an empty slice) —
-			// that case folds to the session gate on purpose. The prompt stays
-			// parked in PendingInteractions, so a later warm-cache click can
-			// still resolve it.
-			logger.Info("interaction decision: resource set unrecoverable (no cached request, no durable record); fail-closed reject")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "standing could not be verified", nil, "")
-		}
-		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, resources, deciderCanon)
-		if err != nil {
-			return fmt.Errorf("interaction decision: resource-owner standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !authorized {
-			logger.Info("interaction decision: decider is not a resource owner; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "you are not an owner of the affected resource", nil, "")
-		}
-	default:
-		return fmt.Errorf("interaction decision: category %q has unknown decider policy %q", pl.Category, cat.Deciders)
+	if rej != nil {
+		return p.publishDecisionRejected(ctx, env.Session, pl, rej.class, rej.reason, rej.originalDecider, rej.originalOutcome)
 	}
-
-	// Deadline: a click past the request's own ExpiresAt decides nothing. The
-	// tombstone above is not enough on its own, because the expiry and the
-	// prompt reach channelsd on different subjects: the runner reports its
-	// timeout on IN, while the prompt rides the OUT relay, and when the relay
-	// lags the expiry lands first, finds no record to tombstone, and the prompt
-	// is then noted as live. The card stays armed — a Slack approver card is an
-	// ephemeral, which a timeout cannot edit — and a click on it ran the handler
-	// for a request the runner had already abandoned, so the approval did
-	// nothing while reporting "approved". The deadline is the one witness that
-	// does not depend on that ordering.
-	//
-	// Checked only after standing, so a clicker who could not have decided the
-	// request learns nothing about its state and writes nothing.
-	if req != nil && req.ExpiredAt(p.nowOrWallClock()) {
-		logger.Info("interaction decision: request is past its deadline; rejecting as expired",
-			"expiresAt", req.ExpiresAt.UTC().Format(time.RFC3339))
-		p.retireExpiredRequest(ctx, logger, ns, name, pl)
-		return p.publishDecisionRejected(ctx, env.Session, pl, "expired", expiredDecisionReason, nil, "")
-	}
+	cat, rec, req := adm.cat, adm.rec, adm.req
 
 	handler, bound := channelinteractions.HandlerFor(pl.Category)
 	if !bound {
@@ -600,6 +403,297 @@ func (p *Pipeline) resolveDecisionResources(ctx context.Context, ns, name, reque
 		out = append(out, authz.ApproverResourceRef{Type: r.Type, ID: r.ID, Permission: r.Permission})
 	}
 	return out, true
+}
+
+// decisionRejection is why a click was refused: the class and reason the
+// clicker is told, and — for an already-resolved request — who resolved it and
+// how, when that is known.
+type decisionRejection struct {
+	class, reason   string
+	originalDecider *channelevents.ExternalIdentity
+	originalOutcome string
+}
+
+func rejectDecision(class, reason string, orig *channelevents.ExternalIdentity, origOutcome string) *decisionRejection {
+	return &decisionRejection{class: class, reason: reason, originalDecider: orig, originalOutcome: origOutcome}
+}
+
+// decisionAdmission is what admitDecision established about a click it let
+// through: the registered category, and the original request when a durable
+// record of it exists (nil for a category that stores none).
+type decisionAdmission struct {
+	cat channelinteractions.Category
+	rec *parkedprompt.Content
+	req *channelevents.InteractionRequestPayload
+}
+
+// admitDecision is every check that stands between a click and the bound
+// handler: the goal-run trust check, already-resolved (warm and durable), the
+// category tie to the request as raised, the self-asserted-decider refusal,
+// the category's DeciderPolicy standing check, and the request's deadline.
+// It runs no handler and resolves nothing.
+//
+// It is ONE function because two callers must agree exactly on who may act:
+// HandleInteractionDecision, which goes on to decide, and ReviewInteraction,
+// which only reveals the request to somebody who could decide it. A second
+// copy of these checks for the reveal would be a second, drifting definition
+// of who may see a request's private detail.
+//
+// A non-nil rejection means the click is refused and says why; an error means
+// the answer could not be established at all. Either way the caller must not
+// proceed. The caller holds the request's interaction lock.
+func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.SessionRef, pl channelevents.InteractionDecisionPayload, logger logr.Logger) (decisionAdmission, *decisionRejection, error) {
+	ns, name := session.Namespace, session.Name
+	ref := ns + "/" + name
+
+	if !channelevents.ComponentDecisionIngress(ctx) && p.K8s != nil {
+		var session spiceboxv1alpha1.AgentSession
+		if err := p.K8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &session); err != nil {
+			return decisionAdmission{}, nil, fmt.Errorf("decision session trust lookup: %w", err)
+		}
+		if session.Spec.GoalExecution != nil {
+			if err := p.admitGoalRunChannelDecision(ctx, ns, name); err != nil {
+				return decisionAdmission{}, nil, err
+			}
+		}
+	}
+	cat, ok := channelinteractions.Get(pl.Category)
+	if !ok {
+		return decisionAdmission{}, nil, fmt.Errorf("interaction decision: unknown category %q (session %s)", pl.Category, ref)
+	}
+
+	// Idempotency, warm leg: first writer wins within this process; later clicks
+	// are spectators. This leg is the one that can name WHO decided and what
+	// they applied, so it is consulted before the durable leg below.
+	if r, resolved := p.resolvedCache.get(pl.Category, pl.RequestRef); resolved {
+		logger.Info("interaction decision: already resolved; spectator")
+		return decisionAdmission{}, rejectDecision("already_resolved", "already resolved", &r.Approver, r.Decision), nil
+	}
+
+	// One durable read serves two jobs: the cross-restart already-resolved
+	// verdict, and the original request handed to the standing check + handler.
+	// Nil-tolerant on both: a ResurfaceRegenerate category stores nothing, and
+	// the callers below already handle a nil req.
+	rec, perr := p.parkedPromptFor(ctx, ns, name, pl.RequestRef)
+	if perr != nil {
+		return decisionAdmission{}, nil, fmt.Errorf("interaction decision: cannot establish durable decision state: %w", perr)
+	}
+	// Idempotency, durable leg: the tombstone survives the restart that empties
+	// resolvedCache. Without it a second approver's click re-ran the bound
+	// handler in full — for tool_approval a FRESH grant tuple (TTL=0 for a
+	// non-external tool is a session-wide backstop that silently auto-approves
+	// the next identical call) plus a second, possibly contradicting, Applied.
+	// The same guard covers the gate-side timeout path, which resolves the
+	// prompt without ever touching resolvedCache.
+	//
+	// The clicker is told, but not by whom: the tombstone records that the
+	// interaction was resolved, not who resolved it, and the surfaces render a
+	// nil OriginalDecider as "someone else" rather than inventing an approver.
+	if rec != nil && rec.Resolved {
+		if rec.ResolutionPending {
+			if err := p.deliverInteractionResolution(ctx, *rec); err != nil {
+				return decisionAdmission{}, nil, err
+			}
+		}
+		// An expiry is nobody's decision: say so, rather than letting the
+		// surface render a nil decider as "resolved by someone else".
+		expired, err := resolvedAsExpired(*rec)
+		if err != nil {
+			logger.Info("interaction decision: undecodable retained resolution; reporting as already resolved", "err", err.Error())
+		}
+		if expired {
+			logger.Info("interaction decision: durably resolved as expired; rejecting as expired")
+			return decisionAdmission{}, rejectDecision("expired", expiredDecisionReason, nil, ""), nil
+		}
+		logger.Info("interaction decision: durably already resolved (parked-prompt tombstone); spectator")
+		return decisionAdmission{}, rejectDecision("already_resolved", "already resolved", nil, ""), nil
+	}
+	var req *channelevents.InteractionRequestPayload
+	if rec != nil {
+		var envelope channelevents.Envelope
+		if err := json.Unmarshal(rec.Envelope, &envelope); err != nil {
+			logger.Info("interaction decision: undecodable parked interaction request; skipping", "err", err.Error())
+		} else {
+			var rp channelevents.InteractionRequestPayload
+			if err := json.Unmarshal(envelope.Payload, &rp); err == nil {
+				req = &rp
+			} else {
+				logger.Info("interaction decision: undecodable parked interaction payload; skipping", "err", err.Error())
+			}
+		}
+	}
+
+	// Integrity: a decision must not resolve a pending request of a different
+	// category. The category is what selects the standing check below, and the
+	// CLICK supplies it — so without this tie a decision naming the weakest
+	// policy in the registry resolves any RequestRef it likes under that
+	// policy, and the strict gate the request was raised behind never runs.
+	//
+	// requestCategoryWitness reads the category off whichever durable record
+	// the request was required to leave. Both are written before the prompt can
+	// be seen, and neither is the click.
+	if raised, ok := p.requestCategoryWitness(ctx, ns, name, pl.RequestRef, rec, req); ok && raised != pl.Category {
+		logger.Info("interaction decision: category mismatches the request as raised; rejecting", "raisedCategory", raised)
+		return decisionAdmission{}, rejectDecision("category_mismatch", "this action no longer matches the pending request", nil, ""), nil
+	}
+
+	if identity.Kind(pl.Decider.Kind).SelfAsserted() && requiresChannelDecider(cat, req) {
+		logger.Info("interaction decision: self-asserted decider refused for a channel-decision-only request", "deciderKind", pl.Decider.Kind)
+		return decisionAdmission{}, rejectDecision("not_authorized", "this request must be decided in the channel where it was raised", nil, ""), nil
+	}
+
+	deciderCanon, err := identity.FromExternal(identity.Kind(pl.Decider.Kind), identity.TeamScope(pl.Decider.TeamScope), identity.RawExternalID(pl.Decider.ExternalID), identity.Email(pl.Decider.Email)).Canonical()
+	if err != nil {
+		logger.Info("interaction decision: decider has no canonical identity; rejecting", "err", err.Error())
+		return decisionAdmission{}, rejectDecision("not_authorized", "your identity could not be verified", nil, ""), nil
+	}
+
+	switch cat.Deciders {
+	case channelinteractions.DecideOwner, channelinteractions.DecideApprovers:
+		// Both policies resolve through the unified approver seam today: nil
+		// resources = session approve-set (owner-derived).
+		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, nil, deciderCanon)
+		if err != nil {
+			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
+		}
+		if !authorized {
+			logger.Info("interaction decision: decider lacks standing; rejecting")
+			return decisionAdmission{}, rejectDecision("not_authorized", "you are not authorized to decide this request", nil, ""), nil
+		}
+	case channelinteractions.DecideRequester:
+		// Canonicalization here does not opt into AllowSynthetic, so an
+		// email-less requester (a guest or foreign-workspace identity) can never
+		// canonicalize and can therefore never decide their own prompt — a
+		// fail-closed default. A future guest-addressed category that needs this
+		// must opt into synthetic identity explicitly, here.
+		if req == nil || req.Audience.Requester == nil {
+			logger.Info("interaction decision: no cached request/requester for requester-policy check; fail-closed reject")
+			return decisionAdmission{}, rejectDecision("not_authorized", "the original request is no longer available; your standing could not be verified", nil, ""), nil
+		}
+		reqCanon, err := identity.FromExternal(identity.Kind(req.Audience.Requester.Kind), identity.TeamScope(req.Audience.Requester.TeamScope),
+			identity.RawExternalID(req.Audience.Requester.ExternalID), identity.Email(req.Audience.Requester.Email)).Canonical()
+		if err != nil || reqCanon != deciderCanon {
+			logger.Info("interaction decision: decider is not the addressee; rejecting")
+			return decisionAdmission{}, rejectDecision("not_authorized", "this request was addressed to someone else", nil, ""), nil
+		}
+	case channelinteractions.DecideParticipant:
+		allowed, err := p.Engine.CheckSessionInteract(ctx,
+			authz.SessionRef{Namespace: ns, Name: name}, deciderCanon, true)
+		if err != nil {
+			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
+		}
+		if !allowed {
+			logger.Info("interaction decision: decider lacks interact standing; rejecting")
+			return decisionAdmission{}, rejectDecision("not_authorized", "you are not a participant of this session", nil, ""), nil
+		}
+	case channelinteractions.DecidePlatformAdmin:
+		// Asked of the platform singleton's start_session area (can_admin
+		// arm) with full consistency — an admin may have been granted
+		// moments before their click. Deliberately NOT the class's own
+		// agentclass#start_session: its `starter` relation is the per-guest
+		// start override, and a guest allowed to start must not thereby
+		// admit other guests.
+		authorized, err := p.Authz.CheckOnResource(ctx, "platform", "platform", "start_session", deciderCanon, true)
+		if err != nil {
+			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: platform-admin standing check errored (session %s, category %s): %w", ref, pl.Category, err)
+		}
+		if !authorized {
+			logger.Info("interaction decision: decider is not a platform admin; rejecting")
+			return decisionAdmission{}, rejectDecision("not_authorized", "only a platform admin can decide this request", nil, ""), nil
+		}
+	case channelinteractions.DecideResourceOwners:
+		// The decider must be an #owner of at least one resource named in the
+		// request. Resolve that resource set from the in-process request cache
+		// when warm, else from the durable memapproval record (cross-restart).
+		resources, ok := p.resolveDecisionResources(ctx, ns, name, pl.RequestRef, req)
+		if !ok {
+			// The resource set is genuinely unrecoverable — neither the cached
+			// request nor the durable record has it. Fail closed (deny +
+			// non-silent reject); NEVER fall through with an empty set here,
+			// which CheckApproverAuthorized would fold into the session-approve
+			// gate and let a session owner self-approve access to a resource
+			// they don't own (the 2026-07-02 wrong-fallback regression). This is
+			// distinct from a warm cache whose Resources are legitimately empty
+			// (resolveDecisionResources returns ok=true with an empty slice) —
+			// that case folds to the session gate on purpose. The prompt stays
+			// parked in PendingInteractions, so a later warm-cache click can
+			// still resolve it.
+			logger.Info("interaction decision: resource set unrecoverable (no cached request, no durable record); fail-closed reject")
+			return decisionAdmission{}, rejectDecision("not_authorized", "standing could not be verified", nil, ""), nil
+		}
+		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, resources, deciderCanon)
+		if err != nil {
+			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: resource-owner standing check errored (session %s, category %s): %w", ref, pl.Category, err)
+		}
+		if !authorized {
+			logger.Info("interaction decision: decider is not a resource owner; rejecting")
+			return decisionAdmission{}, rejectDecision("not_authorized", "you are not an owner of the affected resource", nil, ""), nil
+		}
+	default:
+		return decisionAdmission{}, nil, fmt.Errorf("interaction decision: category %q has unknown decider policy %q", pl.Category, cat.Deciders)
+	}
+
+	// Deadline: a click past the request's own ExpiresAt decides nothing. The
+	// tombstone above is not enough on its own, because the expiry and the
+	// prompt reach channelsd on different subjects: the runner reports its
+	// timeout on IN, while the prompt rides the OUT relay, and when the relay
+	// lags the expiry lands first, finds no record to tombstone, and the prompt
+	// is then noted as live. The card stays armed — an approver's card can be one
+	// a timeout cannot reach to edit — and a click on it ran the handler
+	// for a request the runner had already abandoned, so the approval did
+	// nothing while reporting "approved". The deadline is the one witness that
+	// does not depend on that ordering.
+	//
+	// Checked only after standing, so a clicker who could not have decided the
+	// request learns nothing about its state and writes nothing.
+	if req != nil && req.ExpiredAt(p.nowOrWallClock()) {
+		logger.Info("interaction decision: request is past its deadline; rejecting as expired",
+			"expiresAt", req.ExpiresAt.UTC().Format(time.RFC3339))
+		p.retireExpiredRequest(ctx, logger, ns, name, pl)
+		return decisionAdmission{}, rejectDecision("expired", expiredDecisionReason, nil, ""), nil
+	}
+
+	return decisionAdmission{cat: cat, rec: rec, req: req}, nil, nil
+}
+
+// ReviewInteraction implements channelkinds.InteractionReviewer: it answers
+// whether clicker may be shown a pending request's full card, by running the
+// same admission a decision click goes through (admitDecision) and stopping
+// before the handler. Nothing is decided and nothing is published.
+//
+// The request it hands back is the durable record's, so a surface whose own
+// cache was lost to a restart can still render the card. It is nil for a
+// category that stores no request; the surface then has nothing to show and
+// must say so.
+func (p *Pipeline) ReviewInteraction(ctx context.Context, q channelkinds.InteractionReviewQuery) (channelkinds.InteractionReviewAnswer, error) {
+	if q.Category == "" || q.RequestRef == "" {
+		return channelkinds.InteractionReviewAnswer{}, fmt.Errorf("interaction review: category and requestRef are required")
+	}
+	if _, ok := channelinteractions.Get(q.Category); !ok {
+		return channelkinds.InteractionReviewAnswer{}, fmt.Errorf("interaction review: unknown category %q (session %s/%s)", q.Category, q.Session.Namespace, q.Session.Name)
+	}
+	unlock := p.lockInteraction(q.Session.Namespace, q.Session.Name, q.RequestRef)
+	defer unlock()
+	logger := log.FromContext(ctx).WithValues(
+		"session", q.Session.Namespace+"/"+q.Session.Name, "category", q.Category, "requestRef", q.RequestRef, "review", true)
+
+	pl := channelevents.InteractionDecisionPayload{
+		AgentSessionRef: q.Session,
+		Category:        q.Category,
+		RequestRef:      q.RequestRef,
+		Decider:         q.Clicker,
+	}
+	adm, rej, err := p.admitDecision(ctx, q.Session, pl, logger)
+	if err != nil {
+		return channelkinds.InteractionReviewAnswer{}, err
+	}
+	if rej != nil {
+		return channelkinds.InteractionReviewAnswer{
+			Class: rej.class, Reason: rej.reason,
+			OriginalDecider: rej.originalDecider, OriginalOutcome: rej.originalOutcome,
+		}, nil
+	}
+	return channelkinds.InteractionReviewAnswer{Allowed: true, Request: adm.req}, nil
 }
 
 // publishDecisionRejected emits a per-clicker KindInteractionDecisionRejected on

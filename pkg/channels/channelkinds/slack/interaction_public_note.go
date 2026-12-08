@@ -1,8 +1,10 @@
 // pkg/channels/channelkinds/slack/interaction_public_note.go
 //
-// The public "approval pending" note for the generic Interaction renderer:
-// a non-actionable message visible to the whole conversation, posted
-// alongside the private prompt when Audience.PublicNote is set.
+// The public "approval pending" note for the generic Interaction renderer: a
+// message visible to the whole conversation, posted when Audience.PublicNote
+// is set. It is where an approver who is in that conversation acts from, so
+// it carries buttons (notePromptActions) — but never any of the request's own
+// text beyond the publisher's PublicNoteBody.
 //
 // The note carries two kinds of text with opposite requirements, and
 // publicNoteText is the one place they meet: the publisher's BODY is untrusted
@@ -66,7 +68,10 @@ func publicNoteText(body, mentions string) string {
 // does not escape the plain-text field for us — so this function cannot make
 // the body inert itself without also killing the live mentions the caller
 // composed into it.
-func (s *interactionSender) postPublicNote(ctx context.Context, sess channelkinds.SessionInfo, requestRef, body string) (deliveryRef, error) {
+//
+// actions are the buttons the note offers (notePromptActions); none means a
+// plain announcement.
+func (s *interactionSender) postPublicNote(ctx context.Context, sess channelkinds.SessionInfo, requestRef, body string, actions ...slackapi.BlockElement) (deliveryRef, error) {
 	channelID := ""
 	if sess.Channel != nil {
 		channelID = sess.Channel.External["channel_id"]
@@ -82,7 +87,7 @@ func (s *interactionSender) postPublicNote(ctx context.Context, sess channelkind
 		return deliveryRef{}, nil // no channel context → no public surface; skip (not an error)
 	}
 	opts := []slackapi.MsgOption{
-		slackapi.MsgOptionBlocks(publicNoteBlocks(body)...),
+		slackapi.MsgOptionBlocks(publicNoteBlocks(body, actions...)...),
 		slackapi.MsgOptionText(publicNoteNotifyText(body), false),
 	}
 	if ts := effectiveOutboundThreadTS(sess); ts != "" {
@@ -92,8 +97,7 @@ func (s *interactionSender) postPublicNote(ctx context.Context, sess channelkind
 	if err != nil && isUnsupportedBlocksErr(err) {
 		log.FromContext(ctx).Info("interaction sender: public-note container rejected; falling back to a plain section",
 			"requestRef", requestRef, "err", err.Error(), "slackDetail", blocksRejectionDetail(err))
-		opts[0] = slackapi.MsgOptionBlocks(slackapi.NewSectionBlock(
-			slackapi.NewTextBlockObject(slackapi.MarkdownType, publicNoteNotifyText(body), false, false), nil, nil))
+		opts[0] = slackapi.MsgOptionBlocks(publicNoteFallbackBlocks(body, actions...)...)
 		_, ts, err = s.client.PostMessageContext(ctx, channelID, opts...)
 	}
 	if err != nil {
@@ -118,11 +122,72 @@ const publicNoteLead = "Approval pending"
 // tells everyone else they are waiting on a human.
 //
 // Not terminal: an approval that has not happened yet is the opposite of over.
-func publicNoteBlocks(body string) []slackapi.Block {
-	return buildInteractionBlocks(
+//
+// actions are buttons this kind composed for the note. They are the ONLY
+// actions it can carry: the payload handed to the shared renderer has no
+// Actions and no Details of its own, so neither a publisher's action nor the
+// Show-Details button can reach a public message through here.
+func publicNoteBlocks(body string, actions ...slackapi.BlockElement) []slackapi.Block {
+	return buildInteractionBlocksWith(
 		channelevents.InteractionRequestPayload{Lead: publicNoteLead, Body: body},
 		channelinteractions.Category{Tone: channelinteractions.ToneWaiting},
-		"")
+		"", actions)
+}
+
+// publicNoteFallbackBlocks is the note's degraded rendering, for a workspace
+// that refuses the container block. The buttons survive the downgrade: a note
+// that lost them would leave an approver in the conversation with no way to
+// act at all.
+func publicNoteFallbackBlocks(body string, actions ...slackapi.BlockElement) []slackapi.Block {
+	blocks := []slackapi.Block{slackapi.NewSectionBlock(
+		slackapi.NewTextBlockObject(slackapi.MarkdownType, publicNoteNotifyText(body), false, false), nil, nil)}
+	if len(actions) > 0 {
+		blocks = append(blocks, slackapi.NewActionBlock("interaction_actions", actions...))
+	}
+	return blocks
+}
+
+// noteReviewActionID is the block action_id of a public note's Review button.
+const noteReviewActionID = "interaction_review"
+
+// notePromptActions returns the buttons a public approval note offers the
+// conversation, decided by the category's CardIsPublic and by nothing else.
+//
+//   - CardIsPublic: the request's own decision actions, encoded exactly as
+//     they are on a private card, so a click goes down the same decision
+//     path and meets the same standing check.
+//   - Otherwise — which is the zero value, an unregistered category, and so
+//     the fail-closed default — one Review button. The note then shows
+//     nothing of the card; Review opens it privately for a clicker who may
+//     decide (interaction_review.go).
+//
+// A request with no decision action gets no buttons: there is nothing to
+// decide from the note, and nothing to review towards.
+//
+// Show-Details is never among them, in either case: Details are part of the
+// private card, and the modal it opens asks nobody who they are.
+func notePromptActions(p channelevents.InteractionRequestPayload, sessRef string) []slackapi.BlockElement {
+	var decisions []channelevents.InteractionAction
+	for _, a := range p.Actions {
+		if a.Kind == channelevents.ActionKindDecision {
+			decisions = append(decisions, a)
+		}
+	}
+	if len(decisions) == 0 {
+		return nil
+	}
+	if cat, ok := channelinteractions.Get(p.Category); ok && cat.CardIsPublic {
+		return interactionActionElements(channelevents.InteractionRequestPayload{
+			RequestRef: p.RequestRef, Category: p.Category, Actions: decisions,
+		}, sessRef)
+	}
+	return []slackapi.BlockElement{
+		slackapi.NewButtonBlockElement(
+			noteReviewActionID,
+			encodeInteractionReviewButtonValue(p.RequestRef, p.Category, sessRef),
+			slackapi.NewTextBlockObject(slackapi.PlainTextType, "Review", true, false),
+		).WithStyle(slackapi.StylePrimary),
+	}
 }
 
 // publicNoteNotifyText is the plain-text form: the push preview, and the

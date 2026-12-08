@@ -35,9 +35,11 @@ In the clip, Jordan starts the rollout and Alex asks to help drive it. Instead o
 ## Sensitive actions need the same sign-off
 
 With Alex in, `srebot` works toward the deploy — and hits a step too consequential to run unattended:
-shipping `hotfix-1.4.2` to production. It posts an **approval card** and pauses, setting its status to
-_waiting for an owner to approve_. Because owners are easy to miss in a busy thread, OAP also **DMs the card
-to the owners**, so any of them can approve without opening the channel.
+shipping `hotfix-1.4.2` to production. It posts an **approval request** in the thread and pauses, setting
+its status to _waiting for an owner to approve_. The request names the owners it is waiting on and shows only
+a one-line summary; an owner in the conversation presses **Review** to open the full card privately and
+decide. Owners who are not in the conversation are **sent the card directly**, so any of them can approve
+without opening the channel.
 
 <Screenshot name="mp-dm" />
 

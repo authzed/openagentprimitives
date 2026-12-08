@@ -231,14 +231,21 @@ type InteractionAudience struct {
 	// (resolved via the owner-derived approver model). Decision authz is
 	// re-checked server-side; this list is for delivery routing only.
 	Approvers []ExternalIdentity `json:"approvers,omitempty"`
-	// PublicNote asks the surface to additionally post a non-actionable
-	// "approval pending" note visible to the whole conversation (Slack:
-	// in-thread note alongside the private prompt).
+	// PublicNote asks the surface to post an "approval pending" note visible
+	// to the whole conversation the request was raised in. The note's TEXT is
+	// PublicNoteBody and nothing else from this payload. Whether the note also
+	// offers the decision is the surface's choice: Slack posts it in-thread
+	// and makes it the place an approver in that conversation acts from —
+	// directly, or through a private review step, per the category's
+	// CardIsPublic — while approvers outside the conversation are sent the
+	// card privately.
 	PublicNote bool `json:"publicNote,omitempty"`
 	// PublicNoteBody is the exact inert text a surface posts as the public
 	// "approval pending" note when PublicNote is true. Publisher-authored;
-	// rendered inert (never interpreted as markup adjacent to actions). Empty
-	// ⇒ the surface posts a generic "approval pending" note.
+	// rendered inert (never interpreted as markup), and it must be safe for
+	// everybody in the conversation to read, since any action the surface
+	// adds to the note sits beside it. Empty ⇒ the surface posts a generic
+	// "approval pending" note.
 	PublicNoteBody string `json:"publicNoteBody,omitempty"`
 }
 

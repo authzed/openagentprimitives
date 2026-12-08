@@ -8,9 +8,13 @@
 // awaitingTickInterval / awaitingMaxDuration / formatElapsedSuffix
 // (sender_helpers.go).
 //
+// Every tick re-sends the note's buttons with it, since an edit replaces the
+// whole message and the note is where an approver in the conversation acts
+// from.
+//
 // Lifecycle: launched from sendRequest ONLY when p.ExpiresAt != nil &&
-// p.Audience.PublicNote (only tool_approval sets PublicNote today), against the
-// public note's deliveryRef; cancelled when the interaction_applied edit for
+// p.Audience.PublicNote (tool_approval is the one note-posting category that
+// expires today), against the public note's deliveryRef; cancelled when the interaction_applied edit for
 // the same RequestRef arrives (sendApplied → cancelExpiryTicker). Best-effort
 // and in-process like the delivery store — a channelsd restart loses the
 // ticker, and the note simply stops updating.
@@ -44,7 +48,12 @@ type tickerHandle struct {
 // PublicNoteBody (the same text already posted as the initial public note); the
 // ticker re-renders it on every tick with the elapsed suffix appended, instead
 // of a content-free generic caption — see runInteractionTicker.
-func (s *interactionSender) launchExpiryTicker(ref deliveryRef, requestRef string, startedAt time.Time, body string, logger logr.Logger) {
+//
+// actions are the buttons the note was posted with. Every tick re-renders the
+// whole message, so they are re-sent with it: a tick that dropped them would
+// take the Approve/Review buttons off a pending request a few seconds after
+// it was posted.
+func (s *interactionSender) launchExpiryTicker(ref deliveryRef, requestRef string, startedAt time.Time, body string, logger logr.Logger, actions ...slackapi.BlockElement) {
 	if ref.TS == "" || requestRef == "" {
 		return
 	}
@@ -67,7 +76,7 @@ func (s *interactionSender) launchExpiryTicker(ref deliveryRef, requestRef strin
 	}
 
 	go func() {
-		s.runInteractionTicker(tickCtx, ref, startedAt, awaitingTickInterval, body, logger)
+		s.runInteractionTicker(tickCtx, ref, startedAt, awaitingTickInterval, body, logger, actions...)
 		// Self-cleanup: the ticker returned on its own (max duration / edit
 		// error / ctx cancel). Drop our entry so the map stays bounded, but only
 		// if it is still ours — a concurrent launchExpiryTicker for the same
@@ -117,7 +126,7 @@ func (s *interactionSender) cancelExpiryTicker(requestRef string) {
 // empty body is defensive: sendRequest always threads a non-empty value when
 // it posted a note, and the note still reads correctly on its fixed lead
 // alone.
-func (s *interactionSender) runInteractionTicker(ctx context.Context, ref deliveryRef, startedAt time.Time, interval time.Duration, body string, logger logr.Logger) {
+func (s *interactionSender) runInteractionTicker(ctx context.Context, ref deliveryRef, startedAt time.Time, interval time.Duration, body string, logger logr.Logger, actions ...slackapi.BlockElement) {
 	if interval <= 0 {
 		return
 	}
@@ -141,7 +150,7 @@ func (s *interactionSender) runInteractionTicker(ctx context.Context, ref delive
 			ticked := strings.TrimSpace(body + " " + formatElapsedSuffix(elapsed))
 			if _, _, _, err := s.client.UpdateMessageContext(ctx, ref.ChannelID, ref.TS,
 				slackapi.MsgOptionText(publicNoteNotifyText(ticked), false),
-				slackapi.MsgOptionBlocks(publicNoteBlocks(ticked)...),
+				slackapi.MsgOptionBlocks(publicNoteBlocks(ticked, actions...)...),
 			); err != nil {
 				logger.Info("interaction expiry ticker: chat.update failed; stopping",
 					"ref", refLabel, "err", err.Error())

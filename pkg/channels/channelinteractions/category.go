@@ -93,10 +93,12 @@ var parkablePhases = map[string]bool{
 	v1alpha1.AgentSessionPhaseAwaitingRetry:          true,
 }
 
-// SurfaceType is a per-category delivery-surface hint. A fixed property of the
-// category, so it lives on the registry row, not the per-request payload. Rich
-// surfaces (Slack) read it to choose ephemeral-with-DM-fallback vs DM-only;
-// text-floor surfaces ignore it.
+// SurfaceType is a per-category delivery-surface hint for a card sent
+// PRIVATELY. A fixed property of the category, so it lives on the registry
+// row, not the per-request payload. Rich surfaces (Slack) read it to choose
+// ephemeral-with-DM-fallback vs DM-only; text-floor surfaces ignore it. It
+// does not govern a request offered from a public note, which reaches people
+// in the conversation through the note and everybody else by direct message.
 type SurfaceType string
 
 const (
@@ -139,8 +141,29 @@ type Category struct {
 	Deciders DeciderPolicy
 	// Resurface says how a pending interaction re-reaches a returning user.
 	Resurface ResurfacePolicy
-	// Surface hints how rich surfaces deliver this category's prompt.
+	// Surface hints how rich surfaces deliver this category's prompt to a
+	// recipient who is reached privately. It does not apply to a recipient a
+	// public note already reaches (see CardIsPublic).
 	Surface SurfaceType
+	// CardIsPublic declares that NOTHING this category's card can show is
+	// private to its approvers: every lead, body, field, excerpt and detail is
+	// already visible to everybody in the conversation the request was raised
+	// in. A surface that offers the decision from a public message may then
+	// put the decision actions on that message directly.
+	//
+	// The zero value is the safe one, and that is deliberate: false means the
+	// card may carry something private, so a public message must show none of
+	// it and offer only a way to open the card privately, after checking that
+	// the person asking could decide the request. A new category is therefore
+	// private until somebody reads its publisher and says otherwise — and
+	// saying otherwise is a claim about EVERY field that publisher can set,
+	// today and later, not about the common case.
+	//
+	// It is a property of the category rather than of the payload because
+	// only the publisher knows whether its text is private; a surface cannot
+	// tell a sensitive argument from a harmless one by looking at it. Read by
+	// the Slack kind only; text-floor surfaces have no public/private split.
+	CardIsPublic bool
 	// Resume says how the RUNNER wakes when this category's decision is applied.
 	//
 	// It lives here because the runner's applied-envelope bridge used to branch
@@ -230,6 +253,9 @@ func (c Category) Validate() error {
 		return fmt.Errorf("interaction category %q: composed consent requires an approver plan gate", c.Name)
 	}
 	if c.Notice {
+		if c.CardIsPublic {
+			return fmt.Errorf("interaction category %q: a notice has no decision to offer publicly", c.Name)
+		}
 		return c.validateNotice()
 	}
 	if err := c.validatePrompt(); err != nil {

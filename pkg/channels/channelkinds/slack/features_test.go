@@ -1,10 +1,13 @@
 package slack
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelfeatures"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 )
@@ -55,4 +58,41 @@ func TestFeatureSupportScopeUnionMatchesKnownScopes(t *testing.T) {
 	got := channelkinds.ScopesFor(&Kind{}, channelfeatures.All())
 	assert.ElementsMatch(t, knownRequiredScopes, got,
 		"FeatureSupport's scope union changed; if intentional, update knownRequiredScopes here")
+}
+
+// TestApproverPresenceScopesAreRequestedButNeverRequired pins the two halves
+// of how channels:read and groups:read are asked for. A NEW setup requests
+// them, so its approvals can ask Slack who is in a channel. An app installed
+// before they were requested must not be reported as missing anything: the
+// required set — what ScopesValid is computed from — never contains a scope
+// that only approver presence needs.
+func TestApproverPresenceScopesAreRequestedButNeverRequired(t *testing.T) {
+	presence := []string{"channels:read", "groups:read"}
+
+	newSetup := manifestBotScopes(t, appManifestFor("demo-bot", selectedFeaturesFrom(nil)))
+	for _, scope := range presence {
+		assert.Contains(t, newSetup, scope, "a new app's manifest requests %s", scope)
+	}
+
+	cases := []struct {
+		name  string
+		class *spiceboxv1alpha1.AgentClass
+	}{
+		{name: "channel bound to no agent: not required", class: nil},
+		{name: "agent with the default capabilities: not required", class: &spiceboxv1alpha1.AgentClass{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			features, err := channelfeatures.ActiveFor(tc.class)
+			require.NoError(t, err)
+			required := channelkinds.ScopesFor(&Kind{}, features)
+			for _, scope := range presence {
+				assert.NotContains(t, required, scope)
+			}
+			// What an app installed before this was granted: exactly the
+			// required set. Nothing is reported missing.
+			assert.Empty(t, missingScopes(strings.Join(required, ","), required),
+				"an existing install lacking the presence scopes is still valid")
+		})
+	}
 }

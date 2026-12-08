@@ -117,6 +117,24 @@ func (*Kind) FeatureSupport() map[channelfeatures.Feature]channelkinds.FeatureRe
 		// the "manifest requests neither scope the sync path needs" bug
 		// once; the guard exists so the next relsync method added without a
 		// matching scope fails a test, not a cluster.
+		// conversations.members, to learn which approvers are in the channel an
+		// approval was raised in (interaction_presence.go). channels:read
+		// covers public channels and groups:read private ones; a 1:1 or group
+		// DM is never asked about, so im:read and mpim:read are not needed.
+		//
+		// This feature is in channelfeatures.Recommended, not in the baseline
+		// or under any capability, and that placement is the point: a new
+		// app's manifest requests these scopes, while the missing-scope check
+		// (scopes.go, built from channelfeatures.ActiveFor) never asks for
+		// them. An app installed before this existed therefore still reports
+		// ScopesValid=True, and its approvals fall back to the directory
+		// sync's membership data, or to messaging every approver directly.
+		channelfeatures.ApproverPresence: {
+			Scopes: []string{"channels:read", "groups:read"},
+			Setup:  oauthScopesURL,
+			Degrades: "an approval cannot ask Slack who is in the channel it was raised in, so approvers who could have " +
+				"answered right there are also sent a direct message (nothing is lost; they are asked twice)",
+		},
 		channelfeatures.DirectorySync: {
 			Scopes: []string{"channels:read", "groups:read", "users:read", "users:read.email"},
 			Setup:  oauthScopesURL,

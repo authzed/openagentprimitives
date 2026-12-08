@@ -328,6 +328,11 @@ func selectedFeaturesFrom(checked []string) []channelfeatures.Feature {
 		}
 	}
 	add(channelfeatures.Baseline())
+	// Asked for by every new setup, required by none: see
+	// channelfeatures.Recommended. This is the only place it is added, so it
+	// reaches the generated manifest and the install's scope list and never
+	// the missing-scope check an existing app is measured against.
+	add(channelfeatures.Recommended())
 	for _, o := range selectedCapabilitiesFrom(checked) {
 		add(o.features)
 	}

@@ -1,0 +1,338 @@
+package slack
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	slackapi "github.com/slack-go/slack"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity"
+)
+
+// fakeReviewer answers the click-time "may this person see the request" check.
+type fakeReviewer struct {
+	answer  channelkinds.InteractionReviewAnswer
+	err     error
+	queries []channelkinds.InteractionReviewQuery
+}
+
+func (f *fakeReviewer) ReviewInteraction(_ context.Context, q channelkinds.InteractionReviewQuery) (channelkinds.InteractionReviewAnswer, error) {
+	f.queries = append(f.queries, q)
+	return f.answer, f.err
+}
+
+// privateReply is one message sent to a clicker through a response_url.
+type privateReply struct {
+	url  string
+	body map[string]any
+}
+
+// reviewClick is a click on a public note's Review button.
+func reviewClick(userID, requestRef, category string) slackapi.InteractionCallback {
+	cb := slackapi.InteractionCallback{
+		Type:        slackapi.InteractionTypeBlockActions,
+		TriggerID:   "trigger-1",
+		ResponseURL: testResponseURL,
+		User:        slackapi.User{ID: userID},
+		ActionCallback: slackapi.ActionCallbacks{BlockActions: []*slackapi.BlockAction{{
+			ActionID: noteReviewActionID,
+			Value:    encodeInteractionReviewButtonValue(requestRef, category, "default/sess-1"),
+		}}},
+	}
+	cb.Container.ChannelID = "CHAN"
+	return cb
+}
+
+// newReviewListener builds a listener whose modal opens are recorded and whose
+// private replies are captured rather than sent.
+func newReviewListener(t *testing.T, reviewer channelkinds.InteractionReviewer) (*slackListener, func() []slackapi.ModalViewRequest, *[]privateReply) {
+	t.Helper()
+	api, recorded := recordingViewsOpenAPI(t)
+	// The recorder answers every Slack method, so it also sees the users.info
+	// call that resolves the clicker; only calls that carried a view count.
+	openedViews := func() []slackapi.ModalViewRequest {
+		var views []slackapi.ModalViewRequest
+		for _, v := range recorded() {
+			if v.Type != "" {
+				views = append(views, v)
+			}
+		}
+		return views
+	}
+	replies := &[]privateReply{}
+	l := &slackListener{
+		api:                 api,
+		idents:              NewIdentityCache(8),
+		interactionDelivery: newInteractionDeliveryStore(),
+		deps:                channelkinds.Deps{InteractionReviewer: reviewer},
+		responseURLPoster: func(_ context.Context, url string, body any) error {
+			m, ok := body.(map[string]any)
+			require.True(t, ok, "response_url body is a JSON object")
+			*replies = append(*replies, privateReply{url: url, body: m})
+			return nil
+		},
+	}
+	return l, openedViews, replies
+}
+
+// TestReviewClick verifies the Review button's whole contract: a clicker who
+// could decide the request is shown its full card in a modal, and anybody
+// else is told why not, privately, and shown none of it.
+func TestReviewClick(t *testing.T) {
+	withRealCategories(t)
+	const requestRef = "r1"
+	request := noteCarryingRequest(t, categories.ToolApproval, "U_APPROVER")
+	request.RequestRef = requestRef
+	otherRequest := request
+	otherRequest.RequestRef = "some-other-request"
+
+	allowed := channelkinds.InteractionReviewAnswer{Allowed: true}
+	cases := []struct {
+		name string
+		// reviewer is the eligibility answer; nil means no reviewer is wired.
+		reviewer *fakeReviewer
+		// cached is the request this process still remembers, if any.
+		cached *channelevents.InteractionRequestPayload
+		// clicks is how many times Review is pressed.
+		clicks int
+		// wantModals is how many modals open across those clicks.
+		wantModals int
+		// wantReply must appear in the private reply to a refused clicker.
+		wantReply string
+		wantErr   bool
+	}{
+		{
+			name:     "eligible clicker, request cached: the card opens in a modal",
+			reviewer: &fakeReviewer{answer: allowed}, cached: &request,
+			clicks: 1, wantModals: 1,
+		},
+		{
+			name:     "eligible clicker presses Review twice: the card opens each time",
+			reviewer: &fakeReviewer{answer: allowed}, cached: &request,
+			clicks: 2, wantModals: 2,
+		},
+		{
+			name:     "eligible clicker, nothing cached, durable record exists (after a restart): the card opens from the record",
+			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{Allowed: true, Request: &request}},
+			clicks:   1, wantModals: 1,
+		},
+		{
+			name:     "eligible clicker, nothing cached and nothing stored: told the request is no longer available",
+			reviewer: &fakeReviewer{answer: allowed},
+			clicks:   1, wantReply: "no longer available",
+		},
+		{
+			name: "ineligible clicker: refused privately, no modal",
+			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{
+				Class: "not_authorized", Reason: "you are not an owner of the affected resource",
+			}},
+			cached: &request,
+			clicks: 1, wantReply: "you are not an owner of the affected resource",
+		},
+		{
+			name: "request already resolved: told who resolved it, no modal",
+			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{
+				Class: "already_resolved", Reason: "already resolved", OriginalOutcome: "approved",
+				OriginalDecider: &channelevents.ExternalIdentity{Kind: identity.KindSlack, ExternalID: "U_EARLIER"},
+			}},
+			cached: &request,
+			clicks: 1, wantReply: "already resolved by <@U_EARLIER>",
+		},
+		{
+			name:     "eligibility check fails: told to try again, no modal, error returned",
+			reviewer: &fakeReviewer{err: errors.New("authorization service unreachable")}, cached: &request,
+			clicks: 1, wantReply: "click Review again", wantErr: true,
+		},
+		{
+			name:   "no reviewer wired: refused, no modal",
+			cached: &request,
+			clicks: 1, wantReply: "can't be opened here",
+		},
+		{
+			name:     "cached request is a different one from the button's: refused, no modal",
+			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{Allowed: true, Request: &otherRequest}},
+			clicks:   1, wantReply: "no longer available",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Declared as the interface: a nil *fakeReviewer assigned straight
+			// into Deps would be a non-nil interface holding a nil pointer.
+			var reviewer channelkinds.InteractionReviewer
+			if tc.reviewer != nil {
+				reviewer = tc.reviewer
+			}
+			l, openedViews, replies := newReviewListener(t, reviewer)
+			if tc.cached != nil {
+				l.interactionDelivery.recordRequest(requestRef, *tc.cached)
+			}
+
+			for range tc.clicks {
+				handled, err := l.handleInteractionReviewClick(context.Background(), reviewClick("U_CLICKER", requestRef, categories.ToolApproval))
+				assert.True(t, handled, "a Review click is always claimed")
+				if tc.wantErr {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+
+			views := openedViews()
+			require.Len(t, views, tc.wantModals, "modals opened")
+			if tc.reviewer != nil {
+				require.Len(t, tc.reviewer.queries, tc.clicks, "eligibility is checked on every click")
+				q := tc.reviewer.queries[0]
+				assert.Equal(t, requestRef, q.RequestRef)
+				assert.Equal(t, categories.ToolApproval, q.Category)
+				assert.Equal(t, channelevents.SessionRef{Namespace: "default", Name: "sess-1"}, q.Session)
+				assert.Equal(t, identity.RawExternalID("U_CLICKER"), q.Clicker.ExternalID, "the clicker is who is checked")
+			}
+
+			if tc.wantModals > 0 {
+				assert.Empty(t, *replies, "an opened card needs no private reply")
+				for _, view := range views {
+					assert.Equal(t, interactionReviewModalCallbackID, view.CallbackID)
+					rendered := blocksJSON(t, view.Blocks.BlockSet)
+					for _, want := range []string{privateBody, privateField, privateExcerpt, privateArgs, `"action_id":"approve"`, `"action_id":"deny"`} {
+						assert.Contains(t, rendered, want, "the modal shows the full card and its decision")
+					}
+					var md interactionReviewMetadata
+					require.NoError(t, json.Unmarshal([]byte(view.PrivateMetadata), &md))
+					assert.Equal(t, testResponseURL, md.ResponseURL, "the modal remembers the note click's response_url")
+				}
+				return
+			}
+
+			require.Len(t, *replies, tc.clicks, "a refused clicker is always answered")
+			reply := (*replies)[0]
+			assert.Equal(t, testResponseURL, reply.url, "the answer goes to the click's own response_url")
+			assert.Equal(t, false, reply.body["replace_original"], "the public note is left as it is")
+			assert.Equal(t, "ephemeral", reply.body["response_type"], "the answer is visible to the clicker only")
+			text, _ := reply.body["text"].(string)
+			assert.Contains(t, text, tc.wantReply)
+			for _, private := range privateCardStrings {
+				assert.NotContains(t, text, private, "a refusal reveals none of the card")
+			}
+		})
+	}
+}
+
+// TestReviewClickIgnoresOtherButtons verifies the handler claims only its own
+// button, so a decision or Show-Details click still reaches its own handler.
+func TestReviewClickIgnoresOtherButtons(t *testing.T) {
+	l, openedViews, replies := newReviewListener(t, &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{Allowed: true}})
+	cb := reviewClick("U_CLICKER", "r1", categories.ToolApproval)
+	cb.ActionCallback.BlockActions[0].ActionID = "approve"
+	cb.ActionCallback.BlockActions[0].Value = encodeInteractionButtonValue("r1", "approve", categories.ToolApproval, "default/sess-1")
+
+	handled, err := l.handleInteractionReviewClick(context.Background(), cb)
+	require.NoError(t, err)
+	assert.False(t, handled)
+	assert.Empty(t, openedViews())
+	assert.Empty(t, *replies)
+}
+
+// TestDecisionFromTheReviewModal verifies a decision made inside the review
+// modal is published as an ordinary decision — so the pipe re-checks the
+// decider's standing — carrying the note click's response_url, and that the
+// modal's buttons are then taken away.
+func TestDecisionFromTheReviewModal(t *testing.T) {
+	l, viewsSent, _ := newReviewListener(t, nil)
+	pub := &recordingNATSPub{}
+	l.deps.NATSPublish = pub.Publish
+
+	md, err := json.Marshal(interactionReviewMetadata{ResponseURL: testResponseURL})
+	require.NoError(t, err)
+	cb := slackapi.InteractionCallback{
+		Type: slackapi.InteractionTypeBlockActions,
+		User: slackapi.User{ID: "U_CLICKER"},
+		ActionCallback: slackapi.ActionCallbacks{BlockActions: []*slackapi.BlockAction{{
+			ActionID: "approve",
+			Value:    encodeInteractionButtonValue("r1", "approve", categories.ToolApproval, "default/sess-1"),
+		}}},
+	}
+	cb.View.ID = "V_REVIEW"
+	cb.View.CallbackID = interactionReviewModalCallbackID
+	cb.View.PrivateMetadata = string(md)
+
+	handled, err := l.handleInteractionDecisionClick(context.Background(), cb)
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	require.Len(t, pub.published, 1, "one decision published")
+	var env channelevents.Envelope
+	require.NoError(t, json.Unmarshal(pub.published[0].body, &env))
+	require.Equal(t, channelevents.KindInteractionDecision, env.Kind)
+	var decision channelevents.InteractionDecisionPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &decision))
+	assert.Equal(t, "r1", decision.RequestRef)
+	assert.Equal(t, "approve", decision.ActionID)
+	assert.Equal(t, identity.RawExternalID("U_CLICKER"), decision.Decider.ExternalID, "the decider is whoever pressed the modal's button")
+	assert.Equal(t, testResponseURL, decision.ResponseRef, "the decision borrows the note click's response_url")
+
+	views := viewsSent()
+	require.Len(t, views, 1, "the modal is replaced once the decision is on its way")
+	assert.NotContains(t, blocksJSON(t, views[0].Blocks.BlockSet), `"action_id":"approve"`, "its buttons are gone")
+}
+
+// TestDecisionResponseRef verifies where a decision click's response_url comes
+// from, and that a view other than the review modal can never supply one.
+func TestDecisionResponseRef(t *testing.T) {
+	md, err := json.Marshal(interactionReviewMetadata{ResponseURL: testResponseURL})
+	require.NoError(t, err)
+	cases := []struct {
+		name       string
+		clickURL   string
+		callbackID string
+		metadata   string
+		want       string
+	}{
+		{name: "click on a message: its own response_url", clickURL: "https://hooks.slack.com/actions/own", want: "https://hooks.slack.com/actions/own"},
+		{name: "click in the review modal: the note click's response_url", callbackID: interactionReviewModalCallbackID, metadata: string(md), want: testResponseURL},
+		{name: "click in some other modal: none", callbackID: "some_other_view", metadata: string(md), want: ""},
+		{name: "review modal with unreadable metadata: none", callbackID: interactionReviewModalCallbackID, metadata: "not json", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cb := slackapi.InteractionCallback{ResponseURL: tc.clickURL}
+			cb.View.CallbackID = tc.callbackID
+			cb.View.PrivateMetadata = tc.metadata
+			assert.Equal(t, tc.want, decisionResponseRef(cb))
+		})
+	}
+}
+
+// TestReviewModalSplitsAnOversizedCard verifies a card longer than Slack's
+// per-section limit still opens: one oversized section fails the whole modal,
+// and an approver who cannot open the card cannot decide.
+func TestReviewModalSplitsAnOversizedCard(t *testing.T) {
+	withRealCategories(t)
+	request := noteCarryingRequest(t, categories.ToolApproval, "U_APPROVER")
+	long := make([]byte, 0, 3*slackSectionMaxRunes)
+	for len(long) < 3*slackSectionMaxRunes {
+		long = append(long, "word "...)
+	}
+	request.Body = string(long)
+
+	view, err := buildInteractionReviewModal(request, "default/sess-1", testResponseURL)
+	require.NoError(t, err)
+
+	sections := 0
+	for _, b := range view.Blocks.BlockSet {
+		sec, ok := b.(*slackapi.SectionBlock)
+		if !ok || sec.Text == nil {
+			continue
+		}
+		sections++
+		assert.LessOrEqual(t, len([]rune(sec.Text.Text)), slackSectionTextLimit, "every section fits Slack's limit")
+	}
+	assert.Greater(t, sections, 3, "the long body is spread over several sections")
+	assert.LessOrEqual(t, len(view.Blocks.BlockSet), 100, "and the modal stays within Slack's block limit")
+}

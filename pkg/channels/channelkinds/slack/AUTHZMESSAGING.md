@@ -100,15 +100,62 @@ Approve=Primary / Deny=Danger under the default identity mode.
 
 Mapping of `(Category, Audience)` to surface, today:
 
-| Category / Audience                | Slack surface                                                                                                                                                                        |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| decision_request → approvers       | ephemeral in-thread, DM fallback                                                                                                                                                     |
-| decision_request → specific_user   | DM only                                                                                                                                                                              |
-| pending_status → participants      | thread message (chat.update on tick / resolve)                                                                                                                                       |
-| decision_outcome → participants    | edit the thread message                                                                                                                                                              |
-| decision_outcome → clicker         | `response_url`: an in-channel ephemeral is deleted when a public note in the same channel carries the resolved card, otherwise edited in place; a DM is always edited, never deleted |
-| decision_outcome → other approvers | `chat.update` of each DM by recorded ref; an in-channel ephemeral cannot be edited by ref, so the public note is its record                                                          |
-| Show Details (modal)               | `views.open`                                                                                                                                                                         |
+| Category / Audience                                     | Slack surface                                                                                           |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| decision_request → approvers, request posts a note      | the public note (see below); a DM for each approver not known to be in the channel                      |
+| decision_request → approvers, request posts no note     | ephemeral in-thread, DM fallback                                                                        |
+| decision_request → specific_user                        | DM only                                                                                                 |
+| pending_status → participants                           | thread message (chat.update on tick / resolve)                                                          |
+| decision_outcome → participants                         | edit the thread message                                                                                 |
+| decision_outcome → clicker                              | `response_url` (replace_original) on the message that was clicked; nothing is deleted                   |
+| decision_outcome → every approver sent a DM             | `chat.update` of each DM by recorded ref                                                                |
+| decision_outcome → other approvers' in-thread ephemeral | not reachable (an ephemeral can only be edited through a click on it); only note-less requests post one |
+| Show Details (modal)                                    | `views.open`; never offered on a public note                                                            |
+| Review (modal)                                          | `views.open`, after a click-time eligibility check                                                      |
+
+### Approvals offered from the public note
+
+A request that sets `Audience.PublicNote` (`tool_approval`,
+`permission_request`, `start_approval`) is offered from its note, in
+`interaction.go`'s `interactionSender`:
+
+- **The note is the prompt for anyone in the conversation.** It shows the
+  publisher's `PublicNoteBody` and names the approvers, and nothing else from
+  the request. No private in-channel prompt is posted beside it.
+- **What the note offers is the category's `CardIsPublic`**
+  (`../../channelinteractions/category.go`), not a branch here. When the card
+  holds nothing private the note carries the decision buttons. Otherwise — the
+  zero value, so the default for any new category — it carries one **Review**
+  button.
+- **Review opens a modal, and only for someone who may decide.** The listener
+  asks the decision pipe (`channelkinds.InteractionReviewer`), which runs the
+  same checks a decision click meets. An eligible clicker gets the full card,
+  its details and the decision buttons in a modal; anyone else gets a private
+  refusal and no part of the card. Nothing private is posted in the thread.
+- **Every click is authorized when it is made.** A decision — from the note, the
+  modal or a DM — goes through the decision pipe, which refuses a clicker
+  without standing with a reply only they see and leaves the note as it is.
+- **Approvers outside the conversation get the card by DM.** Who is inside is
+  resolved once per request (`interaction_presence.go`): Slack's
+  `conversations.members` when the app may ask, else the directory sync's
+  recorded members for the channel, else nobody. An approver not positively
+  known to be inside gets a DM, so a wrong or missing answer asks someone twice
+  rather than not at all. A 1:1 or group DM session never asks: every approver
+  there is messaged directly.
+- **On resolution** the note and every DM are edited to the resolved card, and
+  the buttons go with them.
+
+| Category             | `CardIsPublic` | The note carries | Why                                                                         |
+| -------------------- | -------------- | ---------------- | --------------------------------------------------------------------------- |
+| `tool_approval`      | false          | Review           | tool arguments, justification and details may be private to resource owners |
+| `permission_request` | false          | Review           | under userPassthrough the card names the approver's own connected services  |
+| `start_approval`     | true           | Approve / Deny   | the card is who asked and what they posted in this same conversation        |
+| every other category | —              | (posts no note)  | delivered privately, unchanged                                              |
+
+`channels:read` and `groups:read` are what let the app ask Slack who is in a
+channel. A new app's manifest requests them (`channelfeatures.Recommended`);
+they are never part of the missing-scope check, so an app installed without them
+still reports `ScopesValid=True` and uses the other two sources.
 
 ## Restart resilience — two strategies
 

@@ -1,9 +1,10 @@
 // pkg/channels/channelkinds/slack/interaction_delivery.go
 //
-// Delivery mechanics for the Interaction renderer: surface routing (per the
-// category's channelinteractions.SurfaceType) and an in-process delivery-record
-// cache so a later interaction_applied can edit the exact message(s) the
-// request posted. The cache is best-effort — in-process and lost on restart, at
+// Delivery mechanics for the Interaction renderer: surface routing for a card
+// sent privately (per the category's channelinteractions.SurfaceType, or a
+// direct message for a request offered from a public note) and an in-process
+// delivery-record cache so a later interaction_applied can edit the exact
+// message(s) the request posted. The cache is best-effort — in-process and lost on restart, at
 // which point buildInteractionAppliedBlocks degrades to a verdict-only card.
 package slack
 

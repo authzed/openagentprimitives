@@ -490,83 +490,10 @@ func approvalRequestFor(category string, slackIDs ...string) channelevents.Inter
 	}
 }
 
-// TestSendRequestJoinAndStartApprovalsPreferTheChannel verifies, against the
-// REGISTERED rows, where the session-join and session-start approvals reach
-// their approver: privately in the session's channel when the approver is a
-// member of it, and by DM only when they are not. An approver in the channel
-// must not also get a DM repeating what the channel already shows them.
-func TestSendRequestJoinAndStartApprovalsPreferTheChannel(t *testing.T) {
-	// Reads the registered rows, which sibling tests replace with fixtures.
-	withRealCategories(t)
-
-	const approverID = "U_APPROVER"
-	notInChannel := slackapi.SlackErrorResponse{Err: "user_not_in_channel"}
-	cases := []struct {
-		name          string
-		category      string
-		ephemeralErrs []error
-		wantDM        bool
-	}{
-		{
-			name:     "permission_request, owner in the channel: private in-channel prompt, no DM",
-			category: categories.PermissionRequest,
-		},
-		{
-			name:          "permission_request, owner not in the channel: DM",
-			category:      categories.PermissionRequest,
-			ephemeralErrs: []error{notInChannel},
-			wantDM:        true,
-		},
-		{
-			name:     "start_approval, admin in the channel: private in-channel prompt, no DM",
-			category: categories.StartApproval,
-		},
-		{
-			name:          "start_approval, admin not in the channel: DM",
-			category:      categories.StartApproval,
-			ephemeralErrs: []error{notInChannel},
-			wantDM:        true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, ok := channelinteractions.Get(tc.category)
-			require.True(t, ok, "%s must be registered", tc.category)
-
-			fc := &fakeSlackClient{postEphemeralErrs: tc.ephemeralErrs}
-			s := &interactionSender{client: fc, delivery: newInteractionDeliveryStore()}
-			_, err := s.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"),
-				interactionEnvelope(t, channelevents.KindInteractionRequest, approvalRequestFor(tc.category, approverID)))
-			require.NoError(t, err, "Send")
-
-			if tc.wantDM {
-				require.Len(t, fc.postEphemeralCalls, 1, "the in-channel private prompt is tried first")
-				assert.True(t, fc.openedDM, "an approver who is not in the channel gets the DM")
-			} else {
-				require.Len(t, fc.postEphemeralCalls, 1, "an approver in the channel gets the private in-channel prompt")
-				assert.Equal(t, "CHAN", fc.postEphemeralCalls[0].channelID)
-				assert.Equal(t, approverID, fc.postEphemeralCalls[0].userID)
-				assert.False(t, fc.openedDM, "an approver in the channel gets no DM")
-			}
-
-			prompts, _, ok := s.delivery.get("r1")
-			require.True(t, ok, "delivery recorded")
-			require.Len(t, prompts, 1)
-			assert.Equal(t, approverID, prompts[0].SlackUserID)
-			assert.Equal(t, !tc.wantDM, prompts[0].Ref.Ephemeral)
-			if tc.wantDM {
-				assert.NotEqual(t, "CHAN", prompts[0].Ref.ChannelID, "the recorded prompt is the DM")
-			} else {
-				assert.Equal(t, "CHAN", prompts[0].Ref.ChannelID, "the recorded prompt is in the session channel")
-			}
-		})
-	}
-}
-
-// TestSendRequestRecordsEveryRecipientsPrompt verifies a fan-out keeps one
-// delivery per recipient, each under its own Slack user and marked with the
-// surface it landed on — the record a resolution needs to settle every prompt
-// and not only the last one delivered.
+// TestSendRequestRecordsEveryRecipientsPrompt verifies a fan-out with no public
+// note keeps one delivery per recipient, each under its own Slack user and
+// marked with the surface it landed on — the record a resolution needs to
+// settle every prompt and not only the last one delivered.
 func TestSendRequestRecordsEveryRecipientsPrompt(t *testing.T) {
 	// The first approver is in the channel; the second is not, and falls back
 	// to a DM.
@@ -901,17 +828,21 @@ func TestDecisionAppliedEditsPromptAndPublicNote(t *testing.T) {
 	assert.False(t, ok, "delivery record dropped once the interaction resolved")
 }
 
-// TestDecisionAppliedSettlesEveryRecipientsPrompt verifies how a resolved
-// decision settles the prompts a request put in front of its recipients.
+// TestDecisionAppliedSettlesEverySurface verifies how a resolved decision
+// settles what its request produced.
 //
-// The clicker's own prompt goes through their response_url: an in-channel
-// ephemeral is deleted when the public note carries the resolved card in the
-// same channel (so they do not read one card twice), and is edited in place
-// otherwise; a DM is always edited and never deleted. Every other recipient's
-// DM is edited by ref to the same outcome, whoever resolved the request and
-// whether or not anybody clicked. Another recipient's ephemeral is never
-// attempted, because Slack offers no way to reach it.
-func TestDecisionAppliedSettlesEveryRecipientsPrompt(t *testing.T) {
+// A request offered from a public note leaves that note, plus a direct
+// message for each approver who was not in the conversation. Whoever resolves
+// it, and from wherever — the note, a direct message, or nobody at all (a
+// timeout) — the note and EVERY direct message are edited to the outcome by
+// ref. The clicked message is also edited through its response_url, and
+// nothing is ever deleted.
+//
+// A request with no public note keeps its older shape: the clicker's own card
+// is edited through the response_url and not a second time by ref, and another
+// recipient's private in-channel prompt is never attempted, because Slack
+// offers no way to reach it.
+func TestDecisionAppliedSettlesEverySurface(t *testing.T) {
 	const (
 		inChannelUser = "U_INCHANNEL"
 		firstDMUser   = "U_FIRSTDM"
@@ -929,6 +860,9 @@ func TestDecisionAppliedSettlesEveryRecipientsPrompt(t *testing.T) {
 		name    string
 		prompts []promptDelivery
 		note    deliveryRef
+		// unrecorded resolves a request this process has no delivery record
+		// for, as after a restart.
+		unrecorded bool
 		// clicker is the Slack user whose click resolved the request. Empty
 		// means nobody clicked: the request timed out, so the resolution
 		// carries neither a decider nor a response_url.
@@ -940,132 +874,94 @@ func TestDecisionAppliedSettlesEveryRecipientsPrompt(t *testing.T) {
 		updateErrs []error
 		// wantPosts is how many response_url POSTs are attempted.
 		wantPosts int
-		// wantBody / wantNotBody are asserted against the POST body, when one
-		// is expected.
-		wantBody    string
-		wantNotBody string
 		// wantUpdated is every chat.update attempted, in order.
 		wantUpdated []string
 		// wantLogged, when set, must appear in the sender's log output.
 		wantLogged []string
 	}{
 		{
-			name:        "in-channel approver clicks, public note in the same channel: ephemeral is deleted, note carries the card",
-			prompts:     []promptDelivery{ephemeral},
+			name:        "note with two direct messages, resolved from the note by an approver in the channel: note and every direct message edited",
+			prompts:     []promptDelivery{firstDM, secondDM},
 			note:        note,
 			clicker:     inChannelUser,
 			wantPosts:   1,
-			wantBody:    `"delete_original":true`,
-			wantNotBody: `"replace_original"`,
+			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
+		},
+		{
+			name:        "note with two direct messages, resolved from a direct message: note and both direct messages edited",
+			prompts:     []promptDelivery{firstDM, secondDM},
+			note:        note,
+			clicker:     firstDMUser,
+			wantPosts:   1,
+			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
+		},
+		{
+			name:        "note only, every approver in the channel, resolved from the note: note edited",
+			note:        note,
+			clicker:     inChannelUser,
+			wantPosts:   1,
 			wantUpdated: []string{"CHAN:2.2"},
 		},
 		{
-			name:        "in-channel approver clicks, no public note: ephemeral is edited in place into the card",
-			prompts:     []promptDelivery{ephemeral},
-			clicker:     inChannelUser,
-			wantPosts:   1,
-			wantBody:    `"replace_original":true`,
-			wantNotBody: `"delete_original"`,
-			wantUpdated: nil,
-		},
-		{
-			name:        "in-channel approver clicks, public note edit fails: ephemeral is edited in place, not deleted",
-			prompts:     []promptDelivery{ephemeral},
-			note:        note,
-			clicker:     inChannelUser,
-			updateErrs:  []error{errors.New("boom")},
-			wantPosts:   1,
-			wantBody:    `"replace_original":true`,
-			wantNotBody: `"delete_original"`,
-			wantUpdated: []string{"CHAN:2.2"}, // attempted, and failed
-		},
-		{
-			name:           "in-channel approver clicks, response_url returns 500: ephemeral cannot be reached by ref, only the note is edited",
-			prompts:        []promptDelivery{ephemeral},
+			name:           "note with direct messages, response_url returns 500: note and every direct message still edited by ref",
+			prompts:        []promptDelivery{firstDM, secondDM},
 			note:           note,
 			clicker:        inChannelUser,
 			responseStatus: http.StatusInternalServerError,
 			wantPosts:      1,
-			wantBody:       `"delete_original":true`,
-			wantNotBody:    `"replace_original"`,
-			wantUpdated:    []string{"CHAN:2.2"},
+			wantUpdated:    []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
 		},
 		{
-			name:        "DM approver clicks, public note in the session channel: DM is edited in place, never deleted",
-			prompts:     []promptDelivery{firstDM},
-			note:        note,
-			clicker:     firstDMUser,
-			wantPosts:   1,
-			wantBody:    `"replace_original":true`,
-			wantNotBody: `"delete_original"`,
-			wantUpdated: []string{"CHAN:2.2"},
-		},
-		{
-			name:           "DM approver clicks, response_url returns 500: their DM is edited by ref instead",
-			prompts:        []promptDelivery{firstDM},
-			note:           note,
-			clicker:        firstDMUser,
-			responseStatus: http.StatusInternalServerError,
-			wantPosts:      1,
-			wantBody:       `"replace_original":true`,
-			wantNotBody:    `"delete_original"`,
-			wantUpdated:    []string{"CHAN:2.2", "DFIRST:3.1"},
-		},
-		{
-			name:        "mixed fan-out, the DM approver clicks: their DM is edited in place, the note is edited, the other ephemeral is not attempted",
-			prompts:     []promptDelivery{firstDM, ephemeral},
-			note:        note,
-			clicker:     firstDMUser,
-			wantPosts:   1,
-			wantBody:    `"replace_original":true`,
-			wantNotBody: `"delete_original"`,
-			wantUpdated: []string{"CHAN:2.2"},
-		},
-		{
-			name:        "mixed fan-out, the in-channel approver clicks: their ephemeral is deleted, the other approver's DM is edited by ref",
-			prompts:     []promptDelivery{ephemeral, firstDM},
-			note:        note,
-			clicker:     inChannelUser,
-			wantPosts:   1,
-			wantBody:    `"delete_original":true`,
-			wantNotBody: `"replace_original"`,
-			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1"},
-		},
-		{
-			name:        "two DM approvers, one clicks: the clicker's DM is edited through the response_url, the other by ref",
+			name:        "note with direct messages, timeout: note and every direct message edited, nothing posted",
 			prompts:     []promptDelivery{firstDM, secondDM},
-			note:        note,
-			clicker:     firstDMUser,
-			wantPosts:   1,
-			wantBody:    `"replace_original":true`,
-			wantNotBody: `"delete_original"`,
-			wantUpdated: []string{"CHAN:2.2", "DSECOND:3.2"},
-		},
-		{
-			name:        "clicker has no recorded prompt among several: nothing is deleted, every DM is edited by ref",
-			prompts:     []promptDelivery{firstDM, secondDM},
-			note:        note,
-			clicker:     "U_UNRECORDED",
-			wantPosts:   1,
-			wantBody:    `"replace_original":true`,
-			wantNotBody: `"delete_original"`,
-			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
-		},
-		{
-			name:        "timeout with DMs and an ephemeral recorded: every DM is edited by ref, nothing is posted",
-			prompts:     []promptDelivery{firstDM, ephemeral, secondDM},
 			note:        note,
 			wantPosts:   0,
 			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
 		},
 		{
-			name:        "timeout, one DM edit fails: the remaining DMs are still edited and the failure is logged with its recipient",
+			name:        "note with direct messages, timeout, one edit fails: the rest are still edited and the failure is logged with its recipient",
 			prompts:     []promptDelivery{firstDM, secondDM, thirdDM},
 			note:        note,
 			updateErrs:  []error{nil, errors.New("boom")},
 			wantPosts:   0,
 			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2", "DTHIRD:3.3"},
 			wantLogged:  []string{"edit prompt failed", `"requestRef"="r1"`, `"recipient"="` + firstDMUser + `"`, "boom"},
+		},
+		{
+			name:        "no delivery record (after a restart), resolved by a click: the clicked message is edited through its response_url",
+			unrecorded:  true,
+			clicker:     inChannelUser,
+			wantPosts:   1,
+			wantUpdated: nil,
+		},
+		{
+			name:        "no public note, recipient clicks their private in-channel prompt: edited through the response_url, not by ref",
+			prompts:     []promptDelivery{ephemeral},
+			clicker:     inChannelUser,
+			wantPosts:   1,
+			wantUpdated: nil,
+		},
+		{
+			name:        "no public note, mixed fan-out, the direct-message recipient clicks: their card is not edited twice, the other private prompt is not attempted",
+			prompts:     []promptDelivery{firstDM, ephemeral},
+			clicker:     firstDMUser,
+			wantPosts:   1,
+			wantUpdated: nil,
+		},
+		{
+			name:        "no public note, two direct messages, one recipient clicks: the other's is edited by ref",
+			prompts:     []promptDelivery{firstDM, secondDM},
+			clicker:     firstDMUser,
+			wantPosts:   1,
+			wantUpdated: []string{"DSECOND:3.2"},
+		},
+		{
+			name:           "no public note, response_url returns 500: the clicker's direct message is edited by ref instead",
+			prompts:        []promptDelivery{firstDM},
+			clicker:        firstDMUser,
+			responseStatus: http.StatusInternalServerError,
+			wantPosts:      1,
+			wantUpdated:    []string{"DFIRST:3.1"},
 		},
 	}
 	for _, tc := range cases {
@@ -1092,7 +988,9 @@ func TestDecisionAppliedSettlesEveryRecipientsPrompt(t *testing.T) {
 
 			fc := &fakeSlackClient{updateErrs: tc.updateErrs}
 			s := &interactionSender{client: fc, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
-			s.delivery.record("r1", tc.prompts, tc.note)
+			if !tc.unrecorded {
+				s.delivery.record("r1", tc.prompts, tc.note)
+			}
 
 			p := channelevents.InteractionAppliedPayload{
 				Category: "permission_request", RequestRef: "r1",
@@ -1109,15 +1007,16 @@ func TestDecisionAppliedSettlesEveryRecipientsPrompt(t *testing.T) {
 
 			got := bodies.values()
 			require.Len(t, got, tc.wantPosts, "response_url POST count")
-			if tc.wantPosts > 0 {
-				assert.Contains(t, got[0], tc.wantBody)
-				assert.NotContains(t, got[0], tc.wantNotBody)
+			for _, body := range got {
+				assert.Contains(t, body, `"replace_original":true`, "the clicked message is edited in place")
+				assert.NotContains(t, body, `"delete_original"`, "nothing is ever deleted")
 			}
 			assert.Equal(t, tc.wantUpdated, fc.updatedRefs,
-				"the note is edited first, then every prompt reachable by ref that the response_url did not already settle")
+				"the note is edited first, then every card reachable by ref")
 			for _, want := range tc.wantLogged {
 				assert.Contains(t, logged.String(), want)
 			}
+			assert.Empty(t, fc.postEphemeralCalls, "a settled request sends nobody a fallback notice")
 			_, _, ok := s.delivery.get("r1")
 			assert.False(t, ok, "delivery record dropped once the interaction resolved")
 		})
