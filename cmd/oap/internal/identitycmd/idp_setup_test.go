@@ -63,14 +63,25 @@ func webdURLConfigMapForIdp(baseURL string) *corev1.ConfigMap {
 	}
 }
 
-// markIdpValid sets the ClusterIdentityProvider Valid condition to True.
-// Used in tests to unblock the poll after creation.
-func markIdpValid(t *testing.T, c client.Client) {
+// markIdpValid sets the ClusterIdentityProvider Valid condition to True, the
+// way the provider's controller does once it has validated the object. It
+// reports whether the condition was written.
+//
+// Two outcomes are not failures and report false: the object does not exist yet
+// (setup has not created it), and the status write lost a resourceVersion
+// conflict to the command under test, which is updating the same object. A
+// caller that keeps marking picks both up on its next attempt. Anything else
+// is a broken fixture and fails the test.
+func markIdpValid(t *testing.T, c client.Client) bool {
 	t.Helper()
 	var cidp spiceboxv1alpha1.ClusterIdentityProvider
 	err := c.Get(context.Background(), types.NamespacedName{Name: spiceboxv1alpha1.ClusterIdentityProviderName}, &cidp)
+	if apierrors.IsNotFound(err) {
+		return false // not created yet
+	}
 	if err != nil {
-		return // not created yet; poller will retry
+		t.Errorf("markIdpValid: get ClusterIdentityProvider: %v", err)
+		return false
 	}
 	cidp.Status.Conditions = []metav1.Condition{{
 		Type:               spiceboxv1alpha1.ConditionIdPValid,
@@ -78,7 +89,51 @@ func markIdpValid(t *testing.T, c client.Client) {
 		Reason:             spiceboxv1alpha1.ReasonIdPReady,
 		LastTransitionTime: metav1.Now(),
 	}}
-	_ = c.Status().Update(context.Background(), &cidp)
+	err = c.Status().Update(context.Background(), &cidp)
+	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+		return false // the command wrote (or replaced) the object first
+	}
+	if err != nil {
+		t.Errorf("markIdpValid: update ClusterIdentityProvider status: %v", err)
+		return false
+	}
+	return true
+}
+
+// idpSuccessPollTimeout bounds the wait for Valid in tests that expect setup to
+// succeed. It is a ceiling on a wait that ends the moment the stand-in
+// controller marks the object, so its length costs a passing run nothing; it is
+// generous only so that a starved machine is not mistaken for a provider that
+// never became valid.
+const idpSuccessPollTimeout = 30 * time.Second
+
+// startIdpValidator stands in for the provider's controller: until the test
+// ends it keeps marking the ClusterIdentityProvider valid, so setup's wait for
+// Valid completes however the two interleave — and so its status writes keep
+// landing on the object while the command under test is updating it. The
+// goroutine is stopped and joined in cleanup; it never touches t or the client
+// after the test has returned.
+func startIdpValidator(t *testing.T, c client.Client) {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				markIdpValid(t, c)
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
 }
 
 // withIdpPollSeams overrides the poll interval and timeout for fast tests.
@@ -99,17 +154,11 @@ func withIdpPollSeams(t *testing.T, interval, timeout time.Duration) {
 //   - ClusterIdentityProvider created with correct spec fields.
 //   - ClientSecretRef.Namespace filled with operator namespace.
 func TestIdpSetup_HappyGoogle(t *testing.T) {
-	withIdpPollSeams(t, 10*time.Millisecond, 2*time.Second)
+	withIdpPollSeams(t, 10*time.Millisecond, idpSuccessPollTimeout)
 
 	c := newIdpFakeClient(t, webdURLConfigMapForIdp("https://ap.example.com"))
 
-	// Background goroutine marks the CR valid shortly after creation.
-	go func() {
-		for i := 0; i < 40; i++ {
-			time.Sleep(20 * time.Millisecond)
-			markIdpValid(t, c)
-		}
-	}()
+	startIdpValidator(t, c)
 
 	stdin := strings.NewReader(idpScript("my-client.apps.googleusercontent.com", "my-secret", idpAccessDomains, "example.com"))
 	var out bytes.Buffer
@@ -140,15 +189,10 @@ func TestIdpSetup_HappyGoogle(t *testing.T) {
 // TestIdpSetup_HappyOIDC verifies an oidc setup creates the secret and CR
 // with the issuer field populated.
 func TestIdpSetup_HappyOIDC(t *testing.T) {
-	withIdpPollSeams(t, 10*time.Millisecond, 2*time.Second)
+	withIdpPollSeams(t, 10*time.Millisecond, idpSuccessPollTimeout)
 
 	c := newIdpFakeClient(t, webdURLConfigMapForIdp("https://ap.example.com"))
-	go func() {
-		for i := 0; i < 40; i++ {
-			time.Sleep(20 * time.Millisecond)
-			markIdpValid(t, c)
-		}
-	}()
+	startIdpValidator(t, c)
 
 	stdin := strings.NewReader(idpScript("https://login.example.com", "client-id", "client-secret", idpAccessDomains, "example.com"))
 	var out bytes.Buffer
@@ -303,7 +347,7 @@ func TestIdpRemove_ConfirmN(t *testing.T) {
 // TestIdpSetup_ReSetup_KeepsExistingSecret: re-running oidc setup with all
 // blanks keeps the stored secret (skips ApplySecret) and re-applies the spec.
 func TestIdpSetup_ReSetup_KeepsExistingSecret(t *testing.T) {
-	withIdpPollSeams(t, 10*time.Millisecond, 2*time.Second)
+	withIdpPollSeams(t, 10*time.Millisecond, idpSuccessPollTimeout)
 
 	cidp := &spiceboxv1alpha1.ClusterIdentityProvider{
 		ObjectMeta: metav1.ObjectMeta{Name: spiceboxv1alpha1.ClusterIdentityProviderName},
@@ -323,12 +367,7 @@ func TestIdpSetup_ReSetup_KeepsExistingSecret(t *testing.T) {
 		Data:       map[string][]byte{"client_secret": []byte("original-secret")},
 	}
 	c := newIdpFakeClient(t, webdURLConfigMapForIdp("https://ap.example.com"), cidp, secret)
-	go func() {
-		for i := 0; i < 40; i++ {
-			time.Sleep(20 * time.Millisecond)
-			markIdpValid(t, c)
-		}
-	}()
+	startIdpValidator(t, c)
 
 	// All blanks: keep issuer, client ID, secret and domains; keep the
 	// restricted access policy the existing CR already expresses.
@@ -372,7 +411,7 @@ func TestApplyClusterIdentityProvider_StatusWriteBetweenReadAndUpdate_Retries(t 
 					if updates == 1 {
 						// The controller's status write wins the race: the
 						// object this update was built from is now stale.
-						markIdpValid(t, cl)
+						require.True(t, markIdpValid(t, cl), "the staged status write must land")
 					}
 				}
 				return cl.Update(ctx, obj, opts...)
@@ -492,15 +531,10 @@ func TestIdpSetup_OverWideCallbackIsPrintedOutsideTheForm(t *testing.T) {
 // stays in scrollback once the form is gone, so it must carry what was decided
 // — and must not carry what was typed to authenticate.
 func TestIdpSetup_SummaryRecordsTheDecisionsWithoutTheSecret(t *testing.T) {
-	withIdpPollSeams(t, 10*time.Millisecond, 2*time.Second)
+	withIdpPollSeams(t, 10*time.Millisecond, idpSuccessPollTimeout)
 
 	c := newIdpFakeClient(t, webdURLConfigMapForIdp("https://ap.example.com"))
-	go func() {
-		for i := 0; i < 40; i++ {
-			time.Sleep(20 * time.Millisecond)
-			markIdpValid(t, c)
-		}
-	}()
+	startIdpValidator(t, c)
 
 	// The domain fixture is deliberately NOT a substring of the issuer, and not
 	// of the redirect URI either. Both of those carry "example.com", so a
