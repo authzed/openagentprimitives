@@ -35,15 +35,16 @@ func TestActiveHooks_Order(t *testing.T) {
 
 	// Canonical order across all points (the table is a flat, point-ordered list).
 	wantOrder := []string{
-		"cold_start_scope",   // SessionStart
-		"interact",           // InboundTurn (channelsd)
-		"entity_bind",        // InboundTurn (authzd)
-		"mcp_trust",          // PreToolCall
-		"tool_call_authz",    // PreToolCall
-		"scope",              // PreToolCall/PostToolCall
-		"info_leak_read",     // PostToolCall/PreResponse
-		"info_leak_audience", // PostToolCall/PreResponse
-		"session_cleanup",    // SessionEnd
+		"cold_start_scope",    // SessionStart
+		"interact",            // InboundTurn (channelsd)
+		"entity_bind",         // InboundTurn (authzd)
+		"mcp_trust",           // PreToolCall
+		"undispatchable_call", // PreToolCall
+		"tool_call_authz",     // PreToolCall
+		"scope",               // PreToolCall/PostToolCall
+		"info_leak_read",      // PostToolCall/PreResponse
+		"info_leak_audience",  // PostToolCall/PreResponse
+		"session_cleanup",     // SessionEnd
 	}
 	var gotNames []string
 	for _, d := range got {
@@ -69,6 +70,8 @@ func TestActiveHooks_AllOn_Activation(t *testing.T) {
 	assert.Equal(t, hooks.ActiveYes, findHook(t, got, "info_leak_audience").Active)
 	assert.Equal(t, hooks.ActiveYes, findHook(t, got, "interact").Active)
 	assert.Equal(t, hooks.ActiveYes, findHook(t, got, "entity_bind").Active)
+	// UndispatchableCall is registered whatever the class configures.
+	assert.Equal(t, hooks.ActiveYes, findHook(t, hooks.ActiveHooks(hooks.ActivationConfig{}), "undispatchable_call").Active)
 	// SessionCleanup is always active.
 	assert.Equal(t, hooks.ActiveYes, findHook(t, got, "session_cleanup").Active)
 	// McpTrust is session-tool-dependent → conditional at the class level.
