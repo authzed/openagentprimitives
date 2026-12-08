@@ -558,21 +558,18 @@ func ensureWebdOnDemandTracked(ctx context.Context, out io.Writer, c client.Clie
 	return true, created, nil
 }
 
-// EnsureWebdOnDemandReady is EnsureWebdOnDemand plus a BOUNDED wait for the
-// endpoint to publish a public URL, for the caller that cannot go on without
-// one: a channel wizard registers its webhook with a third party, and an
-// address that is not live yet is an address that gets registered wrong.
+// ensureWebdOnDemandReadyTracked is EnsureWebdOnDemand plus a BOUNDED wait for
+// the endpoint to publish a public URL, for the caller that cannot go on
+// without one: a channel wizard registers its webhook with a third party, and
+// an address that is not live yet is an address that gets registered wrong.
 //
-// The bound is the point. A cluster with no ngrok credential never reaches
-// Ready — the endpoint sits at Pending/AuthTokenSecretMissing by design, since
-// a token that has not arrived is not a failure — so an unbounded wait would
-// hang `oap agent install` with nothing on screen. The refusal says which
-// endpoint, how long it waited, what phase it was left in, and what to do.
-func EnsureWebdOnDemandReady(ctx context.Context, out io.Writer, c client.Client, strat cloud.Strategy, timeout time.Duration, ask TokenPrompter) error {
-	_, err := ensureWebdOnDemandReadyTracked(ctx, out, c, strat, timeout, ask)
-	return err
-}
-
+// The bound is the point. An endpoint whose tunnel cannot open never reaches
+// Ready, so an unbounded wait would hang `oap agent install` with nothing on
+// screen. The refusal says which endpoint, how long it waited, what state it
+// was left in, and what to do.
+//
+// It returns the endpoint when this call created it, so the caller can undo
+// exactly that.
 func ensureWebdOnDemandReadyTracked(ctx context.Context, out io.Writer, c client.Client, strat cloud.Strategy, timeout time.Duration, ask TokenPrompter) (*v1alpha1.PublicEndpoint, error) {
 	ensured, created, err := ensureWebdOnDemandTracked(ctx, out, c, strat, ask)
 	if err != nil || !ensured {

@@ -76,10 +76,10 @@ func TestDriverForResolvesOneDriverPerCapability(t *testing.T) {
 // end of that stream into each field's default with a nil error, which is how a
 // run reports answers nobody gave.
 //
-// /dev/null earns its own row: it is a character device, so the
-// os.ModeCharDevice test this project uses elsewhere calls it interactive.
-// `some-command < /dev/null` is precisely the case the rule exists for, so the
-// weaker check would have passed the one input it was written to catch.
+// /dev/null earns its own row: it is a character device, so a test for
+// os.ModeCharDevice alone calls it interactive. `some-command < /dev/null` is
+// precisely the case the rule exists for, so that weaker check would pass the
+// one input it has to catch.
 func TestATerminalWriterIsNotEvidenceAnybodyCanAnswer(t *testing.T) {
 	devNull, err := os.Open(os.DevNull)
 	require.NoError(t, err)
