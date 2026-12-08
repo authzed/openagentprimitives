@@ -117,3 +117,102 @@ func TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded(t *testin
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, refreshKey, &gone)),
 		"once the refresh is recorded the succeeded Job is cleaned up, not left to be counted again")
 }
+
+// TestRefreshSucceeded_CleanupDeleteFails_LeftoverJobIsNotCountedAgain — once a
+// refresh is recorded its succeeded Job is deleted, and that delete can fail.
+// The Job is then still there, still succeeded, when the next refresh comes
+// due, and the controller used to take it for that refresh's result: it
+// stamped a new lastRefreshedAt without pulling anything, and the base went a
+// whole interval stale with status saying otherwise. The leftover must be
+// cleared and a real refresh Job started in its place.
+func TestRefreshSucceeded_CleanupDeleteFails_LeftoverJobIsNotCountedAgain(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+
+	firstDue := metav1.NewTime(time.Now().Add(-10 * time.Minute).Truncate(time.Second))
+	ws := &spiceboxv1alpha1.WorkspaceSource{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-source", Namespace: "default", Generation: 1},
+		Spec: spiceboxv1alpha1.WorkspaceSourceSpec{
+			Source: spiceboxv1alpha1.WorkspaceSourceRef{Kind: "git", Locator: "https://example.com/o/r.git", Ref: "main"},
+			Base:   spiceboxv1alpha1.WorkspaceBase{Refresh: "1m"},
+		},
+		Status: spiceboxv1alpha1.WorkspaceSourceStatus{LastRefreshedAt: &firstDue},
+	}
+	conditions.SetTrue(ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady,
+		spiceboxv1alpha1.ReasonWorkspaceSourceRefreshing)
+	basePVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: BaseClaimName(ws), Namespace: "default"},
+	}
+	matJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      MaterializeJobName(ws),
+			Namespace: "default",
+			Labels:    map[string]string{BaseGenerationLabel: generationString(ws.Generation)},
+		},
+		Status: batchv1.JobStatus{Succeeded: 1},
+	}
+	// The refresh Job the controller itself would have created for the first
+	// due refresh, already finished.
+	refreshJob := BuildRefreshJob(ws, BaseClaimName(ws), "", "busybox:1.36", nil)
+	refreshJob.Status.Succeeded = 1
+
+	deleteFails := true
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ws, basePVC, matJob, refreshJob).
+		WithStatusSubresource(&spiceboxv1alpha1.WorkspaceSource{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if deleteFails && obj.GetName() == RefreshJobName(ws) {
+					return apierrors.NewServiceUnavailable("apiserver unavailable")
+				}
+				return cl.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+
+	r := &Reconciler{Client: c, BaseStorageClass: "standard", MaterializeImage: "busybox:1.36"}
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ws)}
+	refreshKey := client.ObjectKey{Namespace: "default", Name: RefreshJobName(ws)}
+
+	// The first refresh is recorded, but its Job cannot be cleaned up.
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err, "a failed cleanup delete is logged, not returned")
+	var recorded spiceboxv1alpha1.WorkspaceSource
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &recorded))
+	require.NotNil(t, recorded.Status.LastRefreshedAt)
+	require.True(t, recorded.Status.LastRefreshedAt.Time.After(firstDue.Time), "precondition: the first refresh was recorded")
+	var leftover batchv1.Job
+	require.NoError(t, c.Get(ctx, refreshKey, &leftover), "precondition: the succeeded Job survived its failed delete")
+
+	// An interval later the next refresh is due, and the leftover is still
+	// there. Deletes work again.
+	secondDue := metav1.NewTime(time.Now().Add(-2 * time.Minute).Truncate(time.Second))
+	recorded.Status.LastRefreshedAt = &secondDue
+	require.NoError(t, c.Status().Update(ctx, &recorded))
+	deleteFails = false
+
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	var afterLeftover spiceboxv1alpha1.WorkspaceSource
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &afterLeftover))
+	require.NotNil(t, afterLeftover.Status.LastRefreshedAt)
+	assert.True(t, afterLeftover.Status.LastRefreshedAt.Time.Equal(secondDue.Time),
+		"a Job from the refresh already recorded must not be counted as the one now due: lastRefreshedAt moved from %s to %s with nothing pulled",
+		secondDue.Time, afterLeftover.Status.LastRefreshedAt.Time)
+
+	// With the leftover gone, the due refresh actually starts.
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	var fresh batchv1.Job
+	require.NoError(t, c.Get(ctx, refreshKey, &fresh), "the due refresh must get a Job of its own")
+	assert.Zero(t, fresh.Status.Succeeded, "the new refresh Job has not run yet")
+	assert.Equal(t, secondDue.UTC().Format(time.RFC3339), fresh.Annotations[RefreshSinceAnnotation],
+		"the new Job names the refresh it runs for")
+	var pending spiceboxv1alpha1.WorkspaceSource
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &pending))
+	require.NotNil(t, pending.Status.LastRefreshedAt)
+	assert.True(t, pending.Status.LastRefreshedAt.Time.Equal(secondDue.Time),
+		"lastRefreshedAt advances only when the new Job succeeds")
+}

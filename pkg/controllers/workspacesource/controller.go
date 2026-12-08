@@ -250,6 +250,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return apreconcile.FailWith(fmt.Errorf("get refresh Job: %w", e))
 		}
 		if job.Status.Succeeded > 0 {
+			// A succeeded Job is only news if it ran for THIS refresh. One
+			// stamped against an earlier lastRefreshedAt was already recorded
+			// — its cleanup delete failed — and it is only being looked at
+			// again because the next interval has elapsed. Counting it a
+			// second time would stamp a refresh that never ran and skip this
+			// interval's pull. Clear the leftover instead; its deletion
+			// re-triggers the reconcile, which then starts the real refresh.
+			if refreshJobIsLeftover(&job, &ws) {
+				log.FromContext(ctx).Info("removing a succeeded refresh Job left over from a refresh already recorded; the due refresh starts once it is gone",
+					"workspacesource", ws.Name, "job", job.Name)
+				if derr := r.Client.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); derr != nil && !apierrors.IsNotFound(derr) {
+					log.FromContext(ctx).Info("failed to delete the leftover refresh Job; the due refresh cannot start until it is gone",
+						"workspacesource", ws.Name, "job", job.Name, "err", derr.Error())
+				}
+				return apreconcile.Continue()
+			}
 			now := metav1.NewTime(time.Now())
 			ws.Status.LastRefreshedAt = &now
 			conditions.SetTrue(&ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady,
