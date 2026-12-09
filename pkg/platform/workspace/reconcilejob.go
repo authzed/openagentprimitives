@@ -10,9 +10,39 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/workspacekinds"
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 const reconcileMountPath = "/workspace"
+
+// SyncJobName is the deterministic name of the Job that runs sync_workspace
+// for the session named sessionName: "ws-sync-<session>".
+//
+// Bounded to the 63 bytes a Job name may have (the Job controller stamps the
+// name on the Job's pods as a label). A session may itself be named with 63,
+// so the bare concatenation passes the limit for a session named with 56 or
+// more, and the API server then refuses the Job every time the tool is called.
+// A name that fits is returned as the concatenation it always was; a longer
+// one keeps a readable prefix and a hash of the whole name
+// (boundedname.Shorten).
+//
+// Three parties have to agree on this name, and each must take it from here
+// rather than rebuild it: the runner, which creates the Job and polls it; the
+// session's Role, which pins the runner's get and delete to it; and the
+// workspacejob admission webhook, which admits a runner's Job only under it.
+// One of them deriving it differently fails exactly the sessions whose names
+// needed shortening.
+func SyncJobName(sessionName string) string {
+	return boundedname.Shorten("ws-sync-"+sessionName, boundedname.LabelValueMaxLength)
+}
+
+// ApplyJobName is the deterministic name of the Job that runs apply_workspace
+// for the session named sessionName: "ws-apply-<session>". Bounded the same
+// way as SyncJobName, for the same reason and with the same three readers; the
+// bare concatenation passes the limit for a session named with 55 or more.
+func ApplyJobName(sessionName string) string {
+	return boundedname.Shorten("ws-apply-"+sessionName, boundedname.LabelValueMaxLength)
+}
 
 // BuildReconcileJob runs a workspace-source driver's sync/apply commands (argv,
 // never shell) against a session's overlay PVC mounted at /workspace.

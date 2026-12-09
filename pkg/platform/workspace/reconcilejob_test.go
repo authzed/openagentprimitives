@@ -1,13 +1,116 @@
 package workspace
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/validation"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/workspacekinds"
 )
+
+// reconcileJobNames are the two reconcile Job names, each beside the bare
+// concatenation it was before it was bounded.
+var reconcileJobNames = []struct {
+	name   string
+	fn     func(string) string
+	prefix string
+}{
+	{name: "sync", fn: SyncJobName, prefix: "ws-sync-"},
+	{name: "apply", fn: ApplyJobName, prefix: "ws-apply-"},
+}
+
+func TestReconcileJobNames_NeverExceedAJobNameAtAnySessionNameLength(t *testing.T) {
+	// The guarantee itself, rather than a sample of it: whatever a session is
+	// named, both of its reconcile Jobs can be created. Swept over every
+	// length a session name may have, in the shapes that move where the cut
+	// lands. A dot cannot be in a session created today, but one admitted
+	// before that rule keeps its name, so dotted names are swept as well.
+	sessionNameOf := func(unit string, n int) string {
+		s := strings.Repeat(unit, n/len(unit)+1)[:n]
+		return s[:n-1] + "z" // a session name ends alphanumeric
+	}
+	for _, jn := range reconcileJobNames {
+		t.Run(jn.name, func(t *testing.T) {
+			for _, unit := range []string{"a", "a-", "a--", "a.", "ab.c-"} {
+				for n := 1; n <= spiceboxv1alpha1.AgentSessionNameMaxLength; n++ {
+					session := sessionNameOf(unit, n)
+					require.Empty(t, validation.IsDNS1123Subdomain(session), "fixture %q must be a valid object name", session)
+					old := jn.prefix + session
+
+					got := jn.fn(session)
+
+					assert.LessOrEqual(t, len(got), validation.LabelValueMaxLength, "Job %q for a %d-byte session name", got, n)
+					assert.Empty(t, validation.IsDNS1123Subdomain(got), "Job %q for session %q must be a valid Job name", got, session)
+					assert.Equal(t, got, jn.fn(session), "must be a pure function of the session name")
+					if len(old) <= validation.LabelValueMaxLength {
+						// Every Job that could be created before keeps its name.
+						assert.Equal(t, old, got, "a name that already fit must not change")
+						continue
+					}
+					assert.Empty(t, validation.IsDNS1123Label(got), "shortened Job %q for session %q must be a DNS label", got, session)
+					assert.True(t, strings.HasPrefix(got, jn.prefix), "shortened Job %q must still say which Job it is", got)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileJobNames_Boundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		fn      func(string) string
+		session string
+		want    string
+	}{
+		{
+			name: "sync, short session name: the bare concatenation", fn: SyncJobName,
+			session: "demo-session", want: "ws-sync-demo-session",
+		},
+		{
+			name: "apply, short session name: the bare concatenation", fn: ApplyJobName,
+			session: "demo-session", want: "ws-apply-demo-session",
+		},
+		{
+			name: "sync, 55-byte session name is exactly 63: unchanged", fn: SyncJobName,
+			session: strings.Repeat("a", 55), want: "ws-sync-" + strings.Repeat("a", 55),
+		},
+		{
+			name: "apply, 54-byte session name is exactly 63: unchanged", fn: ApplyJobName,
+			session: strings.Repeat("a", 54), want: "ws-apply-" + strings.Repeat("a", 54),
+		},
+		{
+			// Pinned: the runner finds its Job again by recomputing this name,
+			// and the Role and webhook match on it, so it must not drift.
+			name: "sync, 56-byte session name is one over: prefix plus hash", fn: SyncJobName,
+			session: strings.Repeat("a", 56), want: "ws-sync-" + strings.Repeat("a", 46) + "-b5ee638b",
+		},
+		{
+			name: "apply, 55-byte session name is one over: prefix plus hash", fn: ApplyJobName,
+			session: strings.Repeat("a", 55), want: "ws-apply-" + strings.Repeat("a", 45) + "-18ba463b",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.fn(tc.session))
+		})
+	}
+}
+
+func TestReconcileJobNames_SessionsSharingATruncatedPrefixStayDistinct(t *testing.T) {
+	// Two sessions whose names differ only past the cut would otherwise share
+	// a Job, and one session's sync would delete and replace the other's.
+	prefix := strings.Repeat("a", 59)
+	for _, jn := range reconcileJobNames {
+		assert.NotEqual(t, jn.fn(prefix+"-one"), jn.fn(prefix+"-two"), jn.name)
+	}
+	// And a session's own two Jobs never collide with each other.
+	longest := strings.Repeat("a", spiceboxv1alpha1.AgentSessionNameMaxLength)
+	assert.NotEqual(t, SyncJobName(longest), ApplyJobName(longest))
+}
 
 func TestBuildReconcileJob(t *testing.T) {
 	cmds := []workspacekinds.Command{{Dir: "/workspace", Env: []string{"GIT_TERMINAL_PROMPT=0"}, Argv: []string{"git", "push", "origin", "HEAD:main"}}}

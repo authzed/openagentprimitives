@@ -6,6 +6,7 @@ package meta_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
+	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
 	// Registers the "git" workspace-source driver into
 	// pkg/platform/workspacekinds/registry — runWorkspaceReconcile resolves the tool's
 	// kind string ("git") through that registry, so without this import
@@ -170,4 +172,56 @@ func TestSyncWorkspace_CreatesReconcileJob(t *testing.T) {
 		"empty reconcile image must fall back to the built-in default")
 	assert.Equal(t, "ap-snapshotter", job.Spec.Template.Spec.ServiceAccountName,
 		"empty reconcile SA must fall back to the built-in default")
+}
+
+// A session may be named with 63 bytes, and "ws-sync-"/"ws-apply-" in front of
+// that is past the 63 a Job name may have. Only a real API server refuses such
+// a Job (a fake client stores any name), so this is where the bound is shown
+// to be enough: at the longest name a session may have, both tools create
+// their Job and find it again under the name the workspace package gives.
+func TestWorkspaceTools_LongestSessionNameStillCreatesItsJob(t *testing.T) {
+	sessionName := "demo-" + strings.Repeat("a", 57) + "z"
+	require.Len(t, sessionName, 63, "fixture must be the longest name a session may have")
+
+	cases := []struct {
+		name    string
+		tool    tool.Tool
+		jobName string
+	}{
+		{
+			name:    "sync_workspace at a 63-byte session name: Job created under the bounded name",
+			tool:    meta.NewSyncWorkspace("git", "https://example.com/o/r.git", "main", "/workspace", sessionName+"-workspace", "", ""),
+			jobName: workspace.SyncJobName(sessionName),
+		},
+		{
+			name:    "apply_workspace at a 63-byte session name: Job created under the bounded name",
+			tool:    meta.NewApplyWorkspace("git", "https://example.com/o/r.git", "main", "/workspace", sessionName+"-workspace", "demo-creds", "", ""),
+			jobName: workspace.ApplyJobName(sessionName),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testenv.Shared(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			sess := &tool.SessionContext{
+				Namespace:       "default",
+				Name:            sessionName,
+				AgentSessionUID: types.UID("uid-long"),
+				K8sClient:       env.Client,
+			}
+			key := client.ObjectKey{Namespace: "default", Name: tc.jobName}
+			fakeErrCh := waitAndSucceedJob(ctx, env.Client, key)
+
+			res, err := tc.tool.Execute(ctx, nil, sess)
+			require.NoError(t, err, "Execute must not return a Go error")
+			require.NoError(t, <-fakeErrCh, "faking reconcile Job success")
+			assert.False(t, res.IsError, "Execute result: %s", res.Content)
+
+			var job batchv1.Job
+			require.NoError(t, env.Client.Get(ctx, key, &job), "reconcile Job must exist under the bounded name")
+			assert.LessOrEqual(t, len(job.Name), 63)
+		})
+	}
 }

@@ -6,6 +6,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
 )
 
 // agentSessionSecretMemoryToken is the per-session Secret key holding the
@@ -354,9 +355,9 @@ func BuildRunnerRBAC(
 		// webhook closes this gap for runner-created Jobs by matching the
 		// operator-derived session template; it must remain fail-closed.
 		//
-		// The two names are computed the same way the runner computes them
-		// (pkg/agent/tool/meta/workspace_tools.go: "ws-"+op+"-"+session), so
-		// pinning costs nothing.
+		// The two names come from the same functions the runner names its Jobs
+		// with (workspace.SyncJobName / ApplyJobName), so pinning costs nothing
+		// and the pin follows the name when a long session name is shortened.
 		//
 		// SPLIT, because resourceNames cannot authorize every verb and a single
 		// pinned rule silently REFUSED the ones it cannot.
@@ -380,7 +381,7 @@ func BuildRunnerRBAC(
 			rbacv1.PolicyRule{
 				APIGroups:     []string{"batch"},
 				Resources:     []string{"jobs"},
-				ResourceNames: []string{"ws-sync-" + s.Name, "ws-apply-" + s.Name},
+				ResourceNames: []string{workspace.SyncJobName(s.Name), workspace.ApplyJobName(s.Name)},
 				Verbs:         []string{"get", "delete"},
 			},
 			rbacv1.PolicyRule{

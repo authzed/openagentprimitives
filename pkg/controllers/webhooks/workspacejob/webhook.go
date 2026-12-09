@@ -70,9 +70,9 @@ func (w *Webhook) Handle(ctx context.Context, req admission.Request) admission.R
 	}
 	var op string
 	switch job.Name {
-	case "ws-sync-" + sessionName:
+	case workspace.SyncJobName(sessionName):
 		op = "sync"
-	case "ws-apply-" + sessionName:
+	case workspace.ApplyJobName(sessionName):
 		op = "apply"
 	default:
 		return admission.Denied("runner may create only its own workspace reconcile Jobs")
