@@ -14,7 +14,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelfeatures"
 	"github.com/authzed/openagentprimitives/pkg/channels/delivery"
@@ -566,6 +568,13 @@ type Deps struct {
 	// nil degrades the App Home preferences pane to a "couldn't load" state.
 	Preferences PreferencesClient
 
+	// Goals gives channel kinds first-party management of group goals — a
+	// verified viewer listing, pausing, resuming, renewing or removing the
+	// group goals they can see — from a surface of their own outside any
+	// conversation (a home view). Optional — nil means the surface has no
+	// goals section; the in-conversation goal tools still manage them.
+	Goals GoalsClient
+
 	// PersonalizableClasses answers "which AgentClasses has this canonical
 	// user interacted with" — the App Home preferences section (Task 11)
 	// uses it to decide which class cards get a preferences section at all,
@@ -636,6 +645,48 @@ func (d Deps) ResolvedApproverFanoutLimit() int {
 type PreferencesClient interface {
 	GetPreferencesFirstParty(ctx context.Context, ns, className, subject string) (preferences.SnapshotResponse, error)
 	CommitPreferenceFirstParty(ctx context.Context, ns, className string, req preferences.CommitRequest) error
+}
+
+// GoalSummary is one group goal as GoalsClient lists it for a viewer.
+type GoalSummary = goals.GoalSummary
+
+// GoalsClient is the kind-neutral group goal management API a channel kind's
+// first-party surface calls. viewer is the canonical person the
+// kind verified; every call re-checks their live permissions on the goal
+// server: view to list, pause to pause, manage (a listed manager still in
+// the group, or a platform admin) for the rest. goalResource is a
+// GoalSummary.Resource. Refusals wrap goals.ErrDenied, goals.ErrNotFound,
+// goals.ErrInvalid or goals.ErrConflict with a reason a person can act on.
+// Wired in internal/cmd/channelsd.
+type GoalsClient interface {
+	// ListForViewer lists class's group goals in ns that viewer can see:
+	// the first limit rows, and how many there are in all.
+	ListForViewer(ctx context.Context, viewer identity.CanonicalUserID, ns, class string, limit int) ([]GoalSummary, int, error)
+	// StandingPlan is what to show before action on the goal: its title and
+	// standing plan. For an approval (goals.ActResume, ActRenew) it is the
+	// plan that act would approve, with the Digest the act must name; for
+	// "" (View plan) it is the plan in force, awaiting approval or last run
+	// under. For goals.ActRemove the plan may be empty.
+	StandingPlan(ctx context.Context, viewer identity.CanonicalUserID, ns, goalResource, action string) (GoalPlan, error)
+	// Act takes action — goals.ActPause, ActResume, ActRenew or ActRemove —
+	// as viewer. Resume and renew are approvals decided by this call (the
+	// click is the decision); nothing is posted into the conversation.
+	// planDigest is the GoalPlan.Digest the viewer was shown: an approval is
+	// refused with goals.ErrPlanChanged unless it still matches. Pause and
+	// remove take "".
+	Act(ctx context.Context, viewer identity.CanonicalUserID, ns, goalResource, action, planDigest string) error
+}
+
+// GoalPlan is what a management surface shows before an action on a goal.
+// Everything in it is the goal server's, not the surface's own view.
+type GoalPlan struct {
+	// Title is the goal's title. It is agent-authored: render it inert.
+	Title string
+	Plan  plangate.Plan
+	// Digest binds an approval to this plan. It is not authority: the
+	// surface carries it to Act unchanged, and the server refuses an
+	// approval whose plan no longer has it.
+	Digest string
 }
 
 // PersonalizableClassLookup gives channel kinds a narrow, read-only way to
@@ -786,6 +837,54 @@ type OwnerGroupProvider interface {
 	OwnerGroupRef(ch *spiceboxv1alpha1.Channel) (subjectSetRef string, ok bool)
 }
 
+// GroupGoalHost is an optional Kind capability: the kind's conversations can
+// host group goals, durable goals owned by the members of a multi-person
+// conversation. The kind says who the members are, who may see the
+// conversation, whether its membership is synced, and how to start a run in the
+// conversation's home surface. Consumers discover it via
+// registry.GroupGoalHostFor; none switch on the kind name.
+type GroupGoalHost interface {
+	// ConversationMemberRef returns the SpiceDB subject-set of the people in
+	// the conversation the binding addresses (e.g. "slack_channel:C1#member").
+	// ok=false means the binding is not a group conversation (a DM) or carries
+	// no usable address.
+	ConversationMemberRef(b *spiceboxv1alpha1.ChannelBinding) (ref string, ok bool)
+	// ConversationAudienceRef returns the subject-set of people who may see the
+	// conversation (e.g. "slack_channel:C1#view"); ok=false as above.
+	ConversationAudienceRef(b *spiceboxv1alpha1.ChannelBinding) (ref string, ok bool)
+	// MembershipCurrent reports whether this kind's membership for ch is kept
+	// current by a sync. nil means yes; the error says what is missing.
+	MembershipCurrent(ctx context.Context, r client.Reader, ch *spiceboxv1alpha1.Channel) error
+	// RunAnchor derives, as a copy, the binding a goal run starts from: the
+	// same conversation with any thread anchor cleared. It never mutates b.
+	RunAnchor(b *spiceboxv1alpha1.ChannelBinding) (*spiceboxv1alpha1.ChannelBinding, error)
+	// GroupBinding derives, without any session, the binding of the
+	// conversation memberRef names on ch — the base a group goal's run takes
+	// RunAnchor of, so a run never reads the session the goal was created in.
+	// memberRef is a ref this kind's ConversationMemberRef returns, and the
+	// result's ConversationMemberRef is memberRef again; anything else is an
+	// error. Name, Kind, Key and External are set; Capabilities and the NATS
+	// prefix are the caller's.
+	GroupBinding(ch *spiceboxv1alpha1.Channel, memberRef string) (*spiceboxv1alpha1.ChannelBinding, error)
+	// RunAnchorWritten reports whether b carries a complete, self-consistent
+	// thread anchor of the shape this kind's sender writes back into a run's
+	// binding on its first post (key and anchor fields agreeing). With
+	// RunAnchor, it lets the goal-session webhook admit exactly that one
+	// write without naming any kind's fields: RunAnchor(after) must equal the
+	// unanchored before, and after must be RunAnchorWritten. A kind that never
+	// writes an anchor back returns false.
+	RunAnchorWritten(b *spiceboxv1alpha1.ChannelBinding) bool
+	// GroupMemberLinks lists the subject-set link types of
+	// ConversationMemberRef ONLY (e.g. "slack_channel#member") — the types this
+	// kind contributes as group-goal owners, composed into
+	// agent_goal_domain#member_group. Audience refs (ConversationAudienceRef's
+	// types) are never listed here and never composed into the schema: they are
+	// resolved through AudienceResolver, and admitting one into member_group
+	// would make a goal's owners as wide as everyone who can see the
+	// conversation.
+	GroupMemberLinks() []string
+}
+
 // OutboundAnchorProvider is an optional Kind capability: seed the initial
 // outbound routing metadata for a session whose outbound target is this
 // Channel but whose inbound origin is a different one (cron / split-channel).
@@ -841,6 +940,12 @@ type OutboundAnchorProvider interface {
 // posts nothing at all: a thread rooted by the agent's first output is the
 // behaviour every kind has today, and an empty or placeholder opening is worse
 // than none.
+//
+// Implementing this is therefore NOT a statement that every session of the
+// kind has an opening line: the answer is per Channel and per key. Nothing may
+// decide what a session is offered from the kind alone; whether a given session
+// got its line is recorded on the session, and read back through
+// channelkinds/outputbind.HasSessionOpening.
 type TriggerDescriber interface {
 	DescribeTrigger(ch *spiceboxv1alpha1.Channel, channelKey, event string, body []byte) (text string, ok bool)
 }
@@ -876,6 +981,23 @@ type OpeningMessageContent struct {
 // behavior the kind already has.
 type OpeningMessageEditor interface {
 	EditOpeningMessage(ctx context.Context, sess SessionInfo, content OpeningMessageContent) error
+}
+
+// SessionFinalizer is an OPTIONAL capability a Kind's Sender may implement to
+// take down every "still working" indicator it rendered for a session that has
+// ENDED — the in-progress items of a live plan card, any cached status
+// caption. The runner normally does this itself on its way out, but a session
+// the operator ends without it (a boot failure, a crashed or evicted runner)
+// never says goodbye, and a transport left showing an hourglass on a dead
+// session tells the reader it is still busy. channelsd's session watcher
+// type-asserts the resolved Sender on a terminal phase; a kind without the
+// capability is skipped.
+//
+// Must be idempotent and must leave already-settled indicators alone: it is
+// called for successful sessions too, and for any it can find state for.
+// failed selects the wording ("hit an error" vs "interrupted").
+type SessionFinalizer interface {
+	FinalizeSession(ctx context.Context, sess SessionInfo, failed bool) error
 }
 
 // SessionRelationLinker is an optional Kind capability: declare the subject-set
@@ -983,6 +1105,27 @@ type InboundEvent struct {
 	// budget exists to stop.
 	FromAgent bool
 
+	// Aside marks a message that belongs to the conversation but was
+	// addressed to someone other than the agent — one person talking to
+	// another in a thread the agent is part of. The listener sets it from raw
+	// transport facts (the kind's own mention markup) and decides nothing
+	// else; a kind with no notion of "addressed to" leaves it false.
+	//
+	// The pipeline starts NO turn for an aside and wakes nothing: no memory
+	// append, no publish to the session, no session created or continued, no
+	// permission request, and no requester stamp — the author did not speak
+	// to the agent and must not become the subject its tool calls act as. It
+	// only notes that asides exist, on the conversation's session — the one
+	// being served or, once that has finished, the one the next message would
+	// continue — so the next message that IS addressed to the agent can carry
+	// them as background (see HistoryMessage.Aside). The decision comes back as
+	// OutcomeAside, and the listener shows the user nothing for it.
+	//
+	// Only ChannelKey and External's message cursor are read for an aside;
+	// ExternalIDs is not resolved to a canonical user and no reply hook is
+	// called.
+	Aside bool
+
 	// PreTurnAnnotations are session annotations that must be in place BEFORE
 	// the turn this inbound starts, because the turn's own output depends on
 	// them.
@@ -1041,6 +1184,15 @@ type InboundEvent struct {
 	// messages only). Stamped onto the memory turn by Deliver. Empty for a
 	// Channel's own listener.
 	Via string
+
+	// SenderMention is the channel-native mention token for the person who
+	// sent this message (Slack's "<@U…>"), rendered by the listener that
+	// received it. The pipeline stores it on the turn beside the message text
+	// so the agent can address the sender without a directory lookup — and
+	// without guessing one from the text, which on Slack opens with the
+	// agent's OWN mention. Empty when the kind has no mention syntax or the
+	// sender is unknown; the turn then simply carries no token.
+	SenderMention string
 
 	// Attachments lists files the user attached, as kind-opaque references.
 	// The listener populates this unconditionally whenever the transport
@@ -1151,6 +1303,7 @@ type ExternalIdentity struct {
 	Email       identity.Email     // optional
 	TeamScope   identity.TeamScope // for fallback canonical_id; e.g., team_id
 	DisplayName string             // optional; channel-native display/real name
+	RealName    string             // optional; the user's full name, when the kind records one apart from DisplayName
 	// OrgMembership is the kind-attributed org standing of this user; empty
 	// when the kind does not attribute membership.
 	OrgMembership OrgMembership
@@ -1252,6 +1405,17 @@ const (
 	// the thread before delivering must withdraw that registration on THIS
 	// outcome only.
 	OutcomeThreadOwnedByAnotherAgent
+
+	// OutcomeAside means the inbound was an aside (InboundEvent.Aside): a
+	// message in the conversation addressed to someone other than the agent.
+	// Nothing was routed, no turn was started and no session was created or
+	// continued. At most the pipeline noted on the conversation's session
+	// that asides exist; with no session to note it on it did not even do
+	// that, and Session is then empty.
+	//
+	// Normal, not an error, and nobody is waiting on the agent: listeners
+	// post no Notice and set no "starting…" status.
+	OutcomeAside
 
 	// outcomeSentinel is NOT an outcome. It marks the end of the declared set
 	// so TestEveryOutcomeHasADistinctLabelAndRoundTrips can iterate every

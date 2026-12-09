@@ -70,7 +70,10 @@ func (p *Pipeline) decideStartApproval(ctx context.Context, d channelinteraction
 	guest := requesterCanonical(pr)
 	ref := authz.SessionRef{Namespace: ns, Name: name}
 
-	updated := sess.DeepCopy()
+	// The SpiceDB writes run once, here; what they mean for status is recorded
+	// in recordOutcome and applied to the session as it is at the write, so the
+	// status half can be redone on a conflict without repeating them.
+	recordOutcome := func(*spiceboxv1alpha1.AgentSession) {}
 	if approve {
 		// The two standing writes the parked create withheld, in the same
 		// shapes the ordinary create path uses.
@@ -84,16 +87,21 @@ func (p *Pipeline) decideStartApproval(ctx context.Context, d channelinteraction
 				// the policy write is recorded as failed on the condition.
 				log.FromContext(ctx).Info("start-approval decision: interact-policy participant write failed; condition recorded",
 					"session", ns+"/"+name, "subject", interactPerm, "err", err.Error())
-				conditions.SetFalse(updated, &updated.Status.Conditions,
-					spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-					spiceboxv1alpha1.ReasonInteractPolicySpiceDBWriteFailed, err.Error())
+				writeErr := err.Error()
+				recordOutcome = func(cur *spiceboxv1alpha1.AgentSession) {
+					conditions.SetFalse(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicySpiceDBWriteFailed, writeErr)
+				}
 			} else {
-				updated.Status.AppliedInteractPermission = interactPerm
 				now := metav1.NewTime(p.Now())
-				updated.Status.AppliedInteractPermissionAt = &now
-				conditions.SetTrue(updated, &updated.Status.Conditions,
-					spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-					spiceboxv1alpha1.ReasonInteractPolicyApplied)
+				recordOutcome = func(cur *spiceboxv1alpha1.AgentSession) {
+					cur.Status.AppliedInteractPermission = interactPerm
+					cur.Status.AppliedInteractPermissionAt = &now
+					conditions.SetTrue(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicyApplied)
+				}
 			}
 		}
 	} else {
@@ -104,20 +112,37 @@ func (p *Pipeline) decideStartApproval(ctx context.Context, d channelinteraction
 		}
 		// The operator's StartFailure consumer drives Failed/StartDenied —
 		// channelsd sets the signal, never the terminal phase itself.
-		updated.Status.StartFailure = &spiceboxv1alpha1.AgentSessionStartFailure{
-			Reason:  spiceboxv1alpha1.ReasonAgentSessionStartDenied,
-			Message: "a platform admin denied the start-approval request",
+		recordOutcome = func(cur *spiceboxv1alpha1.AgentSession) {
+			cur.Status.StartFailure = &spiceboxv1alpha1.AgentSessionStartFailure{
+				Reason:  spiceboxv1alpha1.ReasonAgentSessionStartDenied,
+				Message: "a platform admin denied the start-approval request",
+			}
 		}
 	}
 
-	updated.Status.PendingRequesters = append(updated.Status.PendingRequesters[:idx], updated.Status.PendingRequesters[idx+1:]...)
-	conditions.Set(updated, &updated.Status.Conditions, metav1.Condition{
-		Type:   spiceboxv1alpha1.AgentSessionConditionStartApprovalPending,
-		Status: metav1.ConditionFalse,
-		Reason: "Decided",
+	// The decided entry is re-found by its request ref and removed from the
+	// queue as it is at the write (updateApprovalStatus redoes this from a fresh
+	// read on a conflict), so nothing else queued on the session is overwritten.
+	// The decision itself is recorded even if the entry is already gone: the
+	// SpiceDB writes above have happened either way.
+	clearCtx := log.IntoContext(ctx, log.FromContext(ctx).WithValues("requestRef", d.Payload.RequestRef))
+	updated, err := updateApprovalStatus(clearCtx, p.K8s, client.ObjectKey{Namespace: ns, Name: name}, func(cur *spiceboxv1alpha1.AgentSession) error {
+		recordOutcome(cur)
+		for i, queued := range cur.Status.PendingRequesters {
+			if queued.RequestRef == d.Payload.RequestRef {
+				cur.Status.PendingRequesters = append(cur.Status.PendingRequesters[:i], cur.Status.PendingRequesters[i+1:]...)
+				break
+			}
+		}
+		conditions.Set(cur, &cur.Status.Conditions, metav1.Condition{
+			Type:   spiceboxv1alpha1.AgentSessionConditionStartApprovalPending,
+			Status: metav1.ConditionFalse,
+			Reason: "Decided",
+		})
+		return nil
 	})
-	if err := applyApprovalStatus(ctx, p.K8s, updated, &sess); err != nil {
-		return channelinteractions.Outcome{}, fmt.Errorf("start-approval decision: clear pending requester on %s/%s: %w", ns, name, err)
+	if err != nil {
+		return channelinteractions.Outcome{}, fmt.Errorf("start-approval decision: clear pending requester on %s/%s (requestRef %q): %w", ns, name, d.Payload.RequestRef, err)
 	}
 
 	// Remove the parking marker LAST, after every durable record of the
