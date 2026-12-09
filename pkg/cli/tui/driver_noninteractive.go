@@ -26,6 +26,13 @@ type nonInteractiveDriver struct{}
 func NonInteractive() Driver { return nonInteractiveDriver{} }
 
 func (nonInteractiveDriver) Present(_ context.Context, screenID string, _ *huh.Group) error {
+	return unanswered(screenID)
+}
+
+// unanswered is the refusal for a screen a run told not to prompt would have
+// had to ask. One function, because a question that refuses itself on such a
+// run (see NewMultiline) must be indistinguishable from the driver refusing it.
+func unanswered(screenID string) error {
 	return fmt.Errorf("%w: screen %q has no answer; supply it via flags or drop --non-interactive",
 		ErrUnanswered, screenID)
 }
