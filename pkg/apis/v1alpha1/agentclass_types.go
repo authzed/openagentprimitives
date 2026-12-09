@@ -224,6 +224,10 @@ type AgentClassSpec struct {
 	// the SubagentRequest controller verifies the pin matches at delegation time.
 	// Only a properly formed @sha256:<64 hex> suffix is recognized as a pin;
 	// anything else stays part of the literal name (and the pattern below refuses it).
+	//
+	// When settings require pinned delegation, delegation to an entry without
+	// a pin is refused. The entry stays on status.resolvedSubagents, and the
+	// class reports SubagentsPinned=False naming the unpinned entries.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$`
