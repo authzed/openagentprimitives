@@ -282,6 +282,11 @@ spec:
                   deterministic hash of this value (see pkg/platform/identity/useridentity).
                 minLength: 1
                 type: string
+              suspended:
+                description: |-
+                  Suspended prevents future goal execution and stops active goal sessions.
+                  This field is controlled by the cluster administrator.
+                type: boolean
             required:
             - subject
             type: object
@@ -327,6 +332,12 @@ spec:
                       type: string
                     kind:
                       description: Kind is the channel kind, e.g. "slack".
+                      type: string
+                    realName:
+                      description: |-
+                        RealName is the user's full name as the channel records it (Slack's
+                        profile.real_name), when known. DisplayName is often a handle
+                        ("jdoe"); this is what a "name:" user reference matches against.
                       type: string
                   required:
                   - domain

@@ -13,6 +13,8 @@ import (
 // +kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="Turns",type="integer",JSONPath=".status.progress.turnCount"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || self.metadata.name.size() <= 63",optionalOldSelf=true,message="metadata.name must be at most 63 characters: a session's name is stamped as a label on its pods, claims and network policies, and a label value cannot be longer"
+// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || !self.metadata.name.contains('.')",optionalOldSelf=true,message="metadata.name must not contain a dot: a session's name is one token of its message subjects and part of its authorization object id, and neither admits one"
 // +genclient
 //
 // AgentSession is one running instance of an AgentClass: a conversation with
@@ -44,13 +46,32 @@ type AgentSessionList struct {
 // different session, which silently moves a running session's approval and
 // transcript-read standing to a different set of humans.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.parent) || (has(self.parent) && self.parent == oldSelf.parent)",message="spec.parent is immutable once set"
+//
+// forkedFrom is pinned harder than parent: it may be neither added, removed nor
+// repointed after create, because only the operator's fork path sets it, and
+// only at create (BuildChildSession). A field-level rule cannot express this —
+// it never runs when the field is absent on either side — hence the spec-level
+// transition rule comparing presence as well as value.
+// +kubebuilder:validation:XValidation:rule="has(self.forkedFrom) == has(oldSelf.forkedFrom) && (!has(self.forkedFrom) || self.forkedFrom == oldSelf.forkedFrom)",message="spec.forkedFrom is immutable: it cannot be added, removed or changed after create"
+// +kubebuilder:validation:XValidation:rule="!has(self.openingSummary) || size(self.openingSummary) == 0 || (has(self.prompt.inline) && size(self.prompt.inline) > 0)",message="openingSummary requires inline instructions"
 type AgentSessionSpec struct {
+	// GoalExecution binds an operator-created root session to a durable claim.
+	// +optional
+	GoalExecution *GoalExecutionReference `json:"goalExecution,omitempty"`
+
 	// Class names the AgentClass in the same namespace.
 	Class string `json:"class"`
 
 	// Prompt is the initial user message. Immutable after the session
 	// transitions out of Pending.
 	Prompt PromptSource `json:"prompt"`
+
+	// OpeningSummary optionally replaces the initial instruction bubble with a
+	// readable summary and a control to inspect the exact inline instructions.
+	// Intended for asynchronously created sessions. Render as plain text.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2000
+	OpeningSummary string `json:"openingSummary,omitempty"`
 
 	// AgentIdentity overrides AgentClass.spec.agentIdentity; a per-bundle
 	// agentIdentity still wins over this.
@@ -76,7 +97,10 @@ type AgentSessionSpec struct {
 	OutputChannel *ChannelBinding `json:"outputChannel,omitempty"`
 
 	// ForkedFrom names the prior AgentSession (same namespace) this
-	// session was forked from via Restart-from-here. Immutable.
+	// session was forked from via Restart-from-here. Immutable after
+	// create (CEL rule on AgentSessionSpec). Whoever creates the CR picks
+	// the value and nothing verifies that the named session exists, so it
+	// must never gate anything security-relevant.
 	// Distinct from ChannelBinding.InheritFrom (set on auto-inherit
 	// after archive); ForkedFrom is set on explicit user-triggered
 	// restart.
@@ -126,6 +150,17 @@ type AgentSessionStatus struct {
 	// whole session.
 	// +optional
 	RunDuration *metav1.Duration `json:"runDuration,omitempty"`
+
+	// EnforcedMaxDuration is the budget.maxDuration the CURRENT runner pod is
+	// enforcing, written alongside runDuration. The runner reads its budget
+	// from status.effectiveSettings once at pod start, while the operator
+	// re-resolves effectiveSettings every reconcile, so the two diverge after a
+	// class or session budget edit. The operator's run-duration backstop
+	// compares runDuration against THIS value, the cap the runner actually
+	// holds, so a lowered class cap cannot fail a healthy session mid-run.
+	// Absent when the runner enforces no maxDuration.
+	// +optional
+	EnforcedMaxDuration *metav1.Duration `json:"enforcedMaxDuration,omitempty"`
 
 	// LastWakeAt records the most-recent wake-requested-at the operator has
 	// acted on. Compared against the metadata annotation to detect new
@@ -226,6 +261,17 @@ type AgentSessionStatus struct {
 	// baseline pin.
 	// +optional
 	ObservedPins []ObservedPin `json:"observedPins,omitempty"`
+
+	// SlotPins is a DISPLAY-ONLY observation, one entry per single-occupancy
+	// resource type, mirroring the instance SpiceDB's slot_pin relation
+	// currently pins this session to. SpiceDB is the enforcement source of
+	// truth for single-occupancy pinning; nothing that authorizes a bind or a
+	// tool call reads this field. See SlotPin's doc comment for what writes
+	// it and what MovedBy/MovedAt mean.
+	// +optional
+	// +listType=map
+	// +listMapKey=resourceType
+	SlotPins []SlotPin `json:"slotPins,omitempty"`
 
 	// CredentialAuthFailures records, per tool ORIGIN, that the platform ITSELF
 	// observed an auth-shaped failure there — the independent corroboration a
@@ -908,7 +954,8 @@ type ResolvedBrowserToolbox struct {
 // of truth for timing.
 type SidecarPodFailure struct {
 	// Reason is the kubelet's terminal container Waiting reason, e.g.
-	// "CrashLoopBackOff" or "ImagePullBackOff".
+	// "CrashLoopBackOff" or "ImagePullBackOff", or "NotReadyDeadlineExceeded"
+	// for a pod that stayed not-Ready past the operator's deadline without one.
 	Reason string `json:"reason"`
 
 	// Message is the most actionable text available: the container's last
@@ -1087,12 +1134,17 @@ type AgentSessionProgress struct {
 
 // EstimatedSessionCost is a best-effort USD estimate of a session's LLM spend,
 // stamped at SessionEnd from cumulative token usage × the provider's per-model
-// pricing. Money is stored as integer micro-USD (1e-6 USD) to avoid float drift.
-// PricingKnown=false means the model had no price; AmountMicroUSD is then 0 and
-// must not be shown as a real cost.
+// pricing PLUS any interactive toolkit's own provider-reported cost (ByTool).
+// Money is stored as integer micro-USD (1e-6 USD) to avoid float drift.
+// PricingKnown=false means a served model had no price, so AmountMicroUSD is a
+// lower bound (the priced components only), not the full cost.
 type EstimatedSessionCost struct {
-	// AmountMicroUSD is the session total in micro-USD (1e-6 USD); 0 and
-	// meaningless when PricingKnown is false.
+	// AmountMicroUSD is the SESSION total in micro-USD (1e-6 USD), accumulated
+	// across every pod that served the session: the sum of PerPod amounts. When
+	// PricingKnown is false, at least one served MODEL (in some pod) had no rate,
+	// so this is a LOWER BOUND on spend (the components that could be priced),
+	// not the full session cost — it is no longer necessarily 0, because
+	// provider-reported tool cost is always priced.
 	// +optional
 	AmountMicroUSD int64 `json:"amountMicroUSD,omitempty"`
 	// Currency is the ISO code the amount is denominated in ("USD").
@@ -1101,22 +1153,75 @@ type EstimatedSessionCost struct {
 	// Model is the configured model the session ran under.
 	// +optional
 	Model string `json:"model,omitempty"`
-	// PricingKnown is false when the model had no price; the amount is then 0
-	// and must not be shown as a real cost.
+	// PricingKnown is false when a served model had no price in ANY contributing
+	// pod (the AND across PerPod). The amount is then a lower bound (priced
+	// components only), not the full cost. Tool buckets are always priced, so
+	// this tracks model-pricing coverage specifically.
 	// +optional
 	PricingKnown bool `json:"pricingKnown,omitempty"`
 	// AsOf is when the estimate was computed.
 	// +optional
 	AsOf metav1.Time `json:"asOf,omitempty"`
 
-	// ByModel breaks the total down per actually-served model, so a session
-	// that fell back or auto-routed across models shows where the spend went
-	// instead of one blended total under the configured model. Empty when the
-	// runner reported no per-model usage; AmountMicroUSD and PricingKnown are
+	// ByModel breaks the total down per actually-served model, MERGED across
+	// every pod (summed per model display id), so a session that fell back or
+	// auto-routed across models — or ran across a reap/wake — shows where the
+	// spend went instead of one blended total under the configured model. Empty
+	// when no pod reported per-model usage; AmountMicroUSD and PricingKnown are
 	// then the sole source of truth.
 	// +optional
 	// +listType=atomic
 	ByModel []ModelCostBucket `json:"byModel,omitempty"`
+
+	// ByTool breaks out the cost of inner interactive toolkits (e.g. a `claude`
+	// Claude Code sub-run's own provider-reported spend) a session drove, MERGED
+	// across every pod (summed per tool). These are ADDED to AmountMicroUSD
+	// alongside ByModel — a session's total is model spend plus tool spend. Empty
+	// when no interactive toolkit reported a cost.
+	// +optional
+	// +listType=atomic
+	ByTool []ToolCostBucket `json:"byTool,omitempty"`
+
+	// PerPod is the per-pod cost SOURCE OF TRUTH: one entry per pod that served
+	// the session (keyed by pod name), each carrying that pod's own total and
+	// breakdown. The aggregate fields above are DERIVED from this list — the
+	// total is the sum of PerPod amounts, ByModel/ByTool are merged by key, and
+	// PricingKnown is the AND. Each pod upserts only its own entry, so cost
+	// ACCUMULATES across a reap/wake instead of a later pod's single-pod total
+	// replacing an earlier one. Empty only for a session no pod has costed yet.
+	// +optional
+	// +listType=atomic
+	PerPod []PerPodCost `json:"perPod,omitempty"`
+}
+
+// PerPodCost is one serving pod's slice of a session's cost — the per-pod
+// source of truth the EstimatedSessionCost aggregate is derived from. A pod
+// rewrites only its OWN entry (keyed by Pod), so the session total accumulates
+// across pods rather than a later pod clobbering an earlier one.
+type PerPodCost struct {
+	// Pod is the serving pod's name (its HOSTNAME); the upsert key.
+	Pod string `json:"pod"`
+	// AmountMicroUSD is this pod's own total in micro-USD (model + tool).
+	// +optional
+	AmountMicroUSD int64 `json:"amountMicroUSD,omitempty"`
+	// Currency is the ISO code this pod's amount is denominated in ("USD").
+	// +optional
+	Currency string `json:"currency,omitempty"`
+	// PricingKnown is false when a model this pod served had no rate (this pod's
+	// amount is then a lower bound).
+	// +optional
+	PricingKnown bool `json:"pricingKnown,omitempty"`
+	// AsOf is when this pod last computed its estimate.
+	// +optional
+	AsOf metav1.Time `json:"asOf,omitempty"`
+	// ByModel is this pod's per-served-model breakdown.
+	// +optional
+	// +listType=atomic
+	ByModel []ModelCostBucket `json:"byModel,omitempty"`
+	// ByTool is this pod's per-interactive-toolkit breakdown.
+	// +optional
+	// +listType=atomic
+	ByTool []ToolCostBucket `json:"byTool,omitempty"`
 }
 
 // ModelCostBucket is one served model's slice of a session's cost estimate.
@@ -1141,6 +1246,36 @@ type ModelCostBucket struct {
 	// real spend (same no-fabrication contract as EstimatedSessionCost).
 	// +optional
 	PricingKnown bool `json:"pricingKnown,omitempty"`
+}
+
+// ToolCostBucket is one interactive toolkit's slice of a session's cost.
+type ToolCostBucket struct {
+	// Tool is the outer tool name (e.g. "claude-oauth").
+	Tool string `json:"tool"`
+	// AmountMicroUSD is this tool's provider-reported cost, summed across its
+	// invocations, in micro-USD (1e-6 USD). Negative reports are excluded from
+	// the sum (see Anomalous).
+	// +optional
+	AmountMicroUSD int64 `json:"amountMicroUSD,omitempty"`
+	// PricingKnown is true when AmountMicroUSD is a real cost — i.e. at least one
+	// non-negative cost tally was reported. False when none was reported (the
+	// amount is 0 and must not be shown as real spend) or every report was
+	// anomalous.
+	// +optional
+	PricingKnown bool `json:"pricingKnown,omitempty"`
+	// Anomalous is true when a negative (nonsensical) provider cost was reported
+	// for this tool. The tool is still recorded as seen, but the negative value
+	// is excluded from AmountMicroUSD and the session total — it signals "a cost
+	// report here does not make sense" rather than silently dropping it.
+	// +optional
+	Anomalous bool `json:"anomalous,omitempty"`
+	// SubscriptionEquivalent is true when this tool ran under a flat-rate
+	// subscription (toolkit CostTreatment=subscription-equivalent), so its
+	// AmountMicroUSD is an API-equivalent estimate, not money charged. The
+	// bucket is recorded and shown, but its amount is EXCLUDED from the session
+	// total / admind spend so it cannot inflate the figure or trip cost alerts.
+	// +optional
+	SubscriptionEquivalent bool `json:"subscriptionEquivalent,omitempty"`
 }
 
 // ParentExchange is a delegated child's record of asking the agent that
@@ -1591,4 +1726,12 @@ type PermissionSurfaceEntry struct {
 	// permission and a variant appears once — it is one route, not two.
 	// +optional
 	Tools []string `json:"tools,omitempty"`
+}
+
+// GoalExecutionReference is immutable and may be created only by the operator.
+type GoalExecutionReference struct {
+	GoalID        string `json:"goalID"`
+	OccurrenceID  string `json:"occurrenceID"`
+	GoalRevision  int64  `json:"goalRevision"`
+	ConsentDigest string `json:"consentDigest"`
 }

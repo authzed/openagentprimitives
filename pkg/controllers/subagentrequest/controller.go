@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -68,6 +69,18 @@ const disclosurePollInterval = 15 * time.Second
 // request that fails here says a decision was needed and never came, which is
 // the sentence a user needs.
 const disclosureWaitWindow = 20 * time.Minute
+
+// disclosureRetireGrace bounds how long a delegation whose window has lapsed is
+// held back from Failed because its cards' expiry reports could not be
+// published.
+//
+// The report is what un-parks the parent, and a terminal request is never
+// reconciled again, so it has to get out first. But it cannot be a condition of
+// failing: with the bus down for good the request would sit in
+// AwaitingDisclosure forever. Eight attempts at disclosurePollInterval covers a
+// reconnect, and window plus grace still lands well inside the delegate tool's
+// own 30m timeout, so the parent's call gets the stated failure either way.
+const disclosureRetireGrace = 2 * time.Minute
 
 const maxCopiedResultLen = 4096
 
@@ -235,6 +248,17 @@ type Reconciler struct {
 	Scheme             *runtime.Scheme
 	Authz              LineageWriter
 	MaxDelegationDepth int
+
+	// SlotSweeper, when set, sweeps the child's (ns, name) of slot and
+	// data-slot tuples a dead predecessor left behind, BEFORE the child is
+	// created — and the child is then created with the session finalizer
+	// pre-stamped, so its own first reconcile does not run the admission sweep.
+	// That sweep would otherwise race the data-slot grants bindDataSlots writes
+	// onto the child right after Create, and could wipe them. The operator SA
+	// is allowed to pre-stamp it (config/admission/agentsession-finalizer-policy.yaml).
+	// Nil keeps the child unstamped and leaves the sweep to the AgentSession
+	// reconciler.
+	SlotSweeper SlotSweeper
 
 	// WorkshopBuild is the ONE relaxation of step 0's same-namespace rule: a
 	// SubagentRequest whose parent is in a different namespace is admitted
@@ -444,6 +468,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.deny(ctx, &sr, "ParentMissing",
 			fmt.Sprintf("the delegating session %q no longer exists", sr.Spec.Parent.Name))
 	}
+	if parent.Spec.GoalExecution != nil {
+		return r.deny(ctx, &sr, "GoalExecutionDelegationDenied", "A bounded goal session cannot delegate; request a separately reviewed execution instead.")
+	}
 	if parentClass == nil {
 		return r.deny(ctx, &sr, "ParentClassMissing",
 			fmt.Sprintf("the delegating session %q's AgentClass %q no longer exists", parent.Name, parent.Spec.Class))
@@ -455,7 +482,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// R1 also has to relax: a class no roster names has no roster-declared
 	// modes either.
 	workshopChild := false
-	if !onRoster(parentClass, sr.Spec.Class) {
+	// selected: the parent's spec.subagentSelector matches the requested
+	// class, re-resolved here against the live child rather than read from
+	// the parent's status.resolvedSubagents, which may be stale. It makes the
+	// class a roster member on its own, and widens the mode ceiling below for
+	// a class that is also named.
+	selected, err := r.selectedByParent(ctx, parentClass, &sr)
+	if err != nil {
+		if errors.Is(err, errUnusableSelector) {
+			return r.deny(ctx, &sr, v1.ReasonRosterInvalid, err.Error())
+		}
+		return ctrl.Result{}, err
+	}
+	if !selected && !onRoster(parentClass, sr.Spec.Class) {
 		// R1: a workshop child's class is authored inside W at build time, so it can
 		// never be a literal member of the builder's fixed roster. Admit it iff
 		// the request was admitted as a workshop cross-namespace request AND the class
@@ -478,7 +517,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		if !inWorkshop {
 			return r.deny(ctx, &sr, "OffRoster",
-				fmt.Sprintf("%q is not in %q's subagents roster", sr.Spec.Class, parentClass.Name))
+				fmt.Sprintf("%q is not in %q's subagents roster and does not match its subagent selector", sr.Spec.Class, parentClass.Name))
 		}
 		workshopChild = true
 	}
@@ -500,6 +539,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	tierEff, _ := settings.Resolve(settings.Inputs{Cluster: clusterSpec, Namespace: nsSpec})
 	pins := parentClass.Spec.RosterPins()[sr.Spec.Class]
 	if tierEff.RequireSubagentDigestPins && len(pins) == 0 {
+		// The selector is only to blame for a class it actually matched. A
+		// workshop child is off the roster too, but R1 admitted it, not a
+		// selector, and the parent may not declare one at all.
+		if selected && !onRoster(parentClass, sr.Spec.Class) {
+			return r.deny(ctx, &sr, "DigestPinRequired",
+				fmt.Sprintf("settings require digest-pinned delegation, but %q reaches %q only through spec.subagentSelector, which pins nothing; name it with a pin in spec.subagents",
+					parentClass.Name, sr.Spec.Class))
+		}
 		return r.deny(ctx, &sr, "DigestPinRequired",
 			fmt.Sprintf("settings require digest-pinned delegation, but %q is unpinned on %q's roster", sr.Spec.Class, parentClass.Name))
 	}
@@ -565,7 +612,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// roster actually allows — because the delegate tool hands Determination
 	// verbatim to the parent's model, and that text is everything the agent
 	// gets to learn from a refusal.
-	permitted := parentClass.Spec.PermittedSubagentModes(sr.Spec.Class)
+	permitted := parentClass.PermittedSubagentModesFor(sr.Spec.Class, selected)
 	if workshopChild {
 		// R1, continued. The class was authored in W at build time, so no
 		// roster names it and PermittedSubagentModes answers nil — which
@@ -619,10 +666,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.List(ctx, &classes, client.InNamespace(sr.Namespace)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list agentclasses: %w", err)
 	}
-	rosters := make(map[string][]string, len(classes.Items))
+	// Effective rosters: a selector's matches are edges of the graph like any
+	// named member, so a selector that reaches back up the chain is a cycle.
+	rosters := v1.EffectiveRosters(classes.Items)
 	var childClass *v1.AgentClass
 	for i := range classes.Items {
-		rosters[classes.Items[i].Name] = classes.Items[i].Spec.RosterNames()
 		if classes.Items[i].Name == sr.Spec.Class {
 			childClass = &classes.Items[i]
 		}
@@ -640,7 +688,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// parentClass.Namespace == sr.Namespace), the List above already carries
 	// its own fresh entry and this is a no-op by construction.
 	if parentClass.Namespace != sr.Namespace {
-		rosters[parentClass.Name] = parentClass.Spec.RosterNames()
+		// Effective, like every other roster read; a cross-namespace parent's
+		// selector cannot match a class in sr.Namespace, so this is its named
+		// roster in practice.
+		roster, err := parentClass.EffectiveRoster(classes.Items)
+		if err != nil {
+			return r.deny(ctx, &sr, v1.ReasonRosterInvalid, err.Error())
+		}
+		rosters[parentClass.Name] = roster
 	}
 	if childClass == nil {
 		return r.deny(ctx, &sr, "ClassMissing",
@@ -999,14 +1054,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	if r.SlotSweeper != nil {
+		swept, err := r.sweepAbsentChild(ctx, child)
+		if err != nil {
+			// Fail closed: creating the child over a predecessor's unswept
+			// authority is the leak the sweep exists to prevent. Retried.
+			return ctrl.Result{}, err
+		}
+		if swept {
+			controllerutil.AddFinalizer(child, v1.FinalizerAgentSession)
+		}
+	}
+
 	if err := r.Create(ctx, child); err != nil && !apierrors.IsAlreadyExists(err) {
 		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
 			// Same hang shape loadParent's ParentClassMissing case exists to
 			// fix, one CRD later: wrapping and returning ANY Create error here
 			// backs off exponentially and retries forever, but neither of
 			// these is something a retry can fix. IsInvalid is a permanently
-			// malformed object -- e.g. sr.Name+"-child" exceeding the
-			// 253-character name limit for a long session name; IsForbidden is
+			// malformed object -- e.g. a hand-written request whose name
+			// leaves sr.Name+"-child" past the 63 characters a session name
+			// may have (v1.AgentSessionNameMaxLength); IsForbidden is
 			// an RBAC denial of the controller's own identity, not a
 			// transient API hiccup. Route both through fail() so the request
 			// reaches a phase (and the parent's delegate tool call returns)
@@ -1093,6 +1161,40 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	sr.Status.Phase = v1.SubagentRequestPhaseRunning
 	sr.Status.Determination = fmt.Sprintf("delegated to %s", child.Name)
 	return ctrl.Result{}, r.Status().Update(ctx, &sr)
+}
+
+// SlotSweeper deletes every slot and data-slot tuple naming a session.
+// *spicedb.Client satisfies it.
+type SlotSweeper interface {
+	DeleteSlotGrants(ctx context.Context, ns, name string) error
+	DeleteDataSlotGrants(ctx context.Context, ns, name string) error
+}
+
+// sweepAbsentChild sweeps the child's name when the child does not exist yet,
+// reporting whether it swept. An existing child — an AlreadyExists retry — is
+// never swept: it may already hold the grants this controller wrote for it.
+// Read uncached when an APIReader is wired, so a lagging cache cannot report a
+// live child absent.
+func (r *Reconciler) sweepAbsentChild(ctx context.Context, child *v1.AgentSession) (bool, error) {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var existing v1.AgentSession
+	err := reader.Get(ctx, client.ObjectKeyFromObject(child), &existing)
+	if err == nil {
+		return false, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return false, fmt.Errorf("subagentrequest: check child %s/%s before sweep: %w", child.Namespace, child.Name, err)
+	}
+	if err := r.SlotSweeper.DeleteSlotGrants(ctx, child.Namespace, child.Name); err != nil {
+		return false, fmt.Errorf("subagentrequest: sweep stale slot tuples for child %s/%s: %w", child.Namespace, child.Name, err)
+	}
+	if err := r.SlotSweeper.DeleteDataSlotGrants(ctx, child.Namespace, child.Name); err != nil {
+		return false, fmt.Errorf("subagentrequest: sweep stale data-slot grants for child %s/%s: %w", child.Namespace, child.Name, err)
+	}
+	return true, nil
 }
 
 func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSession) *v1.AgentSession {
@@ -1246,7 +1348,10 @@ func attendedChildBinding(rb *v1.ChannelBinding, subjectPrefix string) *v1.Chann
 // the SAME object and gets AlreadyExists instead of a second child -- the
 // property the tree-ceiling exclusion above depends on to be exact rather than
 // approximate.
-func childName(sr *v1.SubagentRequest) string { return sr.Name + "-child" }
+//
+// Within AgentSessionNameMaxLength for every request the delegate tool
+// creates: SubagentRequestGenerateName leaves room for the suffix.
+func childName(sr *v1.SubagentRequest) string { return sr.Name + v1.DelegatedChildNameSuffix }
 
 // agentChannelNameFor is the name of the `agent` Channel a conversational
 // child talks over, and "" for a mode that gets no Channel at all. One
@@ -1285,7 +1390,7 @@ func childName(sr *v1.SubagentRequest) string { return sr.Name + "-child" }
 func agentChannelNameFor(sr *v1.SubagentRequest) string {
 	switch sr.EffectiveMode() {
 	case v1.SubagentModeTask, v1.SubagentModeChat:
-		return sr.Name + "-inbox"
+		return sr.Name + v1.DelegatedInboxNameSuffix
 	default:
 		return ""
 	}
@@ -2122,6 +2227,34 @@ func onRoster(pc *v1.AgentClass, class string) bool {
 		}
 	}
 	return false
+}
+
+// errUnusableSelector marks a parent whose spec.subagentSelector cannot be
+// compiled. The AgentClass controller already refuses such a class; a request
+// that reaches here anyway is denied, never retried.
+var errUnusableSelector = errors.New("unusable subagent selector")
+
+// selectedByParent reports whether pc's spec.subagentSelector matches the
+// requested class in sr's namespace. False without a read when pc has no
+// selector, so a parent with only a named roster takes exactly the path it
+// always did. A class that does not exist is not selected (the ClassMissing
+// denial below names it); any other read error is returned for a retry.
+func (r *Reconciler) selectedByParent(ctx context.Context, pc *v1.AgentClass, sr *v1.SubagentRequest) (bool, error) {
+	if pc.Spec.SubagentSelector == nil {
+		return false, nil
+	}
+	var child v1.AgentClass
+	if err := r.Get(ctx, types.NamespacedName{Namespace: sr.Namespace, Name: sr.Spec.Class}, &child); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get subagent class %s/%s for selector match: %w", sr.Namespace, sr.Spec.Class, err)
+	}
+	ok, err := pc.SelectsSubagent(&child)
+	if err != nil {
+		return false, fmt.Errorf("%w: %q: %w", errUnusableSelector, pc.Name, err)
+	}
+	return ok, nil
 }
 
 // childClassInWorkshop reports whether sr.Spec.Class resolves to an AgentClass in

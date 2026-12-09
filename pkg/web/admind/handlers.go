@@ -324,6 +324,9 @@ func summarizeTurnContent(blocks []memory.ContentBlock) string {
 				}
 				parts = append(parts, prefix+b.ToolResult.Content)
 			}
+		case memory.BlockTypeSenderMention:
+			// Addressing metadata for the agent, not something anyone said;
+			// the turn's author already names the sender here.
 		default:
 			parts = append(parts, "["+b.Type+"]")
 		}
@@ -366,6 +369,8 @@ func turnContentBlocks(blocks []memory.ContentBlock) []logBlock {
 				Content: rawJSONOrString(b.ToolResult.Content),
 				IsError: b.ToolResult.IsError,
 			})
+		case memory.BlockTypeSenderMention:
+			// Skipped for the same reason as in summarizeTurnContent.
 		default:
 			out = append(out, logBlock{Type: b.Type})
 		}
@@ -537,6 +542,14 @@ func (a *Admind) handleOverview(w http.ResponseWriter, r *http.Request) {
 		estCost += prices.Estimate(bareModel(m.Model), m.InputTokens, m.OutputTokens)
 		tokensSpent += m.InputTokens + m.OutputTokens
 	}
+	// Inner interactive-toolkit spend (e.g. a passthrough `claude` sub-run) is
+	// not token-based, so it never appears in ov.ByModel. The overview engine
+	// sums it into ov.ToolCostMicroUSD over the SAME cached snapshot that
+	// produced ov.ByModel, so model and tool cost share one point in time —
+	// reading a.agg.Snapshot() live here would instead mix the ≤TTL-stale
+	// ov.ByModel with a newer tool total. Without this the headline spend
+	// understates a sub-agent session by the full tool cost (see the codebot case).
+	estCost += cost.USD(float64(ov.ToolCostMicroUSD) / 1e6)
 	writeJSON(w, http.StatusOK, overviewResponse{
 		Overview: ov,
 		Budget:   budgetInfo{TokensSpent: tokensSpent, EstimatedCostUSD: estCost, Estimated: true},
@@ -670,7 +683,7 @@ func (a *Admind) enrichSessionRows(r *http.Request, rows []audit.EntityRow) {
 			rows[i].OutputTokens = st.OutputTokens
 			// st.Model is the uniform "<provider>/<model>" display id; strip the
 			// provider prefix before the bare-keyed price lookup.
-			rows[i].EstimatedCostUSD = prices.Estimate(bareModel(st.Model), st.InputTokens, st.OutputTokens)
+			rows[i].EstimatedCostUSD = prices.Estimate(bareModel(st.Model), st.InputTokens, st.OutputTokens) + toolCostUSD(st.ByTool)
 		}
 		if m, ok := meta[key]; ok {
 			rows[i].StartedBy = m.StartedBy

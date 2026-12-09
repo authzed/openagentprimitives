@@ -15,7 +15,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -266,6 +268,7 @@ func (*Kind) Capabilities() []string {
 		"text",
 		"markdown",
 		"plan",
+		"components",
 		"asset:text/html",
 		"asset:image/png",
 		"asset:image/jpeg",
@@ -418,10 +421,86 @@ func (*Kind) PublicSecretKeys(*spiceboxv1alpha1.Channel) []string { return nil }
 // generic pipeline uses this in deny / notification strings that
 // need a clickable user handle without switching on kind.
 func (*Kind) RenderMention(externalID string) string {
-	if externalID == "" {
+	return mentionToken(externalID)
+}
+
+// SelfMention returns the bot's own mention token from the binding's
+// "bot_user_id", which the listener stamps on every inbound it delivers.
+func (*Kind) SelfMention(external map[string]string) string {
+	return mentionToken(external["bot_user_id"])
+}
+
+// SenderMention returns the mention token of the Slack user with this id: the
+// same token the listener stamps on InboundEvent.SenderMention, for callers
+// that rebuild an inbound from a stored requester.
+func (*Kind) SenderMention(externalID string) string {
+	return mentionToken(externalID)
+}
+
+// mentionToken is Slack's <@USERID> syntax, shared by every path that
+// renders one so the listener and the kind cannot disagree on the shape.
+func mentionToken(userID string) string {
+	if userID == "" {
 		return ""
 	}
-	return "<@" + externalID + ">"
+	return "<@" + userID + ">"
+}
+
+var _ channelkinds.SelfMentioner = (*Kind)(nil)
+
+var _ channelkinds.SenderMentioner = (*Kind)(nil)
+
+var _ channelkinds.OriginLinkProvider = (*Kind)(nil)
+
+// OriginLink returns a link back to the Slack thread this binding addresses,
+// satisfying channelkinds.OriginLinkProvider. It prefers the canonical permalink
+// persisted onto the binding at first thread-root (External["permalink"],
+// resolved by the sender via chat.getPermalink on a bot-rooted thread such as
+// reviewbot's). When that is absent — the interactive case, where a human rooted
+// the thread before the agent so no first-send permalink was captured — it falls
+// back to reconstructing a thread deep-link from the team_id/channel_id/thread_ts
+// the listener stamps at session creation. ok=false only when neither is
+// available (no thread rooted yet).
+//
+// External is user-writable, so the persisted permalink is trusted only when it
+// is an https *.slack.com URL — a value that is not (a javascript: URL, an
+// attacker's host) is ignored and the reconstruction fallback is used instead.
+// The reconstructed URL is safe by construction (BuildSlackThreadURL hardcodes
+// app.slack.com).
+func (*Kind) OriginLink(binding *spiceboxv1alpha1.ChannelBinding) (channelkinds.OriginLink, bool) {
+	if binding == nil {
+		return channelkinds.OriginLink{}, false
+	}
+	if u := binding.External["permalink"]; isSlackURL(u) {
+		return slackOriginLink(u), true
+	}
+	if u := BuildSlackThreadURL(binding.External["team_id"], binding.External["channel_id"], binding.External["thread_ts"]); u != "" {
+		return slackOriginLink(u), true
+	}
+	return channelkinds.OriginLink{}, false
+}
+
+// slackOriginLink wraps a validated Slack URL with this kind's fixed
+// presentation — the tooltip text and the "slack" glyph key the artifact-view
+// UI maps to the Slack mark — so that choice lives here, not in the view.
+func slackOriginLink(u string) channelkinds.OriginLink {
+	return channelkinds.OriginLink{URL: u, Label: "Open the Slack thread", Icon: "slack"}
+}
+
+// isSlackURL reports whether u is an https URL whose host is slack.com or a
+// subdomain of it — the trust check for a user-writable persisted permalink.
+// Both the team permalink host (<team>.slack.com) and the reconstructed deep
+// link (app.slack.com) satisfy it.
+func isSlackURL(u string) bool {
+	if u == "" {
+		return false
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Scheme != "https" {
+		return false
+	}
+	host := parsed.Hostname()
+	return host == "slack.com" || strings.HasSuffix(host, ".slack.com")
 }
 
 // SupportedMentionLookups returns the set of identifier shapes this

@@ -31,13 +31,20 @@
 // Two cross-boundary facts the fixture leans on, both verified on Docker
 // Desktop for Mac and provided on Linux by the host-gateway ExtraHost:
 //
-//   - A container reaches a HOST service bound to 127.0.0.1 via
-//     host.docker.internal, so the in-process gate's loopback proxy is Chrome's
-//     reachable egress. Chrome's --proxy-server is baked at container start to
-//     host.docker.internal:<proxyPort>; SharedChrome picks that port and
-//     StartGate binds the gate's proxy to it (one shared port per binary — the
-//     container is shared, so its proxy target is fixed, and gates in a binary
-//     run sequentially).
+//   - A container reaches the test HOST via host.docker.internal, but WHICH
+//     host address that name lands on differs by platform, and the gate's proxy
+//     has to be listening on it. Docker Desktop forwards the name to the host's
+//     loopback, so a 127.0.0.1 listener is reachable. A native Linux engine
+//     (every CI runner) maps it to the bridge gateway address instead, where a
+//     loopback-only listener refuses the connection: Chrome then fails every
+//     page load with ERR_PROXY_CONNECTION_FAILED before the gate has seen a
+//     request. So StartGate binds the proxy on loopback AND, when the
+//     container's bridge gateway is an address of this host, on that address
+//     too (proxyListenAddrs). Chrome's --proxy-server is baked at container
+//     start to host.docker.internal:<proxyPort>; SharedChrome picks that port
+//     and StartGate binds the gate's proxy to it (one shared port per binary —
+//     the container is shared, so its proxy target is fixed, and gates in a
+//     binary run sequentially).
 //   - Containerized Chrome ECHOES the request Host in /json/version's
 //     webSocketDebuggerUrl, so the gate's existing host-rewrite (devtools.go)
 //     keeps chromedp on the authenticated gate rather than dialing Chrome
@@ -56,11 +63,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -110,15 +119,16 @@ const (
 )
 
 var (
-	sharedMu        sync.Mutex
-	sharedCDP       string // "http://127.0.0.1:<hostPort>"
-	sharedProxyPort int    // host port Chrome's --proxy-server targets; the gate binds it
-	sharedRes       *dockertest.Resource
-	sharedPool      *dockertest.Pool
-	sharedUsers     int
-	sharedIdle      *time.Timer
-	sharedFail      error
-	sharedTried     bool
+	sharedMu         sync.Mutex
+	sharedCDP        string   // "http://127.0.0.1:<hostPort>"
+	sharedProxyPort  int      // host port Chrome's --proxy-server targets; the gate binds it
+	sharedGatewayIPs []string // the container's bridge gateway(s): what host.docker.internal is on a native Linux engine
+	sharedRes        *dockertest.Resource
+	sharedPool       *dockertest.Pool
+	sharedUsers      int
+	sharedIdle       *time.Timer
+	sharedFail       error
+	sharedTried      bool
 )
 
 // SharedChrome starts ONE chromedp/headless-shell container for the whole test
@@ -149,6 +159,7 @@ func SharedChrome(t *testing.T) string {
 		sharedTried = true
 		cdp, proxyPort, res, pool, err := startContainer()
 		sharedCDP, sharedProxyPort, sharedRes, sharedPool, sharedFail = cdp, proxyPort, res, pool, err
+		sharedGatewayIPs = containerGatewayIPs(res)
 		if err != nil {
 			t.Logf("testbrowser: could not start shared headless-shell container: %v", err)
 		}
@@ -165,17 +176,86 @@ func SharedChrome(t *testing.T) string {
 	return sharedCDP
 }
 
-// sharedProxyAddr returns the host:port Chrome's --proxy-server was baked to,
-// which is the address StartGate must bind the gate's forward proxy to. Fatals
-// if SharedChrome has not run — StartGate is always paired with it.
-func sharedProxyAddr(t *testing.T) string {
+// sharedProxyAddr returns the loopback host:port for the port Chrome's
+// --proxy-server was baked to, together with the container's bridge gateway
+// address. Fatals if SharedChrome has not run — StartGate is always paired with
+// it.
+func sharedProxyAddr(t *testing.T) (loopbackAddr string, gatewayIPs []string) {
 	t.Helper()
 	sharedMu.Lock()
 	defer sharedMu.Unlock()
 	if sharedProxyPort == 0 {
 		t.Fatal("testbrowser: StartGate called before SharedChrome (no proxy port reserved)")
 	}
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(sharedProxyPort))
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(sharedProxyPort)), slices.Clone(sharedGatewayIPs)
+}
+
+// containerGatewayIPs returns the gateway address of every network the
+// container is attached to. Both places an engine reports one are read: the
+// per-network entries, and the default-bridge field older engines also fill
+// in.
+func containerGatewayIPs(res *dockertest.Resource) []string {
+	if res == nil || res.Container == nil || res.Container.NetworkSettings == nil {
+		return nil
+	}
+	ns := res.Container.NetworkSettings
+	var gateways []string
+	for _, name := range slices.Sorted(maps.Keys(ns.Networks)) {
+		if gw := ns.Networks[name].Gateway; gw != "" && !slices.Contains(gateways, gw) {
+			gateways = append(gateways, gw)
+		}
+	}
+	if ns.Gateway != "" && !slices.Contains(gateways, ns.Gateway) {
+		gateways = append(gateways, ns.Gateway)
+	}
+	return gateways
+}
+
+// proxyListenAddrs returns every host address the gate's forward proxy must
+// listen on for the containerized Chrome to reach it at
+// host.docker.internal:<port>: always loopbackAddr, plus each of gatewayIPs on
+// the same port when it is one of localIPs.
+//
+// The second address is the native-Linux case. There host.docker.internal is
+// the bridge gateway, an address of the host itself, and nothing forwards it to
+// loopback. Under Docker Desktop the gateway lives inside the engine's VM, is
+// not an address of this host, and could not be bound; the name is forwarded to
+// loopback instead, so loopback alone serves. Binding the gateway address
+// rather than every interface keeps the proxy reachable only from this host and
+// its own containers.
+func proxyListenAddrs(loopbackAddr string, gatewayIPs []string, localIPs []net.IP) ([]string, error) {
+	_, port, err := net.SplitHostPort(loopbackAddr)
+	if err != nil {
+		return nil, fmt.Errorf("split proxy address %q: %w", loopbackAddr, err)
+	}
+	addrs := []string{loopbackAddr}
+	for _, gatewayIP := range gatewayIPs {
+		gw := net.ParseIP(gatewayIP)
+		if gw == nil || gw.IsLoopback() {
+			continue
+		}
+		addr := net.JoinHostPort(gw.String(), port)
+		if slices.ContainsFunc(localIPs, gw.Equal) && !slices.Contains(addrs, addr) {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs, nil
+}
+
+// localInterfaceIPs returns the IP addresses assigned to this host's
+// interfaces.
+func localInterfaceIPs() ([]net.IP, error) {
+	ifaceAddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("list host interface addresses: %w", err)
+	}
+	ips := make([]net.IP, 0, len(ifaceAddrs))
+	for _, a := range ifaceAddrs {
+		if ipNet, ok := a.(*net.IPNet); ok {
+			ips = append(ips, ipNet.IP)
+		}
+	}
+	return ips, nil
 }
 
 func releaseShared() {
@@ -218,7 +298,7 @@ func purgeSharedLocked() {
 		// *testing.T — stderr is the only surface. Never silent (AGENTS.md).
 		fmt.Fprintf(os.Stderr, "testbrowser: purge shared container: %v\n", err)
 	}
-	sharedRes, sharedPool, sharedCDP, sharedProxyPort = nil, nil, "", 0
+	sharedRes, sharedPool, sharedCDP, sharedProxyPort, sharedGatewayIPs = nil, nil, "", 0, nil
 	sharedTried, sharedFail = false, nil
 }
 
@@ -356,14 +436,19 @@ func shortID(id string) string {
 // port so the gate proxy will forward to it.
 //
 // The gate's forward proxy binds the host port Chrome's --proxy-server was
-// baked to (sharedProxyAddr), so Chrome's egress reaches it. A TEST-ONLY dialer
+// baked to, on every host address host.docker.internal can land on
+// (proxyListenAddrs), so Chrome's egress reaches it. A TEST-ONLY dialer
 // maps host.docker.internal to the loopback ServeSite and delegates every other
 // host to the guarded dialer — see the package doc.
 func StartGate(t *testing.T, policy browserpolicy.PolicyDoc, token, cdpURL string, extraPorts ...int) (gateURL string) {
 	t.Helper()
 
 	policyPath := writePolicy(t, policy)
-	proxyAddr := sharedProxyAddr(t)
+	proxyAddr, gatewayIPs := sharedProxyAddr(t)
+	localIPs, err := localInterfaceIPs()
+	require.NoError(t, err, "resolve the gate proxy's listen addresses")
+	proxyAddrs, err := proxyListenAddrs(proxyAddr, gatewayIPs, localIPs)
+	require.NoError(t, err, "resolve the gate proxy's listen addresses")
 
 	g, err := browsergate.New(browsergate.Config{
 		ProxyAddr:   proxyAddr,
@@ -392,11 +477,23 @@ func StartGate(t *testing.T, policy browserpolicy.PolicyDoc, token, cdpURL strin
 	// Bind our own listeners so we can read the ephemeral gate port and control
 	// lifecycle; mirrors what browsergate.Gate.Run does, minus its blocking
 	// select (the test owns teardown via t.Cleanup).
-	proxyLn, err := net.Listen("tcp", proxyAddr)
-	require.NoError(t, err, "bind gate proxy listener on %s", proxyAddr)
+	proxyLns := make([]net.Listener, 0, len(proxyAddrs))
+	closeProxyLns := func() {
+		for _, ln := range proxyLns {
+			_ = ln.Close()
+		}
+	}
+	for _, addr := range proxyAddrs {
+		ln, lnErr := net.Listen("tcp", addr)
+		if lnErr != nil {
+			closeProxyLns()
+			require.NoError(t, lnErr, "bind gate proxy listener on %s", addr)
+		}
+		proxyLns = append(proxyLns, ln)
+	}
 	gateLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		_ = proxyLn.Close()
+		closeProxyLns()
 		require.NoError(t, err, "bind gate devtools listener")
 	}
 
@@ -404,7 +501,9 @@ func StartGate(t *testing.T, policy browserpolicy.PolicyDoc, token, cdpURL strin
 	gateSrv := &http.Server{Handler: g.GateHandler()}
 	safehttp.HardenServer(proxySrv)
 	safehttp.HardenServer(gateSrv)
-	go func() { _ = proxySrv.Serve(proxyLn) }()
+	for _, ln := range proxyLns {
+		go func() { _ = proxySrv.Serve(ln) }()
+	}
 	go func() { _ = gateSrv.Serve(gateLn) }()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -80,57 +80,70 @@ func (p *Pipeline) TimeoutPermissionRequest(ctx context.Context, sessNS, sessNam
 	logger := log.FromContext(ctx).WithValues(
 		"session", sessNS+"/"+sessName, "requestRef", requestRef, "reason", "timeout")
 
-	var sess spiceboxv1alpha1.AgentSession
 	key := client.ObjectKey{Namespace: sessNS, Name: sessName}
-	if err := p.K8s.Get(ctx, key, &sess); err != nil {
-		return fmt.Errorf("get agentsession %s: %w", key, err)
-	}
-
-	updated := sess.DeepCopy()
-	matchedIdx := -1
-	for i, pr := range updated.Status.PendingRequesters {
-		if pr.RequestRef == requestRef {
-			matchedIdx = i
-			break
+	// The entry is removed from the queue as it is at the write, and the
+	// condition recounted from what remains (updateApprovalStatus redoes this on
+	// a conflict), so a join request that arrived meanwhile is neither dropped
+	// nor left behind a False condition. matched is the entry as last seen: it
+	// stays set when the write then fails, so the lapse can still be published.
+	var matched *spiceboxv1alpha1.PendingRequester
+	updated, err := updateApprovalStatus(log.IntoContext(ctx, logger), p.K8s, key, func(sess *spiceboxv1alpha1.AgentSession) error {
+		matchedIdx := -1
+		for i, pr := range sess.Status.PendingRequesters {
+			if pr.RequestRef == requestRef {
+				matchedIdx = i
+				break
+			}
 		}
-	}
-	if matchedIdx < 0 {
-		// Already decided by an owner click, or the entry was replaced by a
-		// newer request from the same user. Nothing to expire.
-		return nil
-	}
-	matched := updated.Status.PendingRequesters[matchedIdx]
-	updated.Status.PendingRequesters = append(
-		updated.Status.PendingRequesters[:matchedIdx],
-		updated.Status.PendingRequesters[matchedIdx+1:]...,
-	)
+		if matchedIdx < 0 {
+			// Already decided by an owner click, or the entry was replaced by a
+			// newer request from the same user. Nothing to expire.
+			matched = nil
+			return nil
+		}
+		found := sess.Status.PendingRequesters[matchedIdx]
+		matched = &found
+		sess.Status.PendingRequesters = append(
+			sess.Status.PendingRequesters[:matchedIdx],
+			sess.Status.PendingRequesters[matchedIdx+1:]...,
+		)
 
-	if len(updated.Status.PendingRequesters) == 0 {
-		conditions.Set(updated, &updated.Status.Conditions, metav1.Condition{
-			Type:   spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
-			Status: metav1.ConditionFalse,
-			Reason: "NoneOutstanding",
-		})
-	} else {
-		conditions.Set(updated, &updated.Status.Conditions, metav1.Condition{
-			Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
-			Status:  metav1.ConditionTrue,
-			Reason:  "RequesterPending",
-			Message: fmt.Sprintf("%d pending request(s)", len(updated.Status.PendingRequesters)),
-		})
-	}
-	if err := applyApprovalStatus(ctx, p.K8s, updated, &sess); err != nil {
+		if len(sess.Status.PendingRequesters) == 0 {
+			conditions.Set(sess, &sess.Status.Conditions, metav1.Condition{
+				Type:   spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
+				Status: metav1.ConditionFalse,
+				Reason: "NoneOutstanding",
+			})
+		} else {
+			conditions.Set(sess, &sess.Status.Conditions, metav1.Condition{
+				Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
+				Status:  metav1.ConditionTrue,
+				Reason:  "RequesterPending",
+				Message: fmt.Sprintf("%d pending request(s)", len(sess.Status.PendingRequesters)),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		if matched == nil {
+			// The session could not be read, or held no such request when the
+			// write failed: there is no lapse to announce.
+			return fmt.Errorf("apply agentsession approval status on %s: %w", key, err)
+		}
 		// The status patch failed, but still tell the kind the request lapsed
 		// so the requester's prompt isn't left hanging; the next sweep retries
 		// the clear.
 		besteffort.Log(logger.Info, "publish permission timeout applied (status-patch-failed branch)",
-			p.publishPermissionTimeoutApplied(matched, key))
+			p.publishPermissionTimeoutApplied(*matched, key))
 		return fmt.Errorf("apply agentsession approval status: %w", err)
+	}
+	if matched == nil {
+		return nil
 	}
 	logger.Info("expired pending join request past TTL",
 		"requester", matched.Kind+":"+matched.ExternalID,
 		"remaining", len(updated.Status.PendingRequesters))
-	return p.publishPermissionTimeoutApplied(matched, key)
+	return p.publishPermissionTimeoutApplied(*matched, key)
 }
 
 // publishPermissionTimeoutApplied emits a generic interaction_applied
