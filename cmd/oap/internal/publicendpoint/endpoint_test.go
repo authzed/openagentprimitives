@@ -27,6 +27,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/kube"
 	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/authz/adoptguard"
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 )
 
@@ -568,15 +569,31 @@ func TestWebdOnDemandPlanRollbackDeletesOnlyPrerequisitesCreatedByThisApply(t *t
 // is a different one. Rollback's whole safety argument is about identity, so a
 // fixture in which every UID is empty and every UID precondition passes cannot
 // tell "the object this run created" from "an object of the same name".
-func apiserverIdentity() interceptor.Funcs {
+//
+// beforeSecretWrite, when set, runs once, immediately before the first delete
+// or update of a Secret reaches the cluster: it is a write by someone else that
+// lands in the gap between rollback's read and rollback's own write.
+func apiserverIdentity(beforeSecretWrite func(ctx context.Context, c client.Client)) interceptor.Funcs {
 	var n int
+	race := func(ctx context.Context, c client.Client, obj client.Object) {
+		if _, isSecret := obj.(*corev1.Secret); isSecret && beforeSecretWrite != nil {
+			interleaved := beforeSecretWrite
+			beforeSecretWrite = nil
+			interleaved(ctx, c)
+		}
+	}
 	return interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			n++
 			obj.SetUID(types.UID(fmt.Sprintf("fixture-uid-%d", n)))
 			return c.Create(ctx, obj, opts...)
 		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			race(ctx, c, obj)
+			return c.Update(ctx, obj, opts...)
+		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			race(ctx, c, obj)
 			var applied client.DeleteOptions
 			applied.ApplyOptions(opts)
 			if applied.Preconditions != nil && applied.Preconditions.UID != nil {
@@ -598,25 +615,61 @@ func apiserverIdentity() interceptor.Funcs {
 	}
 }
 
-// TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn is what a failed install
-// leaves behind. The receipt is taken when the wait ends; the rollback runs
-// later, and in between the endpoint's own controller keeps writing to it.
-//
-// The endpoint is identified by UID alone. Its controller adds a finalizer and
-// rewrites status on every transition — a failed open retries, and each retry
-// passes through TunnelOpening and back — so a resourceVersion precondition on
-// it is a precondition that the controller happened to be idle, and losing that
-// race leaked the half-created endpoint. The credential Secret has no
-// controller writing to it, so a change there is a person's, and it is kept.
-func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
-	endpointKey := types.NamespacedName{Name: WebdName}
-	secretKey := types.NamespacedName{Namespace: cloud.WebdServiceNamespace, Name: NgrokAuthTokenSecret}
+var (
+	rollbackEndpointKey = types.NamespacedName{Name: WebdName}
+	rollbackSecretKey   = types.NamespacedName{Namespace: cloud.WebdServiceNamespace, Name: NgrokAuthTokenSecret}
+)
 
+const (
+	// rollbackRunToken is the credential the run under test finds in its
+	// environment and writes; rollbackRotatedToken is one a person put there
+	// afterwards. Neither may ever appear in what rollback reports.
+	rollbackRunToken     = "fixture-run-token"
+	rollbackRotatedToken = "fixture-rotated-by-hand"
+)
+
+// adoptCredential is the endpoint controller's first reconcile as the
+// credential Secret sees it: the adoption label and an owner annotation, and
+// nothing about the token.
+func adoptCredential(t *testing.T, ctx context.Context, c client.Client) {
+	t.Helper()
+	var sec corev1.Secret
+	require.NoError(t, c.Get(ctx, rollbackSecretKey, &sec))
+	sec.Labels = map[string]string{adoptguard.AdoptedLabel: "true"}
+	sec.Annotations = map[string]string{"fixture.demo.test/owner": "/" + WebdName}
+	require.NoError(t, c.Update(ctx, &sec))
+}
+
+// rotateCredential is a person replacing the token in the Secret by hand.
+func rotateCredential(ctx context.Context, c client.Client) error {
+	var sec corev1.Secret
+	if err := c.Get(ctx, rollbackSecretKey, &sec); err != nil {
+		return err
+	}
+	sec.Data[NgrokAuthTokenKey] = []byte(rollbackRotatedToken)
+	return c.Update(ctx, &sec)
+}
+
+// TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn is what a failed install
+// leaves behind. The receipt is taken during Apply; the rollback runs later,
+// and in between the cluster does not hold still.
+//
+// The endpoint's controller writes to BOTH objects as a matter of course. It
+// adds a finalizer to the endpoint and rewrites its status on every transition,
+// and it adopts the credential Secret on its first reconcile. So neither object
+// can be required to be unchanged: on a real cluster neither ever is. The
+// endpoint is identified by UID; the Secret by UID and by its token still being
+// the value this run wrote, which is the one thing a controller never touches
+// and a person rotating the credential always does.
+func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 	cases := []struct {
 		name string
 		// between is what happens on the cluster after Apply returned its
 		// receipt and before Rollback runs.
-		between        func(t *testing.T, ctx context.Context, c client.Client)
+		between func(t *testing.T, ctx context.Context, c client.Client)
+		// duringRollback is a write that lands after rollback has read the
+		// Secret and before its delete reaches the cluster.
+		duringRollback func(ctx context.Context, c client.Client) error
 		wantErr        string
 		endpointRemain bool
 		secretRemain   bool
@@ -625,7 +678,7 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 			name: "the controller wrote status to the endpoint: the endpoint and the Secret are both removed",
 			between: func(t *testing.T, ctx context.Context, c client.Client) {
 				var pe v1alpha1.PublicEndpoint
-				require.NoError(t, c.Get(ctx, endpointKey, &pe))
+				require.NoError(t, c.Get(ctx, rollbackEndpointKey, &pe))
 				pe.Status.Phase = v1alpha1.PublicEndpointPhaseFailed
 				pe.Status.Conditions = []metav1.Condition{{
 					Type:    v1alpha1.PublicEndpointConditionReady,
@@ -637,10 +690,14 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 			},
 		},
 		{
+			name:    "the controller adopted the Secret, changing only its metadata: the endpoint and the Secret are both removed",
+			between: adoptCredential,
+		},
+		{
 			name: "the endpoint was deleted and recreated by someone else: the replacement is refused and left alone",
 			between: func(t *testing.T, ctx context.Context, c client.Client) {
 				var pe v1alpha1.PublicEndpoint
-				require.NoError(t, c.Get(ctx, endpointKey, &pe))
+				require.NoError(t, c.Get(ctx, rollbackEndpointKey, &pe))
 				require.NoError(t, c.Delete(ctx, &pe))
 				require.NoError(t, c.Create(ctx, &v1alpha1.PublicEndpoint{
 					ObjectMeta: metav1.ObjectMeta{Name: WebdName},
@@ -651,41 +708,180 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 			endpointRemain: true,
 		},
 		{
-			name: "the credential Secret was edited after this run created it: the edit is refused and kept",
+			name: "the token was rotated by hand after the controller adopted the Secret: the Secret is kept and reported",
+			between: func(t *testing.T, ctx context.Context, c client.Client) {
+				adoptCredential(t, ctx, c)
+				require.NoError(t, rotateCredential(ctx, c))
+			},
+			wantErr:      "no longer the value this install wrote",
+			secretRemain: true,
+		},
+		{
+			name: "the Secret was replaced by another object holding the same token: the replacement is kept and reported",
 			between: func(t *testing.T, ctx context.Context, c client.Client) {
 				var sec corev1.Secret
-				require.NoError(t, c.Get(ctx, secretKey, &sec))
-				sec.Data[NgrokAuthTokenKey] = []byte("rotated-by-hand")
-				require.NoError(t, c.Update(ctx, &sec))
+				require.NoError(t, c.Get(ctx, rollbackSecretKey, &sec))
+				require.NoError(t, c.Delete(ctx, &sec))
+				require.NoError(t, c.Create(ctx, &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: NgrokAuthTokenSecret, Namespace: cloud.WebdServiceNamespace},
+					Data:       map[string][]byte{NgrokAuthTokenKey: []byte(rollbackRunToken)},
+				}))
 			},
-			wantErr:      "ResourceVersion",
+			wantErr:      "another actor replaced it",
 			secretRemain: true,
+		},
+		{
+			name:           "the token is rotated between rollback's read and its delete: the delete is refused and the rotation kept",
+			duringRollback: rotateCredential,
+			wantErr:        "no longer the value this install wrote",
+			secretRemain:   true,
+		},
+		{
+			name: "the controller adopts the Secret between rollback's read and its delete: rollback re-reads and removes it",
+			duringRollback: func(ctx context.Context, c client.Client) error {
+				var sec corev1.Secret
+				if err := c.Get(ctx, rollbackSecretKey, &sec); err != nil {
+					return err
+				}
+				sec.Labels = map[string]string{adoptguard.AdoptedLabel: "true"}
+				return c.Update(ctx, &sec)
+			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(ngrokAuthTokenEnv, "private-precondition-token")
+			t.Setenv(ngrokAuthTokenEnv, rollbackRunToken)
 			ctx := context.Background()
+			var race func(context.Context, client.Client) error
+			raced, raceErr := false, error(nil)
 			c := fake.NewClientBuilder().WithScheme(kube.Scheme).
 				WithObjects(externalURLConfigMap(demoDesktopURL)).
-				WithInterceptorFuncs(apiserverIdentity()).Build()
+				WithInterceptorFuncs(apiserverIdentity(func(ctx context.Context, c client.Client) {
+					if race != nil {
+						raced, raceErr = true, race(ctx, c)
+					}
+				})).Build()
 			planned, err := PrepareWebdOnDemand(ctx, c, cloud.MustFor(cloud.KeyDesktop), nil)
 			require.NoError(t, err)
 			receipt, err := planned.Apply(ctx, &bytes.Buffer{}, c, cloud.MustFor(cloud.KeyDesktop), time.Millisecond)
 			require.Error(t, err, "nothing in this fixture publishes a URL")
 
-			tc.between(t, ctx, c)
+			if tc.between != nil {
+				tc.between(t, ctx, c)
+			}
+			race = tc.duringRollback
+			err = receipt.Rollback(ctx, c)
+
+			require.NoError(t, raceErr, "the interleaved write itself must land")
+			require.Equal(t, tc.duringRollback != nil, raced, "whether a write was interleaved with rollback's own")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr, "a refused cleanup is reported, never dropped")
+				assert.NotContains(t, err.Error(), rollbackRunToken, "the report never carries a credential")
+				assert.NotContains(t, err.Error(), rollbackRotatedToken, "the report never carries a credential")
+			}
+			assert.Equal(t, tc.endpointRemain, c.Get(ctx, rollbackEndpointKey, &v1alpha1.PublicEndpoint{}) == nil,
+				"whether webd's PublicEndpoint is still on the cluster")
+			var sec corev1.Secret
+			secretErr := c.Get(ctx, rollbackSecretKey, &sec)
+			require.Equal(t, tc.secretRemain, secretErr == nil,
+				"whether the tunnel credential Secret is still on the cluster")
+			if tc.secretRemain && tc.wantErr == "no longer the value this install wrote" {
+				assert.Equal(t, rollbackRotatedToken, string(sec.Data[NgrokAuthTokenKey]),
+					"the credential a person supplied is exactly as they left it")
+			}
+		})
+	}
+}
+
+// TestWebdOnDemandPlanRollbackOfASecretThisRunOnlyFilledIn. A Secret that was
+// already on the cluster holding no token is not this run's to delete, but the
+// token this run wrote into it is this run's to take back. Left there, a token
+// the provider has just turned down is what the next run uses, in preference to
+// a corrected one in the environment.
+func TestWebdOnDemandPlanRollbackOfASecretThisRunOnlyFilledIn(t *testing.T) {
+	const otherKey = "fixture-other-key"
+	preexisting := func(data map[string][]byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: NgrokAuthTokenSecret, Namespace: cloud.WebdServiceNamespace, UID: "fixture-preexisting-uid",
+			},
+			Data: data,
+		}
+	}
+	cases := []struct {
+		name    string
+		secret  *corev1.Secret
+		between func(t *testing.T, ctx context.Context, c client.Client)
+		wantErr string
+		// wantData is the whole of the Secret's data after rollback.
+		wantData map[string][]byte
+	}{
+		{
+			name:     "the Secret had no token key: the key is removed again and the rest is untouched",
+			secret:   preexisting(map[string][]byte{otherKey: []byte("kept")}),
+			wantData: map[string][]byte{otherKey: []byte("kept")},
+		},
+		{
+			name:     "the Secret had an empty token key: the key is emptied again",
+			secret:   preexisting(map[string][]byte{NgrokAuthTokenKey: {}, otherKey: []byte("kept")}),
+			wantData: map[string][]byte{NgrokAuthTokenKey: {}, otherKey: []byte("kept")},
+		},
+		{
+			name:     "the controller adopted the filled Secret: the key is still removed",
+			secret:   preexisting(map[string][]byte{otherKey: []byte("kept")}),
+			between:  adoptCredential,
+			wantData: map[string][]byte{otherKey: []byte("kept")},
+		},
+		{
+			name:   "the token was rotated by hand after this run filled it: the rotation is kept and reported",
+			secret: preexisting(map[string][]byte{otherKey: []byte("kept")}),
+			between: func(t *testing.T, ctx context.Context, c client.Client) {
+				require.NoError(t, rotateCredential(ctx, c))
+			},
+			wantErr:  "no longer the value this install wrote",
+			wantData: map[string][]byte{NgrokAuthTokenKey: []byte(rollbackRotatedToken), otherKey: []byte("kept")},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(ngrokAuthTokenEnv, rollbackRunToken)
+			ctx := context.Background()
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).
+				WithObjects(externalURLConfigMap(demoDesktopURL), tc.secret).
+				WithInterceptorFuncs(apiserverIdentity(nil)).Build()
+			planned, err := PrepareWebdOnDemand(ctx, c, cloud.MustFor(cloud.KeyDesktop), nil)
+			require.NoError(t, err)
+			receipt, err := planned.Apply(ctx, &bytes.Buffer{}, c, cloud.MustFor(cloud.KeyDesktop), time.Millisecond)
+			require.Error(t, err, "nothing in this fixture publishes a URL")
+			var filled corev1.Secret
+			require.NoError(t, c.Get(ctx, rollbackSecretKey, &filled))
+			require.Equal(t, rollbackRunToken, string(filled.Data[NgrokAuthTokenKey]), "the run filled the token in")
+
+			if tc.between != nil {
+				tc.between(t, ctx, c)
+			}
 			err = receipt.Rollback(ctx, c)
 
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.wantErr, "a refused cleanup is reported, never dropped")
+				assert.NotContains(t, err.Error(), rollbackRunToken, "the report never carries a credential")
+				assert.NotContains(t, err.Error(), rollbackRotatedToken, "the report never carries a credential")
 			}
-			assert.Equal(t, tc.endpointRemain, c.Get(ctx, endpointKey, &v1alpha1.PublicEndpoint{}) == nil,
-				"whether webd's PublicEndpoint is still on the cluster")
-			assert.Equal(t, tc.secretRemain, c.Get(ctx, secretKey, &corev1.Secret{}) == nil,
-				"whether the tunnel credential Secret is still on the cluster")
+			var after corev1.Secret
+			require.NoError(t, c.Get(ctx, rollbackSecretKey, &after),
+				"a Secret this run did not create is never deleted by its rollback")
+			assert.Equal(t, len(tc.wantData), len(after.Data), "no key is added or lost beyond the token")
+			for k, want := range tc.wantData {
+				got, present := after.Data[k]
+				assert.True(t, present, "key %q is still present", k)
+				assert.Equal(t, string(want), string(got), "key %q", k)
+			}
+			assert.True(t, apierrors.IsNotFound(c.Get(ctx, rollbackEndpointKey, &v1alpha1.PublicEndpoint{})),
+				"the endpoint this run created is removed either way")
 		})
 	}
 }
@@ -847,15 +1043,23 @@ func TestEnsureWebdOnDemand_RefusesWhenTheConfigMapIsMissing(t *testing.T) {
 // told the operator nothing they could act on. The Ready condition's reason and
 // message are where the controller puts the actionable half.
 //
-// The advice follows the REASON the controller recorded, and the rows that
-// matter are the ones where a credential was supplied. Telling an operator
-// whose token the provider turned down that "the tunnel has no credential yet"
-// sends them to add the thing they already added.
+// The advice follows the REASON the controller recorded and asserts no cause
+// the reason does not establish. AuthTokenSecretMissing is also what a failed
+// adoption or a failed read of a Secret holding a good token reports, so "the
+// tunnel has no credential" is never said; the quoted message says which.
+//
+// It also follows what happens next. A run that created the endpoint removes
+// it on failure, so sending that operator to `kubectl get publicendpoint`
+// points at an object that is gone.
 //
 // Every row runs out the bound rather than ending early: the controller retries
 // each of these states and reports none of them as final.
 func TestAwaitWebdReady_TimesOutSayingWhatTheEndpointWasLeftDoing(t *testing.T) {
-	const missingCredentialClaim = "has no credential"
+	const (
+		missingCredentialClaim = "has no credential"
+		inspectEndpoint        = "kubectl get publicendpoint " + WebdName
+		undone                 = "This install removes the endpoint it created"
+	)
 	notReady := func(phase, reason, message string) v1alpha1.PublicEndpointStatus {
 		return v1alpha1.PublicEndpointStatus{
 			Phase: phase,
@@ -865,43 +1069,70 @@ func TestAwaitWebdReady_TimesOutSayingWhatTheEndpointWasLeftDoing(t *testing.T) 
 			}},
 		}
 	}
+	credentialUnusable := notReady(v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointAuthTokenMissing,
+		"adopt Secret agentprimitives-system/ngrok-authtoken: fixture adoption refusal")
+	providerRefused := notReady(v1alpha1.PublicEndpointPhaseFailed, v1alpha1.ReasonPublicEndpointTunnelFailed,
+		"open ngrok tunnel to webd: fixture provider refusal")
 	cases := []struct {
-		name        string
-		status      v1alpha1.PublicEndpointStatus
-		contains    []string
-		notContains []string
+		name            string
+		status          v1alpha1.PublicEndpointStatus
+		undoneOnFailure bool
+		contains        []string
+		notContains     []string
 	}{
 		{
-			name: "no credential resolves: times out saying so, and where one goes",
-			status: notReady(v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointAuthTokenMissing,
-				"no token in the referenced Secret key"),
+			name:            "the controller could not use the credential Secret, endpoint created by this run: points at the quoted message and a re-run, asserting no missing credential",
+			status:          credentialUnusable,
+			undoneOnFailure: true,
 			contains: []string{
 				v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointAuthTokenMissing,
-				missingCredentialClaim, NgrokAuthTokenSecret, ngrokAuthTokenEnv,
+				"fixture adoption refusal", "could not use the credential", "could not be adopted or read",
+				NgrokAuthTokenSecret, ngrokAuthTokenEnv, undone, "re-run this install",
 			},
+			notContains: []string{missingCredentialClaim, inspectEndpoint},
 		},
 		{
-			name: "the provider did not open the tunnel: times out with the provider's message and no missing-credential claim",
-			status: notReady(v1alpha1.PublicEndpointPhaseFailed, v1alpha1.ReasonPublicEndpointTunnelFailed,
-				"open ngrok tunnel to webd: fixture provider refusal"),
+			name:   "the controller could not use the credential Secret, endpoint already there: points at the quoted message and the endpoint",
+			status: credentialUnusable,
+			contains: []string{
+				v1alpha1.ReasonPublicEndpointAuthTokenMissing, "could not use the credential",
+				NgrokAuthTokenSecret, inspectEndpoint,
+			},
+			notContains: []string{missingCredentialClaim, undone},
+		},
+		{
+			name:            "the provider did not open the tunnel, endpoint created by this run: quotes the provider and says to re-run with a valid credential",
+			status:          providerRefused,
+			undoneOnFailure: true,
 			contains: []string{
 				v1alpha1.PublicEndpointPhaseFailed, v1alpha1.ReasonPublicEndpointTunnelFailed,
 				"fixture provider refusal", "the provider did not open", NgrokAuthTokenSecret, ngrokAuthTokenEnv,
+				undone, "re-run this install",
 			},
-			notContains: []string{missingCredentialClaim},
+			notContains: []string{missingCredentialClaim, inspectEndpoint},
+		},
+		{
+			name:   "the provider did not open the tunnel, endpoint already there: quotes the provider and points at the endpoint",
+			status: providerRefused,
+			contains: []string{
+				v1alpha1.ReasonPublicEndpointTunnelFailed, "fixture provider refusal", "the provider did not open",
+				NgrokAuthTokenSecret, inspectEndpoint,
+			},
+			notContains: []string{missingCredentialClaim, undone},
 		},
 		{
 			name: "the tunnel is still opening: waits out the bound and makes no claim about the credential",
 			status: notReady(v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointTunnelOpening,
 				"another reconcile is already opening this endpoint's tunnel"),
-			contains:    []string{v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointTunnelOpening},
-			notContains: []string{missingCredentialClaim, "the provider did not open"},
+			undoneOnFailure: true,
+			contains:        []string{v1alpha1.PublicEndpointPhasePending, v1alpha1.ReasonPublicEndpointTunnelOpening, undone},
+			notContains:     []string{missingCredentialClaim, "the provider did not open", "could not use the credential", inspectEndpoint},
 		},
 		{
 			name:        "the controller has not reconciled it yet: waits out the bound and makes no claim about the credential",
 			status:      v1alpha1.PublicEndpointStatus{},
-			contains:    []string{"not yet reconciled"},
-			notContains: []string{missingCredentialClaim, "the provider did not open"},
+			contains:    []string{"not yet reconciled", inspectEndpoint},
+			notContains: []string{missingCredentialClaim, "the provider did not open", "could not use the credential"},
 		},
 	}
 	for _, tc := range cases {
@@ -909,12 +1140,11 @@ func TestAwaitWebdReady_TimesOutSayingWhatTheEndpointWasLeftDoing(t *testing.T) 
 			pe := &v1alpha1.PublicEndpoint{ObjectMeta: metav1.ObjectMeta{Name: WebdName}, Status: tc.status}
 			c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(pe).Build()
 
-			err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, 50*time.Millisecond)
+			err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, 50*time.Millisecond, tc.undoneOnFailure)
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "public endpoint")
 			assert.Contains(t, err.Error(), "did not publish a URL within")
-			assert.Contains(t, err.Error(), "kubectl get publicendpoint "+WebdName, "every refusal says where to look")
 			for _, want := range tc.contains {
 				assert.Contains(t, err.Error(), want)
 			}
@@ -939,7 +1169,7 @@ func TestAwaitWebdReady_ReturnsAsSoonAsTheURLIsPublished(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(ready).Build()
 
 	var out bytes.Buffer
-	require.NoError(t, awaitWebdReady(ctx, &out, c, time.Minute))
+	require.NoError(t, awaitWebdReady(ctx, &out, c, time.Minute, false))
 	assert.Contains(t, out.String(), "https://demo-tunnel.demo.test",
 		"the address is what the caller went and got; say it")
 }
@@ -950,7 +1180,7 @@ func TestAwaitWebdReady_ReturnsAsSoonAsTheURLIsPublished(t *testing.T) {
 func TestAwaitWebdReady_RefusesAnUnboundedWait(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kube.Scheme).Build()
 
-	err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, 0)
+	err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, 0, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no bound")
 }
