@@ -144,41 +144,66 @@ func (c *Client) PullRequestHeadSHA(ctx context.Context, token string, repo Repo
 	return resp.Head.SHA, nil
 }
 
-// FindByName returns the check run named name on commit sha, or (nil, nil) when
-// there is none.
+// findByNameMaxPages bounds FindByName's read of one commit's same-named runs.
+// A commit collects one such run per caller that shares the name, plus one per
+// rerun of whatever those callers answer for; a thousand is far past any real
+// commit and is where the read gives up rather than guess.
+const findByNameMaxPages = 10
+
+// FindByName returns the caller's own check run named name on commit sha, or
+// (nil, nil) when there is none.
+//
+// "Own" is the caller's to define: foreign reports, from a run's external id,
+// that the run belongs to someone else filing under the same name, and such a
+// run is never returned — not adopted, not concluded, not read as an answer. A
+// nil foreign owns every run of that name.
 //
 // Filtered server-side by check_name so a busy commit's other checks are never
-// read at all, and capped at one page: this kind writes at most one run per
-// (commit, name), so a second page would mean something else is writing under
-// our name and picking one of those is not this function's call to make.
-func (c *Client) FindByName(ctx context.Context, token string, repo Repo, sha, name string) (*Run, error) {
+// read at all, and read with filter=all: the API's default returns only the
+// LATEST run of a name, which is the wrong one whenever a foreign run was
+// filed after the caller's. Of the runs left, the most recently created wins
+// (ids only grow), which is the one the default filter used to hand back when
+// every run of the name was the caller's.
+func (c *Client) FindByName(ctx context.Context, token string, repo Repo, sha, name string, foreign func(externalID string) bool) (*Run, error) {
 	path := "/repos/" + repo.String() + "/commits/" + sha + "/check-runs"
-	var resp struct {
-		Runs []struct {
-			ID         int64  `json:"id"`
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
-	}
-	// Escaped rather than concatenated raw: the name comes from a CRD field, so
-	// it is operator-authored and not attacker-chosen, but a query parameter
-	// assembled by hand is how a filter silently stops filtering.
-	query := "?check_name=" + url.QueryEscape(name) + "&per_page=100"
-	if err := c.do(ctx, http.MethodGet, path+query, token, nil, &resp); err != nil {
-		return nil, err
-	}
-	for _, r := range resp.Runs {
-		// check_name is a server-side filter, but it is re-checked here: a
-		// stand-in server, or a future API that loosens the filter to a
-		// prefix match, would otherwise let this kind write to a run it does
-		// not own.
-		if r.Name != name {
-			continue
+	var found *Run
+	for page := 1; page <= findByNameMaxPages; page++ {
+		var resp struct {
+			Runs []struct {
+				ID         int64  `json:"id"`
+				Name       string `json:"name"`
+				ExternalID string `json:"external_id"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"check_runs"`
 		}
-		return &Run{ID: r.ID, Status: r.Status, Conclusion: r.Conclusion}, nil
+		// Escaped rather than concatenated raw: the name comes from a CRD field, so
+		// it is operator-authored and not attacker-chosen, but a query parameter
+		// assembled by hand is how a filter silently stops filtering.
+		query := "?check_name=" + url.QueryEscape(name) + "&filter=all&per_page=100&page=" + strconv.Itoa(page)
+		if err := c.do(ctx, http.MethodGet, path+query, token, nil, &resp); err != nil {
+			return nil, err
+		}
+		for _, r := range resp.Runs {
+			// check_name is a server-side filter, but it is re-checked here: a
+			// stand-in server, or a future API that loosens the filter to a
+			// prefix match, would otherwise let this kind write to a run it does
+			// not own.
+			if r.Name != name {
+				continue
+			}
+			if foreign != nil && foreign(r.ExternalID) {
+				continue
+			}
+			if found == nil || r.ID > found.ID {
+				found = &Run{ID: r.ID, Status: r.Status, Conclusion: r.Conclusion}
+			}
+		}
+		if len(resp.Runs) < 100 {
+			return found, nil
+		}
 	}
-	return nil, nil
+	return nil, fmt.Errorf("github %s: more than %d pages of check runs named %q on one commit; refusing to pick one", path, findByNameMaxPages, name)
 }
 
 // FindByIdentity finds one immutable CI-cohort run, including earlier runs at

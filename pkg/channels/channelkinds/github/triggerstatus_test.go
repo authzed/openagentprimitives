@@ -605,15 +605,15 @@ func TestTriggerSurface_CohortPinsClaimAndConclusion(t *testing.T) {
 	require.NoError(t, err)
 	// The provider's current PR head remains fxHeadSHA, different from the pinned
 	// event revision. Neither claim nor conclusion may move to that newer head.
-	g.existing = []map[string]any{{"id": 9001, "name": fxAppSlug, "head_sha": pinned, "external_id": cohort, "status": "in_progress"}}
+	g.existing = []map[string]any{{"id": 9001, "name": fxAppSlug, "head_sha": pinned, "external_id": "workflow-cohort:" + cohort, "status": "in_progress"}}
 	err = surface.Conclude(context.Background(), channelkinds.TriggerConclusion{Outcome: channelkinds.TriggerOutcomeClean, Summary: "Synthetic analysis complete"})
 	require.NoError(t, err)
 	writes := g.writes()
 	require.Len(t, writes, 2)
 	assert.Equal(t, pinned, writes[0].Body["head_sha"])
-	assert.Equal(t, cohort, writes[0].Body["external_id"])
+	assert.Equal(t, "workflow-cohort:"+cohort, writes[0].Body["external_id"])
 	assert.Equal(t, http.MethodPatch, writes[1].Method)
-	assert.Equal(t, cohort, writes[1].Body["external_id"])
+	assert.Equal(t, "workflow-cohort:"+cohort, writes[1].Body["external_id"])
 	for _, r := range g.requests {
 		assert.NotContains(t, r.Path, "/pulls/")
 		if strings.Contains(r.Path, "/commits/") {
@@ -626,7 +626,7 @@ func TestTriggerSurface_RerunAtSameSHACreatesSeparateCohortCheck(t *testing.T) {
 	g := newFakeGitHub(t)
 	oldCohort := strings.Repeat("a", 64)
 	newCohort := strings.Repeat("c", 64)
-	g.existing = []map[string]any{{"id": 18, "name": fxAppSlug, "external_id": oldCohort, "status": "completed", "conclusion": "success", "head_sha": fxHeadSHA}}
+	g.existing = []map[string]any{{"id": 18, "name": fxAppSlug, "external_id": "workflow-cohort:" + oldCohort, "status": "completed", "conclusion": "success", "head_sha": fxHeadSHA}}
 	b := fixtureBinding()
 	b.Key += "@" + newCohort
 	b.External = map[string]string{"trigger_revision": fxHeadSHA, "trigger_cohort": newCohort}
@@ -637,5 +637,5 @@ func TestTriggerSurface_RerunAtSameSHACreatesSeparateCohortCheck(t *testing.T) {
 	assert.False(t, claim.Concluded)
 	writes := g.writes()
 	require.Len(t, writes, 1)
-	assert.Equal(t, newCohort, writes[0].Body["external_id"])
+	assert.Equal(t, "workflow-cohort:"+newCohort, writes[0].Body["external_id"])
 }

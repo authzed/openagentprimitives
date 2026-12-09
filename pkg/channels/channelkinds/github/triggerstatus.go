@@ -243,11 +243,14 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 	}
 
 	run, err := s.api.Create(ctx, token, s.repo, checkruns.Write{
-		Name:       s.name,
-		HeadSHA:    sha,
-		Status:     "in_progress",
-		StartedAt:  time.Now().UTC().Format(time.RFC3339),
-		ExternalID: s.cohort,
+		Name:      s.name,
+		HeadSHA:   sha,
+		Status:    "in_progress",
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+		// Set at creation for a cohort binding, and only then: it is what
+		// marks the run as a workflow cohort's from its first moment, so a
+		// pull-request session sharing this App never mistakes it for its own.
+		ExternalID: s.claimExternalID(),
 	})
 	if err != nil {
 		return channelkinds.TriggerClaim{}, fmt.Errorf("github: open check run on %s#%d: %w", s.repo, s.number, err)
@@ -387,13 +390,13 @@ func (s *checkRunSurface) locate(ctx context.Context) (token, sha string, existi
 
 	if s.cohort != "" {
 		sha = s.revision
-		existing, err = s.api.FindByIdentity(ctx, token, s.repo, sha, s.name, s.cohort)
+		existing, err = s.api.FindByIdentity(ctx, token, s.repo, sha, s.name, cohortExternalID(s.cohort))
 	} else {
 		sha, err = s.api.PullRequestHeadSHA(ctx, token, s.repo, s.number)
 		if err != nil {
 			return "", "", nil, fmt.Errorf("github: read head commit of %s#%d: %w", s.repo, s.number, err)
 		}
-		existing, err = s.api.FindByName(ctx, token, s.repo, sha, s.name)
+		existing, err = s.api.FindByName(ctx, token, s.repo, sha, s.name, isCohortExternalID)
 	}
 	if err != nil {
 		return "", "", nil, fmt.Errorf("github: read check runs on %s#%d: %w", s.repo, s.number, err)
@@ -584,12 +587,44 @@ func boundSummary(s string) string {
 	return string([]rune(s)[:maxSummaryRunes]) + fmt.Sprintf(summaryTruncationMarker, maxSummaryRunes, n)
 }
 
+// cohortExternalIDPrefix marks a check run as belonging to a workflow cohort.
+//
+// Two Channels may share one GitHub App — one reviewing pull requests, one
+// started by finished workflows — and the App's slug names both their check
+// runs, so on one commit the name alone cannot say whose a run is. The
+// external id can. A pull-request run's is empty until it concludes and the
+// commit it answers for afterwards; a cohort run's carries this prefix from
+// the moment it is created. A bare digest would not do: a cohort is 64 hex
+// characters, and so is a commit in a SHA-256 repository.
+const cohortExternalIDPrefix = "workflow-cohort:"
+
+// cohortExternalID is the external id a cohort's check run carries.
+func cohortExternalID(cohort string) string { return cohortExternalIDPrefix + cohort }
+
+// isCohortExternalID reports whether a check run's external id marks it as
+// some workflow cohort's. It is what the pull-request path hands the lookup as
+// "not mine"; the cohort path needs no such test, because it finds its run by
+// the exact id and so can only ever reach its own.
+func isCohortExternalID(externalID string) bool {
+	return strings.HasPrefix(externalID, cohortExternalIDPrefix)
+}
+
+// claimExternalID is the external id a newly claimed run is created with:
+// the cohort marker for a cohort binding, nothing for a pull request's, which
+// records its commit only when it concludes.
+func (s *checkRunSurface) claimExternalID() string {
+	if s.cohort == "" {
+		return ""
+	}
+	return cohortExternalID(s.cohort)
+}
+
 // externalID is what a concluded run records as its external id: the cohort
-// for a cohort binding, so FindByIdentity finds this run again, and otherwise
-// the commit the answer is about.
+// marker for a cohort binding, so its own lookup finds this run again, and
+// otherwise the commit the answer is about.
 func (s *checkRunSurface) externalID(sha string) string {
 	if s.cohort != "" {
-		return s.cohort
+		return cohortExternalID(s.cohort)
 	}
 	return sha
 }

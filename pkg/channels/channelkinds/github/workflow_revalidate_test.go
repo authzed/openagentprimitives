@@ -81,7 +81,7 @@ func TestTriggerConclusionRefusesStaleReportAndAllowsNeutralClosure(t *testing.T
 			checked := false
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
-					fmt.Fprint(w, `{"total_count":1,"check_runs":[{"id":1,"name":"check","external_id":"cohort","head_sha":"source","status":"in_progress"}]}`)
+					fmt.Fprint(w, `{"total_count":1,"check_runs":[{"id":1,"name":"check","external_id":"workflow-cohort:cohort","head_sha":"source","status":"in_progress"}]}`)
 				} else {
 					writes++
 					fmt.Fprint(w, `{"id":1}`)
@@ -122,7 +122,7 @@ func TestTriggerConclusion_SupersededCohortStillKeepsABlockingResult(t *testing.
 			writes := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
-					fmt.Fprintf(w, `{"total_count":1,"check_runs":[{"id":1,"name":"check","external_id":"cohort","head_sha":"source","status":"completed","conclusion":%q}]}`, tc.conclusion)
+					fmt.Fprintf(w, `{"total_count":1,"check_runs":[{"id":1,"name":"check","external_id":"workflow-cohort:cohort","head_sha":"source","status":"completed","conclusion":%q}]}`, tc.conclusion)
 					return
 				}
 				writes++
