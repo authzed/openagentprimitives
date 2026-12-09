@@ -216,3 +216,79 @@ func TestRefreshSucceeded_CleanupDeleteFails_LeftoverJobIsNotCountedAgain(t *tes
 	assert.True(t, pending.Status.LastRefreshedAt.Time.Equal(secondDue.Time),
 		"lastRefreshedAt advances only when the new Job succeeds")
 }
+
+// TestRefreshDue_StaleCachedSource_DoesNotStartASecondRefresh — once a refresh
+// is recorded its Job is deleted, and that delete triggers a reconcile. The
+// Job's disappearance can reach the cache before the status write that
+// recorded the refresh does, so that reconcile reads a WorkspaceSource that
+// still looks due, with no Job in sight: the same picture as a refresh that
+// has yet to start. Starting one would pull a second time for a refresh
+// already done. The live copy says otherwise, and it is the one that counts.
+func TestRefreshDue_StaleCachedSource_DoesNotStartASecondRefresh(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+
+	// What the apiserver holds: the refresh was just recorded.
+	recorded := metav1.NewTime(time.Now().Truncate(time.Second))
+	ws := &spiceboxv1alpha1.WorkspaceSource{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-source", Namespace: "default", Generation: 1},
+		Spec: spiceboxv1alpha1.WorkspaceSourceSpec{
+			Source: spiceboxv1alpha1.WorkspaceSourceRef{Kind: "git", Locator: "https://example.com/o/r.git", Ref: "main"},
+			Base:   spiceboxv1alpha1.WorkspaceBase{Refresh: "1m"},
+		},
+		Status: spiceboxv1alpha1.WorkspaceSourceStatus{LastRefreshedAt: &recorded},
+	}
+	conditions.SetTrue(ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady,
+		spiceboxv1alpha1.ReasonWorkspaceSourceMaterialized)
+	basePVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: BaseClaimName(ws), Namespace: "default"},
+	}
+	matJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      MaterializeJobName(ws),
+			Namespace: "default",
+			Labels:    map[string]string{BaseGenerationLabel: generationString(ws.Generation)},
+		},
+		Status: batchv1.JobStatus{Succeeded: 1},
+	}
+	live := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ws, basePVC, matJob). // no refresh Job: it was already deleted
+		WithStatusSubresource(&spiceboxv1alpha1.WorkspaceSource{}).
+		Build()
+
+	// What the cache holds: the WorkspaceSource from before that status write —
+	// an older resourceVersion, lastRefreshedAt still two minutes back.
+	beforeWrite := metav1.NewTime(time.Now().Add(-2 * time.Minute).Truncate(time.Second))
+	cached := interceptor.NewClient(live, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if stale, ok := obj.(*spiceboxv1alpha1.WorkspaceSource); ok {
+				stale.Status.LastRefreshedAt = &beforeWrite
+				stale.ResourceVersion = "1"
+			}
+			return nil
+		},
+	})
+
+	r := &Reconciler{Client: cached, APIReader: live, BaseStorageClass: "standard", MaterializeImage: "busybox:1.36"}
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ws)}
+
+	_, err := r.Reconcile(ctx, req)
+	assert.True(t, apierrors.IsConflict(err),
+		"a reconcile working from a stale copy must end in a conflict so it is retried; got %v", err)
+
+	var started batchv1.Job
+	gerr := live.Get(ctx, client.ObjectKey{Namespace: "default", Name: RefreshJobName(ws)}, &started)
+	assert.True(t, apierrors.IsNotFound(gerr),
+		"no refresh Job may be started from a stale copy of a source whose refresh is already recorded; get returned %v", gerr)
+
+	var got spiceboxv1alpha1.WorkspaceSource
+	require.NoError(t, live.Get(ctx, req.NamespacedName, &got))
+	require.NotNil(t, got.Status.LastRefreshedAt)
+	assert.True(t, got.Status.LastRefreshedAt.Time.Equal(recorded.Time), "the recorded refresh must be left as it is")
+}

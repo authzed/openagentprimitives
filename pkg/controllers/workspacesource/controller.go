@@ -34,6 +34,13 @@ type Reconciler struct {
 	MaterializeImage          string // image with git; default from operator flag
 	MaterializeServiceAccount string
 	RevalidateInterval        time.Duration // 0 → 5m
+
+	// APIReader is the manager's uncached reader. Client reads come from the
+	// informer cache, where a WorkspaceSource can trail the controller's own
+	// last status write; the one decision that must not be made from a stale
+	// copy — starting a refresh Job — is re-checked through this reader. Nil
+	// skips the re-check (the decision is then made from Client alone).
+	APIReader client.Reader
 }
 
 func (r *Reconciler) interval() time.Duration {
@@ -239,6 +246,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		key := client.ObjectKey{Namespace: ws.Namespace, Name: RefreshJobName(&ws)}
 		switch e := r.Client.Get(ctx, key, &job); {
 		case apierrors.IsNotFound(e):
+			// "Due, and no Job" is also exactly what a stale read looks like
+			// right after a refresh was recorded: deleting the recorded Job
+			// triggers this reconcile, and the Job's disappearance can reach
+			// the cache before the status write that preceded it does. Acting
+			// on that would run the refresh a second time. So the copy this
+			// decision rests on is checked against the apiserver first; if
+			// lastRefreshedAt has moved, nothing is started. The status write
+			// that ends this reconcile then conflicts on the stale
+			// resourceVersion and the reconcile is retried from a newer read.
+			if r.APIReader != nil {
+				var live spiceboxv1alpha1.WorkspaceSource
+				if lerr := r.APIReader.Get(ctx, req.NamespacedName, &live); lerr != nil {
+					return apreconcile.FailWith(fmt.Errorf("re-read WorkspaceSource before creating refresh Job: %w", lerr))
+				}
+				if !live.Status.LastRefreshedAt.Equal(ws.Status.LastRefreshedAt) {
+					log.FromContext(ctx).V(1).Info("not starting a refresh Job from a stale WorkspaceSource; lastRefreshedAt has moved since the cached copy",
+						"workspacesource", ws.Name, "cached", ws.Status.LastRefreshedAt, "live", live.Status.LastRefreshedAt)
+					return apreconcile.Continue()
+				}
+			}
 			j := BuildRefreshJob(&ws, BaseClaimName(&ws), r.MaterializeServiceAccount, r.MaterializeImage, cmds)
 			if cerr := r.Client.Create(ctx, j); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
 				return apreconcile.FailWith(fmt.Errorf("create refresh Job: %w", cerr))
