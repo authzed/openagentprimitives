@@ -6,7 +6,10 @@ shape: bearer
 
 # No builtin: — there is no Go setup flow for this provider, so the setup
 # engine falls through to the LLM-driven agent, which is the correct
-# already-supported behaviour for a paste-a-key credential.
+# already-supported behaviour for a paste-a-key credential. That agent needs
+# an LLM provider key of its own; when there is none, the engine asks for the
+# key directly, showing the instructions below and holding the answer to
+# tokenShape.
 
 # Shown verbatim in every enter-token UI.
 instructions: |
