@@ -1,0 +1,77 @@
+{
+  "name": "workflow-run-fork-declined",
+  "description": "The declined-fork half of workflow-run-admitted-report. The finished workflow ran for a pull request from a fork whose author GitHub does not report as an organization member. The delivery is still admitted and still starts a session: the agent is told the pull request is ineligible in the same words the pull-request path uses, claims the check run, and concludes it as could_not_finish with the reason, so the author sees on the pull request why nothing was reported.\n\nWhat this catches: admission dropping an ineligible fork silently, which leaves the pull request showing nothing and the reason only on a cluster object its author cannot read. The first step would never arrive, and the run would fail waiting for a session.\n\nThe scripted model does not prove prompt compliance; what is under test is that the eligibility the provider reported reaches the session (userTextContains) and that the decline lands on the provider as a completed, neutral check run carrying the reason (assert.triggerStatus), read from the fixture provider rather than from the tool's own reply.",
+  "agentDir": "testdata/agent-cigate",
+  "agentClass": "demo-cigate",
+  "trigger": {
+    "channel": "demo-cigate-gh",
+    "payload": "workflow_run_completed_fork.json",
+    "event": "workflow_run",
+    "channelKey": "pr:demo-org/demo-repo#11",
+    "admitted": true,
+    "headSHA": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+    "statusName": "demo-cigate"
+  },
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "Fork review eligibility: denied",
+        "toolOffered": "claim_trigger_status"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "claim_trigger_status",
+            "args": {}
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "claim_trigger_status",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "\"already_concluded\":false"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "conclude_trigger_status",
+            "args": {
+              "outcome": "could_not_finish",
+              "summary": "Reports on fork pull requests require verified membership in the base repository organization."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "conclude_trigger_status",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "recorded on the GitHub check run on demo-org/demo-repo#11: could_not_finish"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "Reports on fork pull requests require verified membership in the base repository organization."
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "triggerStatus": {
+      "status": "completed",
+      "conclusion": "neutral",
+      "summaryContains": [
+        "Reports on fork pull requests require verified membership in the base repository organization."
+      ],
+      "creates": 1,
+      "updates": 1
+    }
+  }
+}

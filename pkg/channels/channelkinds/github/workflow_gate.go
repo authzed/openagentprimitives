@@ -159,13 +159,16 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 		if pr.PullRequest.Draft && (cfg.SkipDrafts == nil || *cfg.SkipDrafts) {
 			continue
 		}
-		if !reviewAllowed(pr) {
-			continue
-		}
+		// A fork pull request that is not eligible is NOT filtered here, for
+		// the reason Translate gives on the pull-request path: declining an
+		// interesting pull request is different from ignoring an uninteresting
+		// delivery. Its session starts, renderPrompt tells the agent it is
+		// ineligible in the same words, TriggerFacts gates on the same answer,
+		// and the agent declines on the check run where the author can see why.
 		current = append(current, pr)
 	}
 	if len(current) != 1 {
-		return channelkinds.WebhookAdmission{Done: true, Reason: "no unambiguous current eligible PR for tested revision/base"}, nil
+		return channelkinds.WebhookAdmission{Done: true, Reason: "no unambiguous current PR for tested revision/base"}, nil
 	}
 	var selected []workflowRun
 	for _, path := range paths {
@@ -216,6 +219,12 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	cohort := hex.EncodeToString(digest[:])
 	result := channelkinds.WebhookAdmission{Done: true, Reason: "all selected workflows completed"}
 	for _, pr := range current {
+		if !reviewAllowed(pr) {
+			// Recorded here as well as on the pull request: whoever inspects
+			// the admission should not have to open GitHub to learn the
+			// session it started was only ever going to decline.
+			result.Reason = "all selected workflows completed; the pull request is from a fork whose author GitHub did not verify as an organization member, so its session declines it on the check run"
+		}
 		pr.Action = "workflow_completed"
 		pr.Repository.FullName = ev.Repository.FullName
 		contextBody, err := json.Marshal(pr)

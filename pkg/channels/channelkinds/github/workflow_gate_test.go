@@ -143,3 +143,48 @@ func gateHTTPBodyRun(t *testing.T, r map[string]any) []byte {
 	require.NoError(t, err)
 	return b
 }
+
+// A fork pull request that is not eligible is admitted, not dropped: its
+// session starts and is told, in the same words the pull-request path uses,
+// that it must decline. Dropping it left the author with nothing on the pull
+// request and the reason only on a cluster object they cannot read.
+func TestWorkflowGateAdmitsIneligibleForkSoItIsDeclinedVisibly(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		association string
+		wantAllowed bool
+	}{
+		{name: "fork by an outside contributor: admitted, told to decline, reason recorded", association: "CONTRIBUTOR"},
+		{name: "fork by an organization member: admitted as eligible", association: "MEMBER", wantAllowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := &api.Channel{Spec: api.ChannelSpec{GitHub: &api.GitHubChannelConfig{Trigger: &api.GitHubTriggerConfig{Event: "workflow_run", Actions: []string{"completed"}, Readiness: "all_completed", Workflows: map[string][]string{"acme/widget": {".github/workflows/test.yml"}}}}}}
+			var pr prEvent
+			require.NoError(t, json.Unmarshal([]byte(`{"number":7,"state":"open","author_association":"`+tc.association+`","head":{"sha":"abc","repo":{"fork":true,"full_name":"outsider/widget"}},"base":{"sha":"base"},"user":{"id":19}}`), &pr.PullRequest))
+			pr.Number = 7
+			pr.Repository.FullName = "acme/widget"
+			run := workflowRun{ID: 1, RunAttempt: 1, HeadSHA: "abc", Status: "completed", Conclusion: "success", Event: "pull_request", Path: ".github/workflows/test.yml", PullRequests: []workflowPR{{Number: 7}}}
+			run.PullRequests[0].Head.SHA, run.PullRequests[0].Base.SHA = "abc", "base"
+			f := &gateFixture{prs: []prEvent{pr}, runs: map[string][]workflowRun{".github/workflows/test.yml": {run}}}
+			body := []byte(`{"action":"completed","repository":{"full_name":"acme/widget"},"workflow_run":{"id":1,"head_sha":"abc","run_attempt":1,"path":".github/workflows/test.yml"}}`)
+
+			result, err := admitWorkflow(context.Background(), ch, body, f)
+			require.NoError(t, err)
+			require.True(t, result.Done)
+			require.Len(t, result.Ready, 1, "an ineligible fork still gets a session, which is what declines it where the author can see")
+
+			ready := result.Ready[0]
+			facts, err := receiver{}.TriggerFacts(ch, ready.ContextEvent, ready.Context)
+			require.NoError(t, err)
+			require.Len(t, facts, 1)
+			require.Equal(t, tc.wantAllowed, facts[0].Facts["review_allowed"], "the gate reads the same answer the prompt states")
+			if tc.wantAllowed {
+				require.Contains(t, ready.MessageText, "Fork review eligibility: allowed")
+				require.NotContains(t, result.Reason, "fork")
+				return
+			}
+			require.Contains(t, ready.MessageText, "Fork review eligibility: denied")
+			require.Contains(t, result.Reason, "fork", "the admission record says why the session it started only declines")
+		})
+	}
+}

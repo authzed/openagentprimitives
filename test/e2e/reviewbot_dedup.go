@@ -216,6 +216,10 @@ func (g *FakeGitHub) handlePRRead(w http.ResponseWriter, r *http.Request) {
 		resp["html_url"] = fmt.Sprintf("https://github.example.invalid/%s/%s/pull/%s", r.PathValue("owner"), r.PathValue("repo"), r.PathValue("number"))
 		resp["user"] = map[string]any{"login": "demo-contributor", "id": 4242}
 		resp["author_association"] = "MEMBER"
+		if wf.HeadRepository.Fork {
+			resp["author_association"] = "CONTRIBUTOR"
+			resp["head"] = map[string]any{"sha": head, "repo": map[string]any{"fork": true, "full_name": wf.HeadRepository.FullName}}
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -235,6 +239,13 @@ type fakeWorkflowRun struct {
 	Repository struct {
 		FullName string `json:"full_name"`
 	} `json:"repository"`
+	// HeadRepository is where the run's commit lives. When it is a fork, the
+	// pull request this fixture serves is a fork pull request from an outside
+	// contributor: the one shape of ineligible author a scenario needs.
+	HeadRepository struct {
+		FullName string `json:"full_name"`
+		Fork     bool   `json:"fork"`
+	} `json:"head_repository"`
 	PullRequests []struct {
 		Number int `json:"number"`
 		Head   struct {
