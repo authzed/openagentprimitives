@@ -2119,6 +2119,10 @@ spec:
                   the SubagentRequest controller verifies the pin matches at delegation time.
                   Only a properly formed @sha256:<64 hex> suffix is recognized as a pin;
                   anything else stays part of the literal name (and the pattern below refuses it).
+
+                  When settings require pinned delegation, delegation to an entry without
+                  a pin is refused. The entry stays on status.resolvedSubagents, and the
+                  class reports SubagentsPinned=False naming the unpinned entries.
                 items:
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$
                   type: string
@@ -10680,7 +10684,8 @@ spec:
                       refused — every delegation target must be pinned name@sha256:<digest>
                       and match its installed bundle digest. Requirement semantics fold
                       downward: any tier may add the requirement; no lower tier can remove
-                      one set above it. nil/false ⇒ not required.
+                      one set above it. nil/false ⇒ not required. An AgentClass that names
+                      an unpinned entry while this is in force reports SubagentsPinned=False.
                     type: boolean
                   toolGuard:
                     description: |-
@@ -13283,7 +13288,8 @@ spec:
                       refused — every delegation target must be pinned name@sha256:<digest>
                       and match its installed bundle digest. Requirement semantics fold
                       downward: any tier may add the requirement; no lower tier can remove
-                      one set above it. nil/false ⇒ not required.
+                      one set above it. nil/false ⇒ not required. An AgentClass that names
+                      an unpinned entry while this is in force reports SubagentsPinned=False.
                     type: boolean
                   toolGuard:
                     description: |-

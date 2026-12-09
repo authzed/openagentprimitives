@@ -1,6 +1,7 @@
 package agentclass
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -416,4 +417,50 @@ func TestValidateRoster_SelectorEdges(t *testing.T) {
 	rosters := spiceboxv1alpha1.EffectiveRosters(withBroken)
 	assert.Equal(t, []string{"d"}, rosters["b"], "an unusable selector adds no edges")
 	assert.NoError(t, ValidateRoster("a", rosters, 3))
+}
+
+func TestSubagentsPinnedProblem(t *testing.T) {
+	pin := "@sha256:" + strings.Repeat("ab", 32)
+	cases := []struct {
+		name        string
+		subagents   []string
+		requirePins bool
+		wantReason  string
+		wantMsg     string // a substring; empty means no message at all
+		wantNotMsg  string
+	}{
+		{name: "pins not required, unpinned members: nothing to warn about",
+			subagents: []string{"demo-coder", "demo-writer"}},
+		{name: "pins required, no roster: nothing to warn about", requirePins: true},
+		{name: "pins required, every member pinned: nothing to warn about",
+			subagents: []string{"demo-coder" + pin, "demo-writer" + pin}, requirePins: true},
+		{name: "pins required, one unpinned beside a pinned one: SubagentsUnpinned naming only it",
+			subagents: []string{"demo-writer" + pin, "demo-coder"}, requirePins: true,
+			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
+			wantMsg:    "names 1 without a pin: demo-coder — ", wantNotMsg: "demo-writer"},
+		{name: "pins required, several unpinned: SubagentsUnpinned naming them sorted",
+			subagents: []string{"demo-writer", "demo-coder", "demo-analyst"}, requirePins: true,
+			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
+			wantMsg:    "names 3 without a pin: demo-analyst, demo-coder, demo-writer — "},
+		{name: "pins required, more unpinned than the message names: SubagentsUnpinned with the rest counted",
+			subagents: []string{"demo-g", "demo-f", "demo-e", "demo-d", "demo-c", "demo-b", "demo-a"}, requirePins: true,
+			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
+			wantMsg:    "names 7 without a pin: demo-a, demo-b, demo-c, demo-d, demo-e and 2 more — ", wantNotMsg: "demo-f"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ac := &spiceboxv1alpha1.AgentClass{Spec: spiceboxv1alpha1.AgentClassSpec{Subagents: tc.subagents}}
+			reason, msg := subagentsPinnedProblem(ac, tc.requirePins)
+			assert.Equal(t, tc.wantReason, reason)
+			if tc.wantMsg == "" {
+				assert.Empty(t, msg)
+				return
+			}
+			assert.Contains(t, msg, tc.wantMsg)
+			assert.Contains(t, msg, "name@sha256:<digest>", "the message must say how to fix the entry")
+			if tc.wantNotMsg != "" {
+				assert.NotContains(t, msg, tc.wantNotMsg)
+			}
+		})
+	}
 }

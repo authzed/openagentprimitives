@@ -98,6 +98,45 @@ func subagentSelectorProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) 
 			"the selector reaches no one until that requirement is lifted; name a class with a pin in spec.subagents to delegate to it"
 }
 
+// maxUnpinnedSubagentsNamed bounds how many unpinned members
+// subagentsPinnedProblem spells out. A roster has no size limit, and a
+// condition message is read in one line of CLI output.
+const maxUnpinnedSubagentsNamed = 5
+
+// subagentsPinnedProblem reports (reason, message) for
+// AgentClassConditionSubagentsPinned, or ("","") when there is nothing to warn
+// about: settings do not require digest-pinned delegation, or every class
+// named in spec.subagents carries a pin. Under that requirement a member named
+// without one is refused on every delegation, and nothing about the class said
+// so. The message names the unpinned members sorted, so it is the same on
+// every reconcile, and at most maxUnpinnedSubagentsNamed of them. Pure — safe
+// to call from Reconcile.
+func subagentsPinnedProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) (reason, message string) {
+	if !requirePins {
+		return "", ""
+	}
+	pins := ac.Spec.RosterPins()
+	var unpinned []string
+	for _, name := range ac.Spec.RosterNames() {
+		if len(pins[name]) == 0 {
+			unpinned = append(unpinned, name)
+		}
+	}
+	if len(unpinned) == 0 {
+		return "", ""
+	}
+	slices.Sort(unpinned)
+	listed, more := unpinned, ""
+	if len(unpinned) > maxUnpinnedSubagentsNamed {
+		listed = unpinned[:maxUnpinnedSubagentsNamed]
+		more = fmt.Sprintf(" and %d more", len(unpinned)-maxUnpinnedSubagentsNamed)
+	}
+	return spiceboxv1alpha1.ReasonSubagentsUnpinned, fmt.Sprintf(
+		"settings require digest-pinned delegation, but spec.subagents names %d without a pin: %s%s — "+
+			"every delegation to an unpinned member is refused; write each entry as name@sha256:<digest>",
+		len(unpinned), strings.Join(listed, ", "), more)
+}
+
 // validateSubagentModes checks spec.subagentModes against spec.subagents,
 // returning a (reason, message) pair to hand setInvalid, or ("", "") when the
 // declaration is sound.

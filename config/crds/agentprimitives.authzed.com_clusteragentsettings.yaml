@@ -987,7 +987,8 @@ spec:
                       refused — every delegation target must be pinned name@sha256:<digest>
                       and match its installed bundle digest. Requirement semantics fold
                       downward: any tier may add the requirement; no lower tier can remove
-                      one set above it. nil/false ⇒ not required.
+                      one set above it. nil/false ⇒ not required. An AgentClass that names
+                      an unpinned entry while this is in force reports SubagentsPinned=False.
                     type: boolean
                   toolGuard:
                     description: |-
