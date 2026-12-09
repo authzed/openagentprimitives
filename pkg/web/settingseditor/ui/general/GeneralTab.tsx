@@ -129,9 +129,11 @@ export function GeneralTab({ apiBase, running, kubectlCurrent }: GeneralTabProps
     setSourcesDirty(true);
   }
 
-  // Reset is its own immediate action: the server computes the new list
-  // (default + current entries) from what is stored, so nothing local is sent.
-  async function handleResetSources() {
+  // Restoring the default source is its own immediate action: the server
+  // computes the new list (default + stored entries) from what is stored, so
+  // nothing local is sent and unsaved edits to the list are dropped. The form
+  // says so while there are any (see the hint under the button).
+  async function handleRestoreDefaultSource() {
     setFormError(null);
     setOutcomes([]);
     setSaving(true);
@@ -268,10 +270,16 @@ export function GeneralTab({ apiBase, running, kubectlCurrent }: GeneralTabProps
             </Button>
           </div>
         </div>
-        <div>
-          <Button variant="outline" onClick={() => void handleResetSources()} disabled={saving || !config}>
-            Reset to default
-          </Button>
+        <div className="flex flex-col gap-1">
+          <div>
+            <Button variant="outline" onClick={() => void handleRestoreDefaultSource()} disabled={saving || !config}>
+              Restore default source
+            </Button>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Adds the default prefix back right away and keeps the saved prefixes you added.
+            {sourcesDirty && " Unsaved changes to this list will be lost."}
+          </p>
         </div>
       </section>
 

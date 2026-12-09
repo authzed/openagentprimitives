@@ -221,14 +221,36 @@ describe("GeneralTab", () => {
       expect(puts[0]).not.toHaveProperty("resetInstallSources");
     });
 
-    it("sends resetInstallSources: true from Reset to default", async () => {
+    it("sends resetInstallSources: true from Restore default source", async () => {
       const puts = stubWithBodies(baseConfig);
       render(<GeneralTab apiBase="/api" running={true} kubectlCurrent={false} />);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Reset to default" })).not.toBeDisabled());
-      fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Restore default source" })).not.toBeDisabled());
+      expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Restore default source" }));
       await waitFor(() => expect(puts).toHaveLength(1));
       expect(puts[0].resetInstallSources).toBe(true);
       expect(puts[0]).not.toHaveProperty("installSources");
+    });
+
+    it("says what Restore default source does, and warns about unsaved list edits only while there are any", async () => {
+      const puts = stubWithBodies(baseConfig);
+      render(<GeneralTab apiBase="/api" running={true} kubectlCurrent={false} />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Restore default source" })).not.toBeDisabled());
+      expect(screen.getByText(/adds the default prefix back right away/i)).toBeTruthy();
+      expect(screen.queryByText(/unsaved changes to this list will be lost/i)).toBeNull();
+
+      fireEvent.change(screen.getByLabelText(/new install prefix/i), {
+        target: { value: "ghcr.io/acme/agents/" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(screen.getByText(/unsaved changes to this list will be lost/i)).toBeTruthy();
+
+      // Restoring drops the unsaved entry (the list is re-read from the
+      // server) and the warning goes with it.
+      fireEvent.click(screen.getByRole("button", { name: "Restore default source" }));
+      await waitFor(() => expect(puts).toHaveLength(1));
+      await waitFor(() => expect(screen.queryByText(/unsaved changes to this list will be lost/i)).toBeNull());
+      expect(screen.queryByText("ghcr.io/acme/agents/")).toBeNull();
     });
 
     it("shows 'Install links are turned off' for an empty list and sends [] after removing the last entry", async () => {
