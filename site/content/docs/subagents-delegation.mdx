@@ -54,6 +54,10 @@ Selected members carry no digest pin, so a cluster that requires pins refuses th
 While that requirement is on they are also left out of the agent's instructions and `status.resolvedSubagents`,
 and the front door reports `SubagentSelectorEffective=False` so the reason is visible.
 
+A member named in `subagents` without a pin is treated differently, because its author wrote that entry and can
+fix it. It is refused under the same requirement, but it stays listed, and the class reports
+`SubagentsPinned=False` naming the entries that still need a pin.
+
 A specialist that only runs for a list of people (`authz.session.allowedStarters`) keeps that list when it is
 delegated to. The child runs as the person who asked the front door, so someone who couldn't start the
 specialist directly can't reach it by going through the front door.

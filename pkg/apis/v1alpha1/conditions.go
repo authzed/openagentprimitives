@@ -318,6 +318,16 @@ const (
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and any pinned members it names keep working.
 	AgentClassConditionSubagentSelectorEffective = "SubagentSelectorEffective"
+	// AgentClassConditionSubagentsPinned is True when settings do not require
+	// digest-pinned delegation (the question does not apply) OR every class
+	// named in spec.subagents carries a pin. False when they do require it
+	// and at least one named entry has none: every delegation to that member
+	// is refused, while it is still published on status.resolvedSubagents
+	// and listed for the agent, because the entry is the author's own and is
+	// fixed by adding a pin, not by hiding it. Purely diagnostic, same as
+	// SubagentsCapabilityGranted: does NOT block readiness, since the class
+	// and its pinned members keep working.
+	AgentClassConditionSubagentsPinned = "SubagentsPinned"
 )
 
 // AgentClass reasons.
@@ -483,6 +493,14 @@ const (
 	// spec.subagentSelector while settings require digest-pinned delegation,
 	// which no selector match can satisfy.
 	ReasonSubagentSelectorPinsRequired = "SubagentSelectorPinsRequired"
+
+	// ReasonSubagentsPinned is the Reason on
+	// AgentClassConditionSubagentsPinned when status=True (either digest pins
+	// are not required, or every named member carries one).
+	ReasonSubagentsPinned = "SubagentsPinned"
+	// ReasonSubagentsUnpinned is set when settings require digest-pinned
+	// delegation and spec.subagents names one or more classes without a pin.
+	ReasonSubagentsUnpinned = "SubagentsUnpinned"
 )
 
 // AgentSession condition types.
