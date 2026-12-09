@@ -384,3 +384,56 @@ func ruleCoversSecretsGet(rule rbacv1.PolicyRule) bool {
 	}
 	return hasCore && hasSecrets && hasGet
 }
+
+// TestBrowserPolicyFollowsToolboxEdit proves a BrowserToolbox edit reaches a
+// running session: the gate's policy document and the pod's NetworkPolicy are
+// both rebuilt from the edited spec. Removing the last allowlisted site leaves
+// the browser nothing it may reach, so the NetworkPolicy drops its egress rules
+// rather than keeping 80/443 open beneath a gate that refuses every host.
+func TestBrowserPolicyFollowsToolboxEdit(t *testing.T) {
+	env := testenv.Shared(t)
+	ctx := context.Background()
+	r := newBrowserReconciler(t, env)
+
+	tb := browserToolbox("btb-edit", "example.com")
+	require.NoError(t, env.Client.Create(ctx, tb), "create BrowserToolbox")
+	ac := classWithBrowsers("ac-browser-edit",
+		spiceboxv1alpha1.AgentClassBrowserToolboxRef{Name: "web", Ref: "btb-edit"})
+	require.NoError(t, env.Client.Create(ctx, ac), "create AgentClass")
+	markValid(t, env, ac)
+	sess := validSession("s-browser-edit", "ac-browser-edit")
+	require.NoError(t, env.Client.Create(ctx, sess), "create AgentSession")
+
+	reconcileToWork(t, ctx, r, "s-browser-edit")
+
+	npKey := types.NamespacedName{Namespace: "default", Name: agentsession.BrowserNetworkPolicyName(sess, "btb-edit")}
+	cmKey := types.NamespacedName{Namespace: "default", Name: agentsession.BrowserPolicyConfigMapName(sess, "btb-edit")}
+	var np networkingv1.NetworkPolicy
+	require.NoError(t, env.Client.Get(ctx, npKey, &np), "browser NetworkPolicy exists")
+	require.Len(t, np.Spec.Egress, 2, "precondition: an allowlist naming a site gets DNS plus the 80/443 rule")
+
+	// Remove the toolbox's only site.
+	var live spiceboxv1alpha1.BrowserToolbox
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "btb-edit"}, &live))
+	live.Spec.Access.Sites = nil
+	require.NoError(t, env.Client.Update(ctx, &live), "edit the BrowserToolbox")
+
+	reconcileToWork(t, ctx, r, "s-browser-edit")
+
+	require.NoError(t, env.Client.Get(ctx, npKey, &np), "browser NetworkPolicy still exists")
+	assert.Empty(t, np.Spec.Egress, "an allowlist with no site must leave the pod no egress rule")
+	assert.Contains(t, np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress, "and Egress stays a restricted policy type")
+	require.Len(t, np.Spec.Ingress, 1, "the runner's ingress to the gate is unaffected")
+
+	var cm corev1.ConfigMap
+	require.NoError(t, env.Client.Get(ctx, cmKey, &cm), "policy ConfigMap exists")
+	var doc browserpolicy.PolicyDoc
+	require.NoError(t, json.Unmarshal([]byte(cm.Data["policy.json"]), &doc), "parse policy document")
+	assert.Equal(t, browserpolicy.ModeAllowlist, doc.Mode)
+	assert.Empty(t, doc.Sites, "the gate's policy document follows the edit")
+
+	var got spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "s-browser-edit"}, &got))
+	require.Len(t, got.Status.ResolvedBrowserToolboxes, 1)
+	assert.Empty(t, got.Status.ResolvedBrowserToolboxes[0].EffectiveSites, "the status entry follows the edit")
+}

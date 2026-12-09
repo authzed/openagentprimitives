@@ -10,8 +10,8 @@ import (
 
 // TestBrowserBootDecision pins what the boot pass does with each shape of
 // resolved browser toolbox. The load-bearing row is the terminally failed one:
-// without it boot waits out the whole IP poll for a pod the operator has
-// already said will not start, and then fails without saying why.
+// a regression there turns a recoverable browser crash back into a failed
+// session, either at once or after the full IP poll.
 func TestBrowserBootDecision(t *testing.T) {
 	crashed := &spiceboxv1alpha1.SidecarPodFailure{Reason: "CrashLoopBackOff", Message: "boom"}
 
@@ -36,9 +36,9 @@ func TestBrowserBootDecision(t *testing.T) {
 			want: browserBootPoll,
 		},
 		{
-			name: "pod terminally failed, no IP: fail with the operator's record",
+			name: "pod terminally failed, no IP: skip, boot without it",
 			rt:   spiceboxv1alpha1.ResolvedBrowserToolbox{Name: "web", PodFailure: crashed},
-			want: browserBootFail,
+			want: browserBootSkip,
 		},
 	}
 	for _, tc := range cases {
@@ -46,11 +46,4 @@ func TestBrowserBootDecision(t *testing.T) {
 			assert.Equal(t, tc.want, browserBootDecision(tc.rt))
 		})
 	}
-}
-
-func TestBrowserPodFailureDetail(t *testing.T) {
-	assert.Equal(t, "CrashLoopBackOff: boom",
-		browserPodFailureDetail(&spiceboxv1alpha1.SidecarPodFailure{Reason: "CrashLoopBackOff", Message: "boom"}))
-	assert.Equal(t, "ImagePullBackOff",
-		browserPodFailureDetail(&spiceboxv1alpha1.SidecarPodFailure{Reason: "ImagePullBackOff"}))
 }

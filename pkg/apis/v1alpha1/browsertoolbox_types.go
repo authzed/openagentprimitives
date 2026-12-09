@@ -16,10 +16,14 @@ import (
 // sites it may reach and whether the LLM may act on the page or only read it.
 //
 // Namespaced. An AgentClass references it via AgentClassBrowserToolboxRef,
-// and the AgentSession reconciler snapshots the referenced spec into
-// status.resolvedBrowserToolboxes at session start (see
-// ResolvedBrowserToolbox), frozen for the session's lifetime exactly like a
-// SidecarToolbox.
+// and the AgentSession reconciler resolves the referenced spec into
+// status.resolvedBrowserToolboxes on every reconcile (see
+// ResolvedBrowserToolbox). The entry is not frozen at session start: an edit
+// to spec.access reaches a running session's browser, because the gate that
+// enforces the site policy reloads it. What a running session keeps is what
+// its runner built when the browser pod came up, namely which tools are
+// offered (spec.interaction) and the site list a tool checks before it asks
+// the gate. Those follow an edit the next time the pod is created.
 //
 // Phase A deliberately ships a narrow field subset: Access covers only an
 // explicit allowlist/blocklist of sites (Task 1's pkg/tools/browserpolicy

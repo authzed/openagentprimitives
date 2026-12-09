@@ -220,10 +220,10 @@ type AgentSessionStatus struct {
 	// +optional
 	ResolvedSidecarToolboxes []ResolvedSidecarToolbox `json:"resolvedSidecarToolboxes,omitempty"`
 
-	// ResolvedBrowserToolboxes snapshots each referenced BrowserToolbox at
-	// session start, frozen for the session lifetime exactly like
-	// ResolvedSidecarToolboxes. Empty when AgentClass.spec.browserToolboxes
-	// is empty.
+	// ResolvedBrowserToolboxes is the operator's resolution of each referenced
+	// BrowserToolbox, rebuilt on every reconcile of the session rather than
+	// frozen at session start. Empty when AgentClass.spec.browserToolboxes is
+	// empty.
 	// +optional
 	ResolvedBrowserToolboxes []ResolvedBrowserToolbox `json:"resolvedBrowserToolboxes,omitempty"`
 
@@ -888,7 +888,9 @@ type ResolvedBrowserToolbox struct {
 	// AgentClassBrowserToolboxRef).
 	Ref string `json:"ref"`
 
-	// Spec is the BrowserToolbox spec snapshot at session-start time.
+	// Spec is the BrowserToolbox spec as of the operator's last reconcile of
+	// this session. It follows edits to the BrowserToolbox; see that type for
+	// what a running session picks up and when.
 	Spec BrowserToolboxSpec `json:"spec"`
 
 	// EffectiveSites is the resolved site list the running browser's egress
@@ -931,8 +933,9 @@ type ResolvedBrowserToolbox struct {
 	// browser pod's gate process.
 	// +optional
 	GatePort int32 `json:"gatePort,omitempty"`
-	// TokenHash is a hash of the resolved per-session gate token; a change
-	// triggers pod replacement.
+	// TokenHash is a hash of the per-session gate token. The token is minted
+	// once per session and reused across reconciles and wakes, so this value
+	// does not change for the life of the session.
 	// +optional
 	TokenHash string `json:"tokenHash,omitempty"`
 
