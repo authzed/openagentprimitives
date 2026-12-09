@@ -322,9 +322,11 @@ const (
 	// digest-pinned delegation (the question does not apply) OR every class
 	// named in spec.subagents carries a pin. False when they do require it
 	// and at least one named entry has none: every delegation to that member
-	// is refused, while it is still published on status.resolvedSubagents
-	// and listed for the agent, because the entry is the author's own and is
-	// fixed by adding a pin, not by hiding it. Purely diagnostic, same as
+	// is refused. Lacking a pin does not hide the member from
+	// status.resolvedSubagents the way it hides a selector match, because the
+	// entry is the author's own and is fixed by adding a pin; a member that is
+	// left off for another reason (identityMode ask or dynamic, or the class
+	// being invalid) is still named in the message. Purely diagnostic, same as
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and its pinned members keep working.
 	AgentClassConditionSubagentsPinned = "SubagentsPinned"

@@ -226,8 +226,10 @@ type AgentClassSpec struct {
 	// anything else stays part of the literal name (and the pattern below refuses it).
 	//
 	// When settings require pinned delegation, delegation to an entry without
-	// a pin is refused. The entry stays on status.resolvedSubagents, and the
-	// class reports SubagentsPinned=False naming the unpinned entries.
+	// a pin is refused, and the class reports SubagentsPinned=False naming the
+	// unpinned entries. Unlike a selector match, the entry is not hidden from
+	// status.resolvedSubagents for lacking a pin: it is published whenever it
+	// is otherwise eligible.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$`
