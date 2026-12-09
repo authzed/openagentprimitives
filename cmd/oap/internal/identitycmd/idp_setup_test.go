@@ -523,6 +523,45 @@ func TestApplySecret_AdoptionWriteBetweenReadAndUpdate_Retries(t *testing.T) {
 	assert.Equal(t, "default", got.Labels[adoptedLabel], "the controller's adoption must survive the retried update")
 }
 
+// TestApplySecret_CreatedBetweenReadAndCreate_Updates: the Secret counterpart
+// of the first-time create race above. A Secret that appears between the read
+// and the create must be updated with the caller's material, not reported as
+// AlreadyExists.
+func TestApplySecret_CreatedBetweenReadAndCreate_Updates(t *testing.T) {
+	key := types.NamespacedName{Name: "idp-oidc", Namespace: externalurl.Namespace}
+	var creates int
+	c := fake.NewClientBuilder().
+		WithScheme(aptest.Scheme(t)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					creates++
+					if creates == 1 {
+						// The other setup wins the race with material of its own.
+						require.NoError(t, cl.Create(ctx, &corev1.Secret{
+							ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+							Type:       corev1.SecretTypeOpaque,
+							Data:       map[string][]byte{"client_secret": []byte("other-secret")},
+						}), "the staged competing create must land")
+					}
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	require.NoError(t, ApplySecret(context.Background(), c, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"client_secret": []byte("new-secret")},
+	}), "losing a first-time create race must fall back to updating, not fail with AlreadyExists")
+	assert.Equal(t, 1, creates, "the retry reads the Secret that now exists and updates it; it does not create again")
+
+	var got corev1.Secret
+	require.NoError(t, c.Get(context.Background(), key, &got))
+	assert.Equal(t, []byte("new-secret"), got.Data["client_secret"], "the caller's secret material must be the one applied")
+}
+
 // TestIdpSetup_SecretProbeError_Returns verifies that a non-NotFound error
 // probing the existing client-secret Secret is surfaced (not swallowed as
 // "secret absent").

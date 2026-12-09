@@ -286,7 +286,14 @@ func ApplySecret(ctx context.Context, c client.Client, secret *corev1.Secret) er
 		existing := &corev1.Secret{}
 		err := c.Get(ctx, types.NamespacedName{Name: secret.Name, Namespace: secret.Namespace}, existing)
 		if apierrors.IsNotFound(err) {
-			return c.Create(ctx, secret)
+			cerr := c.Create(ctx, secret)
+			if apierrors.IsAlreadyExists(cerr) {
+				// Created between the read and this create: the same lost
+				// race as a conflicting update, so report it as one and let
+				// the retry re-read and take the update path.
+				return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, secret.Name, cerr)
+			}
+			return cerr
 		}
 		if err != nil {
 			return err
