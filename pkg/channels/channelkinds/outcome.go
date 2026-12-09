@@ -17,6 +17,7 @@ var outcomeNames = map[Outcome]string{
 	OutcomeHandledNoAgent:     "handled_no_agent",
 
 	OutcomeThreadOwnedByAnotherAgent: "thread_owned_by_another_agent",
+	OutcomeAside:                     "aside",
 }
 
 // String returns the stable wire label. An Outcome outside the declared set

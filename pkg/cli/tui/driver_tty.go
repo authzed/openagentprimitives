@@ -113,6 +113,11 @@ func (d *ttyDriver) Present(ctx context.Context, screenID string, g *huh.Group) 
 	return nil
 }
 
+// ReadsMultiline implements MultilineReader. A bubbletea program reads keys and
+// pastes rather than lines, so huh's Text field runs as the multi-row editor it
+// is, and a pasted block arrives with its line breaks.
+func (d *ttyDriver) ReadsMultiline() bool { return true }
+
 // railStep is the chrome step a group presented under screenID is drawn in:
 // this driver's pinned one when it has been reframed, and otherwise the
 // screen's own ID.

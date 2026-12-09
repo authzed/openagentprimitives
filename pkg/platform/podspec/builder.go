@@ -15,6 +15,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/tools/toolchain"
 	tcregistry "github.com/authzed/openagentprimitives/pkg/tools/toolchain/kinds/registry"
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 const (
@@ -214,9 +215,15 @@ func Build(s *spiceboxv1alpha1.SpiceboxSession, class spiceboxv1alpha1.SpiceboxC
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      PodNameFor(s),
 			Namespace: s.Namespace,
+			// A label VALUE is capped at 63 bytes and a name is not: a bundle's
+			// session is named "<agent session>-<bundle>", up to 96. Stamped
+			// raw, the API server refuses the pod and the sandbox never
+			// starts. SessionLabelValue is also what the sandbox NetworkPolicy
+			// selects on, so the two cannot disagree. The owner reference
+			// below carries the session's full name.
 			Labels: map[string]string{
-				"agentprimitives.authzed.com/session": s.Name,
-				"agentprimitives.authzed.com/class":   s.Spec.Class,
+				LabelSession: SessionLabelValue(s.Name),
+				LabelClass:   boundedname.LabelValue(s.Spec.Class),
 			},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion:         spiceboxv1alpha1.SchemeGroupVersion.String(),
@@ -229,6 +236,12 @@ func Build(s *spiceboxv1alpha1.SpiceboxSession, class spiceboxv1alpha1.SpiceboxC
 		},
 		Spec: spec,
 	}
+	// Set here rather than in BuildClassSpec: it depends on this pod's name,
+	// and the class spec is shared with pre-warmed sandboxes, which run under
+	// names of their own. A backend that lets something else create the pod
+	// from the class spec alone (a warm-pool claim) must therefore not do so
+	// for a session whose name needs this.
+	ApplyHostname(pod)
 
 	// Shared workspace PVC: mounted at /workspace in addition to the pod-local
 	// /work emptyDir. Present only when the AgentSession controller stamped a
@@ -442,6 +455,22 @@ func applyToolchainsToSpec(spec *corev1.PodSpec, class spiceboxv1alpha1.Spicebox
 	c.Resources.Limits[corev1.ResourceEphemeralStorage] = limit
 
 	return nil
+}
+
+// LabelSession and LabelClass are the labels every sandbox pod carries: the
+// SpiceboxSession it serves and the SpiceboxClass it was rendered from.
+const (
+	LabelSession = "agentprimitives.authzed.com/session"
+	LabelClass   = "agentprimitives.authzed.com/class"
+)
+
+// SessionLabelValue is the LabelSession value for the SpiceboxSession named
+// sessionName: the name itself when it fits a label value, its shortened form
+// (boundedname.LabelValue) otherwise. Anything that selects a sandbox pod by
+// its session, the per-session NetworkPolicy above all, must derive the value
+// here rather than use the session's name directly.
+func SessionLabelValue(sessionName string) string {
+	return boundedname.LabelValue(sessionName)
 }
 
 // PodNameFor returns the deterministic Pod name for a given SpiceboxSession.

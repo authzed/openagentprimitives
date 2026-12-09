@@ -519,6 +519,17 @@ func TestAgentClass_ReReconcilesOnSpiceboxToolkitChange(t *testing.T) {
 			ResourceIDTemplate: "fixed",
 		},
 	}
+	// The checked type must declare a standing: under enforcing mode a check on
+	// a type with none is refused (ReasonToolApprovalUnroutable), which would
+	// keep the class invalid for a reason this test is not about.
+	tk.Spec.SpiceDBSchema = &spiceboxv1alpha1.SpiceDBSchemaFragment{
+		Resources: []spiceboxv1alpha1.SpiceDBResource{{
+			Name:        "cluster",
+			Standing:    spiceboxv1alpha1.StandingSessionOnly,
+			Relations:   []spiceboxv1alpha1.SpiceDBRelation{{Name: "writer", SubjectType: "user"}},
+			Permissions: []spiceboxv1alpha1.SpiceDBPermission{{Name: "write", Expr: "writer"}},
+		}},
+	}
 	require.NoError(t, env.Client.Update(ctx, tk), "add permission block to toolkit subcommand")
 
 	eventuallyValid(t, env.Client, "ac-tk-watch", metav1.ConditionTrue, "", 10*time.Second)

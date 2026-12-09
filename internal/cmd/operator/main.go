@@ -48,7 +48,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	_ "github.com/authzed/openagentprimitives/pkg/agent/harness/apnative"     // register the default harness
+	_ "github.com/authzed/openagentprimitives/pkg/agent/harness/apnative" // register the default harness
+	"github.com/authzed/openagentprimitives/pkg/agent/runner/leakagewiring"
 	_ "github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability" // register meta-tool capabilities for AgentClass validation
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/adoptguard"
@@ -59,6 +60,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 	blobstore "github.com/authzed/openagentprimitives/pkg/platform/artifactstore/blob"
+	"github.com/authzed/openagentprimitives/pkg/platform/bootstrap"
 	"github.com/authzed/openagentprimitives/pkg/web/admind"
 
 	// mcpui is registered ONLY here (the artifactrender controller's
@@ -90,6 +92,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/revocation"
 	"github.com/authzed/openagentprimitives/pkg/authz/spicedb"
 	_ "github.com/authzed/openagentprimitives/pkg/authz/spicedb/relsource/imports" // completes the relsource claim table before any guarded write (BootstrapSource, pttagmint, ...) is checked
+	spicedbschema "github.com/authzed/openagentprimitives/pkg/authz/spicedb/schema"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/mcpui"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/svg"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -100,8 +103,10 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"      // register github kind for channel-controller validation + WebhookURLDrift; the SAME import also runs relsync_kind.go's init(), registering github's relsync.Kind for the relationshipsource controller (relsync.Get) — also reachable transitively via the relsource/imports blank import above, but this is the explicit wiring site for THIS aspect, not an accident of that one
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"       // register local kind for channel-controller validation
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/onepassword" // register onepassword relsync.Kind for the relationshipsource controller (relsync.Get); also reachable transitively via the relsource/imports blank import above, but this is the explicit wiring site for THIS aspect, not an accident of that one
-	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack"       // register slack kind for channel-controller validation
+	channelregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack" // register slack kind for channel-controller validation
 	"github.com/authzed/openagentprimitives/pkg/cli/clikit"
+	accesstokenctrl "github.com/authzed/openagentprimitives/pkg/controllers/accesstoken"
 	agentclassctrl "github.com/authzed/openagentprimitives/pkg/controllers/agentclass"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentidentity"
 	agentsessionctrl "github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
@@ -130,6 +135,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/controllers/spiceboxtoolkit"
 	"github.com/authzed/openagentprimitives/pkg/controllers/spiceboxtoolspec"
 	"github.com/authzed/openagentprimitives/pkg/controllers/subagentrequest"
+	"github.com/authzed/openagentprimitives/pkg/controllers/tokenrestore"
 	"github.com/authzed/openagentprimitives/pkg/controllers/toolcall"
 	"github.com/authzed/openagentprimitives/pkg/controllers/useridentity"
 	websession "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/agentsession"
@@ -755,6 +761,7 @@ type config struct {
 	nodePinnedStorageReclaimGrace time.Duration
 	idleStorageReclaimAfter       time.Duration
 	failedSandboxReapGrace        time.Duration
+	capacityHoldTimeout           time.Duration
 	oauthRefreshThreshold         time.Duration
 	workspaceStorageClass         string
 	workspaceSize                 string
@@ -853,6 +860,9 @@ func newCommand() *cobra.Command {
 			return nil
 		},
 	}
+	// Pre-start bootstrap Job entrypoint: `operator bootstrap-secrets` mints the
+	// internal Secrets and exits, without starting the manager.
+	cmd.AddCommand(newBootstrapSecretsCmd())
 	fs := cmd.Flags()
 	fs.StringVar(&cfg.metricsAddr, "metrics-bind-address", "127.0.0.1:8080",
 		"Address for the metrics endpoint. The endpoint is unauthenticated, so the default binds loopback-only; widen it (e.g. \":8080\") only behind an authenticating or network-policy-enforced scrape path.")
@@ -871,13 +881,15 @@ func newCommand() *cobra.Command {
 	fs.DurationVar(&cfg.sessionStorageRetention, "session-storage-retention", 72*time.Hour,
 		"How long a terminal (Succeeded/Failed) AgentSession's workspace + snapshot-store PVCs are kept past finishedAt before deletion. The session record itself is kept. Per-class override on AgentClass.spec.channels.storageRetention. Set to 0 to disable the sweep.")
 	fs.DurationVar(&cfg.sessionGCAfter, "session-gc-after", 720*time.Hour,
-		"How long a terminal (Succeeded/Failed) AgentSession CR is kept past finishedAt before the WHOLE record is deleted — garbage-collecting the ToolCalls/pods/Secrets it owns (which otherwise accumulate unbounded in etcd and the operator's informer cache). The append-only audit log is NOT deleted (it lives in the durable memory backend and finalize keeps it). Must exceed --session-storage-retention. Set to 0 to disable session GC (keep every record forever).")
+		"How long a terminal (Succeeded/Failed) AgentSession CR is kept past finishedAt before the WHOLE record is deleted — garbage-collecting the ToolCalls/pods/Secrets it owns (which otherwise accumulate unbounded in etcd; finished ToolCalls already leave the operator's cache once retired). The append-only audit log is NOT deleted (it lives in the durable memory backend and finalize keeps it). Must exceed --session-storage-retention. Set to 0 to disable session GC (keep every record forever).")
 	fs.DurationVar(&cfg.nodePinnedStorageReclaimGrace, "node-pinned-storage-reclaim-grace", 15*time.Minute,
 		"When the workspace class is the node-local bundled class (ap-workspace-rwx), CAP a terminal session's workspace + snapshot-store PVC retention at this short grace instead of --session-storage-retention. Bounds the node-local disk-pressure deadlock: local-path PV bytes live on one node's disk with no quota. Kept as a debug window (not instant), and trades away restart-from-here/fork for such sessions. Set to 0 to disable the cap (use the normal retention for node-local too).")
 	fs.DurationVar(&cfg.idleStorageReclaimAfter, "idle-storage-reclaim-after", 30*time.Minute,
 		"When the workspace class is the node-local bundled class (ap-workspace-rwx), reclaim a SLEPT idle channel session's workspace + snapshot-store PVCs once it has been asleep this long, while keeping the session Idle and wakeable (wake re-provisions empty storage and re-clones). Bounds the node-local disk a parked, wakeable population holds: the idle-sleep reaper frees their CPU but keeps their PVCs, so without this their scratch accumulates until a node crosses its ephemeral-storage watermark. Ignored for cross-node RWX classes (no single node is at risk). Set to 0 to disable.")
 	fs.DurationVar(&cfg.failedSandboxReapGrace, "failed-sandbox-reap-grace", time.Minute,
 		"How long a Failed session's sandbox pods (bundle SpiceboxSessions + runner pod) are kept for debugging before teardown. The AgentSession itself is kept either way. Set to 0 (or negative) to disable reaping entirely (keep everything, for debugging).")
+	fs.DurationVar(&cfg.capacityHoldTimeout, "capacity-hold-timeout", time.Hour,
+		"How long a booting AgentSession whose sandbox/detector pods are Pending on a cluster capacity shortfall (Insufficient cpu/memory, too many pods) is HELD — queued with a notice in its channel, resuming by itself once the scheduler places the pod — instead of failing at the ordinary readiness deadline. Measured from provisioning start. Pods that can never fit, or are blocked by a taint or volume affinity, still fail at the ordinary deadline. Set to a negative value to disable holding.")
 	fs.DurationVar(&cfg.oauthRefreshThreshold, "oauth-refresh-threshold", 5*time.Minute,
 		"Default refresh threshold for type=oauth AgentIdentity credentials. AgentIdentities with spec.refreshThreshold override this per-identity.")
 	fs.StringVar(&cfg.workspaceStorageClass, "workspace-storage-class", "",
@@ -1094,23 +1106,8 @@ type memHandlerDeps struct {
 //
 // Pure assembly, no behaviour of its own: same options, same order, same
 // conditional KG append as when this lived inline in run().
-// memoryColdRegistryGrace is how long after this operator process starts an
-// unregistered per-session bearer is answered 503 (retryable) rather than 401
-// (permanent). The in-process token registry is empty on every boot and the
-// AgentSession reconciler refills it per session (reregisterMemoryToken), so a
-// live runner writing in that window would otherwise take a terminal 401 the
-// instant the operator restarts — an OOM, a rollout — and fail its session with
-// MemoryUnavailable. The memory httpclient retries 5xx across a ~17s budget, so
-// a window comfortably shorter than this rides out with no session loss; 60s
-// leaves headroom over the reconcile-refill lag (observed ~12s) without letting
-// a genuinely forged bearer look transient for long. Only this production wiring
-// opts in — every in-process test harness Sets tokens synchronously, has no
-// window, and keeps the plain 401.
-const memoryColdRegistryGrace = 60 * time.Second
-
 func newMemHandlerOpts(d memHandlerDeps) []httpsrv.HandlerOption {
 	opts := []httpsrv.HandlerOption{
-		httpsrv.WithColdRegistryGrace(memoryColdRegistryGrace),
 		httpsrv.WithArtifact(d.K8sClient, d.ArtifactStore),
 		// GET /memory/_preferences and POST /memory/_preferences_commit both
 		// resolve the AgentSession/AgentClass/AgentSettings CRs the preference
@@ -1310,6 +1307,9 @@ func run(cfg *config) {
 			ByObject: map[client.Object]cache.ByObject{
 				&corev1.Secret{}:    {Label: adoptedSel},
 				&corev1.ConfigMap{}: {Label: adoptedSel},
+				// Only in-flight ToolCalls. Retired ones stay on the cluster
+				// but leave operator memory; see toolcall.CacheSelector.
+				&spiceboxv1alpha1.ToolCall{}: {Label: toolcall.CacheSelector()},
 			},
 		},
 	})
@@ -1672,6 +1672,21 @@ func run(cfg *config) {
 		os.Exit(1)
 	}
 	log.Info("registered controller", "name", "UserIdentity")
+
+	// Registered here for the same reason the AgentIdentity and UserIdentity
+	// reconcilers above are: it needs the SpiceDB client to remove a revoked
+	// (or expired) token's tuples on finalization. spiceDBClient is a real,
+	// non-nil *spicedb.Client by this point (construction failure exits
+	// above), so assigning it into the TupleDeleter interface field cannot
+	// produce a typed-nil interface.
+	if err := (&accesstokenctrl.Reconciler{
+		Client:  mgr.GetClient(),
+		SpiceDB: spiceDBClient,
+	}).SetupWithManager(mgr); err != nil {
+		log.Error(err, "unable to create controller", "controller", "AccessToken")
+		os.Exit(1)
+	}
+	log.Info("registered controller", "name", "AccessToken")
 
 	// RelationshipSource — polls an upstream directory (Slack first) through
 	// the registered relsync.Kind and syncs the membership relationships it
@@ -2301,12 +2316,20 @@ func run(cfg *config) {
 			os.Exit(1)
 		}
 	}
-	goalService := &goalmodel.Service{Store: goalStore}
+	// Group-goal writes check every reader of the conversation against the
+	// goal's sources through the kind's AudienceResolver; the Slack kind's
+	// resolver needs this binary's SpiceDB client, as in channelsd and the
+	// runner. Without it a Slack group write is refused ("audience could not
+	// be resolved"), never let through.
+	if spiceDBClient != nil {
+		leakagewiring.WireChannelKindAudienceResolvers(spiceDBClient)
+	}
+	goalService := &goalmodel.Service{Store: goalStore, GroupLinks: channelregistry.GroupMemberLinks}
 	var goalAuth goalweb.Authority
 	if spiceDBClient != nil {
 		goalAuth = spiceDBClient
 	}
-	goalHandler := &goalweb.Server{Service: goalService, Reader: mgr.GetAPIReader(), Memory: goalMemory, Tokens: memTokens, Keys: keyLookup, Auth: goalAuth, ColdRegistryUntil: time.Now().Add(memoryColdRegistryGrace)}
+	goalHandler := &goalweb.Server{Service: goalService, Reader: mgr.GetAPIReader(), Memory: goalMemory, Tokens: memTokens, Keys: keyLookup, Auth: goalAuth}
 	goalService.Auth = goalHandler
 	var eventHandler *eventweb.Server
 	var eventRouter *sessionevents.Router
@@ -2349,7 +2372,7 @@ func run(cfg *config) {
 	var goalValidator agentsessionctrl.GoalSessionValidator
 	if occurrenceStore, ok := goalStore.(goalmodel.OccurrenceStore); ok && goalAuth != nil && monitoringPublish != nil {
 		goalService.ExecutionAuth = goalHandler
-		dispatcher := &goalctrl.Dispatcher{EventRouter: eventRouter, EventDispatcher: eventDispatcher, Service: goalService, Store: occurrenceStore, Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Worker: uuid.NewString(), DeliveryMemory: &goalReplyMemory{Memory: goalMemory, Writer: opSigned}}
+		dispatcher := &goalctrl.Dispatcher{EventRouter: eventRouter, EventDispatcher: eventDispatcher, Service: goalService, Store: occurrenceStore, Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Worker: uuid.NewString(), DeliveryMemory: &goalReplyMemory{Memory: goalMemory, Writer: opSigned}, RunGrants: goalHandler}
 		if eventHandler != nil {
 			dispatcher.EventIngester = eventHandler.Ingester
 		}
@@ -2649,7 +2672,7 @@ func run(cfg *config) {
 		log.Info("operator: NATS unavailable; SessionFork deny notices will be logged + dropped")
 	}
 
-	if err := (&agentsessionctrl.Reconciler{
+	agentSessionReconciler := &agentsessionctrl.Reconciler{
 		GoalValidator: goalValidator,
 		Client:        mgr.GetClient(),
 		APIReader:     mgr.GetAPIReader(),
@@ -2675,6 +2698,7 @@ func run(cfg *config) {
 		DefaultChannelArchiveAfter:     cfg.defaultChannelArchiveAfter,
 		DefaultSessionSleepAfter:       cfg.defaultSessionSleepAfter,
 		FailedSandboxReapGrace:         cfg.failedSandboxReapGrace,
+		CapacityHoldTimeout:            cfg.capacityHoldTimeout,
 		DefaultSessionStorageRetention: cfg.sessionStorageRetention,
 		SessionGCAfter:                 cfg.sessionGCAfter,
 		NodePinnedStorageReclaimGrace:  cfg.nodePinnedStorageReclaimGrace,
@@ -2748,7 +2772,8 @@ func run(cfg *config) {
 		AuditChainHeads: func(ctx context.Context, scope memorypkg.Scope) (map[string]provenance.ChainHead, error) {
 			return provenance.ComputeChainHeads(ctx, memLocal, scope)
 		},
-	}).SetupWithManager(mgr); err != nil {
+	}
+	if err := agentSessionReconciler.SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to register AgentSession controller")
 		os.Exit(1)
 	}
@@ -2763,7 +2788,7 @@ func run(cfg *config) {
 	// forkNoticePublish: same out.metaagent_notice delivery every other
 	// operator-originated session notice uses, nil (logged + dropped) when
 	// NATS was unreachable at startup.
-	if err := (&workshopctrl.Reconciler{
+	workshopReconciler := &workshopctrl.Reconciler{
 		Client:               mgr.GetClient(),
 		APIReader:            mgr.GetAPIReader(),
 		Tuples:               spiceDBClient,
@@ -2787,11 +2812,24 @@ func run(cfg *config) {
 		// startup, which inboxwake logs rather than failing the reconcile over.
 		ParentMemory:       opSigned,
 		PublishInteraction: inboxwake.Publish(subagentInteractionPublish(operatorNC)),
-	}).SetupWithManager(mgr); err != nil {
+	}
+	if err := workshopReconciler.SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to register Workshop controller")
 		os.Exit(1)
 	}
 	log.Info("registered controller", "name", "Workshop")
+
+	// Restore every bearer the memory token registry served before this
+	// process started — each AgentSession's runner token and each Workshop's
+	// sidecar token — in one pass once the caches sync. Until every owner's
+	// pass has succeeded, an unknown bearer is answered "retry", not refused.
+	// Both reconcilers wait on it, so it must be set up before mgr.Start; the
+	// memory API starts serving further down, after the registry is already
+	// marked restoring.
+	if err := tokenrestore.Setup(mgr, memTokens, agentSessionReconciler, workshopReconciler); err != nil {
+		log.Error(err, "unable to set up the memory token restore")
+		os.Exit(1)
+	}
 
 	// WorkshopProbe turns a WorkshopProbe CR into a run probe: gate on the
 	// workshop:<id>#build SpiceDB tuple, gate on
@@ -2952,7 +2990,12 @@ func run(cfg *config) {
 	// wiring. Claims nothing DELIBERATELY — the bootstrap surface's
 	// relations are arbitrary and operator-supplied, so it can own none of
 	// them: see pkg/authz/spicedb/relsource and pkg/authz/spicedb/writer.go.
-	var schemaIO guardianschema.SchemaIO = spicedb.SchemaIOFor(spiceDBClient)
+	//
+	// serialSchemaIO is shared with the leader-only bootstrap seed below, so the
+	// seed's read-then-write cannot interleave with a guardian composition write
+	// (bootstrap.SerializedSchemaIO).
+	serialSchemaIO := bootstrap.NewSerializedSchemaIO(spicedb.SchemaIOFor(spiceDBClient))
+	var schemaIO guardianschema.SchemaIO = serialSchemaIO
 	guardianReconciler := guardianctrl.NewReconciler(mgr.GetClient(), schemaIO, spiceDBClient.Writer(spicedb.BootstrapSource))
 	// Reader wires SpiceDBBootstrap drift detection's read-back. spiceDBClient
 	// is the same guaranteed-non-nil *spicedb.Client as above — assigned
@@ -3057,7 +3100,7 @@ func run(cfg *config) {
 	ws.Register(webtoolcall.Path, &admission.Webhook{Handler: webtoolcall.New(dec)})
 	ws.Register(webskill.PathClusterSkill, &admission.Webhook{Handler: newClusterSkillWebhook(mgr.GetClient(), dec, operatorSAUsername)})
 	ws.Register(websession.Path, &admission.Webhook{Handler: websession.New(dec)})
-	ws.Register(webgoalexecution.Path, &admission.Webhook{Handler: &webgoalexecution.Handler{Decoder: dec, OperatorSubject: "system:serviceaccount:" + systemNS + ":spicebox-operator"}})
+	ws.Register(webgoalexecution.Path, &admission.Webhook{Handler: &webgoalexecution.Handler{Decoder: dec, OperatorSubject: "system:serviceaccount:" + systemNS + ":spicebox-operator", ChannelsdSubject: "system:serviceaccount:" + systemNS + ":spicebox-channelsd"}})
 	ws.Register(websubagentreq.Path, &admission.Webhook{Handler: websubagentreq.New(dec)})
 	ws.Register(webworkspacejob.Path, &admission.Webhook{Handler: webworkspacejob.New(mgr.GetAPIReader(), dec)})
 	// spiceDBClient is a real, non-nil *spicedb.Client here (construction
@@ -3143,6 +3186,18 @@ func run(cfg *config) {
 			// *spicedb.Client here, so assigning it directly into the Scopes
 			// interface field cannot produce a typed-nil interface either.
 			Scopes: spiceDBClient,
+			// Same reasoning again: spiceDBClient is a real, non-nil
+			// *spicedb.Client here, so assigning it directly into the
+			// AccessTokenGrants interface field cannot produce a typed-nil
+			// interface either.
+			AccessTokenGrants: spiceDBClient,
+			// systemNS (computed above, operatorNamespace(cfg.podNamespace)) is
+			// the SAME namespace webd's own --accesstoken-namespace default
+			// ("agentprimitives-system") resolves to in a standard install — the
+			// AccessToken CRs the admin Tokens page lists are the ones webd's
+			// /mcp Minter creates there, not a second, independently-configured
+			// namespace that could silently drift from it.
+			AccessTokenNamespace: systemNS,
 		})
 		if err != nil {
 			log.Error(err, "admind: construction failed")
@@ -3154,6 +3209,22 @@ func run(cfg *config) {
 		log.Info("admind token file empty; admin API disabled", "path", admindTokenFile)
 	} else {
 		log.Info("admind token not present; admin API disabled", "path", admindTokenFile)
+	}
+
+	// Leader-only bootstrap: seed the SpiceDB base schema when the datastore has
+	// none, so a bare GitOps apply (Argo/Flux, no `oap install`) is not left
+	// schema-less. A populated schema is the guardian's and is never touched
+	// here, and an unreachable SpiceDB is retried rather than returned (an error
+	// would stop the manager). The internal Secrets are minted earlier, by the
+	// pre-start bootstrap Job. A plain RunnableFunc does not implement
+	// LeaderElectionRunnable, so controller-runtime runs it only on the leader.
+	// serialSchemaIO wraps the real, non-nil *spicedb.Client (construction
+	// failure exits above) and is the same instance the guardian writes through.
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		return bootstrap.RunBootstrap(ctx, log.WithName("bootstrap"), serialSchemaIO, spicedbschema.Schema)
+	})); err != nil {
+		log.Error(err, "registering bootstrap runnable")
+		os.Exit(1)
 	}
 
 	if adm != nil {

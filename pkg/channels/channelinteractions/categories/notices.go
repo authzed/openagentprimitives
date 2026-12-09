@@ -86,6 +86,13 @@ const (
 	// non-terminal: the approval may still land.
 	StartAwaitingApproval = "start_awaiting_approval"
 
+	// SessionQueued — the session is held waiting for cluster capacity: its
+	// sandbox could not be scheduled because the cluster is full right now,
+	// and it will start by itself once room frees up (or give up at the time
+	// the notice names). Waiting, and non-terminal: the system is queueing as
+	// designed, and the reader's move is patience.
+	SessionQueued = "session_queued"
+
 	// AgentFailed — the session hit an unrecoverable fault and stopped.
 	//
 	// It reaches the user as a notice rather than as agent speech: published as
@@ -153,6 +160,12 @@ const (
 	// and the same message sent again once an administrator has fixed the agent
 	// will work. That is also why the thread is not terminal.
 	AgentUnavailable = "agent_unavailable"
+
+	// GoalApprovalExpiring — a group goal's approval runs out soon, and its
+	// managers have been asked to renew it. Routine: renewing is an ordinary
+	// approval, and nothing has failed yet; the notice carries the next step
+	// so a manager who missed the card knows how to renew.
+	GoalApprovalExpiring = "goal_approval_expiring"
 
 	// RevocationNotApplied — somebody withdrew access this session is using and
 	// the withdrawal could not be applied here, so the capability may still be
@@ -254,6 +267,7 @@ func registerNotices() {
 		// Waiting, not degraded: a parked start approval is the system
 		// working as configured, and the reader's move is patience.
 		{Name: StartAwaitingApproval, Tone: channelinteractions.ToneWaiting},
+		{Name: SessionQueued, Tone: channelinteractions.ToneWaiting},
 		{Name: ContinuationDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ForkDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ToolboxUnavailable, Tone: channelinteractions.ToneDegraded},
@@ -294,6 +308,7 @@ func registerNotices() {
 
 		// Lifecycle churn. The thread carries on either way; the reader is
 		// being kept informed, not asked for anything.
+		{Name: GoalApprovalExpiring, Tone: channelinteractions.ToneRoutine},
 		{Name: SessionContinuedInherited, Tone: channelinteractions.ToneHousekeeping},
 		{Name: ThreadTakeoverInherited, Tone: channelinteractions.ToneHousekeeping},
 		// …except this one, where history did NOT carry over. Degraded rather

@@ -544,7 +544,7 @@ func reachable(agents []workshopthreadsrv.AgentInThread, ns, class string) bool 
 //     Model absent means the tier default applies, Harness absent means
 //     ap-native.
 //   - Budget — the tier default applies.
-//   - Subagents, SubagentModes, BoundEntities (deprecated) — DROPPED. A
+//   - Subagents, SubagentModes, SubagentSelector, BoundEntities (deprecated) — DROPPED. A
 //     source class's own roster would almost certainly name classes this
 //     workshop does not have, which the AgentClass reconciler marks
 //     Valid=False for; recursively projecting a whole dependency graph is

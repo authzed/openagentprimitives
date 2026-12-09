@@ -1240,12 +1240,16 @@ func (h *Harness) startManager(t *testing.T, env *testenv.Env, spdbCli *spicedb.
 	}
 	t.Cleanup(h.runnerFactory.Shutdown)
 	if err := (&agentsessionctrl.Reconciler{
-		Client:          mgr.GetClient(),
-		APIReader:       mgr.GetAPIReader(),
-		SecretReader:    secretReader,
-		ConfigMapReader: configMapReader,
-		Tokens:          tokensReg,
-		Memory:          h.memStore,
+		Client: mgr.GetClient(),
+		// The operator answers a failed session's trigger through the same
+		// fixture provider the runner's trigger-status tools are pointed at
+		// (wireGitHubTransport sets it once FakeGitHub is up); "" until then.
+		TriggerStatusAPIBaseURL: func() string { return h.runnerFactory.TriggerStatusAPIBaseURL },
+		APIReader:               mgr.GetAPIReader(),
+		SecretReader:            secretReader,
+		ConfigMapReader:         configMapReader,
+		Tokens:                  tokensReg,
+		Memory:                  h.memStore,
 		// TokenGranter/TokenChecker: nil unless Options.WithTokenAuthz — see the
 		// var block above. Mirrors internal/cmd/operator/main.go's
 		// TokenGranter: spiceDBClient, TokenChecker: spiceDBClient wiring.
@@ -1522,7 +1526,11 @@ func (h *Harness) RestartOperator(t *testing.T) {
 	}
 
 	if err := (&agentsessionctrl.Reconciler{
-		Client:                     mgr.GetClient(),
+		Client: mgr.GetClient(),
+		// The operator answers a failed session's trigger through the same
+		// fixture provider the runner's trigger-status tools are pointed at
+		// (wireGitHubTransport sets it once FakeGitHub is up); "" until then.
+		TriggerStatusAPIBaseURL:    func() string { return h.runnerFactory.TriggerStatusAPIBaseURL },
 		APIReader:                  mgr.GetAPIReader(),
 		SecretReader:               h.secretReader,
 		ConfigMapReader:            h.configMapReader,
@@ -1625,8 +1633,8 @@ func (h *Harness) startChannelsdPlumbing(t *testing.T, mgrCtx context.Context) {
 	// AgentSession controllers above), so a SpiceDB schema mismatch
 	// surfaces here as a test failure rather than a silent deny.
 	pl := pipeline.NewPipeline(h.K8s, h.SpiceDB, mem, pubAdapter, caps)
-	pl.RecordGoalActor = func(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass, owner identity.CanonicalUserID) error {
-		return goalactor.Record(ctx, h.goalActorSigned, pkgmemory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}, goalactor.Content{Owner: owner.String(), SessionUID: string(sess.UID), ClassUID: string(class.UID)})
+	pl.RecordGoalActor = func(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass, owner identity.CanonicalUserID, inboundRef string) error {
+		return goalactor.Record(ctx, h.goalActorSigned, pkgmemory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}, goalactor.Content{Owner: owner.String(), SessionUID: string(sess.UID), ClassUID: string(class.UID), InboundRef: inboundRef})
 	}
 
 	// The durable memory facade, mirroring internal/cmd/channelsd/main.go's pl.Mem. It
@@ -1837,6 +1845,7 @@ func (h *Harness) startChannelsdPlumbing(t *testing.T, mgrCtx context.Context) {
 	if c := h.runnerFactory.preferencesChannelsdClient(); c != nil {
 		pl.PreferenceCommitter = c
 		pl.GoalConsentCommitter = c
+		pl.GroupGoalRuns = c
 		pipeline.BindGoalConsentHandler(pl)
 		pipeline.BindPreferenceCommitHandler(pl)
 	}
@@ -2123,6 +2132,9 @@ func (a *pipelineMemAdapter) Append(ctx context.Context, ns, name string, t pipe
 		// and the multiplayer-attribution assertion would test a harness
 		// artifact, not the real inbox->user Author-preservation path.
 		Author: t.Author,
+		// Same for the per-inbound ref the goal_actor attestation carries, so
+		// the runner's turn ref resolves in-process as it does deployed.
+		InboundRef: t.InboundRef,
 	}
 	return a.appenderFor(ns, name).Append(ctx, turn)
 }
@@ -2343,6 +2355,31 @@ func (h *Harness) applyManifestLabeled(yamlBlob, source string) {
 					source, gvk.Kind, obj.GetName(), err, upErr)
 			}
 		}
+		h.reapplyExplicitSpec(ctx, source, gvk, obj, raw)
+	}
+}
+
+// reapplyExplicitSpec merge-patches the manifest's own spec back onto one of
+// this project's objects after the typed write.
+//
+// The typed write drops every zero value on an omitempty field, so the API
+// server's default fills it in: `maxAutoApproveHandles: 0` written in a
+// fixture arrives as the CRD default 8. Goal execution requires that zero, and
+// no fixture could say so. The patch carries the manifest bytes as written, so
+// an explicit zero survives the way it does under kubectl apply; for a spec
+// with no explicit zero it changes nothing.
+func (h *Harness) reapplyExplicitSpec(ctx context.Context, source string, gvk *metav1.GroupVersionKind, obj client.Object, raw map[string]any) {
+	h.t.Helper()
+	spec, ok := raw["spec"]
+	if !ok || gvk.Group != spiceboxv1alpha1.GroupName {
+		return
+	}
+	patch, err := json.Marshal(map[string]any{"spec": spec})
+	if err != nil {
+		h.t.Fatalf("ApplyManifest(%s): %s/%s: encode spec patch: %v", source, gvk.Kind, obj.GetName(), err)
+	}
+	if err := h.K8s.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		h.t.Fatalf("ApplyManifest(%s): %s/%s: re-apply explicit spec: %v", source, gvk.Kind, obj.GetName(), err)
 	}
 }
 
@@ -2732,10 +2769,17 @@ func schemaHasAllRels(schema *spicedb.Schema, want []SchemaRel) bool {
 // reconcile that create triggers. Every scenario that drives traffic gates on
 // this call, so this is the one place that makes "the class is ready to serve
 // a message" true rather than merely likely. See WaitForAuthzSchema.
+//
+// Valid=True counts only when the controller stamped it for the class's
+// CURRENT generation. A test that edits a class's spec and then waits here is
+// waiting for the edit to be validated, and the Valid=True left by the apply
+// before it would otherwise satisfy the wait at once, letting the test go on
+// against a class the controller has not looked at yet.
 func (h *Harness) WaitForAgentClassValid(name string, deadline time.Duration) {
 	h.t.Helper()
 	cutoff := time.Now().Add(deadline)
 	var lastCond *metav1.Condition
+	var lastGeneration int64
 	var lastErr error
 	for time.Now().Before(cutoff) {
 		var ac spiceboxv1alpha1.AgentClass
@@ -2746,7 +2790,8 @@ func (h *Harness) WaitForAgentClassValid(name string, deadline time.Duration) {
 				spiceboxv1alpha1.AgentClassConditionValid)
 			if cond != nil {
 				lastCond = cond
-				if cond.Status == metav1.ConditionTrue {
+				lastGeneration = ac.Generation
+				if cond.Status == metav1.ConditionTrue && cond.ObservedGeneration == ac.Generation {
 					h.WaitForAuthzSchema(authzSchemaBarrier)
 					return
 				}
@@ -2761,9 +2806,9 @@ func (h *Harness) WaitForAgentClassValid(name string, deadline time.Duration) {
 		h.t.Fatalf("AgentClass %s/%s: get failed within %s: %v",
 			h.opts.Namespace, name, deadline, lastErr)
 	case lastCond != nil:
-		h.t.Fatalf("AgentClass %s/%s did not reach Valid=True within %s; last condition: status=%s reason=%s message=%q",
-			h.opts.Namespace, name, deadline,
-			lastCond.Status, lastCond.Reason, lastCond.Message)
+		h.t.Fatalf("AgentClass %s/%s did not reach Valid=True for generation %d within %s; last condition: status=%s reason=%s message=%q observedGeneration=%d",
+			h.opts.Namespace, name, lastGeneration, deadline,
+			lastCond.Status, lastCond.Reason, lastCond.Message, lastCond.ObservedGeneration)
 	default:
 		h.t.Fatalf("AgentClass %s/%s did not reach Valid=True within %s (no Valid condition ever observed — controllers may not be running)",
 			h.opts.Namespace, name, deadline)
