@@ -56,7 +56,7 @@ const slottableMemoryPermissionPrefix = "write_"
 //
 // Why this matters: ComposeSlots OWNS the permission line it composes — see
 // its doc comment — replacing whatever a fragment author wrote with
-// slot_grant_<perm>->interact + owner. That is exactly the behaviour that
+// slot_grant_<perm> + slot_grant_<perm>->interact + owner. That is exactly the behaviour that
 // makes a fragment unable to weaken who reaches a resource through an agent.
 // Pointed at a memory pool's AUDIENCE permission instead of its write
 // permission, the same replacement silently redefines who may read every
@@ -100,11 +100,25 @@ func slotGrantRelationDecl(permission string) string {
 
 // slotPermissionExpr is the expression the composer OWNS for a slot permission.
 //
+//	slot_grant_<perm>             the granted SESSION itself
 //	slot_grant_<perm>->interact   the session's member set (owner + participant - denied)
 //	owner                         direct standing on the resource itself, WHEN the
 //	                              target definition declares one
 //
-// The second leg is why approval volume stays sane: a requester who already has
+// The first leg exists for a session acting in its own right — a group goal
+// run, a userless session — whose tool calls are checked as
+// `agentsession:<ns>/<name>` (runner.sessionSelfSubject). agentsession#interact
+// never contains the session, so without this leg a grant written FOR that
+// session authorized nobody. It widens nothing else: the relation is typed
+// `agentsession with expiration` with no subject set, so it names exactly the
+// one session the tuple names — never a delegated child (nothing arrows across
+// `parent` here), never another session — and it expires with the grant. Every
+// audience question (LookupSubjects for info-leakage, approver fan-out, pt-tag
+// readers) asks for `user` subjects, so a session satisfying this leg never
+// appears in one. `denied` does not reach it, for the same structural reason
+// as agentsession#converse: denied holds people, the subject here is a session.
+//
+// The owner leg is why approval volume stays sane: a requester who already has
 // standing on the resource passes with no grant and no approval, so approval
 // fires only where the agent would exceed what the requester could do alone.
 //
@@ -119,7 +133,8 @@ func slotGrantRelationDecl(permission string) string {
 // WriteSchema — see definitionDeclaresName, which composeOneSlot calls to
 // decide hasOwner before this function ever runs.
 func slotPermissionExpr(permission string, hasOwner bool) string {
-	expr := SlotGrantRelationName(permission) + "->interact"
+	rel := SlotGrantRelationName(permission)
+	expr := rel + " + " + rel + "->interact"
 	if hasOwner {
 		expr += " + owner"
 	}
@@ -161,7 +176,7 @@ func ComposeSlots(src string, slots []SlotPair) (string, bool, []SlotPair, error
 		// A memory AUDIENCE permission (view_memory, and anything later paired
 		// with it) may never be slotted: this composer OWNS the permission line
 		// it writes, so a slot on view_memory would silently replace "who may
-		// read this pool" with the slot's interact+owner expression, changing
+		// read this pool" with the slot's grant+interact+owner expression, changing
 		// every entry's readership out from under the data with no error and no
 		// diff anyone reads. Unlike a reserved-definition slot (skipped, below),
 		// this is refused with an error: the operator asked for something that
@@ -223,8 +238,15 @@ func composeOneSlot(src string, s SlotPair) (string, bool, bool, error) {
 
 	wantRel := "    relation " + slotGrantRelationDecl(s.Permission)
 
+	// The pin relation is per resource TYPE, not per permission: every
+	// permission of a single-occupancy slot shares one pin. Emitted for every
+	// slot resource (multi included) because its presence enforces nothing —
+	// enforcement is entirely write-time — and composing it unconditionally
+	// keeps occupancy out of the cross-class slot-pair union.
+	wantPin := "    relation " + authz.SlotPinRelationName + ": agentsession"
+
 	var kept []string
-	hasRel, hasPerm := false, false
+	hasRel, hasPerm, hasPin := false, false, false
 	permLine := regexp.MustCompile(`^\s*permission\s+` + regexp.QuoteMeta(s.Permission) + `\s*=`)
 
 	// The composer is about to unconditionally overwrite the line permLine
@@ -272,6 +294,9 @@ func composeOneSlot(src string, s SlotPair) (string, bool, bool, error) {
 		case trimmed == strings.TrimSpace(wantRel):
 			hasRel = true
 			kept = append(kept, wantRel)
+		case trimmed == strings.TrimSpace(wantPin):
+			hasPin = true
+			kept = append(kept, wantPin)
 		case permLine.MatchString(line):
 			// The composer owns this line: whatever the author wrote is
 			// replaced, which is what removes a wildcard leaf.
@@ -282,8 +307,15 @@ func composeOneSlot(src string, s SlotPair) (string, bool, bool, error) {
 		}
 	}
 
+	var toInsertAfterHeader []string
 	if !hasRel {
-		kept = insertAfterDefinitionHeader(kept, wantRel)
+		toInsertAfterHeader = append(toInsertAfterHeader, wantRel)
+	}
+	if !hasPin {
+		toInsertAfterHeader = append(toInsertAfterHeader, wantPin)
+	}
+	if len(toInsertAfterHeader) > 0 {
+		kept = insertAfterDefinitionHeader(kept, toInsertAfterHeader...)
 	}
 	if !hasPerm {
 		// BEFORE the closing brace. Appending to the block's lines put the
@@ -301,19 +333,22 @@ func composeOneSlot(src string, s SlotPair) (string, bool, bool, error) {
 	return src[:start] + rebuilt + src[end:], true, false, nil
 }
 
-// insertAfterDefinitionHeader places a relation immediately after the
-// `definition X {` line, so relations stay grouped above permissions the way a
-// hand-written schema reads.
-func insertAfterDefinitionHeader(lines []string, relation string) []string {
+// insertAfterDefinitionHeader places one or more relations immediately after
+// the `definition X {` line, so relations stay grouped above permissions the
+// way a hand-written schema reads. Variadic so a caller inserting more than
+// one missing relation in the same pass (the grant relation and the pin) gets
+// them placed together, in the order given, rather than one push reordering
+// the other.
+func insertAfterDefinitionHeader(lines []string, relations ...string) []string {
 	for i, l := range lines {
 		if strings.HasSuffix(strings.TrimSpace(l), "{") {
-			out := make([]string, 0, len(lines)+1)
+			out := make([]string, 0, len(lines)+len(relations))
 			out = append(out, lines[:i+1]...)
-			out = append(out, relation)
+			out = append(out, relations...)
 			return append(out, lines[i+1:]...)
 		}
 	}
-	return append(lines, relation)
+	return append(lines, relations...)
 }
 
 // definitionBlockBounds returns the [start,end) offsets of `definition <name> {

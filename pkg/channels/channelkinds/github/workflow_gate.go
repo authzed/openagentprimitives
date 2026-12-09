@@ -61,7 +61,7 @@ type workflowProvider interface {
 	Runs(context.Context, string, string, string) ([]workflowRun, error)
 }
 
-func (receiver) DeferWebhook(ch *api.Channel, event string) bool {
+func (receiver) RequiresAdmission(ch *api.Channel, event string) bool {
 	return ch.Spec.GitHub != nil && ch.Spec.GitHub.Trigger != nil && event == "workflow_run"
 }
 func translateWorkflow(ch *api.Channel, r channelkinds.WebhookRequest) (*channelkinds.WebhookInbound, error) {
@@ -88,7 +88,7 @@ func translateWorkflow(ch *api.Channel, r channelkinds.WebhookRequest) (*channel
 	}
 	return &channelkinds.WebhookInbound{Event: "workflow_run", ChannelKey: fmt.Sprintf("workflow:%s@%s", ev.Repository.FullName, ev.Run.HeadSHA), AuthzSubject: ch.Spec.AuthzSubject}, nil
 }
-func (receiverInstance receiver) AdmitWebhook(ctx context.Context, ch *api.Channel, secrets channelkinds.WebhookSecrets, event string, body []byte) (channelkinds.WebhookAdmission, error) {
+func (receiverInstance receiver) AdmitWebhook(ctx context.Context, ch *api.Channel, secrets channelkinds.WebhookSecrets, event string, body []byte, providerAPIBaseURL string) (channelkinds.WebhookAdmission, error) {
 	if event != "workflow_run" {
 		return channelkinds.WebhookAdmission{Done: true, Reason: "event no longer configured"}, nil
 	}
@@ -100,7 +100,7 @@ func (receiverInstance receiver) AdmitWebhook(ctx context.Context, ch *api.Chann
 	if parseErr != nil || installation <= 0 || delivery.Installation.ID != installation {
 		return channelkinds.WebhookAdmission{}, fmt.Errorf("workflow delivery installation does not match bound credentials")
 	}
-	minted, err := githubapp.NewHTTPMinter().Mint(ctx, githubapp.MintRequest{AppID: string(secrets.Data["app-id"]), InstallationID: string(secrets.Data["installation-id"]), PrivateKeyPEM: secrets.Data["private-key"]})
+	minted, err := githubapp.NewHTTPMinter(githubapp.WithBaseURL(minterBaseURL(providerAPIBaseURL))).Mint(ctx, githubapp.MintRequest{AppID: string(secrets.Data["app-id"]), InstallationID: string(secrets.Data["installation-id"]), PrivateKeyPEM: secrets.Data["private-key"]})
 	if err != nil {
 		return channelkinds.WebhookAdmission{}, fmt.Errorf("workflow readiness token: %w", err)
 	}
@@ -108,7 +108,7 @@ func (receiverInstance receiver) AdmitWebhook(ctx context.Context, ch *api.Chann
 	if err != nil {
 		return channelkinds.WebhookAdmission{}, err
 	}
-	return admitWorkflow(ctx, ch, body, &httpWorkflowProvider{token: string(minted.AccessToken.UnderlyingValue()), baseURL: "https://api.github.com", client: &http.Client{Timeout: 30 * time.Second}}, classIdentity)
+	return admitWorkflow(ctx, ch, body, &httpWorkflowProvider{token: string(minted.AccessToken.UnderlyingValue()), baseURL: minterBaseURL(providerAPIBaseURL), client: &http.Client{Timeout: 30 * time.Second}}, classIdentity)
 }
 
 func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider workflowProvider, classIdentities ...workflowClassIdentity) (channelkinds.WebhookAdmission, error) {
@@ -222,14 +222,13 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 		if err != nil {
 			return channelkinds.WebhookAdmission{}, err
 		}
-		external := map[string]string{"trigger_revision": pr.PullRequest.Head.SHA, "trigger_cohort": cohort, "origin_url": pr.PullRequest.HTMLURL, "workflow_runs": string(snapshot), "trigger_agentclass_generation": strconv.FormatInt(classIdentity.Generation, 10)}
-		annotations := map[string]string{}
-		if pr.PullRequest.User.ID > 0 {
-			annotations[api.AnnotationTriggerOwnerSubject] = fmt.Sprintf("github_user:%d#user", pr.PullRequest.User.ID)
-		}
+		// Who owns the session and where it links back to are not set here:
+		// the admission queue derives both from this context through the same
+		// receiver capabilities every other webhook-started session uses.
+		external := map[string]string{"trigger_revision": pr.PullRequest.Head.SHA, "trigger_cohort": cohort, "workflow_runs": string(snapshot), "trigger_agentclass_generation": strconv.FormatInt(classIdentity.Generation, 10)}
 		// Repository-authored text remains inside renderPrompt's untrusted block.
-		prompt := renderPrompt(pr) + "\n\nAll configured workflows are terminal. Provider-verified workflow snapshot (run IDs, attempts, conclusions):\n" + string(snapshot) + "\nUse artifacts from these exact runs/attempts; never execute artifact content."
-		result.Ready = append(result.Ready, channelkinds.AdmittedWebhook{ChannelKey: formatChannelKey(ev.Repository.FullName, pr.Number) + "@" + cohort, MessageText: prompt, ContextEvent: "pull_request", Context: contextBody, External: external, PreTurnAnnotations: annotations})
+		prompt := renderPrompt(pr, false) + "\n\nAll configured workflows are terminal. Provider-verified workflow snapshot (run IDs, attempts, conclusions):\n" + string(snapshot) + "\nUse artifacts from these exact runs/attempts; never execute artifact content."
+		result.Ready = append(result.Ready, channelkinds.AdmittedWebhook{ChannelKey: formatChannelKey(ev.Repository.FullName, pr.Number) + "@" + cohort, MessageText: prompt, ContextEvent: "pull_request", Context: contextBody, External: external})
 	}
 	return result, nil
 }

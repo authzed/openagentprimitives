@@ -135,3 +135,28 @@ func TestSessionOpening(t *testing.T) {
 		})
 	}
 }
+
+// TestHasSessionOpening pins the question every consumer of an opening line
+// asks: was THIS session given one. It reads the session, never its kind.
+func TestHasSessionOpening(t *testing.T) {
+	withOpening := func(text string) *spiceboxv1alpha1.AgentSession {
+		return &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{spiceboxv1alpha1.AnnotationSessionOpening: text},
+		}}
+	}
+	cases := []struct {
+		name string
+		sess *spiceboxv1alpha1.AgentSession
+		want bool
+	}{
+		{name: "stamped with a line: has an opening", sess: withOpening("Scheduled run of weekly-digest (168h)"), want: true},
+		{name: "no annotations at all: none", sess: &spiceboxv1alpha1.AgentSession{}},
+		{name: "blank line: none, matching SessionOpening which never returns one", sess: withOpening("  ")},
+		{name: "nil session: none", sess: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, outputbind.HasSessionOpening(tc.sess))
+		})
+	}
+}

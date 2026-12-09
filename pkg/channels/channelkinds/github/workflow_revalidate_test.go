@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -97,6 +98,98 @@ func TestTriggerConclusionRefusesStaleReportAndAllowsNeutralClosure(t *testing.T
 				require.Error(t, err)
 				require.Zero(t, writes)
 			}
+		})
+	}
+}
+
+// A cohort's check run is held to the same rule as a pull request's: a round
+// that could not finish never replaces a completed result that blocks a
+// required check. Superseded or not, closing the claim must not turn a red
+// run neutral, so the refusal comes back as the kept answer and nothing is
+// written.
+func TestTriggerConclusion_SupersededCohortStillKeepsABlockingResult(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		supersede  bool
+		conclusion string
+		wantKept   bool
+	}{
+		{name: "current cohort over problems_found: kept, nothing written", conclusion: "action_required", wantKept: true},
+		{name: "superseded cohort over problems_found: kept, nothing written", supersede: true, conclusion: "action_required", wantKept: true},
+		{name: "superseded cohort over a passing result: closed as could_not_finish", supersede: true, conclusion: "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					fmt.Fprintf(w, `{"total_count":1,"check_runs":[{"id":1,"name":"check","external_id":"cohort","head_sha":"source","status":"completed","conclusion":%q}]}`, tc.conclusion)
+					return
+				}
+				writes++
+				fmt.Fprint(w, `{"id":1}`)
+			}))
+			defer server.Close()
+			surface := &checkRunSurface{
+				repo: checkruns.Repo{Owner: "synthetic", Name: "unit"}, number: 7, name: "check",
+				revision: "source", cohort: "cohort", minter: revalidationMinter{},
+				api: checkruns.New(checkruns.WithBaseURL(server.URL)),
+				revalidate: func(context.Context, string) error {
+					if tc.supersede {
+						return fmt.Errorf("superseded")
+					}
+					return nil
+				},
+			}
+			err := surface.Conclude(context.Background(), channelkinds.TriggerConclusion{
+				Outcome: channelkinds.TriggerOutcomeCouldNotFinish, Summary: "Synthetic result",
+			})
+			if !tc.wantKept {
+				require.NoError(t, err)
+				assert.Equal(t, 1, writes)
+				return
+			}
+			var kept *channelkinds.TriggerAnswerKeptError
+			require.ErrorAs(t, err, &kept)
+			assert.Equal(t, channelkinds.TriggerOutcomeProblemsFound, kept.Kept)
+			assert.Zero(t, writes, "a kept answer writes nothing to the provider")
+		})
+	}
+}
+
+// A binding that names a cohort in one place and not the other is refused
+// rather than read as a pull-request binding, which would address the head
+// commit's run: another session's.
+func TestTriggerSurface_PartialCohortBindingIsRefused(t *testing.T) {
+	cohort, revision := fmt.Sprintf("%064d", 1), fmt.Sprintf("%040d", 2)
+	ch := gateHTTPChannel()
+	ch.Name, ch.Namespace = "input", "default"
+	secrets := channelkinds.WebhookSecrets{Data: map[string][]byte{
+		"app-id": []byte("1"), "installation-id": []byte("1"), "private-key": []byte("unused: nothing is minted before a call"),
+	}}
+	for _, tc := range []struct {
+		name     string
+		key      string
+		external map[string]string
+		wantErr  bool
+	}{
+		{name: "no cohort anywhere: a pull-request binding", key: "pr:synthetic/unit#7"},
+		{name: "cohort in key and external, with revision: bound", key: "pr:synthetic/unit#7@" + cohort,
+			external: map[string]string{"trigger_cohort": cohort, "trigger_revision": revision}},
+		{name: "cohort in key only: refused", key: "pr:synthetic/unit#7@" + cohort, wantErr: true},
+		{name: "cohort in external only: refused", key: "pr:synthetic/unit#7",
+			external: map[string]string{"trigger_cohort": cohort, "trigger_revision": revision}, wantErr: true},
+		{name: "key and external disagree: refused", key: "pr:synthetic/unit#7@" + cohort,
+			external: map[string]string{"trigger_cohort": fmt.Sprintf("%064d", 3), "trigger_revision": revision}, wantErr: true},
+		{name: "cohort without a revision: refused", key: "pr:synthetic/unit#7@" + cohort,
+			external: map[string]string{"trigger_cohort": cohort}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Kind{}.TriggerSurface(ch, &api.ChannelBinding{Key: tc.key, External: tc.external}, secrets, channelkinds.TriggerStatusOptions{})
+			if tc.wantErr {
+				require.ErrorContains(t, err, "CI-cohort binding")
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

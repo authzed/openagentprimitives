@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -53,6 +54,26 @@ type Queue struct {
 	Admit   func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error)
 	Deliver func(context.Context, channelkinds.InboundEvent) error
 	Now     func() time.Time
+	// ProviderAPIBaseURL overrides the provider's API host for admission.
+	// Empty in production; a test points it at a stand-in.
+	ProviderAPIBaseURL string
+	// Receiver resolves a Channel's webhook receiver. Nil in production, where
+	// the channel-kind registry answers; a test supplies its own.
+	Receiver func(*api.Channel) (channelkinds.WebhookReceiver, bool)
+}
+
+// receiver is the one route from a Channel to its kind's webhook receiver, so
+// admission and the trigger-owner derivation ask the same object.
+func (q *Queue) receiver(ch *api.Channel) (channelkinds.WebhookReceiver, bool) {
+	if q.Receiver != nil {
+		return q.Receiver(ch)
+	}
+	kind, ok := registry.Get(ch.Spec.Kind)
+	if !ok {
+		return nil, false
+	}
+	recv := kind.WebhookReceiver(channelkinds.Deps{K8sClient: q.Client})
+	return recv, recv != nil
 }
 
 func (q *Queue) Run(ctx context.Context) {
@@ -175,19 +196,19 @@ func (q *Queue) processRecord(ctx context.Context, record *api.WebhookAdmission)
 	return nil
 }
 func (q *Queue) admit(ctx context.Context, ch *api.Channel, event string, body []byte) (channelkinds.WebhookAdmission, error) {
-	kind, ok := registry.Get(ch.Spec.Kind)
+	recv, ok := q.receiver(ch)
 	if !ok {
-		return channelkinds.WebhookAdmission{}, fmt.Errorf("unknown channel kind %q", ch.Spec.Kind)
+		return channelkinds.WebhookAdmission{}, fmt.Errorf("channel kind %q has no webhook receiver", ch.Spec.Kind)
 	}
-	receiver, ok := kind.WebhookReceiver(channelkinds.Deps{K8sClient: q.Client}).(channelkinds.DeferredWebhookReceiver)
-	if !ok || !receiver.DeferWebhook(ch, event) {
+	receiver, ok := recv.(channelkinds.WebhookAdmissionReceiver)
+	if !ok || !receiver.RequiresAdmission(ch, event) {
 		return channelkinds.WebhookAdmission{Done: true, Reason: "channel no longer defers this event"}, nil
 	}
 	var secret core.Secret
 	if err := q.Client.Get(ctx, client.ObjectKey{Namespace: ch.Namespace, Name: ch.Spec.CredentialsRef.SecretName}, &secret); err != nil {
 		return channelkinds.WebhookAdmission{}, err
 	}
-	return receiver.AdmitWebhook(ctx, ch, channelkinds.WebhookSecrets{Data: secret.Data}, event, body)
+	return receiver.AdmitWebhook(ctx, ch, channelkinds.WebhookSecrets{Data: secret.Data}, event, body, q.ProviderAPIBaseURL)
 }
 func (q *Queue) deliverCohort(ctx context.Context, ch *api.Channel, record *api.WebhookAdmission, ready channelkinds.AdmittedWebhook) error {
 	claim := &api.WebhookAdmission{ObjectMeta: meta.ObjectMeta{Namespace: ch.Namespace, Name: objectName("cohort", string(ch.UID)+"\x00"+ready.ChannelKey), Labels: map[string]string{queueLabel: "cohort"}, OwnerReferences: record.OwnerReferences}, Spec: api.WebhookAdmissionSpec{RecordType: "cohort", ChannelName: ch.Name, ChannelUID: ch.UID, EnqueuedAt: meta.Now()}}
@@ -224,12 +245,9 @@ func (q *Queue) deliverCohort(ctx context.Context, ch *api.Channel, record *api.
 		if q.Deliver == nil {
 			return fmt.Errorf("deferred webhook delivery is not configured")
 		}
-		annotations := make(map[string]string, len(ready.PreTurnAnnotations)+1)
-		for key, value := range ready.PreTurnAnnotations {
-			annotations[key] = value
-		}
+		annotations, external := q.triggerProvenance(ch, ready)
 		annotations[channelUIDAnnotation] = string(ch.UID)
-		err = q.Deliver(ctx, channelkinds.InboundEvent{Channel: ch, ChannelKey: ready.ChannelKey, MessageText: ready.MessageText, AuthzSubject: ch.Spec.AuthzSubject, RawDelivery: record.Spec.Body, DeliveryEvent: record.Spec.Event, TriggerContext: ready.Context, TriggerContextEvent: ready.ContextEvent, External: ready.External, PreTurnAnnotations: annotations})
+		err = q.Deliver(ctx, channelkinds.InboundEvent{Channel: ch, ChannelKey: ready.ChannelKey, MessageText: ready.MessageText, AuthzSubject: ch.Spec.AuthzSubject, RawDelivery: record.Spec.Body, DeliveryEvent: record.Spec.Event, TriggerContext: ready.Context, TriggerContextEvent: ready.ContextEvent, External: external, PreTurnAnnotations: annotations})
 		if err != nil {
 			claim.Status.LeaseUntil = meta.Time{}
 			if updateErr := q.Client.Status().Update(ctx, claim); updateErr != nil {
@@ -241,6 +259,46 @@ func (q *Queue) deliverCohort(ctx context.Context, ch *api.Channel, record *api.
 	claim.Status.Phase = "done"
 	claim.Status.LeaseUntil = meta.Time{}
 	return q.Client.Status().Update(ctx, claim)
+}
+
+// triggerProvenance derives who an admitted delivery's session is owned by and
+// where it came from, the same way the undeferred webhook path does: through
+// the receiver's optional trigger-owner and origin-URL capabilities, read off
+// the admitted context. Sharing that derivation is what keeps an admitted
+// session from naming an owner while leaving out whether the provider vouches
+// for them, which readers of that annotation take as "untrusted".
+//
+// Both are additions to the session and never a gate on it, so a derivation
+// failure is logged and the delivery goes ahead without the value. What the
+// receiver set itself is kept, except where a derived value has the same key.
+func (q *Queue) triggerProvenance(ch *api.Channel, ready channelkinds.AdmittedWebhook) (annotations, external map[string]string) {
+	annotations = make(map[string]string, len(ready.PreTurnAnnotations)+3)
+	maps.Copy(annotations, ready.PreTurnAnnotations)
+	external = maps.Clone(ready.External)
+	recv, ok := q.receiver(ch)
+	if !ok {
+		return annotations, external
+	}
+	owner, err := channelkinds.TriggerOwnerAnnotations(recv, ch, ready.ContextEvent, ready.Context)
+	if err != nil {
+		q.Logger.Info("webhook admission: trigger owner derivation failed; session starts without a trigger-owner grant or with the owner untrusted",
+			"namespace", ch.Namespace, "channel", ch.Name, "key", ready.ChannelKey, "err", err.Error())
+	}
+	maps.Copy(annotations, owner)
+	if op, ok := recv.(channelkinds.TriggerOriginURLProvider); ok {
+		u, has, err := op.TriggerOriginURL(ch, ready.ContextEvent, ready.Context)
+		switch {
+		case err != nil:
+			q.Logger.Info("webhook admission: origin url derivation failed; session input binding will have no origin link",
+				"namespace", ch.Namespace, "channel", ch.Name, "key", ready.ChannelKey, "err", err.Error())
+		case has:
+			if external == nil {
+				external = map[string]string{}
+			}
+			external["origin_url"] = u
+		}
+	}
+	return annotations, external
 }
 
 func (q *Queue) now() time.Time {

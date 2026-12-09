@@ -26,7 +26,6 @@ package channelwebhook
 import (
 	"encoding/json"
 	"errors"
-	"github.com/authzed/openagentprimitives/pkg/channels/webhookqueue"
 	"io"
 	"net/http"
 
@@ -38,6 +37,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	kindregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
+	"github.com/authzed/openagentprimitives/pkg/channels/webhookqueue"
 	"github.com/authzed/openagentprimitives/pkg/web/webui"
 )
 
@@ -67,6 +67,19 @@ type UI struct {
 	k8s      client.Client
 	publish  func(subject string, payload []byte) error
 	kindDeps channelkinds.Deps
+
+	// providerAPIBaseURL is handed to a receiver's ReportDeferral. Empty in
+	// production: the kind's real provider. Set by WithProviderAPIBaseURL.
+	providerAPIBaseURL string
+}
+
+// Option configures the plug-in beyond its two required dependencies.
+type Option func(*UI)
+
+// WithProviderAPIBaseURL points provider API calls the route makes on a
+// kind's behalf (reporting a deferred delivery) at a stand-in server.
+func WithProviderAPIBaseURL(u string) Option {
+	return func(ui *UI) { ui.providerAPIBaseURL = u }
 }
 
 // New constructs the channelwebhook plug-in. Both k8s and publish are
@@ -74,14 +87,14 @@ type UI struct {
 // func would nil-panic the first time a verified delivery reached step 7.
 // Refusing here — once, at webd startup — is the fail-closed alternative to
 // discovering either gap on the first live GitHub delivery.
-func New(k8s client.Client, publish func(subject string, payload []byte) error) (webui.WebUI, error) {
+func New(k8s client.Client, publish func(subject string, payload []byte) error, opts ...Option) (webui.WebUI, error) {
 	if k8s == nil {
 		return nil, errors.New("channelwebhook: k8s client is required")
 	}
 	if publish == nil {
 		return nil, errors.New("channelwebhook: NATS publish func is required")
 	}
-	return &UI{
+	ui := &UI{
 		k8s:     k8s,
 		publish: publish,
 		// kindDeps is the construction-time context handed to
@@ -90,7 +103,11 @@ func New(k8s client.Client, publish func(subject string, payload []byte) error) 
 		// per call (see channelkinds.WebhookReceiver), since one kind's
 		// receiver serves every Channel of that kind.
 		kindDeps: channelkinds.Deps{K8sClient: k8s, NATSPublish: publish},
-	}, nil
+	}
+	for _, o := range opts {
+		o(ui)
+	}
+	return ui, nil
 }
 
 func (u *UI) Name() string { return "channelwebhook" }
@@ -229,15 +246,27 @@ func (u *UI) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if inb == nil {
+		// A deferred delivery answers the same 204: the deferral already
+		// happened, and a retry would defer again. Reporting it is the only
+		// trace a person waiting on the PR gets, so a failure is logged.
+		if rep, ok := rcv.(channelkinds.WebhookDeferralReporter); ok {
+			if err := rep.ReportDeferral(ctx, &ch, channelkinds.WebhookSecrets{Data: sec.Data}, req, u.providerAPIBaseURL); err != nil {
+				logger.Info("webhook: deferred delivery could not be reported to the provider",
+					"kind", kindName, "ns", ns, "channel", chName, "deliveryID", deliveryID, "err", err.Error())
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
-	// Deferred receivers persist before acknowledging; provider API work runs
-	// in channelsd and may wait across process restarts without an agent.
-	if deferred, ok := rcv.(channelkinds.DeferredWebhookReceiver); ok && deferred.DeferWebhook(&ch, inb.Event) {
+	// A delivery its receiver wants admitted first is persisted before it is
+	// acknowledged, instead of being published: whether it starts a session
+	// is decided later, in channelsd, against the provider's API, and may
+	// take longer than any process stays up. This is not the deferral
+	// reported above — that delivery starts nothing; this one may.
+	if adm, ok := rcv.(channelkinds.WebhookAdmissionReceiver); ok && adm.RequiresAdmission(&ch, inb.Event) {
 		if err := webhookqueue.Enqueue(ctx, u.k8s, &ch, inb.Event, body); err != nil {
-			logger.Info("webhook: durable admission failed", "ns", ns, "channel", chName, "err", err.Error())
+			logger.Info("webhook: durable admission failed", "kind", kindName, "ns", ns, "channel", chName, "deliveryID", deliveryID, "err", err.Error())
 			http.Error(w, "durable admission unavailable", http.StatusServiceUnavailable)
 			return
 		}

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -242,6 +243,50 @@ func TestBuildChild_Closure_StampsChildWithParentsDelegationRoot(t *testing.T) {
 	require.NotNil(t, child.Labels, "buildChild must stamp the delegation-root label")
 	assert.Equal(t, "demo-root", child.Labels[v1.LabelDelegationRoot],
 		"the child inherits the parent's tree root, not the parent's own name")
+}
+
+// A child's name is derived from its request's, and the request's from its
+// parent's, so at the longest names the child no longer spells its parent out.
+// The link must survive that: spec.parent carries the parent's full name, the
+// child is owned by the request, and every label the child carries (the tree
+// root among them, which other code reads back as a session name) is valid.
+func TestBuildChild_StaysTiedToItsParentAtTheLongestNames(t *testing.T) {
+	cases := []struct {
+		name       string
+		parentName string
+	}{
+		{name: "short parent", parentName: "demo-parent"},
+		{name: "44-byte parent, the longest named in full", parentName: strings.Repeat("a", 44)},
+		{name: "45-byte parent", parentName: strings.Repeat("a", 45)},
+		{name: "63-byte parent, the longest session name", parentName: strings.Repeat("a", v1.AgentSessionNameMaxLength)},
+	}
+	for _, tc := range cases {
+		for _, mode := range []string{v1.SubagentModeSingleTurn, v1.SubagentModeTask, v1.SubagentModeAttended} {
+			t.Run(tc.name+", mode "+mode, func(t *testing.T) {
+				r, _ := newReconciler(t)
+				// What the API server makes of the delegate tool's generateName.
+				sr := request(t, v1.SubagentRequestGenerateName(tc.parentName)+"x7k2p", tc.parentName, "demo-coder")
+				sr.Spec.Mode = mode
+				parent := parentSession(t, tc.parentName, "demo-lead")
+
+				child := r.buildChild(sr, parent, parent)
+
+				assert.LessOrEqual(t, len(child.Name), v1.AgentSessionNameMaxLength)
+				assert.Empty(t, validation.IsDNS1123Label(child.Name), "child name %q must be a DNS label", child.Name)
+				for k, val := range child.Labels {
+					assert.Empty(t, validation.IsValidLabelValue(val), "label %s=%q must be a valid label value", k, val)
+				}
+				require.NotNil(t, child.Spec.Parent, "the child must name its parent")
+				assert.Equal(t, v1.NamespacedRef{Namespace: "ns", Name: tc.parentName}, *child.Spec.Parent,
+					"spec.parent carries the parent's full name whatever the child's own name had to become")
+				assert.Equal(t, tc.parentName, child.Labels[v1.LabelDelegationRoot],
+					"the tree root is read back as a session name, so it must be the name itself")
+				require.Len(t, child.OwnerReferences, 1)
+				assert.Equal(t, sr.Name, child.OwnerReferences[0].Name)
+				assert.Equal(t, tc.parentName, sr.Spec.Parent.Name)
+			})
+		}
+	}
 }
 
 func TestReconcile_WritesTheLineageTuple(t *testing.T) {
@@ -1083,4 +1128,18 @@ func childSession(t *testing.T, name, class string, status v1.AgentSessionStatus
 		Spec:       v1.AgentSessionSpec{Class: class, Prompt: v1.PromptSource{Inline: "do the thing"}},
 		Status:     status,
 	}
+}
+
+func TestGoalExecutionCannotDelegate(t *testing.T) {
+	parent := parentSession(t, "goal-parent", "demo-lead")
+	parent.Spec.GoalExecution = &v1.GoalExecutionReference{GoalID: "goal", OccurrenceID: "occurrence", GoalRevision: 3, ConsentDigest: "digest"}
+	r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-coder"), childClass(t, "demo-coder"), parent, request(t, "goal-request", "goal-parent", "demo-coder"))
+	reconcileOnce(t, r, "goal-request")
+	var result v1.SubagentRequest
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "goal-request"}, &result))
+	assert.Equal(t, v1.SubagentRequestPhaseDenied, result.Status.Phase)
+	assert.Contains(t, result.Status.Determination, "cannot delegate")
+	var sessions v1.AgentSessionList
+	require.NoError(t, c.List(context.Background(), &sessions))
+	assert.Len(t, sessions.Items, 1)
 }

@@ -7,6 +7,6 @@ constraints:
   - cel: "!call.hasFlag('method') && !call.hasFlag('field') && !call.hasFlag('raw-field') && !call.hasFlag('input') && !call.hasFlag('hostname') && !call.positional['endpoint'].matches('(^|/)[.][.]?(/|$)') && call.positional['endpoint'].matches('^repos/[^/]+/[^/]+(/commits(/[0-9a-f]+)?|/compare/[0-9a-f]+[.][.][.][0-9a-f]+)?$')"
     message: "Only GET repository metadata, commits, and comparisons. Do not pass method/body/hostname flags; GitHub defaults to GET."
   - cel: "config.allowedRepos.exists(r, glob.match('https://github.com/' + r, call.resourceId))"
-    message: "The repository must be one of codecovbot's configured test targets."
+    message: "The repository must be one of this agent's configured targets."
 sensitive:
   env: [GITHUB_TOKEN]

@@ -6,12 +6,13 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
@@ -62,14 +63,53 @@ func (Kind) TriggerSurface(
 	if err != nil {
 		return nil, fmt.Errorf("github: Channel %s/%s: %w", ch.Namespace, ch.Name, err)
 	}
+	surface, err := newCheckRunSurface(ch, checkruns.Repo{Owner: owner, Name: repo}, number, secrets, opts.ProviderAPIBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := surface.bindCohort(ch, b, opts); err != nil {
+		return nil, err
+	}
+	return surface, nil
+}
 
+// bindCohort pins the surface to the workflow cohort a binding names, when it
+// names one. A session started by a set of completed workflow runs answers for
+// the exact revision those runs tested, on a check run of its own, rather than
+// for whatever the pull request's head is by the time it concludes.
+//
+// The cohort is stated twice on such a binding — in its key and in its
+// external facts — and both were written by this kind's own admission. They
+// are required to agree, and a binding that carries only part of the set is
+// refused rather than read as an ordinary pull-request binding: falling back
+// would address the head commit's run, which is another session's.
+func (s *checkRunSurface) bindCohort(ch *spiceboxv1alpha1.Channel, b *spiceboxv1alpha1.ChannelBinding, opts channelkinds.TriggerStatusOptions) error {
 	revision, cohort := b.External["trigger_revision"], b.External["trigger_cohort"]
 	_, keyCohort, hasCohort := strings.Cut(b.Key, "@")
-	if hasCohort || revision != "" || cohort != "" {
-		if !hasCohort || !checkCohortPattern.MatchString(cohort) || cohort != keyCohort || !checkRevisionPattern.MatchString(revision) {
-			return nil, fmt.Errorf("github: CI-cohort binding needs matching cohort key and immutable revision")
-		}
+	if !hasCohort && revision == "" && cohort == "" {
+		return nil
 	}
+	if !hasCohort || !checkCohortPattern.MatchString(cohort) || cohort != keyCohort || !checkRevisionPattern.MatchString(revision) {
+		return fmt.Errorf("github: CI-cohort binding needs matching cohort key and immutable revision")
+	}
+	s.revision, s.cohort = revision, cohort
+	if opts.Reader == nil {
+		return nil
+	}
+	reader, channel, binding, apiBaseURL := opts.Reader, client.ObjectKeyFromObject(ch), *b, minterBaseURL(opts.ProviderAPIBaseURL)
+	s.revalidate = func(ctx context.Context, token string) error {
+		return revalidateWorkflowCohort(ctx, reader, channel, &binding, &httpWorkflowProvider{
+			token: token, baseURL: apiBaseURL, client: &http.Client{Timeout: 30 * time.Second},
+		})
+	}
+	return nil
+}
+
+// newCheckRunSurface builds the surface for one pull request's check run.
+// Shared by TriggerSurface (a session's binding) and ReportDeferral (a
+// delivery that started no session), so both name, authenticate and address
+// the same run the same way. ch.Spec.GitHub must be non-nil.
+func newCheckRunSurface(ch *spiceboxv1alpha1.Channel, repo checkruns.Repo, number int, secrets channelkinds.WebhookSecrets, apiBaseURL string) (*checkRunSurface, error) {
 	appID := string(secrets.Data["app-id"])
 	privateKey := secrets.Data["private-key"]
 	installationID := string(secrets.Data["installation-id"])
@@ -91,36 +131,26 @@ func (Kind) TriggerSurface(
 			ch.Namespace, ch.Name, strings.Join(missing, ", "))
 	}
 
-	var revalidate func(context.Context, string) error
-	if cohort != "" && opts.K8sClient != nil {
-		bindingCopy := *b
-		revalidate = func(ctx context.Context, token string) error {
-			return revalidateWorkflowCohort(ctx, opts.K8sClient, client.ObjectKeyFromObject(ch), &bindingCopy, &httpWorkflowProvider{token: token, baseURL: providerAPIBaseURL(opts), client: &http.Client{Timeout: 30 * time.Second}})
-		}
-	}
 	return &checkRunSurface{
-		repo:           checkruns.Repo{Owner: owner, Name: repo},
+		repo:           repo,
 		number:         number,
 		name:           checkRunName(ch),
-		revision:       revision,
-		cohort:         cohort,
-		revalidate:     revalidate,
 		appID:          appID,
 		privateKey:     privateKey,
 		installationID: installationID,
-		minter:         githubapp.NewHTTPMinter(githubapp.WithBaseURL(providerAPIBaseURL(opts))),
-		api:            checkruns.New(checkruns.WithBaseURL(opts.ProviderAPIBaseURL)),
+		minter:         githubapp.NewHTTPMinter(githubapp.WithBaseURL(minterBaseURL(apiBaseURL))),
+		api:            checkruns.New(checkruns.WithBaseURL(apiBaseURL)),
 	}, nil
 }
 
-// providerAPIBaseURL resolves the minter's host. The minter's own default is
-// the real API, and its WithBaseURL takes the value verbatim, so an empty
+// minterBaseURL resolves the minter's host. The minter's own default is the
+// real API, and its WithBaseURL takes the value verbatim, so an empty
 // override has to be turned back into "leave the default alone" here.
-func providerAPIBaseURL(opts channelkinds.TriggerStatusOptions) string {
-	if opts.ProviderAPIBaseURL == "" {
+func minterBaseURL(apiBaseURL string) string {
+	if apiBaseURL == "" {
 		return "https://api.github.com"
 	}
-	return opts.ProviderAPIBaseURL
+	return apiBaseURL
 }
 
 // checkRunName is the name the check run carries on the pull request.
@@ -139,12 +169,20 @@ func checkRunName(ch *spiceboxv1alpha1.Channel) string {
 
 // checkRunSurface is one pull request's check run, as this kind reports on it.
 type checkRunSurface struct {
-	revalidate func(context.Context, string) error
-	repo       checkruns.Repo
-	number     int
-	name       string
-	revision   string
-	cohort     string
+	repo   checkruns.Repo
+	number int
+	name   string
+
+	// revision and cohort are set together by bindCohort, for a session a
+	// workflow cohort started: the commit its runs tested, and the identity of
+	// that set of runs, which is the check run's external id. Both empty for a
+	// pull-request binding, which answers on the head commit's run.
+	revision string
+	cohort   string
+	// revalidate reports whether the cohort is still the current one for its
+	// pull request. Nil when the binding names no cohort, or the caller gave
+	// no reader to check it with.
+	revalidate func(ctx context.Context, token string) error
 
 	appID          string
 	privateKey     []byte
@@ -186,6 +224,21 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 				Outcome:   outcomeFromConclusion(existing.Conclusion),
 			}, nil
 		}
+		// A queued run is a deferral notice (Defer), not a claim: the review
+		// it promised is starting now, so it says so rather than leaving
+		// "deferred" on the PR for the length of the review.
+		if existing.Status == "queued" {
+			if err := s.api.Update(ctx, token, s.repo, existing.ID, checkruns.Write{
+				Status:    "in_progress",
+				StartedAt: time.Now().UTC().Format(time.RFC3339),
+				Output: &checkruns.Output{
+					Title:   "Review in progress",
+					Summary: "The review this pull request was waiting for has started.",
+				},
+			}); err != nil {
+				return channelkinds.TriggerClaim{}, fmt.Errorf("github: start deferred check run on %s#%d: %w", s.repo, s.number, err)
+			}
+		}
 		return channelkinds.TriggerClaim{Ref: s.ref(existing.ID)}, nil
 	}
 
@@ -202,12 +255,53 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 	return channelkinds.TriggerClaim{Ref: s.ref(run.ID)}, nil
 }
 
+// Defer leaves a QUEUED check run on the pull request's head saying its
+// review is waiting, and why. It is the visible half of a deferral: without
+// it the PR shows nothing at all, and when the delivery that would end the
+// deferral never comes, nothing ever tells anyone.
+//
+// Queued rather than completed on purpose. A completed run would read as a
+// verdict, and a neutral one would satisfy a required check — letting a PR
+// that was never reviewed merge into the default branch if the delivery that
+// starts its review is lost. Queued blocks a required check until a review
+// concludes it, and Claim adopts this same run when that review starts.
+//
+// A run already on the head commit (an earlier notice, or a finished review
+// of this commit) is left untouched: a notice must never overwrite an answer.
+func (s *checkRunSurface) Defer(ctx context.Context, title, summary string) error {
+	token, sha, existing, err := s.locate(ctx)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		return nil
+	}
+	if _, err := s.api.Create(ctx, token, s.repo, checkruns.Write{
+		Name:    s.name,
+		HeadSHA: sha,
+		Status:  "queued",
+		Output:  &checkruns.Output{Title: title, Summary: boundSummary(summary)},
+	}); err != nil {
+		return fmt.Errorf("github: record deferred review on %s#%d: %w", s.repo, s.number, err)
+	}
+	return nil
+}
+
 // Conclude writes the final answer onto the check run.
 //
 // Find-or-create, so it does not depend on Claim having run. That is what makes
 // a missed claim harmless (the verdict still lands) and what lets a caller with
 // no agent at all — an operator closing out a session that died — write an
 // answer for a pull request nothing ever claimed.
+//
+// It overwrites a completed run in place, with one exception: could_not_finish
+// never replaces a completed run whose conclusion blocks a required check
+// (blocksRequiredCheck). That write would turn a blocking result `neutral`,
+// which passes a required check, over problems nobody re-examined — the same
+// hole Defer closes by staying queued. Nothing is written and the refusal names
+// the result that stands. The exception is about the run being overwritten and
+// nothing wider: a new push has a new head and so a different run, where
+// could_not_finish lands as it always did.
 func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerConclusion) error {
 	conclusion, err := conclusionFor(c.Outcome)
 	if err != nil {
@@ -226,12 +320,25 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 	}
 	if s.revalidate != nil {
 		if err := s.revalidate(ctx, token); err != nil {
-			// A stale claim may be closed neutrally without linking a superseded report.
+			// A verdict is published only for a cohort that is still current.
+			// A superseded claim may still be closed, as could_not_finish and
+			// without a link, so it does not show "in progress" for ever.
 			if c.Outcome != channelkinds.TriggerOutcomeCouldNotFinish || c.DetailsURL != "" {
 				return fmt.Errorf("github: cohort no longer current: %w", err)
 			}
-			log.FromContext(ctx).Info("Closing superseded GitHub cohort claim neutrally without publishing a report", "repository", s.repo.String(), "pullRequest", s.number, "cohort", s.cohort, "err", err.Error())
+			log.FromContext(ctx).Info("github: closing a superseded workflow cohort's check run as could_not_finish, without a report",
+				"repository", s.repo.String(), "pullRequest", s.number, "cohort", s.cohort, "err", err.Error())
 		}
+	}
+	if c.Outcome == channelkinds.TriggerOutcomeCouldNotFinish && existing != nil && existing.Completed() &&
+		blocksRequiredCheck(existing.Conclusion) {
+		kept := &channelkinds.TriggerAnswerKeptError{Kept: outcomeFromConclusion(existing.Conclusion)}
+		// A blocking conclusion this kind does not write reads back as
+		// could_not_finish, which alone would not say why it was protected.
+		if kept.Kept != channelkinds.TriggerOutcomeProblemsFound {
+			kept.Detail = fmt.Sprintf("a blocking `%s` conclusion", existing.Conclusion)
+		}
+		return fmt.Errorf("github: check run on %s#%d not changed: %w", s.repo, s.number, kept)
 	}
 	write := checkruns.Write{
 		Status:      "completed",
@@ -401,6 +508,22 @@ func outcomeFromConclusion(conclusion string) channelkinds.TriggerOutcome {
 	}
 }
 
+// blocksRequiredCheck reports whether a completed check run with this
+// conclusion holds a required status check closed. GitHub lets a required
+// check pass on `success`, `neutral` and `skipped` and on nothing else, so
+// everything else blocks — including conclusions this kind never writes: a
+// `failure` from an older build, a `timed_out`, a run a maintainer cancelled.
+// Listing the passing ones is the fail-closed direction: a conclusion GitHub
+// adds later is treated as blocking until someone decides otherwise.
+func blocksRequiredCheck(conclusion string) bool {
+	switch conclusion {
+	case "success", "neutral", "skipped":
+		return false
+	default:
+		return true
+	}
+}
+
 // titleFor is the one-line heading github shows above the summary. Derived from
 // the outcome rather than taken from the caller: the heading is the part a
 // maintainer reads at a glance in a list of checks, and it must say what the
@@ -461,6 +584,9 @@ func boundSummary(s string) string {
 	return string([]rune(s)[:maxSummaryRunes]) + fmt.Sprintf(summaryTruncationMarker, maxSummaryRunes, n)
 }
 
+// externalID is what a concluded run records as its external id: the cohort
+// for a cohort binding, so FindByIdentity finds this run again, and otherwise
+// the commit the answer is about.
 func (s *checkRunSurface) externalID(sha string) string {
 	if s.cohort != "" {
 		return s.cohort

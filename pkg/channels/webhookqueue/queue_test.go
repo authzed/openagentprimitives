@@ -200,3 +200,101 @@ func TestWorkerRestartRecoversExpiredLease(t *testing.T) {
 	require.NoError(t, q.Process(ctx))
 	require.Equal(t, 1, delivered)
 }
+
+// provenanceReceiver is a webhook receiver that names a trigger owner, vouches
+// for them, and names an origin link, all from the context it is handed.
+type provenanceReceiver struct {
+	sawEvent string
+	sawBody  []byte
+	ownerErr error
+}
+
+func (*provenanceReceiver) Verify(context.Context, channelkinds.WebhookSecrets, channelkinds.WebhookRequest) error {
+	return nil
+}
+
+func (*provenanceReceiver) Translate(context.Context, *api.Channel, channelkinds.WebhookRequest) (*channelkinds.WebhookInbound, error) {
+	return nil, nil
+}
+
+func (r *provenanceReceiver) TriggerOwnerSubject(_ *api.Channel, event string, body []byte) (string, bool, error) {
+	r.sawEvent, r.sawBody = event, body
+	if r.ownerErr != nil {
+		return "", false, r.ownerErr
+	}
+	return "demo_user:7#user", true, nil
+}
+
+func (*provenanceReceiver) TriggerOwnerTrusted(*api.Channel, string, []byte) (bool, error) {
+	return true, nil
+}
+
+func (*provenanceReceiver) TriggerOriginURL(*api.Channel, string, []byte) (string, bool, error) {
+	return "https://forge.example.invalid/demo-org/demo-repo/pull/7", true, nil
+}
+
+// An admitted session gets its trigger owner, the provider's vouching for that
+// owner, and its origin link through the same receiver capabilities every
+// other webhook-started session does, read off the ADMITTED context rather
+// than the delivery that happened to complete the set.
+func TestAdmittedDeliveryDerivesTriggerOwnerAndOriginFromItsContext(t *testing.T) {
+	cases := []struct {
+		name     string
+		ownerErr error
+		check    func(t *testing.T, ev channelkinds.InboundEvent)
+	}{
+		{
+			name: "owner named and vouched for: subject, trusted=true and origin link reach the session",
+			check: func(t *testing.T, ev channelkinds.InboundEvent) {
+				require.Equal(t, "demo_user:7#user", ev.PreTurnAnnotations[api.AnnotationTriggerOwnerSubject])
+				require.Equal(t, api.AnnotationTriggerOwnerTrustedTrue, ev.PreTurnAnnotations[api.AnnotationTriggerOwnerTrusted])
+				require.Equal(t, "https://forge.example.invalid/demo-org/demo-repo/pull/7", ev.External["origin_url"])
+			},
+		},
+		{
+			name:     "owner derivation fails: delivered anyway, with no owner and no trust claim",
+			ownerErr: fmt.Errorf("undecodable context"),
+			check: func(t *testing.T, ev channelkinds.InboundEvent) {
+				require.NotContains(t, ev.PreTurnAnnotations, api.AnnotationTriggerOwnerSubject)
+				require.NotContains(t, ev.PreTurnAnnotations, api.AnnotationTriggerOwnerTrusted)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, api.AddToScheme(scheme))
+			require.NoError(t, core.AddToScheme(scheme))
+			ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
+			require.NoError(t, Enqueue(ctx, cli, ch, "completion", []byte(`{"id":1}`)))
+
+			recv := &provenanceReceiver{ownerErr: tc.ownerErr}
+			var delivered []channelkinds.InboundEvent
+			q := &Queue{
+				Client: cli, Logger: logr.Discard(),
+				Receiver: func(*api.Channel) (channelkinds.WebhookReceiver, bool) { return recv, true },
+				Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
+					return channelkinds.WebhookAdmission{Done: true, Ready: []channelkinds.AdmittedWebhook{{
+						ChannelKey: "cohort-key", ContextEvent: "change_request", Context: []byte(`{"n":7}`),
+						External: map[string]string{"trigger_cohort": "kept"},
+					}}}, nil
+				},
+				Deliver: func(_ context.Context, ev channelkinds.InboundEvent) error {
+					delivered = append(delivered, ev)
+					return nil
+				},
+			}
+			require.NoError(t, q.Process(ctx))
+			require.Len(t, delivered, 1)
+			ev := delivered[0]
+			require.Equal(t, "change_request", recv.sawEvent, "the owner is derived from the admitted context's event")
+			require.Equal(t, []byte(`{"n":7}`), recv.sawBody, "and from the admitted context's body, not the raw delivery")
+			require.Equal(t, []byte(`{"id":1}`), ev.RawDelivery, "the signed delivery stays the audit record")
+			require.Equal(t, "kept", ev.External["trigger_cohort"], "what the receiver set on the binding is kept")
+			require.Equal(t, string(ch.UID), ev.PreTurnAnnotations[channelUIDAnnotation])
+			tc.check(t, ev)
+		})
+	}
+}

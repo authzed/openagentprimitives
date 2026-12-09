@@ -502,7 +502,17 @@ func (w *wizard) Result(in channelkinds.WizardInput, answers map[string]string) 
 	if err != nil {
 		return channelkinds.WizardOutput{}, err
 	}
-	cfg.AppSlug = resolved[keySlug]
+	// githubOutput's config is the base and the handler config is layered over
+	// it, so what a pull-request Channel is created with stays decided in one
+	// place. Stacked-PR deferral is that function's choice for a Channel whose
+	// existing spec does not already answer it; a workflow-triggered Channel
+	// reviews no pull_request delivery, so the setting has nothing to act on
+	// there and is left unset.
+	base := out.ChannelManifest.Spec.GitHub
+	cfg.AppSlug = base.AppSlug
+	if cfg.Trigger == nil && cfg.SkipStacked == nil {
+		cfg.SkipStacked = base.SkipStacked
+	}
 	out.ChannelManifest.Spec.GitHub = cfg
 	out.Summary = githubSummary(resolved, externalBaseURL)
 	if cfg.Trigger != nil {

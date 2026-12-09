@@ -224,6 +224,10 @@ type AgentClassSpec struct {
 	// the SubagentRequest controller verifies the pin matches at delegation time.
 	// Only a properly formed @sha256:<64 hex> suffix is recognized as a pin;
 	// anything else stays part of the literal name (and the pattern below refuses it).
+	//
+	// When settings require pinned delegation, delegation to an entry without
+	// a pin is refused. The entry stays on status.resolvedSubagents, and the
+	// class reports SubagentsPinned=False naming the unpinned entries.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$`
@@ -256,6 +260,40 @@ type AgentClassSpec struct {
 	// the AgentClass controller is the one authority on what a valid value is.
 	// +optional
 	SubagentModes map[string][]string `json:"subagentModes,omitempty"`
+
+	// SubagentSelector adds to the roster every AgentClass in this namespace
+	// whose labels match, alongside the names in subagents. It is how a "front
+	// door" agent reaches specialists that were added after it was written:
+	// labelling a class (by convention
+	// agentprimitives.authzed.com/delegable: "true") is the specialist's half
+	// of the opt-in, and the selector is the front door's half.
+	//
+	// The effective roster is subagents plus the matches, minus this class
+	// itself, so a front door carrying the label it selects on is not a
+	// self-cycle. Every check that reads a roster reads the effective one:
+	// the admission DAG check, and at delegation time membership, the mode
+	// ceiling and the graph, which the SubagentRequest controller re-resolves
+	// live rather than trusting status.
+	//
+	// An empty selector would match every class in the namespace and is
+	// refused (Valid=False/RosterInvalid): delegation to everything is not a
+	// roster. So is a selector with no positive requirement. It must carry at
+	// least one matchLabels entry or one In or Exists expression, because
+	// NotIn and DoesNotExist alone match classes that were never labelled,
+	// and a class joins a roster only by carrying a label.
+	//
+	// Whoever may label an AgentClass in this namespace can add to this
+	// class's roster, and each match's displayName and description (both
+	// truncated) reach this class's agent as part of its instructions. Select
+	// only on a label that only people you trust can set on an AgentClass in
+	// this namespace.
+	//
+	// A matched class carries no digest pin. When settings require pinned
+	// delegation, delegation to a selector-only member is refused, the member
+	// is left off status.resolvedSubagents, and the class reports
+	// SubagentSelectorEffective=False.
+	// +optional
+	SubagentSelector *SubagentSelector `json:"subagentSelector,omitempty"`
 
 	// ToolGuard is this class's tool circuit-breaker / rate-limit rules,
 	// consulted first in the tier walk (overrides namespace/cluster defaults
@@ -631,6 +669,19 @@ type AgentClassStatus struct {
 	// +listType=atomic
 	ResolvedPermissionTitles []ResolvedPermissionTitle `json:"resolvedPermissionTitles,omitempty"`
 
+	// ResolvedSubagents publishes this class's effective delegation roster
+	// (spec.subagents plus spec.subagentSelector matches), with each member's
+	// description and permitted modes, sorted by name. An OBSERVATION the
+	// runner renders into the delegating agent's prompt so it knows whom it
+	// may delegate to. Members that can never be delegated to are omitted:
+	// identityMode ask or dynamic, and, when settings require digest-pinned
+	// delegation, any member reached only through the selector. Delegation
+	// itself never trusts this list:
+	// the SubagentRequest controller re-resolves the roster live.
+	// +optional
+	// +listType=atomic
+	ResolvedSubagents []ResolvedSubagent `json:"resolvedSubagents,omitempty"`
+
 	// ResolvedResourceDisplays publishes, per resource type, the declared
 	// icon/label/name presentation — the sibling of ResolvedPermissionTitles
 	// for RESOURCE INSTANCE lines instead of permission lines. An OBSERVATION:
@@ -761,6 +812,45 @@ func (ac *AgentClass) EffectiveSessionInteractPermission() string {
 		return declared
 	}
 	return ac.Status.DerivedSessionInteractPermission
+}
+
+// SubagentSelector selects AgentClasses to delegate to by label, and sets the
+// delegation-mode ceiling for every class it matches.
+type SubagentSelector struct {
+	// Selector matches AgentClass labels in this class's namespace. Must not
+	// be empty, and must include at least one matchLabels entry or one In or
+	// Exists expression.
+	Selector metav1.LabelSelector `json:"selector"`
+
+	// Modes widens the delegation-mode ceiling for every matched class,
+	// exactly as a subagentModes entry does for one named class: single_turn
+	// is always permitted and needs no entry; every other mode must be listed.
+	// A class that is both named in subagents and matched here is permitted
+	// the union of the two.
+	// +optional
+	// +listType=atomic
+	Modes []string `json:"modes,omitempty"`
+}
+
+// ResolvedSubagent is one member of a class's effective roster, as the
+// AgentClass controller last resolved it. An OBSERVATION: the controller owns
+// it, and the delegating agent's prompt is built from it.
+type ResolvedSubagent struct {
+	// Name is the member AgentClass's name, the value the delegate tool takes.
+	Name string `json:"name"`
+
+	// DisplayName is the member's spec.displayName, when set.
+	// +optional
+	DisplayName string `json:"displayName,omitempty"`
+
+	// Description is the member's spec.description, when set.
+	// +optional
+	Description string `json:"description,omitempty"`
+
+	// Modes are the delegation modes this class may use with the member,
+	// single_turn first.
+	// +listType=atomic
+	Modes []string `json:"modes"`
 }
 
 // ResolvedPermissionTitle publishes the human phrase declared for one
@@ -1112,6 +1202,14 @@ type BoundChannelRef struct {
 // pkg/platform/oap/install/apply.go's completion of spec.authz.slots.
 const AuthzSlotMembershipDefault = "frozen"
 
+// AuthzSlotOccupancyDefault mirrors AuthzSlot.Occupancy's +kubebuilder:default.
+// Completed by the installer before SSA apply for the same reason membership is
+// (slots is +listType=atomic) — see pkg/platform/oap/install/apply.go.
+const AuthzSlotOccupancyDefault = "single"
+
+// AuthzSlotRebindDefault mirrors AuthzSlot.Rebind's +kubebuilder:default.
+const AuthzSlotRebindDefault = "approval"
+
 // AuthzSlot declares a TYPE of resource this agent operates on, gated by a
 // permission — the instance axis of the two-axis ceiling: the permission
 // Check'd at bind time, optional default IDs to bind at session start, and
@@ -1245,6 +1343,41 @@ type AuthzSlot struct {
 	// +kubebuilder:validation:Enum=dynamic;frozen
 	// +kubebuilder:default=frozen
 	Membership string `json:"membership,omitempty"`
+
+	// Occupancy decides how many instances may occupy this slot at once.
+	//
+	// single (default): at most one instance occupies the slot for the
+	// session's life, recorded as a non-expiring slot_pin relationship. A
+	// bind to a DIFFERENT instance is refused rather than silently added.
+	// A second permission on the SAME instance, and a re-grant of the same
+	// instance after its grants expired, are not drift and still bind.
+	//
+	// multi: the slot binds a set; each addition is gated as it is today.
+	// No pin is written.
+	//
+	// UPGRADE NOTE. Before this field existed every slot behaved as multi, and a
+	// class written then has no occupancy set, so the apiserver now defaults it
+	// to single. A slot listing two or more defaults is then refused
+	// (SlotDeclarationInvalid), and a thread seed or trigger binding several
+	// instances of one type is refused rather than binding them all. Set
+	// occupancy: multi on such slots before upgrading.
+	// +optional
+	// +kubebuilder:validation:Enum=single;multi
+	// +kubebuilder:default=single
+	Occupancy string `json:"occupancy,omitempty"`
+
+	// Rebind decides what a bind to a DIFFERENT instance does on a filled
+	// single-occupancy slot. Meaningful only when occupancy is single
+	// (as triggerInstance is meaningful only with fillFrom "trigger").
+	//
+	// approval (default): refused, and the refusal names the route — an
+	// approved plan amendment naming the new instance moves the pin and
+	// revokes the old instance's grants.
+	// never: refused unconditionally; retargeting requires a new session.
+	// +optional
+	// +kubebuilder:validation:Enum=approval;never
+	// +kubebuilder:default=approval
+	Rebind string `json:"rebind,omitempty"`
 
 	// Requires are predicates over the facts a candidate arrived with, all of
 	// which must be Satisfied before it may occupy this slot. Any Refused or

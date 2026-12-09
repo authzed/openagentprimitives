@@ -29,6 +29,10 @@ func TestAppMentionMissingSuspected(t *testing.T) {
 		{"no mention → not suspected", "just chatting here", bot, false, false},
 		{"empty botUserID → cannot detect", "hey <@U123BOT>", "", false, false},
 		{"different user mentioned → not suspected", "hey <@U999OTHER>", bot, false, false},
+		{"labelled mention + never saw app_mention → suspected", "hey <@U123BOT|agent> do X", bot, false, true},
+		{"labelled mention but app_mention already seen → benign duplicate", "hey <@U123BOT|agent> do X", bot, true, false},
+		{"user whose id begins with the bot's → not suspected", "hey <@U123BOT2> do X", bot, false, false},
+		{"labelled user whose id begins with the bot's → not suspected", "hey <@U123BOT2|other> do X", bot, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

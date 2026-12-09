@@ -7,13 +7,16 @@ package outbound
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/nats-io/nats.go"
+	"golang.org/x/sync/semaphore"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -22,10 +25,12 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/watchdog"
+	"github.com/authzed/openagentprimitives/pkg/channels/notice"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/parkedprompt"
 	"github.com/authzed/openagentprimitives/pkg/platform/nats/subjects"
@@ -70,9 +75,8 @@ type Relay struct {
 	// consumer that already KNOWS, from process-local state, that it can never
 	// deliver: webd's chat Registry serves only its own live-session table, so a
 	// rate-limited round-trip to learn that a Slack- or CLI-driven session is not
-	// one of them buys nothing — and spends it on the single goroutine nats.go
-	// serializes this subscription's callbacks on, directly in front of the chat
-	// user's own reply.
+	// one of them buys nothing — and spends one of the relay's bounded
+	// concurrency slots on it, ahead of the chat user's own reply.
 	//
 	// nil ⇒ accept everything: channelsd (which relays for every session in the
 	// cluster), `oap agent chat`, and the e2e harness.
@@ -93,8 +97,24 @@ type Relay struct {
 	// why only the declining answer is ever remembered.
 	StreamDeclineTTL time.Duration
 
-	mu  sync.Mutex
-	sub *nats.Subscription
+	// MaxConcurrentSessions bounds how many sessions' envelopes are handled at
+	// once; zero means DefaultMaxConcurrentSessions. Envelopes for ONE session
+	// are always handled one at a time, in order.
+	MaxConcurrentSessions int
+
+	// MaxLaneBacklog caps how many envelopes one session may have queued;
+	// zero means DefaultMaxLaneBacklog. Replies and interaction prompts may
+	// exceed it, by at most as much again, when there is no queued progress
+	// to drop in their place — see backlogClass.
+	MaxLaneBacklog int
+
+	// HandleTimeout bounds how long one envelope's delivery may take; zero
+	// means DefaultHandleTimeout. See DefaultHandleTimeout.
+	HandleTimeout time.Duration
+
+	mu    sync.Mutex
+	sub   *nats.Subscription
+	lanes *sessionLanes
 
 	// declMu guards declinedStreams, which maps "<ns>/<name>" to the instant its
 	// stream-delta decline expires.
@@ -106,6 +126,9 @@ type Relay struct {
 	// noteDeliveryOutcome from writing status once per relayed envelope.
 	delivMu       sync.Mutex
 	delivOutcomes map[string]deliverableOutcome
+	// delivLocks serializes each Channel's Deliverable write (see
+	// lockDeliveryChannel); guarded by delivMu.
+	delivLocks map[string]*semaphore.Weighted
 }
 
 // defaultStreamDeclineTTL is how long a stream-delta decline is remembered when
@@ -145,8 +168,37 @@ func (r *Relay) Start(ctx context.Context) error {
 	// Every session's outbound tree, cluster-wide: the ns and name tokens are
 	// wildcarded and the kind suffix is left open. handle re-derives the
 	// session from each message's own subject.
+	//
+	// The callback only enqueues: sessionLanes runs handle concurrently across
+	// sessions and in order within one, so one session's slow delivery no
+	// longer holds up every other session's (see sessionLanes).
+	timeout := r.HandleTimeout
+	if timeout <= 0 {
+		timeout = DefaultHandleTimeout
+	}
+	// Deliveries are bounded by their own deadline, not by ctx: ctx is the
+	// process's root and is cancelled the moment shutdown begins, which would
+	// cut off every message still queued. Stop owns how long shutdown waits
+	// for them. WithoutCancel keeps ctx's values (the logger).
+	deliveryCtx := context.WithoutCancel(ctx)
+	r.lanes = newSessionLanes(ctx, r.MaxConcurrentSessions, r.MaxLaneBacklog, func(msg *nats.Msg) {
+		hctx, cancel := context.WithTimeout(deliveryCtx, timeout)
+		defer cancel()
+		r.handle(hctx, msg)
+		if errors.Is(hctx.Err(), context.DeadlineExceeded) {
+			log.FromContext(ctx).Info("outbound relay: delivery exceeded its deadline and was abandoned",
+				"subject", msg.Subject, "deadline", timeout.String())
+		}
+	})
+	r.lanes.classify = backlogClassOf
+	r.lanes.onOverflow = func(key string) {
+		nctx, cancel := context.WithTimeout(deliveryCtx, deliveryFollowUpTimeout)
+		defer cancel()
+		r.surfaceBacklogOverflow(nctx, key)
+	}
+	lanes := r.lanes
 	sub, err := r.NC.Subscribe(subjects.AnyOutTree, func(msg *nats.Msg) {
-		r.handle(ctx, msg)
+		lanes.dispatch(laneKey(msg.Subject), msg)
 	})
 	if err != nil {
 		return fmt.Errorf("subscribe: %w", err)
@@ -155,16 +207,70 @@ func (r *Relay) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop drains the subscription. Safe to call multiple times.
-func (r *Relay) Stop(_ context.Context) error {
+// DefaultHandleTimeout bounds one envelope's delivery when
+// Relay.HandleTimeout is unset. Channel-kind API clients are not guaranteed a
+// timeout of their own, and a delivery that never returns holds one of the
+// MaxConcurrentSessions slots for good: enough of them and every other session
+// waits again. Generous, because one envelope can legitimately carry file
+// uploads. An abandoned delivery fails through the ordinary send-error path,
+// whose follow-up runs on its own short budget (deliveryFollowUpTimeout)
+// because this one is spent by then.
+const DefaultHandleTimeout = 2 * time.Minute
+
+// deliveryFollowUpTimeout bounds what the relay does AFTER a delivery has
+// failed or been shed: recording the outcome on the Channel and posting the
+// notice that tells the user. It is deliberately not the delivery's own
+// context — that one has expired in exactly the case that most needs
+// reporting — and deliberately short: the follow-up runs on the session's
+// lane, holding a concurrency slot, so a lane is held for at most the
+// delivery deadline plus this. It fits inside StopGracePeriod, so a failure
+// that lands during shutdown is still reported before the process exits.
+const deliveryFollowUpTimeout = 10 * time.Second
+
+// StopGracePeriod is how long a process shutting down should let Stop drain
+// queued deliveries. It has to fit inside the pod's termination grace period
+// (30s by default) with room for the rest of shutdown.
+const StopGracePeriod = 20 * time.Second
+
+// laneKey is the session an out-subject belongs to. An unparseable subject
+// gets the empty key — one shared lane, where handle logs and drops it.
+func laneKey(subject string) string {
+	ns, name, ok := channelevents.ParseOutSubject(subject)
+	if !ok {
+		return ""
+	}
+	return ns + "/" + name
+}
+
+// Stop drains the subscription, then waits for the envelopes already queued
+// to be delivered, both bounded by ctx. Draining a subscription only stops new
+// envelopes arriving: the ones already handed to a session's lane are still
+// owed to the user. Returns ctx's error when ctx ends first. Safe to call
+// multiple times.
+//
+// ctx is the shutdown grace period, so it must not be one shutdown has
+// already cancelled — a caller deferring Stop pairs it with a fresh bounded
+// context (see StopGracePeriod), or Stop returns at once and drains nothing.
+func (r *Relay) Stop(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sub == nil {
 		return nil
 	}
-	err := r.sub.Drain()
+	sub, lanes := r.sub, r.lanes
 	r.sub = nil
-	return err
+	// Subscribe to the closed status BEFORE draining, or the transition can
+	// be missed.
+	closed := sub.StatusChanged(nats.SubscriptionClosed)
+	if err := sub.Drain(); err != nil {
+		return err
+	}
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return lanes.waitCtx(ctx)
 }
 
 // touchOnDelta invokes touch when an AssistantStreamDelta payload represents
@@ -334,6 +440,63 @@ func notePendingPrompt(ctx context.Context, mem memory.Memory, ns, name string, 
 	}
 }
 
+// promptExpiredInTransit reports whether env is an interaction request whose
+// deadline has passed by now, and returns the decoded request when it has. Any
+// other kind, or a payload that will not decode, is delivered: dropping on a
+// decode failure would be the silent hang the relay exists to prevent.
+func promptExpiredInTransit(env channelevents.Envelope, now time.Time) (channelevents.InteractionRequestPayload, bool) {
+	var pl channelevents.InteractionRequestPayload
+	if env.Kind != channelevents.KindInteractionRequest {
+		return pl, false
+	}
+	if err := json.Unmarshal(env.Payload, &pl); err != nil {
+		return pl, false
+	}
+	return pl, pl.ExpiredAt(now)
+}
+
+// noteExpiredInTransit records a dropped request in interaction history
+// together with an expired outcome for it, so the destination's timeline shows
+// that the agent asked and the request lapsed before reaching anyone.
+//
+// Both halves are written, never the request alone. The web timeline pairs a
+// request with its outcome by (source, category, requestRef) and does not read
+// ExpiresAt, so a request recorded without an outcome replays as a live card.
+// A click on that card would reach the decision pipe with no parked-prompt
+// record, which is the one case its deadline check cannot see. The producer's
+// own timeout report, when it arrives, is recorded as a second outcome for
+// the same key, which the timeline already tolerates.
+//
+// Failures are logged, not returned: the card is dropped either way, and a
+// missing history entry costs the timeline a line, not a decision.
+func noteExpiredInTransit(ctx context.Context, logger logr.Logger, mem memory.Memory, destination memory.Scope, sourceUID string, env channelevents.Envelope, pl channelevents.InteractionRequestPayload) {
+	if mem == nil {
+		return
+	}
+	if err := noteInteractionHistory(ctx, mem, destination, sourceUID, env); err != nil {
+		logger.Info("outbound relay: interaction history write for expired request failed",
+			"requestRef", pl.RequestRef, "destinationSession", destination.ID, "err", err.Error())
+		return
+	}
+	expired, err := channelevents.BuildEnvelope(env.Session.Namespace, env.Session.Name, channelevents.KindInteractionApplied,
+		channelevents.InteractionAppliedPayload{
+			AgentSessionRef: env.Session,
+			Category:        pl.Category,
+			RequestRef:      pl.RequestRef,
+			Outcome:         channelevents.OutcomeExpired,
+			Reason:          "expired before delivery",
+		})
+	if err != nil {
+		logger.Info("outbound relay: build expired outcome for history failed; the timeline will show the request unresolved until a timeout report arrives",
+			"requestRef", pl.RequestRef, "err", err.Error())
+		return
+	}
+	if err := noteInteractionHistory(ctx, mem, destination, sourceUID, expired); err != nil {
+		logger.Info("outbound relay: interaction history write for expired outcome failed; the timeline will show the request unresolved until a timeout report arrives",
+			"requestRef", pl.RequestRef, "destinationSession", destination.ID, "err", err.Error())
+	}
+}
+
 func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 	logger := log.FromContext(ctx).WithValues("subject", msg.Subject)
 
@@ -454,9 +617,11 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 		return
 	}
 
-	// Everything below this point costs at least one API-server round-trip, on
-	// the single goroutine nats.go dispatches this subscription's callbacks on.
-	// The two guards here are the ones that can answer from process-local state.
+	// Everything below this point may cost an API-server round-trip (the relay
+	// client serves its hot-path reads from a cache, but a miss goes direct),
+	// on this session's lane — which holds one of the relay's bounded
+	// concurrency slots while it waits. The two guards here are the ones that
+	// can answer from process-local state.
 
 	// Consumer-supplied pre-Get scope: a subscriber that already knows it can
 	// never deliver for this session says so without a lookup. nil ⇒ no-op.
@@ -470,8 +635,8 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 	//
 	// The cost is one Get per human-directed envelope on consumers that set
 	// this. That respects what the seam is for: its own doc says it exists to
-	// spare a round-trip on the single serialized callback goroutine in front
-	// of the hot path — stream deltas, one per token. Cards are rare, and the
+	// spare a round-trip in front of the hot path — stream deltas, one per
+	// token, each holding a concurrency slot. Cards are rare, and the
 	// ownership decision still happens, one step later, where the session and
 	// its lineage can actually be read.
 	if r.Accept != nil && !isHumanDirected(env.Kind) && !r.Accept(ns, name) {
@@ -556,6 +721,35 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 		bindingChain = target.Chain
 	} else if outBinding == nil {
 		logger.Info("outbound relay: drop, session not channel-attached")
+		return
+	}
+
+	// A prompt whose deadline passed while it sat in the relay's queue is not
+	// delivered: the runner has already stopped waiting, and its timeout report
+	// rides IN, so it can reach channelsd before this card does and find nothing
+	// to retire. Delivered anyway, the card would arrive armed — a Slack
+	// approver card is an ephemeral a later expiry cannot edit — and noted as
+	// live, for a request nobody can act on. Re-surfacing applies the same rule
+	// to a parked prompt.
+	//
+	// The drop is still recorded in the destination's interaction history, with
+	// the same audience and chain stamps a delivered card gets below, so the
+	// timeline shows the request and that it expired. See noteExpiredInTransit.
+	//
+	// Checked here, as soon as the destination is known and ahead of everything
+	// that touches it: the record needs the resolved binding, its owner and the
+	// chain, and nothing else. Any later and a card that is about to be dropped
+	// would first cost a channel-id recovery lookup and could post the session's
+	// opening line, rooting a thread on a prompt that never arrives.
+	if pl, expired := promptExpiredInTransit(env, time.Now()); expired {
+		logger.Info("outbound relay: drop, interaction request expired before delivery",
+			"requestRef", pl.RequestRef, "category", pl.Category,
+			"expiresAt", pl.ExpiresAt.UTC().Format(time.RFC3339))
+		recorded := restampAudienceKinds(env, outBinding.Kind, registry.DeliversToHuman, logger)
+		recorded = stampAskingChain(recorded, bindingChain, logger)
+		noteExpiredInTransit(ctx, logger, r.Mem,
+			memory.Scope{Kind: "session", ID: bindingOwner.Namespace + "/" + bindingOwner.Name},
+			string(sess.UID), recorded, pl)
 		return
 	}
 
@@ -805,6 +999,9 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 	default:
 		sender, err = r.Senders.SenderFor(ctx, &sess)
 	}
+	if historyErr := noteInteractionHistory(ctx, r.Mem, memory.Scope{Kind: "session", ID: bindingOwner.Namespace + "/" + bindingOwner.Name}, string(sess.UID), env); historyErr != nil {
+		logger.Info("outbound relay: interaction history write failed; delivering live", "requestSession", ns+"/"+name, "destinationSession", bindingOwner.Namespace+"/"+bindingOwner.Name, "error", historyErr)
+	}
 	if err != nil {
 		logger.Info("outbound relay: drop, sender resolution errored", "err", err.Error())
 		return
@@ -813,21 +1010,24 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 		logger.Info("outbound relay: drop, no sender for this kind on this channel")
 		return
 	}
-	sessInfo := channelkinds.SessionInfo{
-		Namespace: sess.Namespace, Name: sess.Name, Channel: outBinding, Annotations: sess.Annotations,
-		// SessionInitiator is the BARE canonical id of the session starter; the
-		// annotation stores the "user:"-prefixed form, which StartedByCanonical
-		// strips. Out-of-band applied senders (slack's credential_linked notice)
-		// carry no recipient in the payload and resolve it from here — without it
-		// they silently skip delivery.
-		SessionInitiator: spiceboxv1alpha1.StartedByCanonical(&sess),
-	}
+	sessInfo := sessionInfoFor(&sess, outBinding)
 	res, err := sender.Send(ctx, sessInfo, env)
+	// What follows a FAILED send — recording it and telling the user — gets a
+	// budget of its own. ctx carries the delivery's deadline, and the failure
+	// most worth reporting is the one that spent it: a send abandoned at the
+	// deadline leaves ctx expired, so a status write or a notice attempted on
+	// it fails before it starts and the user is left with silence.
+	followCtx := ctx
+	if err != nil {
+		var cancel context.CancelFunc
+		followCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), deliveryFollowUpTimeout)
+		defer cancel()
+	}
 	// Every real send outcome — success or failure, own binding or a
 	// human-directed ancestor's — is folded into that Channel's Deliverable
 	// condition, so the monitoring watcher sees a channel that swallows
 	// deliveries instead of only channelsd's logs seeing it.
-	r.noteDeliveryOutcome(ctx, bindingOwner.Namespace, outBinding, err)
+	r.noteDeliveryOutcome(followCtx, bindingOwner.Namespace, outBinding, err)
 	if err != nil {
 		logger.Info("outbound relay: sender.Send errored", "err", err.Error())
 		// A failed user-reply delivery must be SURFACED, not just logged: the
@@ -838,7 +1038,7 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 		// attachment, a malformed block) while the channel itself is healthy, so
 		// a degraded plain-text notice on the SAME sender does reach the user.
 		if env.Kind == channelevents.KindUserMessage {
-			r.surfaceDeliveryFailure(ctx, logger, sender, bindingOwner.Namespace, sessInfo, env)
+			r.surfaceDeliveryFailure(followCtx, logger, sender, bindingOwner.Namespace, sessInfo, env)
 		}
 		return
 	}
@@ -870,6 +1070,20 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 				logger.Info("outbound relay: patch InputChannel thread_ts from SendResult failed", "err", err.Error())
 			}
 		}
+	}
+}
+
+// sessionInfoFor is what a Sender is told about the session it is sending for,
+// with binding as the Channel the envelope goes out through.
+func sessionInfoFor(sess *spiceboxv1alpha1.AgentSession, binding *spiceboxv1alpha1.ChannelBinding) channelkinds.SessionInfo {
+	return channelkinds.SessionInfo{
+		Namespace: sess.Namespace, Name: sess.Name, Channel: binding, Annotations: sess.Annotations,
+		// SessionInitiator is the BARE canonical id of the session starter; the
+		// annotation stores the "user:"-prefixed form, which StartedByCanonical
+		// strips. Out-of-band applied senders (slack's credential_linked notice)
+		// carry no recipient in the payload and resolve it from here — without it
+		// they silently skip delivery.
+		SessionInitiator: spiceboxv1alpha1.StartedByCanonical(sess),
 	}
 }
 
@@ -917,6 +1131,79 @@ func (r *Relay) surfaceDeliveryFailure(
 	}
 }
 
+// backlogOverflowNotice is posted to a session's channel when its backlog
+// overflowed and envelopes were dropped. It names both outcomes because the
+// relay cannot tell the reader which of them happened to THEM: progress is
+// shed first and is usually all that is lost, but past the reserve a reply or
+// a prompt can be too.
+//
+// A notice, not a user_message. A user_message is the agent's reply, and
+// every surface treats it as one: a kind that streams a reply into a message
+// it later edits writes the reply over that message, and this is posted
+// mid-turn, so sent that way it would replace whatever the agent had streamed
+// so far — and read as the agent speaking. InternalError is the registry's
+// "we broke, not you; trying again is the remedy" row, which is what this is.
+func backlogOverflowNotice() *notice.Notice {
+	return notice.New(categories.InternalError, notice.Args{
+		Lead: "Some of this session's updates were skipped",
+		Body: "Delivery to this channel fell behind. Progress updates are skipped first, " +
+			"but a reply or an approval request can be lost too.",
+		NextStep: "If a reply or an approval request you were expecting has not arrived, ask again.",
+		Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceParticipants},
+	})
+}
+
+// surfaceBacklogOverflow tells the session's channel that its backlog
+// overflowed, so dropped envelopes leave more than a channelsd log line.
+// Called once per overflow episode, on the session's lane (see
+// sessionLanes.onOverflow), with a context bounded by
+// deliveryFollowUpTimeout: the lane is already behind, and the channel it is
+// behind on is the one this notice goes to.
+//
+// The notice is handed to handle as the envelope it would have been had it
+// arrived on the session's own out-subject, so it is routed, recorded in
+// interaction history and rendered exactly as every other notice is — to a
+// person, through the lineage when the session's own binding is not one a
+// person reads — rather than by a second, narrower copy of that path here.
+// It is handed over directly instead of being published because the lane is
+// the thing that is full: published, it would queue behind the backlog it
+// reports.
+//
+// Best-effort like surfaceDeliveryFailure: every path that cannot post says
+// why in the log, where the drops themselves are already recorded.
+func (r *Relay) surfaceBacklogOverflow(ctx context.Context, laneKey string) {
+	logger := log.FromContext(ctx).WithValues("session", laneKey)
+	ns, name, ok := strings.Cut(laneKey, "/")
+	if !ok {
+		// The shared lane for unparseable subjects: there is no session to tell.
+		logger.Info("outbound relay: backlog overflow not surfaced, lane has no session")
+		return
+	}
+	n := backlogOverflowNotice()
+	// One ref per episode: surfaces and interaction history key a notice by
+	// it, and a second episode is a second loss, not a repeat of the first.
+	pl, err := n.Payload(channelevents.SessionRef{Namespace: ns, Name: name},
+		fmt.Sprintf("notice-%s-backlog-overflow-%s-%d", n.Category(), name, time.Now().UnixNano()))
+	if err != nil {
+		logger.Info("outbound relay: build backlog-overflow notice failed", "err", err.Error())
+		return
+	}
+	env, err := channelevents.BuildEnvelope(ns, name, channelevents.KindInteractionRequest, pl)
+	if err != nil {
+		logger.Info("outbound relay: build backlog-overflow notice envelope failed", "err", err.Error())
+		return
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		logger.Info("outbound relay: marshal backlog-overflow notice failed", "err", err.Error())
+		return
+	}
+	r.handle(ctx, &nats.Msg{
+		Subject: channelevents.SubjectOut(channelevents.SubjectPrefix(ns, name), channelevents.KindInteractionRequest),
+		Data:    data,
+	})
+}
+
 // openOutboundThread posts the session's opening line — what triggered it — and
 // takes the outbound thread's root from that send, so the first thing anyone
 // reads in the thread says what the thread is about.
@@ -940,6 +1227,11 @@ func (r *Relay) surfaceDeliveryFailure(
 // text's mere presence can no longer be that signal.
 func (r *Relay) openOutboundThread(ctx context.Context, logger logr.Logger, sess *spiceboxv1alpha1.AgentSession) {
 	opening := sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening]
+	var presentation *channelevents.SessionOpening
+	if sess.Spec.OpeningSummary != "" && sess.Spec.Prompt.Inline != "" {
+		opening = sess.Spec.OpeningSummary
+		presentation = &channelevents.SessionOpening{Summary: opening, Instructions: sess.Spec.Prompt.Inline}
+	}
 	if opening == "" {
 		return
 	}
@@ -947,7 +1239,7 @@ func (r *Relay) openOutboundThread(ctx context.Context, logger logr.Logger, sess
 	// already posted by a kind that never reports a root back: the anchor
 	// question is settled either way.
 	if sess.Spec.OutputChannel == nil ||
-		sess.Spec.OutputChannel.External["thread_ts"] != "" ||
+		(presentation == nil && sess.Spec.OutputChannel.External["thread_ts"] != "") ||
 		sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpeningSent] != "" {
 		return
 	}
@@ -965,7 +1257,7 @@ func (r *Relay) openOutboundThread(ctx context.Context, logger logr.Logger, sess
 	}
 	env, err := channelevents.BuildEnvelope(sess.Namespace, sess.Name,
 		channelevents.KindUserMessage,
-		channelevents.OutboundUserMessagePayload{Text: opening})
+		channelevents.OutboundUserMessagePayload{Text: opening, Opening: presentation})
 	if err != nil {
 		logger.Info("outbound relay: session opening skipped, envelope build failed",
 			"session", sessRef, "err", err.Error())
@@ -989,7 +1281,7 @@ func (r *Relay) openOutboundThread(ctx context.Context, logger logr.Logger, sess
 	// signal via patchOutputChannel below; a kind that does not would otherwise
 	// have no record that this already happened, and would re-post the line
 	// ahead of every subsequent envelope for the session's life.
-	if err := r.markSessionOpeningSent(ctx, sess); err != nil {
+	if err := r.markSessionOpeningSent(ctx, sess, res.OpeningMessage); err != nil {
 		logger.Info("outbound relay: marking the session opening as sent failed; it may be posted again",
 			"session", sessRef, "err", err.Error())
 	}
@@ -1009,12 +1301,15 @@ func (r *Relay) openOutboundThread(ctx context.Context, logger logr.Logger, sess
 // edit to the session must merge rather than 409. The in-memory copy is
 // updated to match so the caller's remaining work sees the same object the
 // server holds.
-func (r *Relay) markSessionOpeningSent(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) error {
+func (r *Relay) markSessionOpeningSent(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ref *channelkinds.MessageRef) error {
+	annotations := map[string]string{spiceboxv1alpha1.AnnotationSessionOpeningSent: "true"}
+	if ref != nil {
+		annotations[spiceboxv1alpha1.AnnotationSessionOpeningMessageChannel] = ref.ChannelID
+		annotations[spiceboxv1alpha1.AnnotationSessionOpeningMessageID] = ref.TS
+	}
 	patchBytes, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
-			"annotations": map[string]any{
-				spiceboxv1alpha1.AnnotationSessionOpeningSent: "true",
-			},
+			"annotations": annotations,
 		},
 	})
 	if err != nil {
@@ -1031,7 +1326,9 @@ func (r *Relay) markSessionOpeningSent(ctx context.Context, sess *spiceboxv1alph
 	if sess.Annotations == nil {
 		sess.Annotations = map[string]string{}
 	}
-	sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpeningSent] = "true"
+	for key, value := range annotations {
+		sess.Annotations[key] = value
+	}
 	return nil
 }
 

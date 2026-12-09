@@ -42,9 +42,9 @@ func TestComposeSlots_MemoryWriterDoesNotGrantCodePermissions(t *testing.T) {
 		{ResourceType: "project", Permission: "write"},
 	})
 	require.NoError(t, err)
-	assert.Contains(t, out, "permission write_memory = slot_grant_write_memory->interact + owner + memory_writer")
-	assert.Contains(t, out, "permission read = slot_grant_read->interact + owner\n")
-	assert.Contains(t, out, "permission write = slot_grant_write->interact + owner\n")
+	assert.Contains(t, out, "permission write_memory = slot_grant_write_memory + slot_grant_write_memory->interact + owner + memory_writer\n")
+	assert.Contains(t, out, "permission read = slot_grant_read + slot_grant_read->interact + owner\n")
+	assert.Contains(t, out, "permission write = slot_grant_write + slot_grant_write->interact + owner\n")
 	again, changed, _, err := schema.ComposeSlots(out, []schema.SlotPair{{ResourceType: "project", Permission: "write_memory"}})
 	require.NoError(t, err)
 	assert.False(t, changed)

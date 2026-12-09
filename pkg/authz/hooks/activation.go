@@ -111,6 +111,13 @@ func ActiveHooks(cfg ActivationConfig) []HookDescriptor {
 			Note:   "active only when the session has MCP tools",
 		},
 		{
+			// Unconditional: registered in every tool-call mode, ahead of the
+			// gates that would otherwise act on a call that can never run.
+			Name:   "undispatchable_call",
+			Points: []pipeline.Point{pipeline.PreToolCall},
+			Active: ActiveYes,
+		},
+		{
 			Name:   "tool_call_authz",
 			Points: []pipeline.Point{pipeline.PreToolCall},
 			Active: boolToActivation(enabledMode(cfg.ToolCallMode)),

@@ -68,6 +68,10 @@ func TestWorkflowInstallDeclaresSessionOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, out.ChannelManifest.Spec.Owner)
 	require.Equal(t, "group:ci-operators#member", out.ChannelManifest.Spec.Owner.Ownerless.Permission)
+	gh := out.ChannelManifest.Spec.GitHub
+	require.Equal(t, answers[keySlug], gh.AppSlug, "the handler config is layered over the wizard's own github block, not in place of it")
+	require.Nil(t, gh.SkipStacked, "stacked-PR deferral has nothing to act on for a Channel that reviews no pull_request delivery")
+	require.Empty(t, gh.Events, "a workflow-triggered Channel lists no pull_request actions")
 	answers["session-owner-permission"] = "malformed"
 	_, err = (&wizard{}).Result(in, answers)
 	require.ErrorContains(t, err, "session-owner-permission")

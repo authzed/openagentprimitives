@@ -27,7 +27,7 @@ type workflowSnapshot struct {
 	Runs              []workflowRun         `json:"runs"`
 }
 
-func loadWorkflowClassIdentity(ctx context.Context, c client.Client, ch *api.Channel) (workflowClassIdentity, error) {
+func loadWorkflowClassIdentity(ctx context.Context, c client.Reader, ch *api.Channel) (workflowClassIdentity, error) {
 	if ch.Spec.AgentClass == "" {
 		return workflowClassIdentity{}, nil
 	}
@@ -40,7 +40,7 @@ func loadWorkflowClassIdentity(ctx context.Context, c client.Client, ch *api.Cha
 	}
 	return workflowClassIdentity{Generation: class.Generation, UID: string(class.UID)}, nil
 }
-func revalidateWorkflowCohort(ctx context.Context, c client.Client, key client.ObjectKey, b *api.ChannelBinding, provider workflowProvider) error {
+func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.ObjectKey, b *api.ChannelBinding, provider workflowProvider) error {
 	var current api.Channel
 	if err := c.Get(ctx, key, &current); err != nil {
 		return fmt.Errorf("read current input Channel: %w", err)

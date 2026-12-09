@@ -94,6 +94,11 @@ var operatorOwnedStatusFields = map[string]bool{
 	"resolvedContentGuardDetectors": true,
 	"resolvedSkillBundles":          true,
 	"observedPins":                  true,
+	// slotPins is written by the RUNNER (the plan-gate approval path,
+	// narrowToApproved), like observedPins beside it — a display-only mirror
+	// of SpiceDB's slot_pin relation, never read by channelsd's approvals
+	// surface.
+	"slotPins": true,
 	// sidecarReachability is written by the RUNNER (the session-layer sidecar
 	// prober), like observedPins/progress — the operator never writes it, so a
 	// runner merge-patch of it never conflicts with the operator rebuilding the
@@ -101,6 +106,9 @@ var operatorOwnedStatusFields = map[string]bool{
 	"sidecarReachability": true,
 	"progress":            true,
 	"runDuration":         true,
+	// enforcedMaxDuration is written by the runner's StatusPatcher in the same
+	// patch as runDuration and read by the operator's maxDuration backstop.
+	"enforcedMaxDuration": true,
 	"result":              true,
 	// pinnedMessage is the runner's projection of the opening-message status;
 	// channelsd only READS it to edit the message, so a runner merge-patch of it

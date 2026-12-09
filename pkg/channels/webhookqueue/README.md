@@ -1,10 +1,12 @@
-# Deferred webhook admission
+# Durable webhook admission
 
-A receiver implementing `channelkinds.DeferredWebhookReceiver` can wait for
-provider prerequisites without creating an agent. The HTTP handler authenticates
-and translates first, then creates a `WebhookAdmission` before returning 202.
-Failure to persist returns 503. Legacy receivers retain their existing NATS
-path.
+A receiver implementing `channelkinds.WebhookAdmissionReceiver` can wait for
+provider prerequisites without creating an agent. (This is separate from a
+receiver reporting a delivery it declined,
+`channelkinds.WebhookDeferralReporter`, which starts nothing and persists
+nothing.) The HTTP handler authenticates and translates first, then creates a
+`WebhookAdmission` before returning 202. Failure to persist returns 503. Legacy
+receivers retain their existing NATS path.
 
 Channelsd polls every 15 seconds. Provider failures retain the original payload
 and retry with exponential backoff from 30 seconds to 15 minutes. Admission
@@ -21,7 +23,7 @@ the Channel and retained for fourteen days; expired work is logged before
 removal. The worker also recognizes existing cohort sessions if a delivery is
 replayed later.
 
-Inspect deferrals with:
+Inspect pending admissions with:
 
 ```sh
 kubectl get webhookadmissions -A
