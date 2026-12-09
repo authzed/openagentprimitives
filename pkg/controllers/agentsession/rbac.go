@@ -1,6 +1,8 @@
 package agentsession
 
 import (
+	"slices"
+
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -82,6 +84,9 @@ const agentSessionSecretLLMAPIKey = "llm-api-key"
 // agentidentities `get` rule to that one identity name and the secrets
 // `get` rule to that name slice. Empty mcpAgentIdentityName → no
 // agentidentities MCP rule; empty mcpSecretNames → no secrets MCP rule.
+// A ToolBundle that names its own AgentIdentity adds that name to the same
+// agentidentities rule (see runnerAgentIdentityNames); it is derived from ac
+// here, like the mcpservers and sidecartoolboxes pins, and adds no Secret.
 func BuildRunnerRBAC(
 	s *spiceboxv1alpha1.AgentSession,
 	ac *spiceboxv1alpha1.AgentClass,
@@ -329,11 +334,18 @@ func BuildRunnerRBAC(
 	// name emits no agentidentities rule; an empty secret-name slice emits no
 	// secrets rule (an AgentIdentity with only non-secret-backed credentials,
 	// or no AgentIdentity at all).
-	if mcpAgentIdentityName != "" {
+	//
+	// A ToolBundle may name its OWN AgentIdentity, overriding the class's for
+	// that bundle, and the runner reads whichever one applies. Those names join
+	// the same rule. They add nothing to the secrets rule: a sandbox tool's
+	// credential value is resolved by the operator when the ToolCall is
+	// dispatched, so the runner reads the bundle identity's object and never
+	// its Secrets.
+	if identityNames := runnerAgentIdentityNames(s, ac, mcpAgentIdentityName); len(identityNames) > 0 {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups:     []string{"agentprimitives.authzed.com"},
 			Resources:     []string{"agentidentities"},
-			ResourceNames: []string{mcpAgentIdentityName},
+			ResourceNames: identityNames,
 			Verbs:         []string{"get"},
 		})
 	}
@@ -529,4 +541,31 @@ func dedupeNonEmpty(in []string) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+// runnerAgentIdentityNames returns the AgentIdentity names the per-session Role
+// lets this session's runner `get`: classIdentityName (the class-level
+// identity, already resolved by the controller and empty when the runner does
+// not read it) plus every identity a ToolBundle names for itself. Each name
+// once, sorted, so the applied Role is byte-identical across reconciles.
+//
+// The bundle names are a pure function of the class spec and the session's
+// resolved identity mode — no lookup, so the grant can never lag an identity
+// that is created late, and a re-apply after the class or the mode changes
+// both adds and withdraws names.
+//
+// They are granted only while the session runs as the agent. Under
+// userPassthrough every bundle draws on the session's SessionUserIdentity and
+// runner.BundleRuntimeIdentity never consults a bundle's AgentIdentity, so
+// there is no read to authorize.
+func runnerAgentIdentityNames(s *spiceboxv1alpha1.AgentSession, ac *spiceboxv1alpha1.AgentClass, classIdentityName string) []string {
+	var names []string
+	if classIdentityName != "" {
+		names = append(names, classIdentityName)
+	}
+	if ac != nil && ResolveEffectiveIdentityMode(s, ac) != spiceboxv1alpha1.IdentityModeUserPassthrough {
+		names = append(names, ac.Spec.BundleAgentIdentityOverrides()...)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
