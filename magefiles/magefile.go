@@ -580,33 +580,57 @@ func postgresTestEnv() map[string]string {
 
 func testIntegration() error {
 	envs := map[string]string{
-		"KUBEBUILDER_ASSETS": mustEnvtestAssets(),
+		suitepatterns.EnvtestAssets: mustEnvtestAssets(),
 	}
 	for k, v := range postgresTestEnv() {
 		envs[k] = v
 	}
 	reapEnvtestOrphans()
-	// ./pkg/... is the bulk of the envtest suite — including
-	// pkg/platform/manifests, whose RBAC sufficiency+minimality harness
-	// (TestRBACSufficiency) runs under a real RBAC-enforcing apiserver in CI: it
-	// proves every component role grants exactly what its code needs and no
-	// more, catching an over- or under-tightened cluster role here instead of
-	// at deploy time.
+	// The packages are discovered from the tree on every run, not listed
+	// (suitepatterns.SelectIntegration): every package with a test file that
+	// only the integration tag compiles, plus every package whose untagged
+	// tests depend on the environment set here and so do their real work only
+	// in this target. That covers the whole module — a tagged test under cmd/
+	// once sat outside this target because it named roots and cmd/ was not one
+	// of them.
 	//
-	// The patterns are every root, not the packages known to hold integration
-	// tests (test/suitepatterns). ./cmd/... and ./internal/... used to be
-	// missing, so an integration-tagged test under either was compiled by no
-	// suite at all: test:unit skips it for its tag, and this target never named
-	// its package. cmd/oap/internal/installcmd had one, with a comment telling
-	// the reader to run it by hand.
+	// Packages with neither are left to test:unit, which runs every one of
+	// their tests already. Running them again under the tag used to be most of
+	// this target's package count and none of its coverage.
+	//
+	// Among the selected: pkg/platform/manifests, whose RBAC
+	// sufficiency+minimality harness (TestRBACSufficiency) runs under a real
+	// RBAC-enforcing apiserver in CI — it proves every component role grants
+	// exactly what its code needs and no more, catching an over- or
+	// under-tightened cluster role here instead of at deploy time.
+	root, err := suitepatterns.ModuleRoot(".")
+	if err != nil {
+		return fmt.Errorf("test:integration: %w", err)
+	}
+	mod, err := suitepatterns.Scan(root)
+	if err != nil {
+		return fmt.Errorf("test:integration: scanning the module for integration tests: %w", err)
+	}
+	selected, err := suitepatterns.SelectIntegration(mod)
+	if err != nil {
+		return fmt.Errorf("test:integration: %w", err)
+	}
+	pkgs := selected.Patterns()
+	fmt.Fprintf(os.Stderr, "==> test:integration: %d package(s) hold integration tests or depend on this target's environment\n", len(pkgs))
 	return withSpicedbSweep("test:integration", envs, func(envs map[string]string) error {
+		// The selection finds environment-dependent tests by the names of the
+		// variables set here, so a variable it has not been told about is a
+		// reason to stop, not to run fewer tests than intended.
+		if err := suitepatterns.CheckIntegrationEnv(envs); err != nil {
+			return err
+		}
 		// -timeout is PER PACKAGE and defaults to 10m. That is too tight for the
 		// heaviest envtest packages under -race on a CI runner: pkg/platform/oap/install
 		// stands up install/uninstall control planes and clocks ~9m there, so
 		// normal variance tips it over 10m and fails the whole suite. e2e already
 		// sets an explicit budget for the same reason; match it here.
 		args := append([]string{"test", "-race", "-count=1", "-tags=integration",
-			"-timeout=30m", testParallel(4)}, suitepatterns.Integration()...)
+			"-timeout=30m", testParallel(4)}, pkgs...)
 		return sh.RunWithV(envs, "go", args...)
 	})
 }
@@ -663,13 +687,16 @@ func (Test) Steel() error {
 // + a real SpiceDB container (via test/testspicedb). Requires Docker
 // running locally; SpiceDB tests skip cleanly if Docker is absent.
 //
-// Covers every e2e-tagged package: the in-process harness (test/e2e/...),
-// the channelsd pipeline e2e (pkg/channels/channelsd/e2e/...), authzd's
-// real-NATS round-trip tests (internal/cmd/authzd/...), and the `oap init
-// --local` e2e tests in cmd/oap. cmd/oap is package main (unit + e2e mixed),
-// so we filter to the e2e tests by name — the whole package still compiles
-// under -tags=e2e, so e2e bit-rot is caught. Keep new cmd/oap e2e tests
-// under the TestApInitLocal* prefix, or extend the -run filter below.
+// Covers every e2e-tagged package (suitepatterns.E2E): the in-process harness
+// (test/e2e/...) and the channelsd pipeline e2e
+// (pkg/channels/channelsd/e2e/...). An e2e-tagged test anywhere else fails the
+// guard in test/suitepatterns until its subtree is added there.
+//
+// Two things this target used to run are gone, because neither ran an e2e
+// test. internal/cmd/authzd's NATS round-trip tests carry no build tag, so
+// test:unit runs them and this target only repeated them. And a second
+// invocation ran ./cmd/oap/ with a -run filter for `oap init --local` tests
+// under a name no test has: it compiled the package and ran nothing.
 func (Test) E2E() error {
 	return withSuiteLock("test:e2e", testE2E)
 }
@@ -716,23 +743,10 @@ func testE2E() error {
 	// everyone to re-run rather than investigate, which is exactly how a real
 	// regression gets waved through. Slower and trustworthy beats faster and
 	// ignored.
-	// cmd/authzd is in this list because its e2e-tagged tests were NOT being
-	// run by the gate at all. coldstart_nats_e2e_test.go is the only test that
-	// drives the metaagent NATS decode end to end, and it sat behind a build
-	// tag that `mage test:unit` never compiles and this target never selected —
-	// so a change to that decode path could pass all three suites untouched.
-	// Found when a struct refactor of the worker's entry point needed exactly
-	// that test to verify the field mapping, and nothing in the gate ran it.
 	return withSpicedbSweep("test:e2e", envs, func(envs map[string]string) error {
 		args := append([]string{"test", "-count=1", "-tags=e2e",
 			"-timeout=" + e2ePackageTimeout, envtestParallel()}, suitepatterns.E2E()...)
-		err := sh.RunWithV(envs, "go", args...)
-		if err == nil {
-			// cmd/oap: run only the e2e-tagged tests (package compiles in full).
-			err = sh.RunWithV(envs, "go", "test", "-count=1", "-tags=e2e",
-				"-timeout=10m", envtestParallel(), "-run", "TestApInitLocal", "./cmd/oap/")
-		}
-		return err
+		return sh.RunWithV(envs, "go", args...)
 	})
 }
 
