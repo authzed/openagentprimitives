@@ -309,6 +309,15 @@ const (
 	// diagnostic, same as CapabilitiesValid: does NOT block readiness, since
 	// nothing about this is a spec error, only an easy-to-miss omission.
 	AgentClassConditionSubagentsCapabilityGranted = "SubagentsCapabilityGranted"
+	// AgentClassConditionSubagentSelectorEffective is True when the class
+	// declares no spec.subagentSelector (the question does not apply) OR
+	// settings do not require digest-pinned delegation. False when the class
+	// declares a selector and they do: a class the selector matches carries
+	// no pin, so every delegation to one is refused and none is published on
+	// status.resolvedSubagents. Purely diagnostic, same as
+	// SubagentsCapabilityGranted: does NOT block readiness, since the class
+	// and any pinned members it names keep working.
+	AgentClassConditionSubagentSelectorEffective = "SubagentSelectorEffective"
 )
 
 // AgentClass reasons.
@@ -465,6 +474,15 @@ const (
 	// non-empty but spec.capabilities has no "subagents" entry: the roster
 	// exists but nothing offers the delegate tool that would use it.
 	ReasonSubagentsCapabilityMissing = "SubagentsCapabilityMissing"
+
+	// ReasonSubagentSelectorEffective is the Reason on
+	// AgentClassConditionSubagentSelectorEffective when status=True (either
+	// no selector, or digest pins are not required).
+	ReasonSubagentSelectorEffective = "SubagentSelectorEffective"
+	// ReasonSubagentSelectorPinsRequired is set when the class declares a
+	// spec.subagentSelector while settings require digest-pinned delegation,
+	// which no selector match can satisfy.
+	ReasonSubagentSelectorPinsRequired = "SubagentSelectorPinsRequired"
 )
 
 // AgentSession condition types.

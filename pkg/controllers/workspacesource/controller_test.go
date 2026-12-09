@@ -49,6 +49,7 @@ func startWSManagerWith(t *testing.T, env *testenv.Env, wrap func(client.Client)
 	require.NoError(t, err)
 	require.NoError(t, (&workspacesource.Reconciler{
 		Client:                    wrap(mgr.GetClient()),
+		APIReader:                 mgr.GetAPIReader(),
 		BaseStorageClass:          "standard",
 		MaterializeImage:          "busybox:1.36",
 		MaterializeServiceAccount: "ap-snapshotter",

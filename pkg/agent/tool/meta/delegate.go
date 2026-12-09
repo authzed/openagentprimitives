@@ -194,7 +194,7 @@ func (*delegateTool) InputSchema() json.RawMessage {
 		"properties": {
 			"agent": {
 				"type": "string",
-				"description": "The agent to delegate to. Must be one this agent is allowed to use (its subagents roster); asking for another is refused."
+				"description": "The agent to delegate to. Must be one this agent is allowed to use (its subagents roster, listed in your instructions under \"Agents you can delegate to\" when there are any); asking for another is refused."
 			},
 			"task": {
 				"type": "string",

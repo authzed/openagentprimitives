@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -305,16 +306,26 @@ func ApplySecret(ctx context.Context, c client.Client, secret *corev1.Secret) er
 // object and re-applies the spec rather than failing the command with "object
 // was modified". The spec written is the caller's on every attempt; only the
 // resourceVersion (and whatever status the controller wrote) is refreshed.
+// Finding the object already created by the time of a first-time create is
+// handled the same way.
 func ApplyClusterIdentityProvider(ctx context.Context, c client.Client, spec spiceboxv1alpha1.ClusterIdentityProviderSpec) error {
 	name := spiceboxv1alpha1.ClusterIdentityProviderName
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		existing := &spiceboxv1alpha1.ClusterIdentityProvider{}
 		err := c.Get(ctx, types.NamespacedName{Name: name}, existing)
 		if apierrors.IsNotFound(err) {
-			return c.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
+			cerr := c.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
 				ObjectMeta: metav1.ObjectMeta{Name: name},
 				Spec:       spec,
 			})
+			if apierrors.IsAlreadyExists(cerr) {
+				// Someone created it between the read and this create. That
+				// is the same lost race as a conflicting update, so report it
+				// as one: the retry re-reads and takes the update path.
+				return apierrors.NewConflict(
+					schema.GroupResource{Group: spiceboxv1alpha1.GroupName, Resource: "clusteridentityproviders"}, name, cerr)
+			}
+			return cerr
 		}
 		if err != nil {
 			return err
