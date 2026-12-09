@@ -8,6 +8,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/precondition"
+	toolspec "github.com/authzed/openagentprimitives/pkg/tools/toolspec/spec"
 )
 
 // factProducer is one tool that records a fact, together with what must already
@@ -363,7 +364,9 @@ func toolspecGateTypes(
 	types := map[string]struct{}{}
 	addCheckType(types, tk.Spec.Permission)
 	for _, sub := range tk.Spec.Subcommands {
-		if !toolspecAllowsSubcommand(ts, sub) {
+		if !toolspec.AllowsSubcommand(ts.Spec.AllowSubcommands, sub.Path) {
+			// Excluded by the toolspec's narrowing, so it can never be called
+			// and nothing it declares gates anything.
 			continue
 		}
 		addCheckType(types, sub.Permission)
@@ -372,31 +375,6 @@ func toolspecGateTypes(
 		}
 	}
 	return types
-}
-
-// toolspecAllowsSubcommand reports whether the toolspec's narrowing admits sub,
-// mirroring pkg/agent/tool/sandbox.SandboxTool.allowsSubcommand — a subcommand
-// the spec excluded can never be called, so nothing it declares gates anything.
-//
-// Entries are space-joined paths. That spelling is not assumed here: the
-// SpiceboxToolspec reconciler refuses an allowSubcommands entry that is not the
-// space-joined path of a real subcommand, and validateBundles refuses a class
-// whose toolspec is not Valid=True, so by the time this runs every entry has
-// already been matched against a toolkit by the same rule.
-func toolspecAllowsSubcommand(
-	ts *spiceboxv1alpha1.SpiceboxToolspec,
-	sub spiceboxv1alpha1.ToolkitSubcommand,
-) bool {
-	if len(ts.Spec.AllowSubcommands) == 0 {
-		return true // no narrowing declared: the whole toolkit is reachable
-	}
-	want := strings.Join(sub.Path, " ")
-	for _, a := range ts.Spec.AllowSubcommands {
-		if strings.TrimSpace(a) == want {
-			return true
-		}
-	}
-	return false
 }
 
 // factNamesOf reads the fact NAMES a tool's observes blocks record, once each.

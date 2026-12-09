@@ -82,6 +82,10 @@ type WebdOnDemandPlan struct {
 	ensure           bool
 	token            string
 	replacesLocalURL bool
+	// noCredential is the unattended half of !ensure: nothing on the cluster
+	// or in the environment holds a tunnel credential, and there was nobody to
+	// ask for one. See MissingCredential.
+	noCredential bool
 }
 
 type createdPrerequisite struct {
@@ -184,8 +188,9 @@ func (p WebdOnDemandPlan) String() string {
 func (p WebdOnDemandPlan) GoString() string { return p.String() }
 
 // NeedsReadyURL reports whether execution will ensure and wait for the
-// endpoint. A false result means the operator declined a missing credential
-// or webd already has another public-address owner.
+// endpoint. A false result means the operator declined a missing credential,
+// an unattended run had none to use, or webd already has another
+// public-address owner.
 func (p WebdOnDemandPlan) NeedsReadyURL() bool { return p.ensure }
 
 // ReplacesLocalURL reports that the URL observed during planning is only the
@@ -193,6 +198,33 @@ func (p WebdOnDemandPlan) NeedsReadyURL() bool { return p.ensure }
 // Apply publishes the tunnel URL, or ask the operator for a public URL when
 // they declined the tunnel credential.
 func (p WebdOnDemandPlan) ReplacesLocalURL() bool { return p.replacesLocalURL }
+
+// MissingCredential is non-empty exactly when no tunnel was planned because
+// the run had no credential to open one with and nobody to ask for one, and it
+// says where a credential goes. It is empty for an operator who was asked and
+// declined: they made a choice, and the wizard asks them for an address
+// instead.
+//
+// It reports the credential and nothing about the endpoint. This plan is also
+// what a run gets when a PublicEndpoint already exists and is not Ready, so
+// "no tunnel was opened" would be a claim about an object the message has not
+// looked at. And the environment variable is "empty or unset" rather than
+// "not set": a whitespace-only value is trimmed to nothing before it is used.
+//
+// A caller with nobody at the terminal reports it rather than waiting. An
+// endpoint with no credential sits at Pending/AuthTokenSecretMissing for as
+// long as it exists, so the bounded wait could only ever run out, and it would
+// do so on behalf of a channel flow that an unattended run does not enter.
+func (p WebdOnDemandPlan) MissingCredential() string {
+	if !p.noCredential {
+		return ""
+	}
+	return fmt.Sprintf("this cluster has no public address a webhook provider can deliver to, and this run has "+
+		"no usable tunnel credential: Secret %s/%s holds no %q and %s is empty or unset, and nobody is at this "+
+		"terminal to ask. Export %s and re-run this install to open the tunnel, or re-run it at a terminal, "+
+		"where it asks",
+		cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv, ngrokAuthTokenEnv)
+}
 
 // SensitiveValues returns execution-only values for registration with the
 // caller's redactor. Callers must not render or serialize them.
@@ -239,7 +271,7 @@ func PrepareWebdOnDemand(ctx context.Context, c client.Client, strat cloud.Strat
 		return WebdOnDemandPlan{}, err
 	}
 	if !available {
-		return WebdOnDemandPlan{replacesLocalURL: true}, nil
+		return WebdOnDemandPlan{replacesLocalURL: true, noCredential: ask == nil}, nil
 	}
 	return WebdOnDemandPlan{ensure: true, token: token, replacesLocalURL: true}, nil
 }
@@ -266,13 +298,11 @@ func planNgrokAuthToken(ctx context.Context, c client.Client, ask TokenPrompter)
 		token = strings.TrimSpace(token)
 	}
 	if token == "" {
-		if ask == nil {
-			// An unattended run made no decision to stay private. Preserve the
-			// existing behavior: execution creates the pending endpoint and its
-			// bounded wait reports the missing credential instead of silently
-			// treating absence of a terminal as a decline.
-			return "", true, nil
-		}
+		// Declined, or nobody to ask. Neither plans an endpoint, because
+		// without a credential it never leaves Pending and the wait for it can
+		// only run out. They are not the same answer, though: an unattended
+		// run made no decision to stay private, so PrepareWebdOnDemand records
+		// which one this was and the caller says so (MissingCredential).
 		return "", false, nil
 	}
 	return token, true, nil

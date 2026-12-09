@@ -57,12 +57,20 @@ func TestPatchRunDuration(t *testing.T) {
 	c, sess := newFakeClientWithSession(t)
 	sp := runner.NewStatusPatcher(c, client.ObjectKeyFromObject(sess))
 	ctx := context.Background()
-	require.NoError(t, sp.PatchRunDuration(ctx, 90*time.Second), "PatchRunDuration")
+	require.NoError(t, sp.PatchRunDuration(ctx, 90*time.Second, time.Hour), "PatchRunDuration")
 
 	var out spiceboxv1alpha1.AgentSession
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after PatchRunDuration")
 	require.NotNil(t, out.Status.RunDuration, "RunDuration must be set")
 	assert.Equal(t, 90*time.Second, out.Status.RunDuration.Duration)
+	require.NotNil(t, out.Status.EnforcedMaxDuration, "EnforcedMaxDuration must be set with a cap")
+	assert.Equal(t, time.Hour, out.Status.EnforcedMaxDuration.Duration)
+
+	// A pod enforcing no cap clears the field rather than leaving a previous
+	// pod's value for the operator's backstop to compare against.
+	require.NoError(t, sp.PatchRunDuration(ctx, 2*time.Minute, 0), "PatchRunDuration without a cap")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after uncapped PatchRunDuration")
+	assert.Nil(t, out.Status.EnforcedMaxDuration, "no cap: EnforcedMaxDuration cleared")
 }
 
 func TestWriteSucceeded(t *testing.T) {
@@ -90,6 +98,64 @@ func TestWriteFailed(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after WriteFailed")
 	assert.Equal(t, spiceboxv1alpha1.AgentSessionPhaseFailed, out.Status.Phase)
 	assert.Equal(t, spiceboxv1alpha1.ReasonAgentSessionStalled, out.Status.FailureReason)
+}
+
+// The operator folds the runner's RunnerTerminal event into phase=Failed
+// without FailureReason or the Failed condition, and that fold can land before
+// the runner's own WriteFailed. WriteFailed must then fill in the record the
+// fold left out, and still never overwrite one another writer recorded.
+func TestWriteFailed_AfterTerminalPhase(t *testing.T) {
+	const reason, message = spiceboxv1alpha1.ReasonIdentityChoiceFailed, "session start halted: identity_choice_unavailable"
+	crashed := metav1.Condition{
+		Type: spiceboxv1alpha1.AgentSessionConditionFailed, Status: metav1.ConditionTrue,
+		Reason: spiceboxv1alpha1.ReasonAgentSessionRunnerCrash, Message: "runner restarted 3 times",
+		LastTransitionTime: metav1.Now(),
+	}
+	cases := []struct {
+		name        string
+		phase       string
+		failure     string
+		conds       []metav1.Condition
+		wantFailure string
+		wantCond    *metav1.Condition // nil: no Failed condition
+	}{
+		{name: "operator folded Failed first: reason and condition filled in",
+			phase: spiceboxv1alpha1.AgentSessionPhaseFailed, wantFailure: reason,
+			wantCond: &metav1.Condition{Reason: reason, Message: message}},
+		{name: "failure already recorded by another writer: left as it was",
+			phase: spiceboxv1alpha1.AgentSessionPhaseFailed, failure: spiceboxv1alpha1.ReasonAgentSessionRunnerCrash,
+			conds: []metav1.Condition{crashed}, wantFailure: spiceboxv1alpha1.ReasonAgentSessionRunnerCrash,
+			wantCond: &metav1.Condition{Reason: crashed.Reason, Message: crashed.Message}},
+		{name: "already Succeeded: no failure record written",
+			phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sess := newFakeClientWithSession(t)
+			ctx := context.Background()
+			sess.Status.Phase = tc.phase
+			sess.Status.FailureReason = tc.failure
+			sess.Status.Conditions = tc.conds
+			require.NoError(t, c.Status().Update(ctx, sess), "seed the terminal status")
+
+			sp := runner.NewStatusPatcher(c, client.ObjectKeyFromObject(sess))
+			require.NoError(t, sp.WriteFailed(ctx, reason, message), "WriteFailed")
+
+			var out spiceboxv1alpha1.AgentSession
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after WriteFailed")
+			assert.Equal(t, tc.phase, out.Status.Phase, "a terminal phase is never changed")
+			assert.Equal(t, tc.wantFailure, out.Status.FailureReason)
+			got := findCondition(out.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionFailed)
+			if tc.wantCond == nil {
+				assert.Nil(t, got, "no Failed condition")
+				return
+			}
+			require.NotNil(t, got, "Failed condition")
+			assert.Equal(t, metav1.ConditionTrue, got.Status)
+			assert.Equal(t, tc.wantCond.Reason, got.Reason)
+			assert.Equal(t, tc.wantCond.Message, got.Message)
+		})
+	}
 }
 
 func TestAppendRunnerNote(t *testing.T) {
@@ -187,6 +253,59 @@ func TestRecordObservedPin(t *testing.T) {
 
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after second name write")
 	assert.Len(t, out.Status.ObservedPins, 2, "second distinct name must produce a second entry")
+}
+
+func TestRecordSlotPin(t *testing.T) {
+	c, sess := newFakeClientWithSession(t)
+	sp := runner.NewStatusPatcher(c, client.ObjectKeyFromObject(sess))
+	ctx := context.Background()
+
+	pin1 := spiceboxv1alpha1.SlotPin{ResourceType: "github_repo", ResourceID: "owner/repo-a"}
+	require.NoError(t, sp.RecordSlotPin(ctx, pin1), "RecordSlotPin (first)")
+
+	var out spiceboxv1alpha1.AgentSession
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after first RecordSlotPin")
+	require.Len(t, out.Status.SlotPins, 1, "expected one entry after first write")
+	assert.Equal(t, "github_repo", out.Status.SlotPins[0].ResourceType)
+	assert.Equal(t, "owner/repo-a", out.Status.SlotPins[0].ResourceID)
+	assert.Empty(t, out.Status.SlotPins[0].MovedBy, "a first-fill pin carries no MovedBy")
+
+	// Upsert (a MOVE): same ResourceType replaces the existing entry, carrying
+	// MovedBy/MovedAt, rather than appending.
+	movedAt := metav1.Now()
+	pin1moved := spiceboxv1alpha1.SlotPin{
+		ResourceType: "github_repo",
+		ResourceID:   "owner/repo-b",
+		MovedBy:      "phase-key-1",
+		MovedAt:      &movedAt,
+	}
+	require.NoError(t, sp.RecordSlotPin(ctx, pin1moved), "RecordSlotPin (move)")
+
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after move")
+	require.Len(t, out.Status.SlotPins, 1, "a move must not append a second entry")
+	assert.Equal(t, "owner/repo-b", out.Status.SlotPins[0].ResourceID, "move must update the resource id")
+	assert.Equal(t, "phase-key-1", out.Status.SlotPins[0].MovedBy)
+	require.NotNil(t, out.Status.SlotPins[0].MovedAt)
+
+	// Same-instance re-grant (no move metadata): the recorded MovedBy/MovedAt
+	// must be PRESERVED, not clobbered back to a first-fill shape.
+	require.NoError(t, sp.RecordSlotPin(ctx,
+		spiceboxv1alpha1.SlotPin{ResourceType: "github_repo", ResourceID: "owner/repo-b"}),
+		"RecordSlotPin (same-instance re-grant)")
+
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after same-instance re-grant")
+	require.Len(t, out.Status.SlotPins, 1)
+	assert.Equal(t, "phase-key-1", out.Status.SlotPins[0].MovedBy,
+		"a same-instance re-grant must preserve MovedBy")
+	require.NotNil(t, out.Status.SlotPins[0].MovedAt,
+		"a same-instance re-grant must preserve MovedAt")
+
+	// Different resource type appends independently.
+	pin2 := spiceboxv1alpha1.SlotPin{ResourceType: "github_pr", ResourceID: "owner/repo#42"}
+	require.NoError(t, sp.RecordSlotPin(ctx, pin2), "RecordSlotPin (second resource type)")
+
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after second resource type write")
+	assert.Len(t, out.Status.SlotPins, 2, "second distinct resource type must produce a second entry")
 }
 
 func TestSetAndClearAwaitingUserInput(t *testing.T) {
@@ -339,33 +458,93 @@ func TestTerminalWriteIsIdempotent(t *testing.T) {
 		"FinishedAt was overwritten: was %v, now %v", firstFinished, out.Status.FinishedAt)
 }
 
-// TestPatchEstimatedCost_NeverRegresses asserts the session cost estimate is
-// monotonic. The SessionEnd cost hook stamps on EVERY terminal path — including
-// idle — from per-pod token counters that reset on every wake, so a woken pod
-// that reaches a terminal path having made no LLM calls used to overwrite a
-// real number with zero.
-func TestPatchEstimatedCost_NeverRegresses(t *testing.T) {
+// TestPatchEstimatedCost_AccumulatesAcrossPods asserts the session cost is the
+// SUM across pods, not the highest single-pod total: each pod upserts its own
+// perPod entry and the aggregate is recomputed. The returned value is that
+// aggregate.
+func TestPatchEstimatedCost_AccumulatesAcrossPods(t *testing.T) {
 	c, sess := newFakeClientWithSession(t)
-	sp := runner.NewStatusPatcher(c, client.ObjectKeyFromObject(sess))
+	key := client.ObjectKeyFromObject(sess)
 	ctx := context.Background()
 
-	require.NoError(t, sp.PatchEstimatedCost(ctx, spiceboxv1alpha1.EstimatedSessionCost{
-		AmountMicroUSD: 4_200_000, Currency: "USD", Model: "m1", PricingKnown: true,
-		ByModel: []spiceboxv1alpha1.ModelCostBucket{{Model: "m1", AmountMicroUSD: 4_200_000}},
-	}), "first stamp")
+	podA := runner.NewStatusPatcher(c, key).WithPod("pod-a")
+	podB := runner.NewStatusPatcher(c, key).WithPod("pod-b")
 
-	// A woken pod with no LLM calls of its own.
-	require.NoError(t, sp.PatchEstimatedCost(ctx, spiceboxv1alpha1.EstimatedSessionCost{
-		Currency: "USD", PricingKnown: false,
-	}), "second stamp from a woken pod")
+	aggA, err := podA.PatchEstimatedCost(ctx, spiceboxv1alpha1.EstimatedSessionCost{
+		AmountMicroUSD: 5_000_000, Currency: "USD", Model: "m1", PricingKnown: true,
+		ByModel: []spiceboxv1alpha1.ModelCostBucket{{Model: "m1", AmountMicroUSD: 5_000_000, PricingKnown: true}},
+	})
+	require.NoError(t, err, "pod-a stamp")
+	assert.Equal(t, int64(5_000_000), aggA.AmountMicroUSD, "first pod: aggregate = its own spend")
+
+	aggB, err := podB.PatchEstimatedCost(ctx, spiceboxv1alpha1.EstimatedSessionCost{
+		AmountMicroUSD: 3_000_000, Currency: "USD", Model: "m1", PricingKnown: true,
+		ByModel: []spiceboxv1alpha1.ModelCostBucket{{Model: "m1", AmountMicroUSD: 3_000_000, PricingKnown: true}},
+	})
+	require.NoError(t, err, "pod-b stamp")
+	assert.Equal(t, int64(8_000_000), aggB.AmountMicroUSD, "second pod: aggregate accumulates ($5 + $3)")
 
 	var out spiceboxv1alpha1.AgentSession
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out), "Get after stamps")
-	require.NotNil(t, out.Status.EstimatedCost, "EstimatedCost must survive the second stamp")
-	assert.Equal(t, int64(4_200_000), out.Status.EstimatedCost.AmountMicroUSD,
-		"a pod that spent nothing must not wipe the session's recorded spend")
-	assert.Len(t, out.Status.EstimatedCost.ByModel, 1,
-		"the per-model breakdown must stay consistent with the amount it explains")
+	require.NoError(t, c.Get(ctx, key, &out), "Get after stamps")
+	ec := out.Status.EstimatedCost
+	require.NotNil(t, ec)
+	assert.Equal(t, int64(8_000_000), ec.AmountMicroUSD, "session total = sum across pods")
+	assert.Len(t, ec.PerPod, 2, "one perPod entry per pod")
+	require.Len(t, ec.ByModel, 1, "same model merged into one aggregate bucket")
+	assert.Equal(t, int64(8_000_000), ec.ByModel[0].AmountMicroUSD, "merged model bucket = $5 + $3")
+}
+
+// TestPatchEstimatedCost_WokenZeroPodPreservesTotal asserts a woken pod that
+// made no LLM calls of its own writes a $0 entry for ITSELF and leaves earlier
+// pods' spend intact — the clobber the old monotonic guard existed to prevent,
+// now handled structurally by per-pod accumulation.
+func TestPatchEstimatedCost_WokenZeroPodPreservesTotal(t *testing.T) {
+	c, sess := newFakeClientWithSession(t)
+	key := client.ObjectKeyFromObject(sess)
+	ctx := context.Background()
+
+	_, err := runner.NewStatusPatcher(c, key).WithPod("pod-a").PatchEstimatedCost(ctx,
+		spiceboxv1alpha1.EstimatedSessionCost{
+			AmountMicroUSD: 4_200_000, Currency: "USD", Model: "m1", PricingKnown: true,
+			ByModel: []spiceboxv1alpha1.ModelCostBucket{{Model: "m1", AmountMicroUSD: 4_200_000, PricingKnown: true}},
+		})
+	require.NoError(t, err, "pod-a stamp")
+
+	agg, err := runner.NewStatusPatcher(c, key).WithPod("pod-b").PatchEstimatedCost(ctx,
+		spiceboxv1alpha1.EstimatedSessionCost{Currency: "USD", PricingKnown: false})
+	require.NoError(t, err, "woken pod-b stamp")
+	assert.Equal(t, int64(4_200_000), agg.AmountMicroUSD, "a pod that spent nothing must not wipe recorded spend")
+
+	var out spiceboxv1alpha1.AgentSession
+	require.NoError(t, c.Get(ctx, key, &out), "Get after stamps")
+	assert.Equal(t, int64(4_200_000), out.Status.EstimatedCost.AmountMicroUSD)
+	assert.Len(t, out.Status.EstimatedCost.PerPod, 2, "both pods recorded, even the zero one")
+	assert.Len(t, out.Status.EstimatedCost.ByModel, 1, "breakdown stays consistent with the amount")
+}
+
+// TestPatchEstimatedCost_SamePodRestampIsIdempotent asserts a pod re-stamping
+// (idle then completed) overwrites its OWN entry rather than adding twice.
+func TestPatchEstimatedCost_SamePodRestampIsIdempotent(t *testing.T) {
+	c, sess := newFakeClientWithSession(t)
+	key := client.ObjectKeyFromObject(sess)
+	ctx := context.Background()
+	sp := runner.NewStatusPatcher(c, key).WithPod("pod-a")
+
+	_, err := sp.PatchEstimatedCost(ctx, spiceboxv1alpha1.EstimatedSessionCost{
+		AmountMicroUSD: 2_000_000, Currency: "USD", Model: "m1", PricingKnown: true,
+	})
+	require.NoError(t, err, "first (idle) stamp")
+
+	agg, err := sp.PatchEstimatedCost(ctx, spiceboxv1alpha1.EstimatedSessionCost{
+		AmountMicroUSD: 5_000_000, Currency: "USD", Model: "m1", PricingKnown: true,
+	})
+	require.NoError(t, err, "second (completed) stamp from the same pod")
+	assert.Equal(t, int64(5_000_000), agg.AmountMicroUSD, "same pod overwrites its entry, not added twice")
+
+	var out spiceboxv1alpha1.AgentSession
+	require.NoError(t, c.Get(ctx, key, &out), "Get after stamps")
+	assert.Equal(t, int64(5_000_000), out.Status.EstimatedCost.AmountMicroUSD)
+	assert.Len(t, out.Status.EstimatedCost.PerPod, 1, "one pod -> one entry, re-stamp overwrites")
 }
 
 // TestAppendRunnerNote_CapsOldestFirst asserts runnerNotes is bounded. Nothing

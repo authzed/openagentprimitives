@@ -77,15 +77,29 @@ func webhookInboundHandler(ctx context.Context, cli client.Client, pl channelkin
 	// the owner grant is an addition to the session, never a gate on it, so a
 	// derivation failure logs and the delivery dispatches without one.
 	var preTurn map[string]string
+	// external carries kind-specific routing/origin metadata onto the session's
+	// input binding (spec.inputChannel.external — the pipeline copies it). Today
+	// github's TriggerOriginURLProvider populates origin_url (the PR html_url) so
+	// webd's artifact-view page can link back to the pull request.
+	var external map[string]string
 	if k, ok := chregistry.Get(ch.Spec.Kind); ok {
-		if op, ok := k.WebhookReceiver(channelkinds.Deps{}).(channelkinds.TriggerOwnerProvider); ok {
-			subject, has, oerr := op.TriggerOwnerSubject(&ch, p.DeliveryEvent, p.RawDelivery)
+		recv := k.WebhookReceiver(channelkinds.Deps{})
+		owner, oerr := channelkinds.TriggerOwnerAnnotations(recv, &ch, p.DeliveryEvent, p.RawDelivery)
+		if oerr != nil {
+			// An owner-derivation failure leaves no owner (no extra grant); a
+			// trust-derivation failure leaves the owner marked untrusted.
+			logger.Info("webhook inbound: trigger owner derivation failed; session starts without a trigger-owner grant or with the owner untrusted",
+				"ns", p.ChannelNamespace, "name", p.ChannelName, "key", p.ChannelKey, "err", oerr.Error())
+		}
+		preTurn = owner
+		if op, ok := recv.(channelkinds.TriggerOriginURLProvider); ok {
+			u, has, oerr := op.TriggerOriginURL(&ch, p.DeliveryEvent, p.RawDelivery)
 			switch {
 			case oerr != nil:
-				logger.Info("webhook inbound: trigger owner derivation failed; session starts without a trigger-owner grant",
+				logger.Info("webhook inbound: origin url derivation failed; session input binding will have no origin link",
 					"ns", p.ChannelNamespace, "name", p.ChannelName, "key", p.ChannelKey, "err", oerr.Error())
 			case has:
-				preTurn = map[string]string{spiceboxv1alpha1.AnnotationTriggerOwnerSubject: subject}
+				external = map[string]string{"origin_url": u}
 			}
 		}
 	}
@@ -97,6 +111,7 @@ func webhookInboundHandler(ctx context.Context, cli client.Client, pl channelkin
 		RawDelivery:        p.RawDelivery,
 		DeliveryEvent:      p.DeliveryEvent,
 		PreTurnAnnotations: preTurn,
+		External:           external,
 	})
 	if err != nil {
 		logger.Info("webhook inbound: pipeline.Deliver errored",

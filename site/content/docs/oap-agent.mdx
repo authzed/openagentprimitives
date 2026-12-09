@@ -3,7 +3,7 @@ export const meta = {
   section: 'Reference',
   group: 'CLI',
   order: 2710,
-  description: 'Manage and run AgentClass resources',
+  description: 'oap agent: Manage and run AgentClass resources. Every subcommand, flag, and example, generated from the CLI.',
 }
 
 # oap agent
@@ -61,6 +61,28 @@ anything is pulled or installed (see `oap agent verify`); a failed check
 installs nothing and exits non-zero. --values/--set answer the bundle's
 install questions non-interactively; any question still unanswered when
 stdin isn't a TTY is a hard error naming it.
+
+A bundle that declares channels (requires.channels) has each one set up
+by its kind's own questions once the bundle is applied. With nobody at
+the terminal those questions cannot be asked: the bundle is installed,
+each channel is reported as skipped with the `oap channel create`
+command that finishes it, and the exit code is 0.
+
+On a cluster that opens its public tunnel on demand (OAP Desktop), a
+declared channel that receives webhooks needs an ngrok authtoken. It is
+read from the ngrok-authtoken Secret or NGROK_AUTHTOKEN, and asked for
+at a terminal when neither holds one. An unattended install that finds
+none opens no tunnel and waits for none, and the skipped channel's
+summary says so. Re-running the install with a token supplied opens the
+tunnel; the channel itself is still finished with the printed
+`oap channel create` command, or by re-running at a terminal.
+
+Registry credentials are read from OAP_REGISTRY_USERNAME,
+OAP_REGISTRY_PASSWORD and OAP_REGISTRY_HOST (set all three, or none
+for anonymous access). They are only sent to OAP_REGISTRY_HOST (e.g.
+ghcr.io or localhost:5000). push and sign refuse a &lt;ref&gt; on any other host;
+pull, verify and install access it anonymously. Over --plain-http they are
+sent only to loopback unless OAP_REGISTRY_PLAIN_HTTP_CREDENTIALS=true.
 
 Flags:
 
@@ -153,6 +175,13 @@ Pull a .oap agent container from an OCI registry.
 writing anything locally (see `oap agent verify`); a failed check writes
 nothing and exits non-zero.
 
+Registry credentials are read from OAP_REGISTRY_USERNAME,
+OAP_REGISTRY_PASSWORD and OAP_REGISTRY_HOST (set all three, or none
+for anonymous access). They are only sent to OAP_REGISTRY_HOST (e.g.
+ghcr.io or localhost:5000). push and sign refuse a &lt;ref&gt; on any other host;
+pull, verify and install access it anonymously. Over --plain-http they are
+sent only to loopback unless OAP_REGISTRY_PLAIN_HTTP_CREDENTIALS=true.
+
 Flags:
 
 ```text
@@ -168,6 +197,13 @@ Push a packed .oap agent container to an OCI registry.
 
 &lt;path&gt; is the path to a .oap produced by `oap agent package` ('-' reads it from stdin).
 &lt;ref&gt; is an OCI reference ("host[:port]/name[:tag]").
+
+Registry credentials are read from OAP_REGISTRY_USERNAME,
+OAP_REGISTRY_PASSWORD and OAP_REGISTRY_HOST (set all three, or none
+for anonymous access). They are only sent to OAP_REGISTRY_HOST (e.g.
+ghcr.io or localhost:5000). push and sign refuse a &lt;ref&gt; on any other host;
+pull, verify and install access it anonymously. Over --plain-http they are
+sent only to loopback unless OAP_REGISTRY_PLAIN_HTTP_CREDENTIALS=true.
 
 Flags:
 
@@ -242,6 +278,10 @@ If the AgentIdentity (spec.agentIdentity, or --identity override) does
 not exist, prompts to create it.
 
 --only &lt;prefix&gt;:&lt;name&gt;    run setup for one entity only (e.g. --only mcp:linear)
+--refresh &lt;credential&gt;    re-run setup for just one credential by name, the name
+                          shown in the "already set up: &lt;name&gt;" line, forcing past
+                          the idempotency check (e.g. --refresh tailscale-authkey);
+                          shows a "did you mean?" on an unknown name
 --identity &lt;name&gt;         override AgentClass.spec.agentIdentity
 --force                   re-run flows even when the credential is already set up
 
@@ -252,6 +292,7 @@ Flags:
 --identity string  Override AgentClass.spec.agentIdentity
 --non-interactive  Never prompt: verify credentials that are already provisioned and fail on any that are not
 --only string      Run setup for one entity only (e.g. mcp:linear)
+--refresh string   Re-run setup for just one credential by name (the name shown in 'already set up: <name>'), forcing past the idempotency check (e.g. --refresh tailscale-authkey)
 ```
 
 ## `oap agent show <name>`
@@ -265,6 +306,13 @@ Sign a pushed .oap agent container in its OCI registry.
 &lt;ref&gt; is an OCI reference ("host[:port]/name[:tag]") that must already
 have been pushed (see `oap agent push`). --key is a PEM-encoded ECDSA
 private key (PKCS#8 or SEC1).
+
+Registry credentials are read from OAP_REGISTRY_USERNAME,
+OAP_REGISTRY_PASSWORD and OAP_REGISTRY_HOST (set all three, or none
+for anonymous access). They are only sent to OAP_REGISTRY_HOST (e.g.
+ghcr.io or localhost:5000). push and sign refuse a &lt;ref&gt; on any other host;
+pull, verify and install access it anonymously. Over --plain-http they are
+sent only to loopback unless OAP_REGISTRY_PLAIN_HTTP_CREDENTIALS=true.
 
 Flags:
 
@@ -289,6 +337,13 @@ Verify a pushed .oap agent container's signature in its OCI registry.
 PEM-encoded ECDSA public key (PKIX/SubjectPublicKeyInfo) matching the
 private key `oap agent sign` used. Exits non-zero if no valid signature
 is found.
+
+Registry credentials are read from OAP_REGISTRY_USERNAME,
+OAP_REGISTRY_PASSWORD and OAP_REGISTRY_HOST (set all three, or none
+for anonymous access). They are only sent to OAP_REGISTRY_HOST (e.g.
+ghcr.io or localhost:5000). push and sign refuse a &lt;ref&gt; on any other host;
+pull, verify and install access it anonymously. Over --plain-http they are
+sent only to loopback unless OAP_REGISTRY_PLAIN_HTTP_CREDENTIALS=true.
 
 Flags:
 

@@ -1,7 +1,7 @@
 // pkg/agent/runner/leakageread_meta.go
 //
-// The read-side info-leakage gate for the one meta tool that reaches resources
-// outside the session.
+// The read-side information-flow gate for meta tools that read resources
+// outside the session, including memory search and durable goals.
 //
 // leakageGateApplies is `kind != tool.KindMeta`, and the comment above
 // gatePipeline states the premise that exemption rests on: a meta tool with a
@@ -215,7 +215,7 @@ func (l *Loop) readSidePostForMetaTool(
 		Tool: &pipeline.ToolCallInfo{
 			Name: name,
 			// The bytes the tool was actually called with. The gated path passes
-			// its stripArgTags'd copy because it strips before executing; this
+			// its toolenvelope.StripPtJSON'd copy because it strips before executing; this
 			// path does not strip at all, so the same copy the tool saw is the
 			// honest answer. No plural declaration reads Args anyway — a
 			// resource named by an ARG is knowable before the call and takes the

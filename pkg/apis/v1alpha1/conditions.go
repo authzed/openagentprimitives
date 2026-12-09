@@ -72,7 +72,7 @@ const (
 	// message. Distinct from ReasonPodCrashed (PodFailed phase), since these pods
 	// never reach PodFailed â they retry forever â so without this the bundle (and
 	// its waiting AgentSession) would hang silently.
-	ReasonPodStartFailed     = "PodStartFailed"
+	ReasonPodStartFailed = "PodStartFailed"
 	// ReasonWorkspaceProvisioningFailed marks a session whose workspace (or
 	// snapshot-store) PVC could not be provisioned by its StorageClass — an
 	// undersized request the backend rejects (Filestore's minimum share size),
@@ -84,12 +84,12 @@ const (
 	// generic "did not become Ready" text.
 	ReasonWorkspaceProvisioningFailed = "WorkspaceProvisioningFailed"
 	ReasonNodeEvicted                 = "NodeEvicted"
-	ReasonClassMissing       = "ClassMissing"
-	ReasonClassInvalid       = "ClassInvalid"
-	ReasonIdleTTL            = "IdleTTL"
-	ReasonMaxDuration        = "MaxDuration"
-	ReasonUserDelete         = "UserDelete"
-	ReasonToolspecNotInClass = "ToolspecNotInClass"
+	ReasonClassMissing                = "ClassMissing"
+	ReasonClassInvalid                = "ClassInvalid"
+	ReasonIdleTTL                     = "IdleTTL"
+	ReasonMaxDuration                 = "MaxDuration"
+	ReasonUserDelete                  = "UserDelete"
+	ReasonToolspecNotInClass          = "ToolspecNotInClass"
 )
 
 // ToolCall condition types.
@@ -236,6 +236,7 @@ const (
 	FinalizerPublicEndpoint   = "publicendpoint.agentprimitives.authzed.com/finalizer"
 	FinalizerUserIdentity     = "useridentity.agentprimitives.authzed.com/finalizer"
 	FinalizerWorkshop         = "workshop.agentprimitives.authzed.com/finalizer"
+	FinalizerAccessToken      = "accesstoken.agentprimitives.authzed.com/finalizer"
 	// FinalizerSubagentRequest is added ONLY to an `attended`-mode
 	// SubagentRequest, giving the controller a chance to notify a live
 	// attended child's watching parent (a fixed inbound line + a forced wake)
@@ -308,6 +309,25 @@ const (
 	// diagnostic, same as CapabilitiesValid: does NOT block readiness, since
 	// nothing about this is a spec error, only an easy-to-miss omission.
 	AgentClassConditionSubagentsCapabilityGranted = "SubagentsCapabilityGranted"
+	// AgentClassConditionSubagentSelectorEffective is True when the class
+	// declares no spec.subagentSelector (the question does not apply) OR
+	// settings do not require digest-pinned delegation. False when the class
+	// declares a selector and they do: a class the selector matches carries
+	// no pin, so every delegation to one is refused and none is published on
+	// status.resolvedSubagents. Purely diagnostic, same as
+	// SubagentsCapabilityGranted: does NOT block readiness, since the class
+	// and any pinned members it names keep working.
+	AgentClassConditionSubagentSelectorEffective = "SubagentSelectorEffective"
+	// AgentClassConditionSubagentsPinned is True when settings do not require
+	// digest-pinned delegation (the question does not apply) OR every class
+	// named in spec.subagents carries a pin. False when they do require it
+	// and at least one named entry has none: every delegation to that member
+	// is refused, while it is still published on status.resolvedSubagents
+	// and listed for the agent, because the entry is the author's own and is
+	// fixed by adding a pin, not by hiding it. Purely diagnostic, same as
+	// SubagentsCapabilityGranted: does NOT block readiness, since the class
+	// and its pinned members keep working.
+	AgentClassConditionSubagentsPinned = "SubagentsPinned"
 )
 
 // AgentClass reasons.
@@ -397,6 +417,18 @@ const (
 	// than ReasonSlotDeclarationInvalid because it is a claim about the
 	// precondition's own approver routing, judged against the resolved standings.
 	ReasonSlotPreconditionUnroutable = "SlotPreconditionUnroutable"
+	// ReasonToolApprovalUnroutable: a tool's permission check names a resource
+	// type that resolves to no standing, in a mode where a denial of that check
+	// asks a human. The approval router has no pool to route the ask to, so it
+	// is refused before it is raised and the call fails outright.
+	//
+	// Refused at admission only where that outcome is certain — see
+	// validateToolApprovalStandings for which modes ask — and only for a call
+	// the class can make: a toolkit subcommand its toolspecs exclude is never
+	// dispatched, so its check is not held against the class. Its OWN reason rather
+	// than ReasonSlotDeclarationInvalid because no slot is involved: the type is
+	// named by a tool's check, and the remedy is on the tool's schema fragment.
+	ReasonToolApprovalUnroutable = "ToolApprovalUnroutable"
 	// ReasonRosterInvalid marks an AgentClass whose delegation roster does not
 	// hold together: a spec.subagents graph with a cycle, one that exceeds the
 	// depth ceiling, or one naming a class that does not exist — plus a
@@ -452,6 +484,23 @@ const (
 	// non-empty but spec.capabilities has no "subagents" entry: the roster
 	// exists but nothing offers the delegate tool that would use it.
 	ReasonSubagentsCapabilityMissing = "SubagentsCapabilityMissing"
+
+	// ReasonSubagentSelectorEffective is the Reason on
+	// AgentClassConditionSubagentSelectorEffective when status=True (either
+	// no selector, or digest pins are not required).
+	ReasonSubagentSelectorEffective = "SubagentSelectorEffective"
+	// ReasonSubagentSelectorPinsRequired is set when the class declares a
+	// spec.subagentSelector while settings require digest-pinned delegation,
+	// which no selector match can satisfy.
+	ReasonSubagentSelectorPinsRequired = "SubagentSelectorPinsRequired"
+
+	// ReasonSubagentsPinned is the Reason on
+	// AgentClassConditionSubagentsPinned when status=True (either digest pins
+	// are not required, or every named member carries one).
+	ReasonSubagentsPinned = "SubagentsPinned"
+	// ReasonSubagentsUnpinned is set when settings require digest-pinned
+	// delegation and spec.subagents names one or more classes without a pin.
+	ReasonSubagentsUnpinned = "SubagentsUnpinned"
 )
 
 // AgentSession condition types.
@@ -484,6 +533,31 @@ const (
 	// MonitoringPublish is configured: it is the primary signal channelsd
 	// reacts to, and must work on clusters with no NATS wiring.
 	AgentSessionConditionSandboxScheduling = "SandboxScheduling"
+	// AgentSessionConditionCapacityHold is True (ReasonCapacityHoldWaiting for
+	// a bundle pod, ReasonCapacityHoldWaitingDetector for a content-guard
+	// detector pod) while a session is HELD for cluster capacity: the pod is
+	// stuck Pending because the cluster is short of cpu/memory/pods — a
+	// shortfall that frees up on its own as other sessions finish — so instead
+	// of failing at the ordinary readiness deadline the session waits, up to
+	// the operator's --capacity-hold-timeout measured from that stage's
+	// provisioning start, and resumes by itself once the scheduler places the pod. Message is the
+	// user-facing statement, including when the hold gives up; channelsd posts
+	// it to the session's thread. False with ReasonCapacityHoldReleased once
+	// capacity arrived, or ReasonCapacityHoldExpired when the hold ran out and
+	// the session failed. Absent when no capacity hold ever applied.
+	//
+	// Distinct from SandboxScheduling, which reports ANY scheduler stall (a
+	// taint or a volume-affinity conflict too) with the scheduler's raw text:
+	// this one is the policy decision layered on the capacity-shaped subset.
+	AgentSessionConditionCapacityHold = "CapacityHold"
+)
+
+// AgentSessionConditionCapacityHold reasons.
+const (
+	ReasonCapacityHoldWaiting         = "WaitingForCapacity"
+	ReasonCapacityHoldWaitingDetector = "WaitingForDetectorCapacity"
+	ReasonCapacityHoldReleased        = "CapacityAvailable"
+	ReasonCapacityHoldExpired         = "HoldExpired"
 )
 
 // Settings reasons (shared by AgentClass + AgentSession SettingsAccepted and the
@@ -742,6 +816,7 @@ const (
 	ReasonChannelSocketDetached          = "SocketDetached"          // set by channelsd on Connected=False
 	ReasonChannelDependenciesUnavailable = "DependenciesUnavailable" // memory or SpiceDB unreachable
 	ReasonChannelListenerStartFailed     = "ListenerStartFailed"     // set by channelsd when listener.Start fails
+	ReasonChannelTransportLost           = "TransportLost"           // set by channelsd when a running listener's transport died without recovering
 	ReasonChannelScopesGranted           = "ScopesGranted"           // set by channelsd on ScopesValid=True
 	ReasonChannelMissingScopes           = "MissingScopes"           // set by channelsd on ScopesValid=False; message lists the missing scopes
 	ReasonChannelDeliverySucceeded       = "DeliverySucceeded"       // set by channelsd's relay on Deliverable=True
@@ -918,6 +993,11 @@ const (
 	// ReasonForkNotAuthorized is the reason for AgentSessionConditionRestartDenied.
 	ReasonForkNotAuthorized = "ForkNotAuthorized"
 
+	// ReasonGoalExecutionNoRestart is the reason for RestartDenied=True on a
+	// goal session: a continuation would run with no occurrence, consent or
+	// bounds behind it, so goal runs are never forked or continued.
+	ReasonGoalExecutionNoRestart = "GoalExecutionNoRestart"
+
 	// ReasonRestartAttemptPending is the reason for
 	// AgentSessionConditionRestartDenied=False: the operator has picked up a new
 	// PendingRestart and cleared the previous attempt's verdict before running
@@ -958,10 +1038,40 @@ const (
 	ReasonAgentSessionStorageReclaimed    = "RetentionElapsed"
 )
 
+// AgentSessionConditionTriggerAnswered records that the operator has settled
+// what a Failed session owes the event that started it (a pull request's check
+// run, say), so the failed-trigger backstop asks the provider once rather than
+// on every reconcile of a dead session. Set once, True, by the operator only;
+// its reason says how it was settled. Present only on sessions whose input
+// kind reports a trigger status at all.
+const (
+	AgentSessionConditionTriggerAnswered = "TriggerAnswered"
+	// ReasonTriggerAnswered: the trigger now reads could_not_finish.
+	ReasonTriggerAnswered = "Answered"
+	// ReasonTriggerAlreadyAnswered: the trigger already carried an answer
+	// (the agent's verdict, or an earlier operator answer), which was kept.
+	ReasonTriggerAlreadyAnswered = "AlreadyAnswered"
+	// ReasonTriggerNotOwed: nothing is owed — the kind reports no trigger for
+	// this binding, the failure is one that deliberately publishes nothing
+	// (lifetime expiry of an Idle session), or a continuation took it over.
+	ReasonTriggerNotOwed = "NotOwed"
+	// ReasonTriggerAnswerWindowElapsed: the session failed too long ago to
+	// answer safely (the pull request may have moved on), or every attempt in
+	// the window failed. Nothing was written to the trigger.
+	ReasonTriggerAnswerWindowElapsed = "AnswerWindowElapsed"
+	// ReasonTriggerUnanswerable: the trigger could not be addressed at all —
+	// the session's input Channel or its credentials Secret is gone or
+	// unusable — so retrying could not help. Nothing was written to the
+	// trigger; the condition message names what was missing.
+	ReasonTriggerUnanswerable = "Unanswerable"
+)
+
 // Reasons for the AgentSession.Idle condition's per-cause subdivision.
 const (
 	ReasonAgentSessionAgentWorkComplete = "AgentWorkComplete" // agent_work_complete tool was called
 	ReasonAgentSessionArchived          = "Archived"          // operator archive sweep transitioned Idle â Succeeded
+	ReasonAgentSessionGoalRunFailed     = "GoalRunFailed"     // goal dispatcher retained the run as failed; operator transitioned it to Failed
+	ReasonAgentSessionGoalRunConcluded  = "GoalRunConcluded"  // goal dispatcher retained the run; operator transitioned Idle to Succeeded
 )
 
 // AnnotationPinRefreeze requests that the dependency's pin baseline be
@@ -1058,6 +1168,18 @@ const (
 	// every catch-up so the next catch-up only seeds messages newer
 	// than this.
 	AnnotationBackfilledThroughTS = "agentprimitives.authzed.com/backfilled-through-ts"
+
+	// AnnotationAsidesSinceTS records the kind-opaque cursor of the EARLIEST
+	// aside not yet seeded into memory: a message in the session's
+	// conversation that was addressed to someone other than the agent, and
+	// so started no turn. The pipeline sets it when the first such message
+	// arrives, leaves it alone for later ones, and clears it once the next
+	// message addressed to the agent has seeded the asides since this cursor
+	// as background — or moves it forward, when that message got through only
+	// part of them. Absent means there is nothing to seed, so no history is
+	// read. It is also set on a FINISHED session, for the asides that follow
+	// its end: the session that continues the conversation picks them up.
+	AnnotationAsidesSinceTS = "agentprimitives.authzed.com/asides-since-ts"
 )
 
 // Label keys for channel-spawned AgentSessions.
@@ -1073,6 +1195,39 @@ const (
 	// LabelChannelKey, so an inbound reply to a cron-spawned thread resolves
 	// the right AgentSession.
 	LabelOutputChannelKey = "channel.agentprimitives.authzed.com/output-key"
+)
+
+// LabelPodHostname and AnnotationPodHostnameSource tie a pod's SHORTENED
+// hostname back to the pod.
+//
+// A hostname is one DNS label of at most 63 bytes, and pod names here are
+// composed (a session name plus a per-pod suffix), so a pod named past 63 bytes
+// is given an explicit spec.hostname: a readable prefix of its name plus a hash
+// of the whole name (podspec.HostnameFor). That hostname is what the workload
+// sees, logs, and may register itself under in another system, and the pod's
+// name can no longer be read off it.
+//
+// LabelPodHostname carries the hostname itself, so it can be SELECTED on:
+// `kubectl get pods -A -l agentprimitives.authzed.com/hostname=<hostname>`
+// finds the pod a log line or an external registration names. A shortened
+// hostname is at most 63 bytes of lowercase alphanumerics and dashes, which is
+// a valid label value by construction. AnnotationPodHostnameSource carries the
+// full pod name the hostname was derived from, which a label cannot hold. From
+// the pod, its owner reference and session label lead to the session, and the
+// session's spec.parent / spec.forkedFrom to its parent.
+//
+// Both are stamped by podspec.ApplyHostname, in the same step that sets
+// spec.hostname, and ONLY when it sets one: a pod whose name already fits a DNS
+// label has its name as its hostname, carries neither key, and is built
+// byte-identically to a pod from before these existed. Both are pure functions
+// of the pod's name, so a re-apply is byte-identical.
+//
+// On the agent-sandbox backend the pod is created by that project's own
+// controller from the Sandbox's pod template; the keys ride the template's
+// metadata onto the pod, and the label is also on the Sandbox object itself.
+const (
+	LabelPodHostname            = "agentprimitives.authzed.com/hostname"
+	AnnotationPodHostnameSource = "agentprimitives.authzed.com/hostname-source"
 )
 
 // PinDriftCondition reports whether a dependency's live identity diverged
@@ -1479,6 +1634,18 @@ const AnnotationForkedFromThread = "agentprimitives.authzed.com/forked-from-thre
 // person's own message, and on a trigger whose kind cannot describe itself.
 const AnnotationSessionOpening = "agentprimitives.authzed.com/session-opening"
 
+// AnnotationStarterMention carries the channel-native mention token of the
+// person whose message created this session (Slack's "<@U…>"), minted by the
+// listener that received it.
+//
+// Every LATER message carries its sender's token on its own memory turn, but
+// the first one becomes spec.prompt and is placed as turn 0 by the runner, so
+// its token has to ride on the object instead. Stamped on the Create by the
+// channelsd pipeline — the runner is spawned off the object's existence, so a
+// later patch could lose the race to turn 0. Absent when the kind supplied no
+// token.
+const AnnotationStarterMention = "agentprimitives.authzed.com/starter-mention"
+
 // AnnotationSessionOpeningSent marks that the AnnotationSessionOpening line has
 // already been posted, independently of the text itself (which is retained,
 // not cleared, for the pinned-status renderer).
@@ -1492,6 +1659,11 @@ const AnnotationSessionOpening = "agentprimitives.authzed.com/session-opening"
 // after a successful post; left unset on a send failure so the next envelope
 // retries.
 const AnnotationSessionOpeningSent = "agentprimitives.authzed.com/session-opening-sent"
+
+// The transport message reference keeps edits on the summary itself, even
+// when an async session posts into an existing conversation thread.
+const AnnotationSessionOpeningMessageChannel = "agentprimitives.authzed.com/session-opening-message-channel"
+const AnnotationSessionOpeningMessageID = "agentprimitives.authzed.com/session-opening-message-id"
 
 // AnnotationTriggerOwnerSubject carries the subject-set reference of the
 // external account a triggered session's inbound belongs to — for a GitHub
@@ -1513,6 +1685,30 @@ const AnnotationSessionOpeningSent = "agentprimitives.authzed.com/session-openin
 // session links the composed schema actually admits, fail-closed: a value
 // naming any other type is logged and not written.
 const AnnotationTriggerOwnerSubject = "agentprimitives.authzed.com/trigger-owner-subject"
+
+// AnnotationTriggerOwnerTrusted records whether the provider vouched that the
+// trigger owner named by AnnotationTriggerOwnerSubject stands in a trusted
+// relationship to the resource the trigger fired on — for a GitHub pull
+// request, an author_association of MEMBER, OWNER or COLLABORATOR. Value is
+// AnnotationTriggerOwnerTrustedTrue or AnnotationTriggerOwnerTrustedFalse.
+//
+// Written alongside the owner subject by channelsd from the same VERIFIED
+// delivery (the kind's TriggerOwnerTrustProvider), never from submitter text.
+// Read fail-closed: a session with a trigger owner and anything other than
+// "true" here is a session an untrusted party opened. Today it gates "name:"
+// user references (pkg/platform/identity/subjectresolve), whose input is text
+// the trigger owner chose: they are honored only with an owner AND "true"
+// here, so a session with no trigger owner at all (one a person started in
+// conversation) refuses them too.
+const AnnotationTriggerOwnerTrusted = "agentprimitives.authzed.com/trigger-owner-trusted"
+
+// Values of AnnotationTriggerOwnerTrusted. Both are non-empty so a later
+// delivery's stamp overwrites an earlier one (pre-turn stamping skips empty
+// values).
+const (
+	AnnotationTriggerOwnerTrustedTrue  = "true"
+	AnnotationTriggerOwnerTrustedFalse = "false"
+)
 
 // PassthroughLinkSigningKeySecret names the Secret in the system
 // namespace whose "key" data holds the HMAC signing key for

@@ -20,6 +20,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
 )
 
@@ -344,7 +345,10 @@ func BuildSandboxNetworkPolicy(sess *spiceboxv1alpha1.AgentSession, bundleSessio
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{
-				MatchLabels: map[string]string{"agentprimitives.authzed.com/session": bundleSessionName},
+				// podspec.SessionLabelValue, not the bare name: a bundle
+				// session's name can pass the 63 bytes a label value allows,
+				// and the pod is then labelled with its shortened form.
+				MatchLabels: map[string]string{podspec.LabelSession: podspec.SessionLabelValue(bundleSessionName)},
 			},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
 			Egress:      egress,

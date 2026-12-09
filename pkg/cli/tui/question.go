@@ -47,6 +47,18 @@ type Question struct {
 	applyValue   func(*State) error
 	validate     func() error
 
+	// unaskable refuses a question that has to be ASKED on a run that cannot
+	// ask it faithfully. Consulted only once the answer is known to be missing,
+	// so a value supplied ahead of time is never refused for how it would have
+	// been typed. Nil for every kind any driver can ask; see NewMultiline.
+	unaskable func(*State) error
+
+	// trim is what a typed answer has removed from its ends before it is
+	// checked and recorded. It is a field because the two typed kinds disagree:
+	// a one-line answer loses all surrounding whitespace, and a multi-line one
+	// must keep the indentation of its first line.
+	trim func(string) string
+
 	// state is the run's State, captured at Prepare so a field validator can
 	// check a typed value against an EARLIER answer. huh's Validate takes only
 	// the typed string, so there is nowhere else for it to come from.
@@ -305,7 +317,7 @@ type ConfirmOpts struct {
 
 // NewText returns a question answered by typing.
 func NewText(o TextOpts) *Question {
-	q := &Question{opts: o.QuestionOpts}
+	q := &Question{opts: o.QuestionOpts, trim: strings.TrimSpace}
 	q.field = func() huh.Field {
 		// No EchoModePassword, even for a credential. That mode needs a reader
 		// with a terminal file descriptor, and huh's accessible renderer
@@ -321,7 +333,7 @@ func NewText(o TextOpts) *Question {
 	q.prepareValue = func(st *State) {
 		q.dflt = ""
 		if o.Default != nil {
-			q.dflt = strings.TrimSpace(o.Default())
+			q.dflt = q.trim(o.Default())
 		}
 		q.value = q.dflt
 	}
@@ -433,6 +445,11 @@ func (s *Question) Prepare(_ context.Context, st *State) (*huh.Group, error) {
 	if st.Has(s.opts.Key) {
 		return nil, nil
 	}
+	if s.unaskable != nil {
+		if err := s.unaskable(st); err != nil {
+			return nil, err
+		}
+	}
 
 	fields := make([]huh.Field, 0, 2)
 	if g := s.guidanceBlock(st); g != "" {
@@ -494,7 +511,7 @@ func (s *Question) guidanceBlock(st *State) string {
 // it" — and, under the accessible renderer, would re-prompt and eat the next
 // scripted line instead.
 func (s *Question) checkTyped(o TextOpts, in string) error {
-	v := strings.TrimSpace(in)
+	v := s.trim(in)
 	if v == "" {
 		if s.dflt != "" || o.Optional {
 			return nil
@@ -508,13 +525,13 @@ func (s *Question) checkTyped(o TextOpts, in string) error {
 }
 
 func (s *Question) applyText(o TextOpts, st *State) error {
-	v := strings.TrimSpace(s.value)
+	v := s.trim(s.value)
 	switch {
 	case st.Has(o.Key):
 		// The question was never asked. A pre-supplied answer still has to be
 		// usable: seeding a value is a way to skip the question, not a way to
 		// skip the check.
-		v = strings.TrimSpace(st.Get(o.Key))
+		v = s.trim(st.Get(o.Key))
 	case v == "":
 		// The user cleared a pre-filled field, or their input ran out.
 		v = s.dflt
