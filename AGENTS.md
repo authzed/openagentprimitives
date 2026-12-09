@@ -64,7 +64,7 @@ providers, memory stores, and so on. The ones already factored as
 | Session state kinds               | `pkg/agent/session/state.Kind`              | `state.Register` (`pkg/agent/session/state/registry.go`)                                    | plans, deliveries, triggerstatus                                                                                 |
 | Completion requirements           | `pkg/agent/completion.Requirement`          | `completion.Register` (`pkg/agent/completion/registry.go`)                                  | artifact-delivered, plan-steps-complete, trigger-status-concluded                                                |
 | Agent harnesses                   | `pkg/agent/harness.Harness`                 | `pkg/agent/harness/registry`                                                                | ap-native                                                                                                        |
-| Interaction categories            | `pkg/channels/channelinteractions.Category` | `pkg/channels/channelinteractions` registry                                                 | 44 registered (15 interactive + 29 notice) — see `pkg/channels/channelinteractions/categories`                   |
+| Interaction categories            | `pkg/channels/channelinteractions.Category` | `pkg/channels/channelinteractions` registry                                                 | 51 registered (19 interactive + 32 notice) — see `pkg/channels/channelinteractions/categories`                   |
 | Workspace sources                 | `pkg/platform/workspacekinds.Kind`          | `pkg/platform/workspacekinds/registry`                                                      | git                                                                                                              |
 | Sandbox backends                  | `pkg/tools/sandboxkinds.Kind`               | `pkg/tools/sandboxkinds/registry`                                                           | pod, agent-sandbox                                                                                               |
 | LLM providers                     | `pkg/agent/llm.Provider`                    | `pkg/agent/llm/providers` registry                                                          | anthropic, openai, openrouter                                                                                    |
@@ -657,6 +657,14 @@ HMAC verification, event filtering and channel-key derivation all run for real.
 The two are mutually exclusive and the loader says so. Use `trigger` for
 anything a person did not type — a pull request, a cron, any inbound the agent
 did not get from a human.
+
+A trigger whose delivery does not start a session on arrival sets
+`"admitted": true`. The production route persists such a delivery and the kind
+admits it later against the provider — a `workflow_run` that completes the set
+of CI workflows a Channel waits for. The driver then seeds the fixture provider
+from the payload and finds the session by `channelKey` as a prefix, because the
+rest of the key is computed from cluster state during the run. See
+`workflow-run-admitted-report`.
 
 Three rules, each learned the hard way:
 

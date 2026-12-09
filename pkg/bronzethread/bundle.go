@@ -65,6 +65,17 @@ type Bundle struct {
 	// recursion into one) has to state the durable edge directly.
 	SeedRelationships []SeedRelationship `json:"seedRelationships,omitempty"`
 
+	// SeedUserIdentities pre-seeds platform users a channel has already seen,
+	// before the run starts: a UserIdentity for each email's canonical subject
+	// carrying one channel identity with that email VOUCHED and the given full
+	// name — the record channelsd writes when a full member of a chat
+	// workspace messages an agent.
+	//
+	// For the directory a "name:" user reference matches against, which a
+	// triggered bundle has no other way to populate: nobody in the run talks
+	// through a chat channel before the trigger fires.
+	SeedUserIdentities []SeedUserIdentity `json:"seedUserIdentities,omitempty"`
+
 	// ExtraManifests are per-scenario overrides. NOTE these REPLACE the object
 	// rather than patching it, so an override must restate the whole spec — a
 	// partial one silently drops required fields and the class fails Valid.
@@ -275,6 +286,11 @@ type Bundle struct {
 	// raises a warning naming what stopped running.
 	MetaToolReplies map[string]MetaToolReply `json:"metaToolReplies,omitempty"`
 
+	// Goals carries what a goal-execution scenario needs: the runtime that
+	// schedules and runs occurrences, the group a conversation belongs to, and
+	// the explicit clicks on its cards. See goals.go.
+	Goals *Goals `json:"goals,omitempty"`
+
 	// LLM is the model's side, POSITIONAL: the nth Send gets the nth entry.
 	LLM []LLMStep `json:"llm"`
 
@@ -361,6 +377,10 @@ func (b Bundle) Validate() error {
 		return err
 	}
 
+	if err := b.validateGoals(); err != nil {
+		return err
+	}
+
 	return b.ValidateToolOutputs()
 }
 
@@ -381,6 +401,14 @@ func (b Bundle) validateSeeds() error {
 		}
 		if len(s.Value) == 0 {
 			return fmt.Errorf("seedUserPreferences[%d] has no value", i)
+		}
+	}
+	for i, u := range b.SeedUserIdentities {
+		if u.Email == "" {
+			return fmt.Errorf("seedUserIdentities[%d] has no email", i)
+		}
+		if u.RealName == "" {
+			return fmt.Errorf("seedUserIdentities[%d] has no realName", i)
 		}
 	}
 	for i, r := range b.SeedRelationships {
@@ -536,6 +564,17 @@ type Trigger struct {
 	// the same reasoning the git fixture's hand-written object id rests on.
 	ChannelKey string `json:"channelKey"`
 
+	// Admitted says this delivery does not start a session on arrival: the
+	// production route persists it, and the kind admits it later against the
+	// provider (a workflow_run that completes a set of CI workflows, for
+	// github). Two things follow for the driver. It seeds the fixture
+	// provider from the payload, so what the delivery claims is what the
+	// provider reports; and it finds the session by ChannelKey as a PREFIX,
+	// because the key an admitted session is bound under continues with an
+	// identity the admission computes from cluster state (object UIDs and
+	// generations) that no bundle can state ahead of the run.
+	Admitted bool `json:"admitted,omitempty"`
+
 	// HeadSHA is the commit the fixture provider reports as the pull request's
 	// current head.
 	//
@@ -573,6 +612,12 @@ type TriggerStatusAssertions struct {
 	// SummaryContains asserts each string appears in the published summary —
 	// the half a human reads on the pull request.
 	SummaryContains []string `json:"summaryContains,omitempty"`
+
+	// DetailsURLContains asserts each string appears in the link the status
+	// carries to the full result. Stated as fragments because the link names
+	// the session, whose name a bundle cannot know ahead of the run; the
+	// artifact id it also names is one the bundle pins.
+	DetailsURLContains []string `json:"detailsURLContains,omitempty"`
 
 	// Creates and Updates count the provider calls: one create for the claim, one
 	// update for the conclusion. The PAIR is the assertion that matters. A
@@ -959,6 +1004,10 @@ type Assertions struct {
 	// label). Asserting the handle form here matches nothing and fails with a
 	// message naming what did arrive.
 	ArtifactsDelivered []string `json:"artifactsDelivered,omitempty"`
+
+	// GoalRuns asserts on the durable record of every goal occurrence the run
+	// executed, in due order. See goals.go.
+	GoalRuns []GoalRunAssertion `json:"goalRuns,omitempty"`
 }
 
 // SeedUserPreference is one saved preference value written into a user's own
@@ -977,6 +1026,17 @@ type SeedUserPreference struct {
 	// Value is the saved value, matching the key's declared type — the same
 	// shape set_preference's own `value` argument takes.
 	Value json.RawMessage `json:"value"`
+}
+
+// SeedUserIdentity is one platform user recorded before the run — see
+// Bundle.SeedUserIdentities.
+type SeedUserIdentity struct {
+	// Email is the address the channel vouched for; the UserIdentity's
+	// subject is its canonical id, the same one a SeedUserPreference naming
+	// "email:<address>" lands on.
+	Email string `json:"email"`
+	// RealName is the full name the channel recorded for the person.
+	RealName string `json:"realName"`
 }
 
 // SeedRelationship is one SpiceDB relationship written before the run

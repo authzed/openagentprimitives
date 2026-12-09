@@ -31,6 +31,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	"github.com/authzed/openagentprimitives/pkg/agent/modality/files"
+	_ "github.com/authzed/openagentprimitives/pkg/agent/postsession/cost" // mirror production session accounting hook
 	"github.com/authzed/openagentprimitives/pkg/agent/runner"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/identityadvisor"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/leakagewiring"
@@ -75,10 +76,12 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/spicedb/toolcheck"
 	"github.com/authzed/openagentprimitives/pkg/authz/toolguard"
 	"github.com/authzed/openagentprimitives/pkg/authz/trifecta"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/plangateaudit"
 	// The renderer kinds, mirroring internal/cmd/runner. AvailableAssetKinds
 	// reads this registry, and an empty one makes the artifacts capability skip
 	// with "no renderer registered" — so a scenario granting `artifacts` would
 	// silently get no artifact tools at all.
+	goalcore "github.com/authzed/openagentprimitives/pkg/agent/goals"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/css"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/html"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/image"
@@ -86,11 +89,13 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	agentsession "github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	goalinmem "github.com/authzed/openagentprimitives/pkg/memory/goals/inmem"
 	"github.com/authzed/openagentprimitives/pkg/memory/httpclient"
 	"github.com/authzed/openagentprimitives/pkg/memory/httpsrv"
 	memoryinmem "github.com/authzed/openagentprimitives/pkg/memory/inmem"
@@ -119,7 +124,9 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/tools/toolkitstream/claude" // registers claude-stream-json
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/spec"
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/toolkit"
+	goalweb "github.com/authzed/openagentprimitives/pkg/web/goals"
 	"github.com/authzed/openagentprimitives/pkg/web/secretoutsrv"
+	eventweb "github.com/authzed/openagentprimitives/pkg/web/sessionevents"
 	"github.com/authzed/openagentprimitives/pkg/web/uigrant"
 	"github.com/authzed/openagentprimitives/pkg/web/uiview"
 	"github.com/authzed/openagentprimitives/toolkits"
@@ -295,6 +302,12 @@ type InProcessRunnerFactory struct {
 	// reason on the drift-check path.
 	TriggerStatusAPIBaseURL string
 
+	// WebdBaseURL is the externally reachable web URL links to a session's
+	// results are composed from. Empty (the default) leaves the runner with
+	// none, which is how every scenario that does not publish such a link
+	// runs.
+	WebdBaseURL string
+
 	// Tokens is the shared per-test tokens registry the harness also gives
 	// the AgentSession reconciler. buildLoop registers each session's audit
 	// signing public key here (under provenance.SessionPublisher) so a
@@ -443,6 +456,8 @@ type InProcessRunnerFactory struct {
 	// PreferenceCommitter (POST, wired in startChannelsdPlumbing) point an
 	// httpclient.Client at this SAME server. Started on first
 	// preferencesClientFor when f.K8s is set; closed in Shutdown.
+	GoalServer  *goalweb.Server
+	EventServer *eventweb.Server
 	prefsOnce   sync.Once
 	prefsSrv    *httptest.Server
 	prefsTokens *tokens.Registry
@@ -545,7 +560,7 @@ func (f *InProcessRunnerFactory) Start(ctx context.Context, sess *spiceboxv1alph
 	// reliably ~14s to intermittently 40s+ once this ran unconditionally).
 	// Gating it keeps non-identity sessions byte-for-byte on the pre-Task-10
 	// (no placeholder Pod) code path.
-	hasPlaceholderPod := identityGatePending(sess, class)
+	hasPlaceholderPod := identityGatePending(sess, class) || sess.Spec.GoalExecution != nil
 	if hasPlaceholderPod {
 		if err := f.ensureRunnerPodPresent(ctx, sess); err != nil {
 			slog.Default().Info("inprocess: ensure placeholder runner pod failed (best-effort)",
@@ -990,7 +1005,26 @@ func (f *InProcessRunnerFactory) ensurePrefsServer() bool {
 		if f.OpSigned != nil {
 			opts = append(opts, httpsrv.WithPreferenceAudit(f.OpSigned))
 		}
-		f.prefsSrv = httptest.NewServer(httpsrv.NewHandler(f.MemStore, f.prefsTokens, opts...))
+		mux := http.NewServeMux()
+		mux.Handle("/", httpsrv.NewHandler(f.MemStore, f.prefsTokens, opts...))
+		if f.GoalServer != nil {
+			f.GoalServer.Tokens = f.prefsTokens
+			mux.Handle("/goals/", f.GoalServer)
+			if f.EventServer != nil {
+				f.EventServer.Tokens = f.prefsTokens
+				mux.Handle("/session-events/", f.EventServer)
+			}
+		} else if f.SpiceDB != nil {
+			svc := &goalcore.Service{Store: goalinmem.New(), GroupLinks: chregistry.GroupMemberLinks}
+			var keys provenance.PublisherKeyLookup
+			if f.Tokens != nil {
+				keys = f.Tokens
+			}
+			handler := &goalweb.Server{Keys: keys, Service: svc, Reader: f.K8s, Memory: f.MemStore, Tokens: f.prefsTokens, Auth: f.SpiceDB}
+			svc.Auth = handler
+			mux.Handle("/goals/", handler)
+		}
+		f.prefsSrv = httptest.NewServer(mux)
 	})
 	return true
 }
@@ -1383,6 +1417,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// Redirects the trigger-status tools' provider calls at a stand-in.
 		// Empty in production and in every scenario that does not set it.
 		TriggerStatusAPIBaseURL: f.TriggerStatusAPIBaseURL,
+		WebdBaseURL:             f.webdBaseURLGetter(),
 		// Completion requirements + the bypass recorder, mirroring
 		// internal/cmd/runner/main.go: the class declares what a round must
 		// produce, and a recorded override lands on session status AND on the
@@ -1403,7 +1438,21 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 			if loop == nil {
 				return nil, fmt.Errorf("plan gate is not ready for this session")
 			}
-			return loop.FreezeAndRecordPhases(ctx, runner.AuthoredPhasesFrom(phases))
+			var call meta.GoalsCaller
+			if c := f.preferencesClientFor(sess); c != nil && f.SpiceDB != nil {
+				call = func(ctx context.Context, r goalcore.Request) (goalcore.Response, error) {
+					return c.Goals(ctx, sess.Namespace, sess.Name, r)
+				}
+			}
+			authored, err := runner.PreparePlanReminders(ctx, phases, call, sess.Spec.GoalExecution == nil && sess.Spec.Parent == nil)
+			if err != nil {
+				return nil, err
+			}
+			notices, err := loop.FreezeAndRecordPhases(ctx, authored)
+			if err != nil {
+				return nil, err
+			}
+			return notices, loop.RequestPlanReminderApproval(ctx)
 		},
 		ActivePlan: func(ctx context.Context) (plangate.Plan, bool) {
 			if loop == nil {
@@ -1506,6 +1555,23 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		//     call. Off → the knowledge capability gracefully skips (logged
 		//     SkipReason) instead of injecting a broken tool.
 		// Turn KG on here only once the factory grows a real KG client to back it.
+		GoalsCaller: func() meta.GoalsCaller {
+			c := f.preferencesClientFor(sess)
+			if c == nil || f.SpiceDB == nil {
+				return nil
+			}
+			return func(ctx context.Context, r goalcore.Request) (goalcore.Response, error) {
+				// Stamped here, never by the tool, mirroring
+				// internal/cmd/runner/main.go's GoalsCaller: the turn's
+				// originating inbound is runner state. A group-scope request
+				// without it is refused ("request names no turn").
+				r.TurnRef = ""
+				if loop != nil {
+					r.TurnRef = loop.TurnRef()
+				}
+				return c.Goals(ctx, sess.Namespace, sess.Name, r)
+			}
+		}(),
 		MemoryAvailable: true,
 		SearchAvailable: f.MemStore != nil,
 		KGAvailable:     false,
@@ -1675,6 +1741,28 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		Logger:       logr.FromSlogHandler(slog.Default().Handler()),
 	})
 	tools := assembled.Tools
+	// groupGoalRun mirrors internal/cmd/runner/main.go: the run's exact terms
+	// come from authorize_execution, a group run keeps the class's catalog
+	// (BoundedGoalToolsForTerms), acts as its own session (GroupGoalRun) and
+	// binds standing-plan approvals (PlanGateBindsStanding).
+	groupGoalRun := false
+	if sess.Spec.GoalExecution != nil {
+		call := func(ctx context.Context, req goalcore.Request) (goalcore.Response, error) {
+			return f.preferencesClientFor(sess).Goals(ctx, sess.Namespace, sess.Name, req)
+		}
+		authority, err := call(context.Background(), goalcore.Request{Operation: "authorize_execution"})
+		if err != nil {
+			return nil, fmt.Errorf("inprocess: read goal execution terms: %w", err)
+		}
+		if authority.ExecutionTerms == nil {
+			return nil, fmt.Errorf("inprocess: goal execution terms unavailable")
+		}
+		groupGoalRun = authority.ExecutionTerms.Group != nil
+		tools = meta.BoundedGoalToolsForTerms(tools, sess.Spec.GoalExecution.ConsentDigest, *authority.ExecutionTerms, func(ctx context.Context) error {
+			_, err := call(ctx, goalcore.Request{Operation: "authorize_execution"})
+			return err
+		}, call)
+	}
 
 	// A whole-session replay may CAN one of the assembled meta tools: its
 	// Execute is swapped for a recorded reply and everything else about it —
@@ -1726,6 +1814,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		runner.WithAuthoredExamples(runner.AuthoredExamplesOf(class)),
 		runner.WithPlanningNotes(runner.PlanningNotesOf(class)),
 		runner.WithUserProfileActive(profileActive),
+		runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)),
 	}
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -1884,8 +1973,34 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		PlanGateResourceDisplays:   runner.ResourceDisplaysOf(class),
 		ResourceStandings:          runner.ResourceStandingsOf(class),
 		PlanGateRequirePlan:        runner.PlanGateRequirePlan(sess.Status.EffectiveSettings),
-		PlanGateMaxAutoApprove:     runner.PlanGateMaxAutoApprove(sess.Status.EffectiveSettings),
-		PlanGateMaxCardHandles:     runner.PlanGateMaxCardHandles(sess.Status.EffectiveSettings),
+		PlanGateMaxAutoApprove: func() int {
+			if sess.Spec.GoalExecution != nil {
+				return 0
+			}
+			return runner.PlanGateMaxAutoApprove(sess.Status.EffectiveSettings)
+		}(),
+		PlanApprovalDeriver: func() func(context.Context, plangate.Plan, int) (*plangateaudit.ApprovalAuthority, error) {
+			if sess.Spec.GoalExecution == nil {
+				return nil
+			}
+			return runner.GoalPlanApprovalDeriver(func(ctx context.Context, req goalcore.Request) (goalcore.Response, error) {
+				return f.preferencesClientFor(sess).Goals(ctx, sess.Namespace, sess.Name, req)
+			})
+		}(),
+		PlanGateMaxCardHandles: runner.PlanGateMaxCardHandles(sess.Status.EffectiveSettings),
+		PlanGateBindsStanding:  groupGoalRun,
+		GroupGoalRun:           groupGoalRun,
+		// Mirror internal/cmd/runner/main.go: a group run reports blocked
+		// itself when an approval it raised expires undecided.
+		GroupRunReport: func() func(context.Context, goalcore.RunProposal) error {
+			if !groupGoalRun {
+				return nil
+			}
+			return func(ctx context.Context, p goalcore.RunProposal) error {
+				_, err := f.preferencesClientFor(sess).Goals(ctx, sess.Namespace, sess.Name, goalcore.Request{Operation: "report_execution_result", Proposal: p})
+				return err
+			}
+		}(),
 
 		System:            composedSystem,
 		UserPrompt:        userPrompt,
@@ -1893,6 +2008,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		RunClock:          runClock,
 		Model:             sess.Status.EffectiveSettings.Model.Name,
 		ReportSessionCost: sess.Status.EffectiveSettings.ReportSessionCost,
+		RecordSessionCost: sess.Spec.GoalExecution != nil,
 		// Mirror internal/cmd/runner/main.go: the resolved catalog price flows to the cost
 		// hook so the in-process runner's session cost is catalog-authoritative
 		// (matches the admin dashboard). Without this the hook falls back to the
@@ -2122,7 +2238,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// under suite contention (test/e2e/scenarios/centerdot/contacts_owner_timeout).
 	// Gating it keeps non-identity sessions on the pre-Task-10 (nil
 	// LifecycleMemory, fold short-circuits) code path.
-	if identityGatePending(sess, class) {
+	if identityGatePending(sess, class) || sess.Spec.GoalExecution != nil {
 		loop.LifecycleMemory = memSigned
 	}
 
@@ -2200,9 +2316,11 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// envelopes into the per-session orchestrator's Deliver.
 		loop.Approval = approval.New()
 		loop.StartedByCanonical = spiceboxv1alpha1.ResolveStartedByCanonical(sess)
+		loop.StarterMention = sess.Annotations[spiceboxv1alpha1.AnnotationStarterMention]
 		if sess.Spec.InputChannel != nil {
 			loop.ChannelKind = sess.Spec.InputChannel.Kind
 		}
+		loop.HasSessionOpening = outputbind.HasSessionOpening(sess)
 		loop.GuardianGrantWriter = f.SpiceDB.Writer(grants.Source)
 		loop.SlotRevoker = f.SpiceDB.Relations()
 		// RelationsWithFloor mirrors cmd/runner/main.go: advance the session
@@ -2358,34 +2476,12 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 
 		if f.NATS != nil {
 			nc := f.NATS
-			// TimeoutAppliedPublish mirrors internal/cmd/runner/main.go: when a
-			// host-driven approval (tool_call / leakage_share /
-			// content_inspection) reaches its per-kind approval-WAIT deadline
-			// with no decision, the runner's publishTimeoutApplied builds a
-			// deny-only Applied envelope and hands it here. We fan it to BOTH
-			// the IN subject (channelsd's Handle*Applied clears the pending
-			// queue + condition on the CR) and the OUT subject (the channel
-			// sender edits the prompt to "expired"). Dormant for every
-			// existing scenario: the default approvalTimeout is 10 minutes, so
-			// only a fixture that opts into a short authz.approvalTimeout ever
-			// activates this path. Errors are wrapped + returned (no silent
-			// drop) so publishTimeoutApplied logs a failed fan-out.
+			// Match production: timeout reports pass through channelsd's canonical
+			// terminal-transition path before any surface receives an outcome.
 			loop.TimeoutAppliedPublish = func(_ context.Context, envNS, envName string, env channelevents.Envelope) error {
-				body, merr := json.Marshal(env)
-				if merr != nil {
-					return fmt.Errorf("marshal timeout applied envelope: %w", merr)
-				}
-				prefix := channelevents.SubjectPrefix(envNS, envName)
-				inSubj := channelevents.SubjectIn(prefix, env.Kind)
-				outSubj := channelevents.SubjectOut(prefix, env.Kind)
-				if err := nc.Publish(inSubj, body); err != nil {
-					return fmt.Errorf("publish timeout applied on IN: %w", err)
-				}
-				if err := nc.Publish(outSubj, body); err != nil {
-					return fmt.Errorf("publish timeout applied on OUT: %w", err)
-				}
-				return nil
+				return runner.PublishTimeoutApplied(nc.Publish, nil, envNS, envName, env)
 			}
+
 			f.registerOrchestrator(sess, loop.Approval)
 
 			// The applied-answer back-channel is wired for EVERY session with NATS,
@@ -4002,4 +4098,17 @@ func (f *InProcessRunnerFactory) subagentSendFunc(sess *spiceboxv1alpha1.AgentSe
 			},
 		)
 	}
+}
+
+// webdBaseURLGetter returns the getter the runner's capabilities read the
+// external web URL through, or nil when the factory was given none. Nil and
+// not a getter returning "": the capabilities tell "no URL is configured"
+// from "one is configured and empty", and only the first is how a scenario
+// without one has always run.
+func (f *InProcessRunnerFactory) webdBaseURLGetter() func() string {
+	if f.WebdBaseURL == "" {
+		return nil
+	}
+	base := f.WebdBaseURL
+	return func() string { return base }
 }
