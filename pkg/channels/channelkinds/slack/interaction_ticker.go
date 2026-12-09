@@ -35,7 +35,17 @@ import (
 // ticker that happens to share the same RequestRef.
 type tickerHandle struct {
 	cancel context.CancelFunc
+	// done is closed when the ticker's goroutine has returned, so a caller
+	// that must be sure no further tick can land (stopExpiryTicker) can wait
+	// for it rather than merely ask it to stop.
+	done chan struct{}
 }
+
+// tickerStopTimeout bounds how long stopExpiryTicker waits for a cancelled
+// ticker to return. A tick in flight is one Slack call whose context has just
+// been cancelled, so this is generous; it exists so a stuck call cannot hold
+// up the delivery that is waiting.
+const tickerStopTimeout = 5 * time.Second
 
 // launchExpiryTicker starts the public-post expiry ticker for requestRef in a
 // background goroutine (its own context, derived from context.Background() so it
@@ -58,7 +68,7 @@ func (s *interactionSender) launchExpiryTicker(ref deliveryRef, requestRef strin
 		return
 	}
 	tickCtx, cancel := context.WithCancel(context.Background())
-	h := &tickerHandle{cancel: cancel}
+	h := &tickerHandle{cancel: cancel, done: make(chan struct{})}
 
 	s.tickMu.Lock()
 	if s.tickCancel == nil {
@@ -76,6 +86,9 @@ func (s *interactionSender) launchExpiryTicker(ref deliveryRef, requestRef strin
 	}
 
 	go func() {
+		// Closed last, after the map entry is gone: whoever waits on it then
+		// knows both that no tick is running and that none will start.
+		defer close(h.done)
 		s.runInteractionTicker(tickCtx, ref, startedAt, awaitingTickInterval, body, logger, actions...)
 		// Self-cleanup: the ticker returned on its own (max duration / edit
 		// error / ctx cancel). Drop our entry so the map stays bounded, but only
@@ -105,6 +118,37 @@ func (s *interactionSender) cancelExpiryTicker(requestRef string) {
 	s.tickMu.Unlock()
 	if ok {
 		h.cancel() // outside the lock: don't hold tickMu across the cancel
+	}
+}
+
+// stopExpiryTicker is cancelExpiryTicker for a caller about to edit the note
+// the ticker re-renders: it cancels the ticker and then WAITS for its
+// goroutine to return, so no tick can land after the caller's own edit.
+// Cancelling alone is not enough — the loop notices cancellation only
+// between ticks, and a tick already inside its chat.update finishes it.
+//
+// It reports whether the ticker is known to have stopped: true when none was
+// running or it returned, false if it had not returned within
+// tickerStopTimeout (logged). The wait holds no lock: the goroutine's own
+// cleanup takes tickMu, so waiting under it would deadlock.
+func (s *interactionSender) stopExpiryTicker(requestRef string, logger logr.Logger) bool {
+	s.tickMu.Lock()
+	h, ok := s.tickCancel[requestRef]
+	if ok {
+		delete(s.tickCancel, requestRef)
+	}
+	s.tickMu.Unlock()
+	if !ok {
+		return true
+	}
+	h.cancel()
+	select {
+	case <-h.done:
+		return true
+	case <-time.After(tickerStopTimeout):
+		logger.Info("interaction expiry ticker did not stop in time; its note may be re-rendered once more",
+			"requestRef", requestRef, "waited", tickerStopTimeout.String())
+		return false
 	}
 }
 
@@ -138,6 +182,12 @@ func (s *interactionSender) runInteractionTicker(ctx context.Context, ref delive
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// A select with both cases ready picks either, so a tick can be
+			// chosen after cancellation. Cancelled means stopped: do not
+			// start another edit.
+			if ctx.Err() != nil {
+				return
+			}
 			elapsed := time.Since(startedAt)
 			if elapsed > awaitingMaxDuration {
 				logger.Info("interaction expiry ticker hit max duration; stopping",

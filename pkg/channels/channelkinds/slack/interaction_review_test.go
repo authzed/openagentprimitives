@@ -400,6 +400,56 @@ func TestReviewModalSplitsAnOversizedCard(t *testing.T) {
 	}
 }
 
+// TestReviewModalKeepsTheCardWhenTheDetailsAloneFillIt verifies the block
+// budget never spends itself entirely on details: the card's first block — the
+// lead and the start of the body, what is actually being decided — is kept
+// however long the details are, the buttons stay last, and the total stays
+// within Slack's limit.
+func TestReviewModalKeepsTheCardWhenTheDetailsAloneFillIt(t *testing.T) {
+	section := func(text string) slackapi.Block {
+		return slackapi.NewSectionBlock(slackapi.NewTextBlockObject(slackapi.MarkdownType, text, false, false), nil, nil)
+	}
+	manyOf := func(prefix string, n int) []slackapi.Block {
+		out := make([]slackapi.Block, n)
+		for i := range out {
+			out[i] = section(prefix)
+		}
+		return out
+	}
+	actions := []slackapi.Block{slackapi.NewActionBlock("interaction_actions",
+		slackapi.NewButtonBlockElement("approve", "v", slackapi.NewTextBlockObject(slackapi.PlainTextType, "Approve", false, false)))}
+	cases := []struct {
+		name         string
+		card         []slackapi.Block
+		details      []slackapi.Block
+		wantCardKept int
+	}{
+		{name: "one-block card, details past the limit: the card's block is kept, details are cut",
+			card: []slackapi.Block{section("THE-CARD")}, details: manyOf("detail", 120), wantCardKept: 1},
+		{name: "long card, details past the limit: the card's first block is kept",
+			card: manyOf("THE-CARD", 40), details: manyOf("detail", 120), wantCardKept: 1},
+		{name: "no card at all, details past the limit: details fill the room",
+			details: manyOf("detail", 120), wantCardKept: 0},
+		{name: "everything fits: nothing is cut",
+			card: manyOf("THE-CARD", 3), details: manyOf("detail", 5), wantCardKept: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks := fitReviewModalBlocks(tc.card, tc.details, actions)
+
+			require.LessOrEqual(t, len(blocks), slackModalMaxBlocks)
+			_, ok := blocks[len(blocks)-1].(*slackapi.ActionBlock)
+			assert.True(t, ok, "the action buttons are the last block")
+			assert.Equal(t, tc.wantCardKept, strings.Count(blocksJSON(t, blocks), "THE-CARD"), "card blocks kept")
+			if tc.wantCardKept > 0 {
+				first, ok := blocks[0].(*slackapi.SectionBlock)
+				require.True(t, ok)
+				assert.Equal(t, "THE-CARD", first.Text.Text, "the card comes first")
+			}
+		})
+	}
+}
+
 // TestNonApproverClickOnANoteDecisionButton follows a decision button that
 // sits on a public note through the Slack kind when somebody who may not
 // decide presses it: the click is published as that person's decision

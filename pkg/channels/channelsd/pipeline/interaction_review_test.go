@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -516,4 +517,162 @@ func TestReviewInteractionGivesUpWaitingAtItsDeadline(t *testing.T) {
 	got, err = f.p.ReviewInteraction(context.Background(), query)
 	require.NoError(t, err)
 	assert.True(t, got.Allowed)
+}
+
+// TestSettledRequestWhoseStandingCannotBeEvaluated verifies what a click gets
+// when the request is already settled and the standing check cannot give an
+// answer at all — the authorization service errors, or the policy needs a
+// stored request that is gone.
+//
+// A decision click then gets one neutral answer, the same for everybody: the
+// request is no longer open. It names nobody, gives no outcome and does not
+// say whether the request expired, so somebody without standing still learns
+// nothing they could not see from the request no longer accepting clicks —
+// while an approver's repeated click during an outage is not a pipeline
+// error, and a requester re-clicking is not told they were never authorized.
+//
+// It is not a general relaxation. A request that is still OPEN keeps failing
+// closed, and a review reveals nothing in any of these cases.
+func TestSettledRequestWhoseStandingCannotBeEvaluated(t *testing.T) {
+	requester := channelevents.ExternalIdentity{Kind: "slack", ExternalID: "U_REQUESTER", Email: "requester@example.com"}
+	other := channelevents.ExternalIdentity{Kind: "slack", ExternalID: "U_OTHER", Email: "other@example.com"}
+	authzDown := errors.New("authorization service unreachable")
+	closed := "no_longer_open"
+
+	cases := []struct {
+		name   string
+		policy channelinteractions.DeciderPolicy
+		// settled leaves a tombstone for the request before the click:
+		// "resolved" by a decision, "expired" by a timeout, "" for still open.
+		settled string
+		// keepEnvelope says the tombstone still holds the request.
+		keepEnvelope bool
+		// noRecord leaves nothing stored for the request at all.
+		noRecord bool
+		authzErr error
+		clicker  channelevents.ExternalIdentity
+		// review asks to read the request instead of deciding it.
+		review bool
+
+		wantErr bool
+		// wantClass is the rejection (or review refusal) class.
+		wantClass string
+	}{
+		{name: "approver policy, already resolved, authorization errors, decision click: no longer open",
+			policy: channelinteractions.DecideApprovers, settled: "resolved", keepEnvelope: true, authzErr: authzDown, clicker: other, wantClass: closed},
+		{name: "approver policy, expired, authorization errors, decision click: no longer open, not that it expired",
+			policy: channelinteractions.DecideApprovers, settled: "expired", keepEnvelope: true, authzErr: authzDown, clicker: other, wantClass: closed},
+		{name: "requester policy, already resolved, stored request gone, the requester clicks again: no longer open",
+			policy: channelinteractions.DecideRequester, settled: "resolved", clicker: requester, wantClass: closed},
+		{name: "requester policy, already resolved, stored request gone, somebody else clicks: the same no longer open",
+			policy: channelinteractions.DecideRequester, settled: "resolved", clicker: other, wantClass: closed},
+		{name: "requester policy, already resolved, stored request kept, somebody else clicks: not authorized",
+			policy: channelinteractions.DecideRequester, settled: "resolved", keepEnvelope: true, clicker: other, wantClass: "not_authorized"},
+		{name: "requester policy, already resolved, stored request kept, the requester clicks again: already resolved",
+			policy: channelinteractions.DecideRequester, settled: "resolved", keepEnvelope: true, clicker: requester, wantClass: "already_resolved"},
+
+		{name: "approver policy, still open, authorization errors, decision click: pipeline error, as before",
+			policy: channelinteractions.DecideApprovers, keepEnvelope: true, authzErr: authzDown, clicker: other, wantErr: true},
+		{name: "requester policy, still open, nothing stored, decision click: not authorized, as before",
+			policy: channelinteractions.DecideRequester, noRecord: true, clicker: requester, wantClass: "not_authorized"},
+
+		{name: "approver policy, already resolved, authorization errors, review: error, nothing revealed",
+			policy: channelinteractions.DecideApprovers, settled: "resolved", keepEnvelope: true, authzErr: authzDown, clicker: other, review: true, wantErr: true},
+		{name: "requester policy, already resolved, stored request gone, review: the generic refusal",
+			policy: channelinteractions.DecideRequester, settled: "resolved", clicker: requester, review: true, wantClass: "not_authorized"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			registerInteractionCategory(t, tc.policy)
+			calls := 0
+			channelinteractions.Bind(fixtureInteractionCategory,
+				trackingHandler(&calls, channelinteractions.Outcome{Result: channelevents.OutcomeApproved}, nil))
+			sessKey := sessKeyForFixture()
+			natsRec := &fakeNATS{}
+			authzFake := &fakeAuthz{checkApproveResult: true, checkApproveErr: tc.authzErr}
+			p := newTestPipeline(t, newFakeK8sClientWithExistingSession(t, "U_REQUESTER"), authzFake, natsRec)
+			mem := newTestMemory(t)
+			p.Mem = mem
+			scope := promptScope(sessKey.Namespace, sessKey.Name)
+
+			// The durable record, written directly so each case states exactly
+			// what survived: a tombstone with or without the request it was
+			// noted with, a live prompt, or nothing.
+			if !tc.noRecord {
+				record := parkedprompt.Content{RequestRef: "req-1", Category: fixtureInteractionCategory}
+				if tc.keepEnvelope {
+					req := channelevents.InteractionRequestPayload{
+						AgentSessionRef: channelevents.SessionRef{Namespace: sessKey.Namespace, Name: sessKey.Name},
+						Category:        fixtureInteractionCategory, RequestRef: "req-1", Lead: "fixture prompt",
+						Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceRequester, Requester: &requester},
+					}
+					env, err := channelevents.BuildEnvelope(sessKey.Namespace, sessKey.Name, channelevents.KindInteractionRequest, req)
+					require.NoError(t, err)
+					record.Envelope, err = json.Marshal(env)
+					require.NoError(t, err)
+				}
+				require.NoError(t, parkedprompt.Note(context.Background(), mem, scope, record), "note the request")
+				if tc.settled != "" {
+					outcome := channelevents.OutcomeApproved
+					if tc.settled == "expired" {
+						outcome = channelevents.OutcomeExpired
+					}
+					applied, err := channelevents.BuildEnvelope(sessKey.Namespace, sessKey.Name, channelevents.KindInteractionApplied,
+						channelevents.InteractionAppliedPayload{Category: fixtureInteractionCategory, RequestRef: "req-1", Outcome: outcome})
+					require.NoError(t, err)
+					raw, err := json.Marshal(applied)
+					require.NoError(t, err)
+					resolved, err := parkedprompt.ResolveWithOutcome(context.Background(), mem, scope, "req-1", raw)
+					require.NoError(t, err, "tombstone the request")
+					require.NoError(t, parkedprompt.ResolutionPublished(context.Background(), mem, scope, resolved))
+				}
+			}
+			recordBefore, _, err := parkedprompt.Find(context.Background(), mem, scope, "req-1")
+			require.NoError(t, err)
+
+			var gotClass, gotReason, gotOutcome string
+			var gotDecider *channelevents.ExternalIdentity
+			if tc.review {
+				answer, err := p.ReviewInteraction(context.Background(), channelkinds.InteractionReviewQuery{
+					Session:  channelevents.SessionRef{Namespace: sessKey.Namespace, Name: sessKey.Name},
+					Category: fixtureInteractionCategory, RequestRef: "req-1", Clicker: tc.clicker,
+				})
+				if tc.wantErr {
+					require.Error(t, err)
+					assert.False(t, answer.Allowed)
+					return
+				}
+				require.NoError(t, err)
+				assert.False(t, answer.Allowed)
+				gotClass, gotReason, gotOutcome, gotDecider = answer.Class, answer.Reason, answer.OriginalOutcome, answer.OriginalDecider
+				assert.Equal(t, reviewRefusedReason, gotReason, "a review says the same thing to everybody it cannot vouch for")
+			} else {
+				err := p.HandleInteractionDecision(context.Background(),
+					mustBuildInteractionDecision(t, sessKey, fixtureInteractionCategory, "req-1", "approve", tc.clicker))
+				if tc.wantErr {
+					require.Error(t, err)
+					assert.False(t, sawPublishedKind(natsRec, channelevents.KindInteractionDecisionRejected), "no answer is invented for an open request")
+					return
+				}
+				require.NoError(t, err)
+				rej := findInteractionDecisionRejected(t, natsRec)
+				gotClass, gotReason, gotOutcome, gotDecider = rej.Class, rej.Reason, rej.OriginalOutcome, rej.OriginalDecider
+			}
+
+			assert.Equal(t, tc.wantClass, gotClass)
+			assert.Equal(t, 0, calls, "the handler never runs")
+			assert.False(t, sawPublishedKind(natsRec, channelevents.KindInteractionApplied), "no outcome is published")
+			recordAfter, _, err := parkedprompt.Find(context.Background(), mem, scope, "req-1")
+			require.NoError(t, err)
+			assert.Equal(t, recordBefore, recordAfter, "the request's record is exactly as it was")
+			if tc.wantClass == closed {
+				assert.Equal(t, requestNoLongerOpenReason, gotReason)
+				assert.Nil(t, gotDecider, "nobody is named")
+				assert.Empty(t, gotOutcome, "no outcome is given")
+				for _, leak := range []string{"resolved", "expired", "approved", "denied"} {
+					assert.NotContains(t, gotReason, leak, "the answer does not say what became of the request")
+				}
+			}
+		})
+	}
 }

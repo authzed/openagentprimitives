@@ -211,6 +211,11 @@ func (p *Pipeline) admitGoalRunChannelDecision(ctx context.Context, ns, name str
 // they ask to review a request. Deliberately silent on the request itself.
 const reviewRefusedReason = "you can't review this request"
 
+// requestNoLongerOpenReason is what a decision click on an already-settled
+// request is told when the clicker's standing could not be evaluated. It is
+// true of every settled request and says nothing else about it.
+const requestNoLongerOpenReason = "this request is no longer open, so this action was not applied"
+
 // expiredDecisionReason is what a clicker is told when their click lands after
 // the request's deadline. Action- and category-neutral: it is shown for a Deny
 // as much as an Approve, and for requests no agent can simply re-raise.
@@ -604,6 +609,38 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 		return decisionAdmission{}, rejectDecision("not_authorized", "this request must be decided in the channel where it was raised", nil, ""), nil
 	}
 
+	// A click on a request that is ALREADY SETTLED (held != nil) depends on the
+	// standing check below like any other: it is what decides whether this
+	// clicker may be told what became of the request. Two things can stop
+	// that check from giving an answer at all, as opposed to answering no —
+	// the authorization service erroring, and, for the requester and
+	// resource-owner policies, a record that no longer holds the request they
+	// are evaluated against (a tombstone that kept no envelope, or no record).
+	//
+	// For a decision click on a settled request, those cases get one answer
+	// that is true for everybody and names nothing: the request is no longer
+	// open. Not who decided, not how, not whether it expired. Without it, an
+	// approver's repeated click during an authorization outage would surface
+	// as a pipeline error, and a legitimate requester re-clicking a request
+	// whose stored copy is gone would be told they were not authorized.
+	//
+	// It applies ONLY when standing could not be evaluated. A clicker whose
+	// standing was evaluated and found wanting still gets not_authorized and
+	// learns nothing; a review never uses it (a review tells a clicker it
+	// could not vouch for nothing whatever); and a click on a request that is
+	// still open keeps failing closed exactly as before.
+	closed := func(why string, cause error) *decisionRejection {
+		if held == nil || review {
+			return nil
+		}
+		kv := []any{"why", why}
+		if cause != nil {
+			kv = append(kv, "err", cause.Error())
+		}
+		logger.Info("interaction decision: request is already settled and standing could not be evaluated; answering only that it is no longer open", kv...)
+		return rejectForRequestState("no_longer_open", requestNoLongerOpenReason, nil, "")
+	}
+
 	deciderCanon, err := identity.FromExternal(identity.Kind(pl.Decider.Kind), identity.TeamScope(pl.Decider.TeamScope), identity.RawExternalID(pl.Decider.ExternalID), identity.Email(pl.Decider.Email)).Canonical()
 	if err != nil {
 		logger.Info("interaction decision: decider has no canonical identity; rejecting", "err", err.Error())
@@ -616,6 +653,9 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 		// resources = session approve-set (owner-derived).
 		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, nil, deciderCanon)
 		if err != nil {
+			if rej := closed("standing check errored", err); rej != nil {
+				return decisionAdmission{}, rej, nil
+			}
 			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
 		}
 		if !authorized {
@@ -629,6 +669,9 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 		// fail-closed default. A future guest-addressed category that needs this
 		// must opt into synthetic identity explicitly, here.
 		if req == nil || req.Audience.Requester == nil {
+			if rej := closed("no stored request to evaluate the requester policy against", nil); rej != nil {
+				return decisionAdmission{}, rej, nil
+			}
 			logger.Info("interaction decision: no cached request/requester for requester-policy check; fail-closed reject")
 			return decisionAdmission{}, rejectDecision("not_authorized", "the original request is no longer available; your standing could not be verified", nil, ""), nil
 		}
@@ -642,6 +685,9 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 		allowed, err := p.Engine.CheckSessionInteract(ctx,
 			authz.SessionRef{Namespace: ns, Name: name}, deciderCanon, true)
 		if err != nil {
+			if rej := closed("standing check errored", err); rej != nil {
+				return decisionAdmission{}, rej, nil
+			}
 			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
 		}
 		if !allowed {
@@ -657,6 +703,9 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 		// admit other guests.
 		authorized, err := p.Authz.CheckOnResource(ctx, "platform", "platform", "start_session", deciderCanon, true)
 		if err != nil {
+			if rej := closed("platform-admin standing check errored", err); rej != nil {
+				return decisionAdmission{}, rej, nil
+			}
 			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: platform-admin standing check errored (session %s, category %s): %w", ref, pl.Category, err)
 		}
 		if !authorized {
@@ -680,11 +729,17 @@ func (p *Pipeline) admitDecision(ctx context.Context, session channelevents.Sess
 			// that case folds to the session gate on purpose. The prompt stays
 			// parked in PendingInteractions, so a later warm-cache click can
 			// still resolve it.
+			if rej := closed("no stored request or record to evaluate the resource-owner policy against", nil); rej != nil {
+				return decisionAdmission{}, rej, nil
+			}
 			logger.Info("interaction decision: resource set unrecoverable (no cached request, no durable record); fail-closed reject")
 			return decisionAdmission{}, rejectDecision("not_authorized", "standing could not be verified", nil, ""), nil
 		}
 		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, resources, deciderCanon)
 		if err != nil {
+			if rej := closed("resource-owner standing check errored", err); rej != nil {
+				return decisionAdmission{}, rej, nil
+			}
 			return decisionAdmission{}, nil, fmt.Errorf("interaction decision: resource-owner standing check errored (session %s, category %s): %w", ref, pl.Category, err)
 		}
 		if !authorized {

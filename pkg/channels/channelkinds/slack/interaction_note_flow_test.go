@@ -165,7 +165,7 @@ func TestNoteCarryingRequestIsOfferedFromTheNote(t *testing.T) {
 			name:     "join request (private card, no durable copy), owner in the channel: note carries Review, and the owner is also sent the card directly",
 			category: categories.PermissionRequest, channelID: "CHAN", approvers: []string{present},
 			slack:   &fakeChannelMembers{members: []string{present}},
-			wantDMs: []string{present}, wantReview: true, wantSlackAsked: true,
+			wantDMs: []string{present}, wantReview: true,
 		},
 		{
 			name:     "start request (public card), admin in the channel: note carries Approve and Deny, no direct message",
@@ -594,16 +594,20 @@ func TestInChannelApproverIsAlsoMessagedOnlyWhenTheNoteCouldStrandThem(t *testin
 		category string
 		wantDM   bool
 	}{
-		{name: "join request (private card, no durable copy): note plus a direct message", category: categories.PermissionRequest, wantDM: true},
-		{name: "tool approval (private card, durable copy kept): note only", category: categories.ToolApproval},
-		{name: "start request (public card): note only", category: categories.StartApproval},
+		{name: "join request (private card, no durable copy): note plus a direct message, and nobody is asked who is in the channel",
+			category: categories.PermissionRequest, wantDM: true},
+		{name: "tool approval (private card, durable copy kept): note only, membership asked once", category: categories.ToolApproval},
+		{name: "start request (public card): note only, membership asked once", category: categories.StartApproval},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := &fakeSlackClient{}
+			members := &fakeChannelMembers{members: []string{approver}}
+			directory := &fakeDirectory{}
 			s := &interactionSender{
 				client: fc, delivery: newInteractionDeliveryStore(),
-				members: &fakeChannelMembers{members: []string{approver}}, membersFingerprint: t.Name(),
+				members: members, membersFingerprint: t.Name(),
+				deps: channelkinds.Deps{AuthzReader: directory},
 			}
 			sess := sessionWithChannel("CHAN", "1700000000.000001")
 			request := noteCarryingRequest(t, tc.category, approver)
@@ -613,6 +617,14 @@ func TestInChannelApproverIsAlsoMessagedOnlyWhenTheNoteCouldStrandThem(t *testin
 			require.Len(t, publicPosts(t, fc, "CHAN"), 1, "the note is posted either way")
 			assert.Empty(t, fc.postEphemeralCalls, "never a private in-channel prompt")
 			assert.Equal(t, tc.wantDM, fc.openedDM, "direct message to an approver the note reaches")
+			if tc.wantDM {
+				// Every approver is messaged directly, so who is in the
+				// channel would change nothing: neither source is asked.
+				assert.Empty(t, members.calls, "Slack is not asked for an answer that would be discarded")
+				assert.Empty(t, directory.calls, "nor is the directory")
+			} else {
+				assert.Len(t, members.calls, 1, "Slack is asked once when the answer decides who is messaged")
+			}
 			prompts, _, ok := s.delivery.get(request.RequestRef)
 			require.True(t, ok)
 			if !tc.wantDM {
@@ -866,4 +878,68 @@ func TestReshownRequestSupersedesItsEarlierNote(t *testing.T) {
 			assert.Empty(t, s.delivery.earlierNotes(request.RequestRef), "the record is dropped with everything it remembered")
 		})
 	}
+}
+
+// blockingUpdateClient is a Slack client whose chat.update blocks until it is
+// released, and ignores cancellation meanwhile — an update Slack has already
+// accepted and is still applying.
+type blockingUpdateClient struct {
+	*fakeSlackClient
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingUpdateClient) UpdateMessageContext(ctx context.Context, channelID, ts string, opts ...slackapi.MsgOption) (string, string, string, error) {
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+	<-c.release
+	return c.fakeSlackClient.UpdateMessageContext(ctx, channelID, ts, opts...)
+}
+
+// TestStoppingTheTickerWaitsForATickInFlight verifies retiring a note cannot
+// lose a race with that note's own ticker. A tick already inside its
+// chat.update when the ticker is cancelled would land after the retiring edit
+// and put "pending" back, so stopping must not return until that update has
+// finished — and must still return, reporting failure, if it never does.
+func TestStoppingTheTickerWaitsForATickInFlight(t *testing.T) {
+	fc := &blockingUpdateClient{fakeSlackClient: &fakeSlackClient{}, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	s := &interactionSender{client: fc}
+
+	// A ticker whose first tick is immediate, registered as launchExpiryTicker
+	// registers one.
+	tickCtx, cancel := context.WithCancel(context.Background())
+	h := &tickerHandle{cancel: cancel, done: make(chan struct{})}
+	s.tickCancel = map[string]*tickerHandle{"r1": h}
+	go func() {
+		defer close(h.done)
+		s.runInteractionTicker(tickCtx, deliveryRef{ChannelID: "CHAN", TS: "2.2"}, time.Now(), time.Millisecond, publicNoteCopy, logr.Discard())
+	}()
+	select {
+	case <-fc.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ticker never started an update")
+	}
+
+	stopped := make(chan bool, 1)
+	go func() { stopped <- s.stopExpiryTicker("r1", logr.Discard()) }()
+	select {
+	case <-stopped:
+		t.Fatal("stopExpiryTicker returned while a tick was still inside its update")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(fc.release)
+	select {
+	case ok := <-stopped:
+		assert.True(t, ok, "once the in-flight update finishes the ticker is known to have stopped")
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopExpiryTicker did not return after the in-flight update finished")
+	}
+	landed := len(fc.snapshotUpdateCalls())
+	assert.Equal(t, 1, landed, "only the tick that was in flight landed")
+	time.Sleep(20 * time.Millisecond)
+	assert.Len(t, fc.snapshotUpdateCalls(), landed, "and none lands after the ticker is reported stopped")
+	assert.True(t, s.stopExpiryTicker("r1", logr.Discard()), "stopping a ticker that is not running is a no-op")
 }

@@ -347,10 +347,6 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		noteChannelID = sess.Channel.External["channel_id"]
 	}
 	offeredFromNote := p.Audience.PublicNote && noteChannelID != ""
-	var presence channelPresence
-	if offeredFromNote {
-		presence = s.presenceFor(ctx, sess, p.RequestRef, logger)
-	}
 	// alsoDirect sends the card by direct message even to an approver the
 	// note reaches. It is for the one case where the note alone can strand
 	// them: the card is private, so the note offers only Review, and no
@@ -361,6 +357,16 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 	// same, which errs toward asking twice.
 	noteCategory, _ := channelinteractions.Get(p.Category)
 	alsoDirect := !noteCategory.CardIsPublic && !noteCategory.KeepsRequest()
+	// Who is in the conversation only matters when somebody there might be
+	// left without a direct message. When every approver gets one anyway the
+	// answer would be thrown away, and asking is not free — a paged Slack
+	// call and possibly a directory read, on the delivery path, before
+	// anybody has been notified. So it is not asked, and presence stays the
+	// zero value, which knows nobody.
+	var presence channelPresence
+	if offeredFromNote && !alsoDirect {
+		presence = s.presenceFor(ctx, sess, p.RequestRef, logger)
+	}
 
 	// One entry per recipient the card was sent to privately, so the
 	// resolution can settle every one of them — not only the prompt of
@@ -506,12 +512,19 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 			}
 			publicNote = nref
 			// Exactly one note for a request carries live controls. With the
-			// new one up, the earlier one's ticker is stopped FIRST — its next
-			// tick would re-render the note with its buttons — and then the
-			// note is edited to a line saying it was superseded.
+			// new one up, the earlier one's ticker is stopped FIRST — a tick
+			// re-renders the note with its buttons — and then the note is
+			// edited to a line saying it was superseded.
 			if earlierNoteRef.TS != "" && earlierNoteRef != publicNote && publicNote.TS != "" {
-				s.cancelExpiryTicker(p.RequestRef)
-				retired := s.retireEarlierNote(ctx, p.RequestRef, earlierNoteRef, logger)
+				// stopExpiryTicker WAITS for it: a tick already inside its
+				// chat.update when the ticker is cancelled would otherwise
+				// land after the edit below and put "pending" and the live
+				// button back on a note recorded as retired, which resolution
+				// then never touches. If the ticker cannot be seen to stop,
+				// the note is recorded as not retired, so resolution settles
+				// it whatever that last tick did.
+				stopped := s.stopExpiryTicker(p.RequestRef, logger)
+				retired := s.retireEarlierNote(ctx, p.RequestRef, earlierNoteRef, logger) && stopped
 				if s.delivery != nil {
 					s.delivery.noteSuperseded(p.RequestRef, earlierNote{Ref: earlierNoteRef, Retired: retired})
 				}

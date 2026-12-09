@@ -278,7 +278,8 @@ const reviewModalShortenedNotice = "_This request is too long to show in full he
 // open the card cannot decide at all. So an over-long request is shortened
 // rather than failed: the card's sections are cut from the end first, since
 // they are what grows without bound, then the details if the card alone was
-// not enough; a notice says so where the cut was made. The action buttons are
+// not enough — but never the card's first block; a notice says so where the
+// cut was made. The action buttons are
 // never cut and always come last, because a modal that shows the request but
 // offers no way to answer it is the same dead end.
 func fitReviewModalBlocks(card, details, actions []slackapi.Block) []slackapi.Block {
@@ -289,7 +290,10 @@ func fitReviewModalBlocks(card, details, actions []slackapi.Block) []slackapi.Bl
 		slackapi.NewTextBlockObject(slackapi.MarkdownType, reviewModalShortenedNotice, false, false))
 	// Room for everything except the buttons and the notice itself.
 	room := max(slackModalMaxBlocks-len(actions)-1, 0)
-	keepDetails := min(len(details), room)
+	// The card's first block is reserved before the details are sized: it
+	// holds the lead and the start of the body, and a modal showing details
+	// and buttons with none of what is being decided is not a card at all.
+	keepDetails := min(len(details), max(room-min(len(card), 1), 0))
 	keepCard := min(len(card), room-keepDetails)
 	return slices.Concat(card[:keepCard], []slackapi.Block{notice}, details[:keepDetails], actions)
 }

@@ -143,6 +143,12 @@ A request that sets `Audience.PublicNote` (`tool_approval`,
   they see, the note is left as it is, and they are not told whether the request
   was already decided, by whom, or expired. Only a clicker who could have
   decided is told that.
+- **A click on a settled request whose standing cannot be evaluated gets a
+  neutral answer.** When the authorization check errors, or the policy needs a
+  stored request that is gone, a decision click on an already-settled request is
+  told only that it is no longer open (class `no_longer_open`) — the same for
+  everyone, with no decider, outcome or expiry. A request that is still open
+  keeps failing closed, and Review reveals nothing in these cases.
 - **Approvers outside the conversation get the card by DM.** Who is inside is
   resolved once per request (`interaction_presence.go`): Slack's
   `conversations.members` when the app may ask, else the directory sync's
