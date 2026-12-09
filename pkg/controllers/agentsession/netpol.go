@@ -22,6 +22,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
+	"github.com/authzed/openagentprimitives/pkg/tools/browserpolicy"
 )
 
 // spicedbInClusterService is the in-cluster SpiceDB Service name
@@ -456,6 +457,13 @@ var browserEgressExceptCIDRs = []string{
 // a DNS-aware CNI to narrow further, same as every other allowlist-mode
 // egress rule in this package.
 //
+// An allowlist with NO effective site declares that the browser may reach
+// nothing, and that much IS expressible: the policy then carries no egress rule
+// at all, which under PolicyTypeEgress denies everything, DNS included. It is
+// the browser's equivalent of a sidecar's networkMode "none", and it keeps the
+// L3/L4 layer from allowing 80/443 to the whole internet for a pod whose
+// declared reach is empty (see browserEgressRules).
+//
 // Ingress: only from this session's runner pod -- agentsession label
 // present, with NEITHER sidecartoolbox NOR browsertoolbox present. Excluding
 // BOTH labels (not just browsertoolbox) is what distinguishes the runner
@@ -473,22 +481,7 @@ func BuildBrowserNetworkPolicy(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv
 		return nil
 	}
 
-	except := make([]string, len(browserEgressExceptCIDRs))
-	copy(except, browserEgressExceptCIDRs)
-
-	egress := []networkingv1.NetworkPolicyEgressRule{
-		netpolrule.DNSEgress(),
-		{
-			To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{
-				CIDR:   "0.0.0.0/0",
-				Except: except,
-			}}},
-			Ports: []networkingv1.NetworkPolicyPort{
-				netpolrule.Port(corev1.ProtocolTCP, 80),
-				netpolrule.Port(corev1.ProtocolTCP, 443),
-			},
-		},
-	}
+	egress := browserEgressRules(rt)
 
 	ingress := []networkingv1.NetworkPolicyIngressRule{{
 		From: []networkingv1.NetworkPolicyPeer{{
@@ -524,6 +517,37 @@ func BuildBrowserNetworkPolicy(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
 			Ingress:     ingress,
 			Egress:      egress,
+		},
+	}
+}
+
+// browserEgressRules returns the egress rules for one resolved browser toolbox,
+// or nil (deny all) when its declared reach is empty.
+//
+// The empty case is an allowlist whose effective site list has no entry. The
+// gate would refuse every host for such a browser anyway; this makes the
+// NetworkPolicy say the same thing instead of leaving 80/443 open at the layer
+// below it. A blocklist with no entry is the opposite declaration (everything
+// reachable) and keeps the coarse rule, as does any allowlist naming a site:
+// which hosts those are is recorded on rt.EffectiveSites and enforced by the
+// gate, not here.
+func browserEgressRules(rt spiceboxv1alpha1.ResolvedBrowserToolbox) []networkingv1.NetworkPolicyEgressRule {
+	if rt.Spec.Access.Mode == browserpolicy.ModeAllowlist && len(rt.EffectiveSites) == 0 {
+		return nil
+	}
+	except := make([]string, len(browserEgressExceptCIDRs))
+	copy(except, browserEgressExceptCIDRs)
+	return []networkingv1.NetworkPolicyEgressRule{
+		netpolrule.DNSEgress(),
+		{
+			To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{
+				CIDR:   "0.0.0.0/0",
+				Except: except,
+			}}},
+			Ports: []networkingv1.NetworkPolicyPort{
+				netpolrule.Port(corev1.ProtocolTCP, 80),
+				netpolrule.Port(corev1.ProtocolTCP, 443),
+			},
 		},
 	}
 }
