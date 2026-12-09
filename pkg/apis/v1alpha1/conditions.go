@@ -318,11 +318,12 @@ const (
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and any pinned members it names keep working.
 	AgentClassConditionSubagentSelectorEffective = "SubagentSelectorEffective"
-	// AgentClassConditionSubagentsPinned is True when settings do not require
-	// digest-pinned delegation (the question does not apply) OR every class
-	// named in spec.subagents carries a pin. False when they do require it
-	// and at least one named entry has none: every delegation to that member
-	// is refused. Lacking a pin does not hide the member from
+	// AgentClassConditionSubagentsPinned is True when the digest pin check
+	// would refuse no class named in spec.subagents. False when it would
+	// refuse at least one, with the message saying which and why: the entry
+	// has no pin and settings require digest-pinned delegation, or the class
+	// is named more than once with different pins. Every delegation to such a
+	// member is refused. Lacking a pin does not hide the member from
 	// status.resolvedSubagents the way it hides a selector match, because the
 	// entry is the author's own and is fixed by adding a pin; a member that is
 	// left off for another reason (identityMode ask or dynamic, or the class
@@ -503,6 +504,15 @@ const (
 	// ReasonSubagentsUnpinned is set when settings require digest-pinned
 	// delegation and spec.subagents names one or more classes without a pin.
 	ReasonSubagentsUnpinned = "SubagentsUnpinned"
+	// ReasonSubagentPinsConflicting is set when spec.subagents names a class
+	// more than once with different digest pins. A contradictory roster pins
+	// nothing, so delegation to that class is refused whether or not settings
+	// require pins.
+	ReasonSubagentPinsConflicting = "SubagentPinsConflicting"
+	// ReasonSubagentPinsRefused is set when the named classes the digest pin
+	// check refuses have more than one kind of problem between them; the
+	// message says which class has which.
+	ReasonSubagentPinsRefused = "SubagentPinsRefused"
 )
 
 // AgentSession condition types.

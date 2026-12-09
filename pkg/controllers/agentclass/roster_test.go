@@ -421,6 +421,7 @@ func TestValidateRoster_SelectorEdges(t *testing.T) {
 
 func TestSubagentsPinnedProblem(t *testing.T) {
 	pin := "@sha256:" + strings.Repeat("ab", 32)
+	otherPin := "@sha256:" + strings.Repeat("cd", 32)
 	cases := []struct {
 		name        string
 		subagents   []string
@@ -437,20 +438,34 @@ func TestSubagentsPinnedProblem(t *testing.T) {
 		{name: "pins required, one unpinned beside a pinned one: SubagentsUnpinned naming only it",
 			subagents: []string{"demo-writer" + pin, "demo-coder"}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "names 1 without a pin: demo-coder — ", wantNotMsg: "demo-writer"},
+			wantMsg:    "to 1 of the classes spec.subagents names — no pin, which settings require: demo-coder — ", wantNotMsg: "demo-writer"},
 		{name: "pins required, several unpinned: SubagentsUnpinned naming them sorted",
 			subagents: []string{"demo-writer", "demo-coder", "demo-analyst"}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "names 3 without a pin: demo-analyst, demo-coder, demo-writer — "},
+			wantMsg:    "to 3 of the classes spec.subagents names — no pin, which settings require: demo-analyst, demo-coder, demo-writer — "},
 		{name: "pins required, more unpinned than the message names: SubagentsUnpinned with the rest counted",
 			subagents: []string{"demo-g", "demo-f", "demo-e", "demo-d", "demo-c", "demo-b", "demo-a"}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "names 7 without a pin: demo-a, demo-b, demo-c, demo-d, demo-e and 2 more — ", wantNotMsg: "demo-f"},
+			wantMsg:    "to 7 of the classes spec.subagents names — no pin, which settings require: demo-a, demo-b, demo-c, demo-d, demo-e and 2 more — ", wantNotMsg: "demo-f"},
+		{name: "pins required, one class named with two different pins: SubagentPinsConflicting naming it",
+			subagents: []string{"demo-coder" + pin, "demo-coder" + otherPin, "demo-writer" + pin}, requirePins: true,
+			wantReason: spiceboxv1alpha1.ReasonSubagentPinsConflicting,
+			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder — ", wantNotMsg: "demo-writer"},
+		{name: "pins not required, one class named with two different pins: SubagentPinsConflicting all the same",
+			subagents:  []string{"demo-coder" + pin, "demo-coder" + otherPin, "demo-writer"},
+			wantReason: spiceboxv1alpha1.ReasonSubagentPinsConflicting,
+			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder — ", wantNotMsg: "demo-writer"},
+		{name: "pins required, one class named twice with the same pin: nothing to warn about",
+			subagents: []string{"demo-coder" + pin, "demo-coder" + pin}, requirePins: true},
+		{name: "pins required, an unpinned class and a conflicting one: SubagentPinsRefused grouping them by problem",
+			subagents: []string{"demo-coder" + pin, "demo-writer", "demo-coder" + otherPin}, requirePins: true,
+			wantReason: spiceboxv1alpha1.ReasonSubagentPinsRefused,
+			wantMsg:    "to 2 of the classes spec.subagents names — no pin, which settings require: demo-writer; conflicting pins: demo-coder — "},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ac := &spiceboxv1alpha1.AgentClass{Spec: spiceboxv1alpha1.AgentClassSpec{Subagents: tc.subagents}}
-			reason, msg := subagentsPinnedProblem(ac, tc.requirePins)
+			reason, msg, _ := subagentsPinnedProblem(ac, tc.requirePins)
 			assert.Equal(t, tc.wantReason, reason)
 			if tc.wantMsg == "" {
 				assert.Empty(t, msg)

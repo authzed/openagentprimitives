@@ -98,43 +98,88 @@ func subagentSelectorProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) 
 			"the selector reaches no one until that requirement is lifted; name a class with a pin in spec.subagents to delegate to it"
 }
 
-// maxUnpinnedSubagentsNamed bounds how many unpinned members
-// subagentsPinnedProblem spells out. A roster has no size limit, and a
+// maxSubagentsNamedPerPinProblem bounds how many members subagentsPinnedProblem
+// spells out for each kind of problem. A roster has no size limit, and a
 // condition message is read in one line of CLI output.
-const maxUnpinnedSubagentsNamed = 5
+const maxSubagentsNamedPerPinProblem = 5
 
-// subagentsPinnedProblem reports (reason, message) for
-// AgentClassConditionSubagentsPinned, or ("","") when there is nothing to warn
-// about: settings do not require digest-pinned delegation, or every class
-// named in spec.subagents carries a pin. Under that requirement a member named
-// without one is refused on every delegation, and nothing about the class said
-// so. The message names the unpinned members sorted, so it is the same on
-// every reconcile, and at most maxUnpinnedSubagentsNamed of them. Pure — safe
-// to call from Reconcile.
-func subagentsPinnedProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) (reason, message string) {
-	if !requirePins {
-		return "", ""
+// subagentPinProblems are the ways the digest pin check refuses a class named
+// in spec.subagents, in the order the condition message lists them. reason is
+// the condition Reason when it is the only kind present; label is how the
+// message introduces its members.
+var subagentPinProblems = []struct {
+	kind   string
+	reason string
+	label  string
+}{
+	{pinProblemUnpinned, spiceboxv1alpha1.ReasonSubagentsUnpinned, "no pin, which settings require"},
+	{pinProblemConflict, spiceboxv1alpha1.ReasonSubagentPinsConflicting, "conflicting pins"},
+}
+
+const (
+	pinProblemUnpinned = "unpinned"
+	pinProblemConflict = "conflict"
+)
+
+// subagentPinProblem is the kind of pin problem a named member has, or "" for
+// none: no pin where settings require one, or more than one distinct pin,
+// which is contradictory and refused whatever the settings say.
+func subagentPinProblem(pins []string, requirePins bool) string {
+	switch {
+	case len(pins) > 1:
+		return pinProblemConflict
+	case len(pins) == 0 && requirePins:
+		return pinProblemUnpinned
 	}
+	return ""
+}
+
+// subagentsPinnedProblem reports (reason, message, names) for
+// AgentClassConditionSubagentsPinned, or ("", "", nil) when the digest pin
+// check would refuse no class named in spec.subagents. Such a member is
+// refused on every delegation, and nothing about the class said so.
+//
+// The reason is the single kind of problem present, or
+// ReasonSubagentPinsRefused when there are several. The message groups the
+// members by kind, each group sorted so the text is the same on every
+// reconcile, and names at most maxSubagentsNamedPerPinProblem per group. names
+// is every refused member, sorted, for the log line. Pure — safe to call from
+// Reconcile.
+func subagentsPinnedProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) (reason, message string, names []string) {
 	pins := ac.Spec.RosterPins()
-	var unpinned []string
+	byKind := map[string][]string{}
 	for _, name := range ac.Spec.RosterNames() {
-		if len(pins[name]) == 0 {
-			unpinned = append(unpinned, name)
+		if kind := subagentPinProblem(pins[name], requirePins); kind != "" {
+			byKind[kind] = append(byKind[kind], name)
+			names = append(names, name)
 		}
 	}
-	if len(unpinned) == 0 {
-		return "", ""
+	if len(names) == 0 {
+		return "", "", nil
 	}
-	slices.Sort(unpinned)
-	listed, more := unpinned, ""
-	if len(unpinned) > maxUnpinnedSubagentsNamed {
-		listed = unpinned[:maxUnpinnedSubagentsNamed]
-		more = fmt.Sprintf(" and %d more", len(unpinned)-maxUnpinnedSubagentsNamed)
+	slices.Sort(names)
+	var groups []string
+	for _, p := range subagentPinProblems {
+		members := byKind[p.kind]
+		if len(members) == 0 {
+			continue
+		}
+		slices.Sort(members)
+		more := ""
+		if len(members) > maxSubagentsNamedPerPinProblem {
+			more = fmt.Sprintf(" and %d more", len(members)-maxSubagentsNamedPerPinProblem)
+			members = members[:maxSubagentsNamedPerPinProblem]
+		}
+		groups = append(groups, fmt.Sprintf("%s: %s%s", p.label, strings.Join(members, ", "), more))
+		reason = p.reason
 	}
-	return spiceboxv1alpha1.ReasonSubagentsUnpinned, fmt.Sprintf(
-		"settings require digest-pinned delegation, but spec.subagents names %d without a pin: %s%s — "+
-			"every delegation to an unpinned member is refused; write each entry as name@sha256:<digest>",
-		len(unpinned), strings.Join(listed, ", "), more)
+	if len(groups) > 1 {
+		reason = spiceboxv1alpha1.ReasonSubagentPinsRefused
+	}
+	return reason, fmt.Sprintf(
+		"the digest pin check refuses every delegation to %d of the classes spec.subagents names — %s — "+
+			"write each entry once as name@sha256:<digest>",
+		len(names), strings.Join(groups, "; ")), names
 }
 
 // validateSubagentModes checks spec.subagentModes against spec.subagents,

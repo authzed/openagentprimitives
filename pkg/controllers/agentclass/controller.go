@@ -1421,7 +1421,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// lacking a pin: the author wrote the entry and fixes it by adding one,
 	// so the gap is said out loud here, not hidden. Purely diagnostic, same
 	// posture as the two above.
-	if reason, msg := subagentsPinnedProblem(&ac, requirePins); reason == "" {
+	if reason, msg, _ := subagentsPinnedProblem(&ac, requirePins); reason == "" {
 		conditions.SetTrue(&ac, &ac.Status.Conditions,
 			spiceboxv1alpha1.AgentClassConditionSubagentsPinned, spiceboxv1alpha1.ReasonSubagentsPinned)
 	} else {
