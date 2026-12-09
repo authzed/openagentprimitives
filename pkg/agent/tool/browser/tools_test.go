@@ -85,3 +85,26 @@ func TestInteractionActOffersSameSetInPhaseA(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, toolNames(ro), toolNames(ac), "act and readonly offer the same set in Phase A")
 }
+
+// A gate Chrome cannot connect to has refused nothing. Reporting that as a
+// policy denial names a rule that never fired, so the two must classify apart.
+func TestNavigationErrorClassification(t *testing.T) {
+	cases := []struct {
+		name            string
+		errText         string
+		wantDenial      bool
+		wantUnreachable bool
+	}{
+		{name: "gate refused the CONNECT: a denial", errText: "net::ERR_TUNNEL_CONNECTION_FAILED", wantDenial: true},
+		{name: "gate could not be reached: unreachable, not a denial", errText: "net::ERR_PROXY_CONNECTION_FAILED", wantUnreachable: true},
+		{name: "other proxy error: a denial", errText: "net::ERR_PROXY_AUTH_UNSUPPORTED", wantDenial: true},
+		{name: "ordinary load failure: neither", errText: "net::ERR_NAME_NOT_RESOLVED"},
+		{name: "no error: neither", errText: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantDenial, isProxyDenial(tc.errText), "isProxyDenial")
+			assert.Equal(t, tc.wantUnreachable, isProxyUnreachable(tc.errText), "isProxyUnreachable")
+		})
+	}
+}
