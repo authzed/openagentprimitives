@@ -429,6 +429,7 @@ func TestSubagentsPinnedProblem(t *testing.T) {
 		wantReason  string
 		wantMsg     string // a substring; empty means no message at all
 		wantNotMsg  string
+		wantNames   []string // every refused member, sorted: what the log line carries
 	}{
 		{name: "pins not required, unpinned members: nothing to warn about",
 			subagents: []string{"demo-coder", "demo-writer"}},
@@ -460,15 +461,25 @@ func TestSubagentsPinnedProblem(t *testing.T) {
 		{name: "pins required, an unpinned class and a conflicting one: SubagentPinsRefused grouping them by problem",
 			subagents: []string{"demo-coder" + pin, "demo-writer", "demo-coder" + otherPin}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentPinsRefused,
-			wantMsg:    "to 2 of the classes spec.subagents names — no pin, which settings require: demo-writer; conflicting pins: demo-coder — "},
+			wantMsg:    "to 2 of the classes spec.subagents names — no pin, which settings require: demo-writer; conflicting pins: demo-coder — ",
+			wantNames:  []string{"demo-coder", "demo-writer"}},
+		{name: "pins required, more unpinned than the message names: every one of them still returned for the log",
+			subagents: []string{"demo-g", "demo-f", "demo-e", "demo-d", "demo-c", "demo-b", "demo-a" + pin}, requirePins: true,
+			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
+			wantMsg:    "demo-b, demo-c, demo-d, demo-e, demo-f and 1 more",
+			wantNames:  []string{"demo-b", "demo-c", "demo-d", "demo-e", "demo-f", "demo-g"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ac := &spiceboxv1alpha1.AgentClass{Spec: spiceboxv1alpha1.AgentClassSpec{Subagents: tc.subagents}}
-			reason, msg, _ := subagentsPinnedProblem(ac, tc.requirePins)
+			reason, msg, names := subagentsPinnedProblem(ac, tc.requirePins)
 			assert.Equal(t, tc.wantReason, reason)
+			if tc.wantNames != nil {
+				assert.Equal(t, tc.wantNames, names, "only the refused members, pinned ones left out")
+			}
 			if tc.wantMsg == "" {
 				assert.Empty(t, msg)
+				assert.Empty(t, names)
 				return
 			}
 			assert.Contains(t, msg, tc.wantMsg)
