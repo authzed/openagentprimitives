@@ -291,6 +291,20 @@ type AgentClassSpec struct {
 	// +optional
 	SubagentSelector *SubagentSelector `json:"subagentSelector,omitempty"`
 
+	// Stop configures the messages that stop this agent's work in progress.
+	// A person who may talk to a session sends one of Stop.Phrases as the
+	// whole message, and the agent stops at the next point it safely can:
+	// the model call and any tools that change nothing are cancelled, a
+	// pending approval is declined, and a tool that changes state is allowed
+	// to finish rather than being cut off halfway. The session then waits for
+	// the next message, and the channel shows who stopped it.
+	//
+	// Absent means the defaults: "stop" and the stop-sign emoji, written
+	// either as the emoji itself or as the :octagonal_sign: shortcode. An
+	// empty phrases list turns stopping off for this class.
+	// +optional
+	Stop *StopConfig `json:"stop,omitempty"`
+
 	// ToolGuard is this class's tool circuit-breaker / rate-limit rules,
 	// consulted first in the tier walk (overrides namespace/cluster defaults
 	// and the built-in rule for matching tools).
@@ -807,6 +821,18 @@ func (ac *AgentClass) EffectiveSessionInteractPermission() string {
 		return declared
 	}
 	return ac.Status.DerivedSessionInteractPermission
+}
+
+// StopConfig lists the messages that stop an agent's work in progress.
+type StopConfig struct {
+	// Phrases are matched against a whole message, ignoring case, surrounding
+	// whitespace and punctuation, and a leading mention of the agent itself:
+	// "stop", "Stop!" and "@agent stop" all match "stop", while "stop the
+	// deploy" does not. Empty means no message stops this agent.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=64
+	Phrases []string `json:"phrases"`
 }
 
 // SubagentSelector selects AgentClasses to delegate to by label, and sets the

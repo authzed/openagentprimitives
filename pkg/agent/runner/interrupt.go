@@ -68,6 +68,12 @@ type interruptRegistry struct {
 	cancels        map[string]interruptEntry
 	providerCancel context.CancelCauseFunc
 	requested      bool
+	// stop is a pending stop request (see Loop.Stop), taken by the loop at its
+	// next boundary.
+	stop *StopRequest
+	// stopWaiters are the approval waits a stop must end (see stopAware).
+	stopWaiters    map[int]context.CancelCauseFunc
+	nextStopWaiter int
 	// budgetCause is set by cancelForBudget and never cleared: once the budget
 	// is spent, every call registered afterwards is cancelled on arrival, which
 	// closes the window between the watchdog firing and the next registration.
@@ -79,6 +85,11 @@ func (r *interruptRegistry) registerTool(id string, t tool.Tool, c context.Cance
 	defer r.mu.Unlock()
 	if r.budgetCause != nil {
 		c(r.budgetCause)
+	}
+	// A pending stop cancels on arrival too, for the same reason: it may have
+	// landed after the loop's last check and before this registration.
+	if r.stop != nil && isInterruptibleTool(t) {
+		c(errInterruptedByUser)
 	}
 	if r.cancels == nil {
 		r.cancels = map[string]interruptEntry{}
@@ -111,6 +122,9 @@ func (r *interruptRegistry) setProvider(c context.CancelCauseFunc) {
 	defer r.mu.Unlock()
 	if r.budgetCause != nil {
 		c(r.budgetCause)
+	}
+	if r.stop != nil {
+		c(errInterruptedByUser)
 	}
 	r.providerCancel = c
 }

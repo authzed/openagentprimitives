@@ -1741,6 +1741,35 @@ spec:
                   - ref
                   type: object
                 type: array
+              stop:
+                description: |-
+                  Stop configures the messages that stop this agent's work in progress.
+                  A person who may talk to a session sends one of Stop.Phrases as the
+                  whole message, and the agent stops at the next point it safely can:
+                  the model call and any tools that change nothing are cancelled, a
+                  pending approval is declined, and a tool that changes state is allowed
+                  to finish rather than being cut off halfway. The session then waits for
+                  the next message, and the channel shows who stopped it.
+
+                  Absent means the defaults: "stop" and the stop-sign emoji, written
+                  either as the emoji itself or as the :octagonal_sign: shortcode. An
+                  empty phrases list turns stopping off for this class.
+                properties:
+                  phrases:
+                    description: |-
+                      Phrases are matched against a whole message, ignoring case, surrounding
+                      whitespace and punctuation, and a leading mention of the agent itself:
+                      "stop", "Stop!" and "@agent stop" all match "stop", while "stop the
+                      deploy" does not. Empty means no message stops this agent.
+                    items:
+                      maxLength: 64
+                      type: string
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: atomic
+                required:
+                - phrases
+                type: object
               subagentModes:
                 additionalProperties:
                   items:

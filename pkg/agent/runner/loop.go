@@ -599,6 +599,12 @@ func (l *Loop) Run(ctx context.Context) error {
 	hasOpening := l.HasSessionOpening
 
 	for {
+		// A stop that arrived between boundaries (nothing in flight to cancel)
+		// is taken here, before the next model call.
+		if req, ok := l.interrupts.takeStop(); ok {
+			return l.stopRound(ctx, nextIndex, req)
+		}
+
 		// Turn (re)active — clears any prior paused banner. Deduped, so this is
 		// a no-op unless the previous emitted state was paused.
 		l.emitActivity(ctx, false, "")
@@ -779,6 +785,10 @@ func (l *Loop) Run(ctx context.Context) error {
 				return l.fail(ctx, budgetFailReason(BudgetReasonExpired), BudgetReasonExpired)
 			}
 			if context.Cause(sendCtx) == errInterruptedByUser {
+				// A stop cancelled the call: end the round without answering.
+				if req, ok := l.interrupts.takeStop(); ok {
+					return l.stopRound(ctx, nextIndex, req)
+				}
 				// The user interrupted the LLM call to jump the queue. Not a
 				// provider failure — drain the held queue and continue.
 				placed, cont, derr := l.drainAfterInterrupt(ctx, nextIndex)
@@ -1183,6 +1193,12 @@ func (l *Loop) Run(ctx context.Context) error {
 			if l.ChannelAttached {
 				for _, r := range results {
 					if r.Terminal && r.IdleExit {
+						// A stop that raced this yield still ends the round
+						// as a stop, so the person is told and the phrase is
+						// not answered on the next wake.
+						if req, ok := l.interrupts.takeStop(); ok {
+							return l.stopRound(ctx, nextIndex, req)
+						}
 						l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
 						l.emitLifecycleEvent(ctx, idleYieldEventFor(r.ShareDenied))
 						l.fireSessionEnd(ctx, "idle")
@@ -1252,6 +1268,13 @@ func (l *Loop) Run(ctx context.Context) error {
 				Summary:   r.Summary,
 				Artifacts: convertArtifacts(r.Artifacts),
 			})
+		}
+
+		// A stop arrived during this dispatch: the cancelled tools left
+		// synthesized results above and any stateful tool has finished, so the
+		// round ends here without another model call.
+		if req, ok := l.interrupts.takeStop(); ok {
+			return l.stopRound(ctx, nextIndex, req)
 		}
 
 		// A user Interrupt fired during this dispatch: the cancelled tools left
