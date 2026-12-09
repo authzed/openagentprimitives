@@ -451,7 +451,7 @@ func (h *handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	standin := projectStandin(&source, res.WorkshopID, req.Namespace, req.Name, keptSkills, droppedSkillRefs)
+	standin := projectStandin(&source, res.WorkshopID, req.Namespace, req.Name, keptSkills, droppedSkillRefs, h.log)
 	wsKey := types.NamespacedName{Namespace: res.SessionNamespace, Name: spiceboxv1alpha1.WorkshopName(res.SessionName)}
 	if err := createOrUpdateStandin(ctx, h.c, wsKey, standin, req.Namespace, req.Name, h.log); err != nil {
 		var collision *errCollision
@@ -530,9 +530,14 @@ func reachable(agents []workshopthreadsrv.AgentInThread, ns, class string) bool 
 //     name differs from any workshop the source class might also live in,
 //     so a rehearsal save keys a distinct preference entry ID and can
 //     never collide with the real class's own saved values.
-//   - Docs — copied verbatim. It is a public https link that by rule
-//     carries no query string and no credentials, and it adds a section to
-//     the agent's prompt, so dropping it would rehearse a different agent.
+//   - Docs — copied when it passes AgentClassSpec.DocsURL, the same
+//     read-side check every other reader applies. It is a public https link
+//     that by rule carries no query string and no credentials, and it adds
+//     a section to the agent's prompt, so dropping it would rehearse a
+//     different agent. A stored value that fails the check is logged and
+//     left empty: copied as-is it would be refused by the stand-in's own
+//     admission and fail the whole projection over a link no other reader
+//     would have shown either.
 //
 // NEVER PROJECTED (left at zero value; the security boundary):
 //   - AgentIdentity, IdentityMode, CredentialLinkTimeout,
@@ -559,7 +564,13 @@ func reachable(agents []workshopthreadsrv.AgentInThread, ns, class string) bool 
 //     bound toolspecs, which a stand-in never carries; dropped together so
 //     the reconciler's config-against-schema validation sees neither
 //     keys nor schema.
-func projectStandin(source *spiceboxv1alpha1.AgentClass, workshopID, sourceNamespace, sourceClassName string, keptSkills []spiceboxv1alpha1.AgentSkill, droppedSkillRefs []string) *spiceboxv1alpha1.AgentClass {
+func projectStandin(source *spiceboxv1alpha1.AgentClass, workshopID, sourceNamespace, sourceClassName string, keptSkills []spiceboxv1alpha1.AgentSkill, droppedSkillRefs []string, log logr.Logger) *spiceboxv1alpha1.AgentClass {
+	docs, err := source.Spec.DocsURL()
+	if err != nil {
+		log.Info("workshop project-agent: source AgentClass spec.docs is not an acceptable link; projecting the stand-in without it",
+			"namespace", sourceNamespace, "class", sourceClassName, "workshop", workshopID, "err", err.Error())
+	}
+
 	desc := fmt.Sprintf(
 		"STAND-IN for %s/%s — holds no credentials, tools, or authorization; for delegation rehearsal only.",
 		sourceNamespace, sourceClassName)
@@ -589,7 +600,7 @@ func projectStandin(source *spiceboxv1alpha1.AgentClass, workshopID, sourceNames
 		Spec: spiceboxv1alpha1.AgentClassSpec{
 			DisplayName:     source.Spec.DisplayName,
 			Description:     desc,
-			Docs:            source.Spec.Docs,
+			Docs:            docs,
 			SystemPrompt:    source.Spec.SystemPrompt,
 			Skills:          append([]spiceboxv1alpha1.AgentSkill(nil), keptSkills...),
 			UserPreferences: deepCopyUserPreferences(source.Spec.UserPreferences),
