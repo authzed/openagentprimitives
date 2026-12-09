@@ -13,6 +13,8 @@ import (
 // +kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="Turns",type="integer",JSONPath=".status.progress.turnCount"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || self.metadata.name.size() <= 63",optionalOldSelf=true,message="metadata.name must be at most 63 characters: a session's name is stamped as a label on its pods, claims and network policies, and a label value cannot be longer"
+// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || !self.metadata.name.contains('.')",optionalOldSelf=true,message="metadata.name must not contain a dot: a session's name is one token of its message subjects and part of its authorization object id, and neither admits one"
 // +genclient
 //
 // AgentSession is one running instance of an AgentClass: a conversation with
@@ -148,6 +150,17 @@ type AgentSessionStatus struct {
 	// whole session.
 	// +optional
 	RunDuration *metav1.Duration `json:"runDuration,omitempty"`
+
+	// EnforcedMaxDuration is the budget.maxDuration the CURRENT runner pod is
+	// enforcing, written alongside runDuration. The runner reads its budget
+	// from status.effectiveSettings once at pod start, while the operator
+	// re-resolves effectiveSettings every reconcile, so the two diverge after a
+	// class or session budget edit. The operator's run-duration backstop
+	// compares runDuration against THIS value, the cap the runner actually
+	// holds, so a lowered class cap cannot fail a healthy session mid-run.
+	// Absent when the runner enforces no maxDuration.
+	// +optional
+	EnforcedMaxDuration *metav1.Duration `json:"enforcedMaxDuration,omitempty"`
 
 	// LastWakeAt records the most-recent wake-requested-at the operator has
 	// acted on. Compared against the metadata annotation to detect new
@@ -825,7 +838,8 @@ type ResolvedSidecarToolbox struct {
 // of truth for timing.
 type SidecarPodFailure struct {
 	// Reason is the kubelet's terminal container Waiting reason, e.g.
-	// "CrashLoopBackOff" or "ImagePullBackOff".
+	// "CrashLoopBackOff" or "ImagePullBackOff", or "NotReadyDeadlineExceeded"
+	// for a pod that stayed not-Ready past the operator's deadline without one.
 	Reason string `json:"reason"`
 
 	// Message is the most actionable text available: the container's last

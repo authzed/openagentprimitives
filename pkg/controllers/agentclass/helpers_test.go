@@ -75,7 +75,7 @@ func reconcileClass(t *testing.T, ac *spiceboxv1alpha1.AgentClass, objs ...clien
 		WithObjects(all...).
 		WithStatusSubresource(&spiceboxv1alpha1.AgentClass{}).
 		Build()
-	r := &agentclass.Reconciler{Client: c, APIReader: c}
+	r := &agentclass.Reconciler{Client: c, APIReader: c, MaxDelegationDepth: 3} // the operator's value
 	_, err := r.Reconcile(context.Background(), ctrl.Request{
 		NamespacedName: types.NamespacedName{Namespace: "default", Name: ac.Name},
 	})

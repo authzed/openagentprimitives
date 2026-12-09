@@ -43,6 +43,12 @@ var ErrUserAborted = errors.New("llmagent: agent completed without storing a cre
 // "skipped" so other credentials in the same setup invocation continue.
 var ErrBudgetExhausted = errors.New("llmagent: budget exhausted")
 
+// ErrNoLLMProvider is returned by Run when LLMProviderFactory could not build a
+// provider at all — in production, when no model API key is in the
+// environment. Nothing has been asked, opened, or spent at that point, so the
+// engine is free to obtain the credential another way.
+var ErrNoLLMProvider = errors.New("llmagent: provider")
+
 // Request is what the setup engine hands Run: the builtins.Request describing
 // the credential, plus the raw streams and styler this agent prompts over.
 //
@@ -65,12 +71,12 @@ type Request struct {
 // exhausted.
 //
 // Returns nil if store_credential was called during the session, ErrUserAborted
-// if agent_work_complete fired without one, and other errors for provider or
-// budget failures.
+// if agent_work_complete fired without one, ErrNoLLMProvider if there was no LLM
+// to drive the session with, and other errors for provider or budget failures.
 func Run(ctx context.Context, req Request) error {
 	prov, err := LLMProviderFactory(ctx)
 	if err != nil {
-		return fmt.Errorf("llmagent: provider: %w", err)
+		return fmt.Errorf("%w: %w", ErrNoLLMProvider, err)
 	}
 
 	systemPrompt := BuildSystemPrompt(req.Provider,
