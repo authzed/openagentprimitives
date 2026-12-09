@@ -1521,11 +1521,12 @@ func run(cfg *config) error {
 
 	browserTools := []tool.Tool{}
 	for _, rt := range sess.Status.ResolvedBrowserToolboxes {
-		if rt.BrowserPodIP == "" {
+		action := browserBootDecision(rt)
+		if action == browserBootPoll {
 			slog.Info("browser toolbox IP not yet reflected; polling",
 				"browser", rt.Name, "timeout", browserPodIPTimeout)
 			deadline := time.Now().Add(browserPodIPTimeout)
-			for time.Now().Before(deadline) && rt.BrowserPodIP == "" {
+			for action == browserBootPoll && time.Now().Before(deadline) {
 				select {
 				case <-rootCtx.Done():
 					return rootCtx.Err()
@@ -1541,16 +1542,29 @@ func run(cfg *config) error {
 						break
 					}
 				}
+				action = browserBootDecision(rt)
 			}
-			if rt.BrowserPodIP == "" {
-				// Browser pod created but never became Ready within the
-				// timeout — treat as boot failure, same as the sidecar case.
-				if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-					fmt.Sprintf("browser toolbox %q: BrowserPodIP not reflected after %s", rt.Name, browserPodIPTimeout)); werr != nil {
-					return werr
-				}
-				return nil
+		}
+		switch action {
+		case browserBootPoll:
+			// Browser pod created but never became Ready within the
+			// timeout — treat as boot failure, same as the sidecar case.
+			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
+				fmt.Sprintf("browser toolbox %q: BrowserPodIP not reflected after %s", rt.Name, browserPodIPTimeout)); werr != nil {
+				return werr
 			}
+			return nil
+		case browserBootFail:
+			// The operator recorded this browser pod as terminally failed, which
+			// it does only once a runner has already run (before that it fails
+			// the session itself). Nothing here can drive a browser that will not
+			// start, and nothing later in this process would pick it up, so say
+			// why now rather than wait out the poll and report only a missing IP.
+			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
+				fmt.Sprintf("browser toolbox %q: pod %q failed to start: %s", rt.Name, rt.BrowserPodName, browserPodFailureDetail(rt.PodFailure))); werr != nil {
+				return werr
+			}
+			return nil
 		}
 
 		// Read the per-session gate token Secret the operator minted

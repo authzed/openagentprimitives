@@ -2706,7 +2706,7 @@ func run(cfg *config) {
 		// variable, computed once above) so the ONE workshop-identity sidecar
 		// pod can carry WORKSHOP_TRUSTED_IMAGE_REGISTRY too (BuildSidecarPod's
 		// identity branch, threaded through reconcileSidecarPod).
-		TrustedImageRegistry:           trustedImageRegistry,
+		TrustedImageRegistry: trustedImageRegistry,
 		// BrowserImageRef resolves like RunnerImage/SandboxImage — a flag defaulting
 		// to apimage.Browser.LocalRef() that `oap install` registry-qualifies via
 		// manifest substitution. BrowserSandbox is the resolved cloud kind's answer,
