@@ -28,8 +28,14 @@ func newAgentShowCmd(g *apcmd.Globals) *cobra.Command {
 			fmt.Fprintf(out, "Name:           %s\n", ac.Name)
 			fmt.Fprintf(out, "Namespace:      %s\n", ac.Namespace)
 			fmt.Fprintf(out, "Description:    %s\n", ac.Spec.Description)
-			if ac.Spec.Docs != "" {
-				fmt.Fprintf(out, "Docs:           %s\n", ac.Spec.Docs)
+			// The stored value is never printed raw: one that fails the rule
+			// could carry terminal escape sequences or a credential-bearing
+			// query string. It is named as omitted rather than left out, so
+			// the reader can tell "no link" from "a link this refused to show".
+			if docs, err := ac.Spec.DocsURL(); err != nil {
+				fmt.Fprintf(out, "Docs:           (invalid link omitted: %v)\n", err)
+			} else if docs != "" {
+				fmt.Fprintf(out, "Docs:           %s\n", docs)
 			}
 
 			// Model
