@@ -13,11 +13,13 @@ import (
 // rest.InClusterConfig sets neither, so a client built from it falls back to
 // client-go's DefaultQPS/DefaultBurst of 5/10 — a ceiling sized for a CLI, not
 // a server. channelsd's outbound relay spends at least one API call per
-// relayed envelope on a single serialized goroutine, drawing on the same
-// client as inbound message handling and the per-Channel refreshes. Nine
-// concurrently-busy sessions outran 5 requests/s and backed the relay up by
-// twenty minutes: agent replies posted that late, and approval prompts expired
-// before the human ever saw them.
+// relayed envelope, drawing on the same client as inbound message handling
+// and the per-Channel refreshes. When the relay still delivered every
+// session's envelopes on a single serialized goroutine, nine
+// concurrently-busy sessions outran 5 requests/s and backed it up by twenty
+// minutes: agent replies posted that late, and approval prompts expired
+// before the human ever saw them. The relay now delivers sessions
+// concurrently, which spends the same budget faster, not less of it.
 //
 // The limit is per client, not per process: client-go builds one token bucket
 // for each client constructed from a config, so a binary that builds several

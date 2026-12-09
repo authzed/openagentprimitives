@@ -309,6 +309,25 @@ const (
 	// diagnostic, same as CapabilitiesValid: does NOT block readiness, since
 	// nothing about this is a spec error, only an easy-to-miss omission.
 	AgentClassConditionSubagentsCapabilityGranted = "SubagentsCapabilityGranted"
+	// AgentClassConditionSubagentSelectorEffective is True when the class
+	// declares no spec.subagentSelector (the question does not apply) OR
+	// settings do not require digest-pinned delegation. False when the class
+	// declares a selector and they do: a class the selector matches carries
+	// no pin, so every delegation to one is refused and none is published on
+	// status.resolvedSubagents. Purely diagnostic, same as
+	// SubagentsCapabilityGranted: does NOT block readiness, since the class
+	// and any pinned members it names keep working.
+	AgentClassConditionSubagentSelectorEffective = "SubagentSelectorEffective"
+	// AgentClassConditionSubagentsPinned is True when settings do not require
+	// digest-pinned delegation (the question does not apply) OR every class
+	// named in spec.subagents carries a pin. False when they do require it
+	// and at least one named entry has none: every delegation to that member
+	// is refused, while it is still published on status.resolvedSubagents
+	// and listed for the agent, because the entry is the author's own and is
+	// fixed by adding a pin, not by hiding it. Purely diagnostic, same as
+	// SubagentsCapabilityGranted: does NOT block readiness, since the class
+	// and its pinned members keep working.
+	AgentClassConditionSubagentsPinned = "SubagentsPinned"
 )
 
 // AgentClass reasons.
@@ -398,6 +417,18 @@ const (
 	// than ReasonSlotDeclarationInvalid because it is a claim about the
 	// precondition's own approver routing, judged against the resolved standings.
 	ReasonSlotPreconditionUnroutable = "SlotPreconditionUnroutable"
+	// ReasonToolApprovalUnroutable: a tool's permission check names a resource
+	// type that resolves to no standing, in a mode where a denial of that check
+	// asks a human. The approval router has no pool to route the ask to, so it
+	// is refused before it is raised and the call fails outright.
+	//
+	// Refused at admission only where that outcome is certain — see
+	// validateToolApprovalStandings for which modes ask — and only for a call
+	// the class can make: a toolkit subcommand its toolspecs exclude is never
+	// dispatched, so its check is not held against the class. Its OWN reason rather
+	// than ReasonSlotDeclarationInvalid because no slot is involved: the type is
+	// named by a tool's check, and the remedy is on the tool's schema fragment.
+	ReasonToolApprovalUnroutable = "ToolApprovalUnroutable"
 	// ReasonRosterInvalid marks an AgentClass whose delegation roster does not
 	// hold together: a spec.subagents graph with a cycle, one that exceeds the
 	// depth ceiling, or one naming a class that does not exist — plus a
@@ -453,6 +484,23 @@ const (
 	// non-empty but spec.capabilities has no "subagents" entry: the roster
 	// exists but nothing offers the delegate tool that would use it.
 	ReasonSubagentsCapabilityMissing = "SubagentsCapabilityMissing"
+
+	// ReasonSubagentSelectorEffective is the Reason on
+	// AgentClassConditionSubagentSelectorEffective when status=True (either
+	// no selector, or digest pins are not required).
+	ReasonSubagentSelectorEffective = "SubagentSelectorEffective"
+	// ReasonSubagentSelectorPinsRequired is set when the class declares a
+	// spec.subagentSelector while settings require digest-pinned delegation,
+	// which no selector match can satisfy.
+	ReasonSubagentSelectorPinsRequired = "SubagentSelectorPinsRequired"
+
+	// ReasonSubagentsPinned is the Reason on
+	// AgentClassConditionSubagentsPinned when status=True (either digest pins
+	// are not required, or every named member carries one).
+	ReasonSubagentsPinned = "SubagentsPinned"
+	// ReasonSubagentsUnpinned is set when settings require digest-pinned
+	// delegation and spec.subagents names one or more classes without a pin.
+	ReasonSubagentsUnpinned = "SubagentsUnpinned"
 )
 
 // AgentSession condition types.
@@ -1120,6 +1168,18 @@ const (
 	// every catch-up so the next catch-up only seeds messages newer
 	// than this.
 	AnnotationBackfilledThroughTS = "agentprimitives.authzed.com/backfilled-through-ts"
+
+	// AnnotationAsidesSinceTS records the kind-opaque cursor of the EARLIEST
+	// aside not yet seeded into memory: a message in the session's
+	// conversation that was addressed to someone other than the agent, and
+	// so started no turn. The pipeline sets it when the first such message
+	// arrives, leaves it alone for later ones, and clears it once the next
+	// message addressed to the agent has seeded the asides since this cursor
+	// as background — or moves it forward, when that message got through only
+	// part of them. Absent means there is nothing to seed, so no history is
+	// read. It is also set on a FINISHED session, for the asides that follow
+	// its end: the session that continues the conversation picks them up.
+	AnnotationAsidesSinceTS = "agentprimitives.authzed.com/asides-since-ts"
 )
 
 // Label keys for channel-spawned AgentSessions.
@@ -1135,6 +1195,39 @@ const (
 	// LabelChannelKey, so an inbound reply to a cron-spawned thread resolves
 	// the right AgentSession.
 	LabelOutputChannelKey = "channel.agentprimitives.authzed.com/output-key"
+)
+
+// LabelPodHostname and AnnotationPodHostnameSource tie a pod's SHORTENED
+// hostname back to the pod.
+//
+// A hostname is one DNS label of at most 63 bytes, and pod names here are
+// composed (a session name plus a per-pod suffix), so a pod named past 63 bytes
+// is given an explicit spec.hostname: a readable prefix of its name plus a hash
+// of the whole name (podspec.HostnameFor). That hostname is what the workload
+// sees, logs, and may register itself under in another system, and the pod's
+// name can no longer be read off it.
+//
+// LabelPodHostname carries the hostname itself, so it can be SELECTED on:
+// `kubectl get pods -A -l agentprimitives.authzed.com/hostname=<hostname>`
+// finds the pod a log line or an external registration names. A shortened
+// hostname is at most 63 bytes of lowercase alphanumerics and dashes, which is
+// a valid label value by construction. AnnotationPodHostnameSource carries the
+// full pod name the hostname was derived from, which a label cannot hold. From
+// the pod, its owner reference and session label lead to the session, and the
+// session's spec.parent / spec.forkedFrom to its parent.
+//
+// Both are stamped by podspec.ApplyHostname, in the same step that sets
+// spec.hostname, and ONLY when it sets one: a pod whose name already fits a DNS
+// label has its name as its hostname, carries neither key, and is built
+// byte-identically to a pod from before these existed. Both are pure functions
+// of the pod's name, so a re-apply is byte-identical.
+//
+// On the agent-sandbox backend the pod is created by that project's own
+// controller from the Sandbox's pod template; the keys ride the template's
+// metadata onto the pod, and the label is also on the Sandbox object itself.
+const (
+	LabelPodHostname            = "agentprimitives.authzed.com/hostname"
+	AnnotationPodHostnameSource = "agentprimitives.authzed.com/hostname-source"
 )
 
 // PinDriftCondition reports whether a dependency's live identity diverged

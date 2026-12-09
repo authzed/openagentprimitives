@@ -1788,6 +1788,103 @@ spec:
                   kubebuilder:validation:items:Enum to an array value, found object"), so
                   the AgentClass controller is the one authority on what a valid value is.
                 type: object
+              subagentSelector:
+                description: |-
+                  SubagentSelector adds to the roster every AgentClass in this namespace
+                  whose labels match, alongside the names in subagents. It is how a "front
+                  door" agent reaches specialists that were added after it was written:
+                  labelling a class (by convention
+                  agentprimitives.authzed.com/delegable: "true") is the specialist's half
+                  of the opt-in, and the selector is the front door's half.
+
+                  The effective roster is subagents plus the matches, minus this class
+                  itself, so a front door carrying the label it selects on is not a
+                  self-cycle. Every check that reads a roster reads the effective one:
+                  the admission DAG check, and at delegation time membership, the mode
+                  ceiling and the graph, which the SubagentRequest controller re-resolves
+                  live rather than trusting status.
+
+                  An empty selector would match every class in the namespace and is
+                  refused (Valid=False/RosterInvalid): delegation to everything is not a
+                  roster. So is a selector with no positive requirement. It must carry at
+                  least one matchLabels entry or one In or Exists expression, because
+                  NotIn and DoesNotExist alone match classes that were never labelled,
+                  and a class joins a roster only by carrying a label.
+
+                  Whoever may label an AgentClass in this namespace can add to this
+                  class's roster, and each match's displayName and description (both
+                  truncated) reach this class's agent as part of its instructions. Select
+                  only on a label that only people you trust can set on an AgentClass in
+                  this namespace.
+
+                  A matched class carries no digest pin. When settings require pinned
+                  delegation, delegation to a selector-only member is refused, the member
+                  is left off status.resolvedSubagents, and the class reports
+                  SubagentSelectorEffective=False.
+                properties:
+                  modes:
+                    description: |-
+                      Modes widens the delegation-mode ceiling for every matched class,
+                      exactly as a subagentModes entry does for one named class: single_turn
+                      is always permitted and needs no entry; every other mode must be listed.
+                      A class that is both named in subagents and matched here is permitted
+                      the union of the two.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  selector:
+                    description: |-
+                      Selector matches AgentClass labels in this class's namespace. Must not
+                      be empty, and must include at least one matchLabels entry or one In or
+                      Exists expression.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - selector
+                type: object
               subagents:
                 description: |-
                   Subagents is the closed set of AgentClass names this class may delegate
@@ -1809,6 +1906,10 @@ spec:
                   the SubagentRequest controller verifies the pin matches at delegation time.
                   Only a properly formed @sha256:<64 hex> suffix is recognized as a pin;
                   anything else stays part of the literal name (and the pattern below refuses it).
+
+                  When settings require pinned delegation, delegation to an entry without
+                  a pin is refused. The entry stays on status.resolvedSubagents, and the
+                  class reports SubagentsPinned=False naming the unpinned entries.
                 items:
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$
                   type: string
@@ -3997,6 +4098,49 @@ spec:
                   required:
                   - permission
                   - resourceType
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              resolvedSubagents:
+                description: |-
+                  ResolvedSubagents publishes this class's effective delegation roster
+                  (spec.subagents plus spec.subagentSelector matches), with each member's
+                  description and permitted modes, sorted by name. An OBSERVATION the
+                  runner renders into the delegating agent's prompt so it knows whom it
+                  may delegate to. Members that can never be delegated to are omitted:
+                  identityMode ask or dynamic, and, when settings require digest-pinned
+                  delegation, any member reached only through the selector. Delegation
+                  itself never trusts this list:
+                  the SubagentRequest controller re-resolves the roster live.
+                items:
+                  description: |-
+                    ResolvedSubagent is one member of a class's effective roster, as the
+                    AgentClass controller last resolved it. An OBSERVATION: the controller owns
+                    it, and the delegating agent's prompt is built from it.
+                  properties:
+                    description:
+                      description: Description is the member's spec.description, when
+                        set.
+                      type: string
+                    displayName:
+                      description: DisplayName is the member's spec.displayName, when
+                        set.
+                      type: string
+                    modes:
+                      description: |-
+                        Modes are the delegation modes this class may use with the member,
+                        single_turn first.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name is the member AgentClass's name, the value
+                        the delegate tool takes.
+                      type: string
+                  required:
+                  - modes
+                  - name
                   type: object
                 type: array
                 x-kubernetes-list-type: atomic

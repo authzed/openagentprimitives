@@ -16,7 +16,6 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/provenance"
-	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/lifecycle"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/toolcatalog"
@@ -593,13 +592,11 @@ func (l *Loop) Run(ctx context.Context) error {
 	}
 
 	// hasOpening decides whether this session's status.pinnedMessage projection
-	// exists at all: only an input kind that posts a live opening line of its
-	// own (channelkinds.TriggerDescriber, same gate opening_summary's Offer
-	// uses) has one to keep current. Resolved once — the input channel kind is
-	// fixed for the session's lifetime — from l.ChannelKind, which
-	// internal/cmd/runner sets from spec.inputChannel.kind (empty, and so never
-	// a describer, for a kubectl-driven session).
-	_, hasOpening := chregistry.TriggerDescriberFor(l.ChannelKind)
+	// exists at all: only a session that was given an opening line of its own
+	// has one to keep current. Same gate opening_summary's Offer uses, read
+	// from the same place (outputbind.HasSessionOpening) and resolved once —
+	// the line is stamped at creation and never removed.
+	hasOpening := l.HasSessionOpening
 
 	for {
 		// Turn (re)active — clears any prior paused banner. Deduped, so this is
