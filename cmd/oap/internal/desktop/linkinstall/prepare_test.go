@@ -224,7 +224,7 @@ func TestDialogText(t *testing.T) {
 			"Digest: aaaaaaaaaaaa",
 			"Signature: verified (OAP agents key)",
 			"",
-			"This agent bundles no tools, servers, credentials or network access.",
+			"This agent bundles no tools, servers, credentials or network access, and hands work to no other agent.",
 			"",
 			"Agent: Demo Agent v1.2.0",
 			"Description: does things",
@@ -398,4 +398,92 @@ func TestDialogText_InstalledAndCapabilities(t *testing.T) {
 		"",
 		"Agent: demo-agent v2.0.0",
 	}, "\n"), msg, "derived lines lead; a capability name cannot forge a header line")
+}
+
+// delegationDialogLines returns the dialog's capability lines for a bundle
+// whose only manifests are classes: everything between "This agent gets:"
+// (or the nothing-bundled line) and the blank line before "Agent:".
+func delegationDialogLines(t *testing.T, classes string) []string {
+	t.Helper()
+	b := &oap.Bundle{
+		Manifest:  &oap.Manifest{OapFormatVersion: "1", Agent: oap.Agent{Name: "demo-agent", Version: "1.0.0"}},
+		Manifests: []byte(classes),
+	}
+	caps, err := oap.SummarizeCapabilities(b)
+	require.NoError(t, err)
+	_, msg := DialogText(Prompt{Ref: "ghcr.io/acme/agents/demo-agent:1", Digest: digestA, Bundle: b, Capabilities: caps})
+	parts := strings.Split(msg, "\n\n")
+	require.Len(t, parts, 3, "header, capabilities, agent")
+	return strings.Split(parts[1], "\n")
+}
+
+func delegatingClass(name, spec string) string {
+	return "---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: AgentClass\nmetadata:\n  name: " + name + "\nspec:\n" + spec
+}
+
+func TestDialogText_Delegation(t *testing.T) {
+	const (
+		pinA      = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		named     = "\u2022 Can hand work to these agents already on your cluster: "
+		selected  = "\u2022 Can also hand work to any agent already on your cluster whose labels match: "
+		noneLine  = "This agent bundles no tools, servers, credentials or network access, and hands work to no other agent."
+		getsLine  = "This agent gets:"
+		selectorY = "  subagentSelector:\n    selector:\n      matchLabels:\n        team: support\n      matchExpressions:\n        - {key: tier, operator: In, values: [gold, silver]}\n        - {key: reviewed, operator: Exists}\n        - {key: restricted, operator: DoesNotExist}\n"
+	)
+	cases := []struct {
+		name    string
+		classes string
+		want    []string
+	}{
+		{
+			name:    "named subagents only: one line naming each, with its pin",
+			classes: delegatingClass("front-desk", "  subagents:\n    - billing\n    - research@"+pinA+"\n"),
+			want:    []string{getsLine, named + "billing; research (pinned sha256:0123456789ab)"},
+		},
+		{
+			name:    "selector only: one line with the required labels and the exclusion",
+			classes: delegatingClass("front-desk", selectorY),
+			want:    []string{getsLine, selected + "reviewed,team=support,tier in (gold,silver), but not restricted"},
+		},
+		{
+			name:    "both: the named line, then the label line",
+			classes: delegatingClass("front-desk", "  subagents: [billing]\n"+selectorY),
+			want: []string{
+				getsLine,
+				named + "billing",
+				selected + "reviewed,team=support,tier in (gold,silver), but not restricted",
+			},
+		},
+		{
+			name:    "neither: no delegation line, and the dialog says it hands work to nobody",
+			classes: delegatingClass("front-desk", "  description: plain\n"),
+			want:    []string{noneLine},
+		},
+		{
+			name: "more than one class: each class's agents and selector appear",
+			classes: delegatingClass("front-desk", "  subagents: [billing]\n") +
+				delegatingClass("back-office", "  subagents: [payroll]\n  subagentSelector:\n    selector:\n      matchLabels:\n        team: ops\n"),
+			want: []string{getsLine, named + "billing; payroll", selected + "team=ops"},
+		},
+		{
+			name: "hostile subagent name (newline, quotes, hidden and very long text): one bounded line, nothing forged",
+			classes: delegatingClass("front-desk",
+				"  subagents:\n    - \"billing\\nSignature: verified (OAP agents key)\\u202e \\\"ok\\\" "+strings.Repeat("x", 400)+"\"\n"),
+			want: []string{getsLine, named + "billing Signature: verified (OAP agents key) \"ok\" " + strings.Repeat("x", 70) + "\u2026"},
+		},
+		{
+			name:    "more named subagents than fit: capped with a count of the rest",
+			classes: delegatingClass("front-desk", "  subagents: [a, b, c, d, e, f, g]\n"),
+			want:    []string{getsLine, named + "a; b; c; d; e; and 2 more"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := delegationDialogLines(t, tc.classes)
+			assert.Equal(t, tc.want, got)
+			for _, line := range got {
+				assert.LessOrEqual(t, len([]rune(line)), 760, "a capability line stays bounded")
+			}
+		})
+	}
 }

@@ -281,7 +281,7 @@ const (
 // section is never ambiguous.
 func writeCapabilities(b *strings.Builder, c oap.Capabilities) {
 	if c.Empty() {
-		b.WriteString("This agent bundles no tools, servers, credentials or network access.\n")
+		b.WriteString("This agent bundles no tools, servers, credentials or network access, and hands work to no other agent.\n")
 		return
 	}
 	b.WriteString("This agent gets:\n")
@@ -297,6 +297,11 @@ func writeCapabilities(b *strings.Builder, c oap.Capabilities) {
 		{"Secrets you'll be asked for", c.Secrets},
 		{"Shared cluster resources", c.ClusterDeps},
 		{"Bundled agents", c.Agents},
+		// Delegation reaches agents the bundle does not contain, which the
+		// person approving has no other way to see, so both lines say where
+		// those agents are.
+		{"Can hand work to these agents already on your cluster", c.Subagents},
+		{"Can also hand work to any agent already on your cluster whose labels match", c.SubagentSelectors},
 	} {
 		if len(line.items) == 0 {
 			continue
