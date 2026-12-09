@@ -31,7 +31,6 @@ import (
 	credkindregistry "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/registry"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/directcred"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
-	"github.com/authzed/openagentprimitives/pkg/tools/adoptkit"
 	"github.com/authzed/openagentprimitives/pkg/tools/browsergate"
 	"github.com/authzed/openagentprimitives/pkg/tools/browserpolicy"
 )
@@ -307,17 +306,18 @@ func (r *Reconciler) resolveBrowserCatalog(
 }
 
 // readDirectCredSecret reads a directCredentials backing Secret's data
-// verbatim. When the SecretReader guard is wired it adopts the Secret first
-// (metadata-only SSA, idempotent) and reads through the guard's LIVE reader --
-// the just-adopted label is not yet in the filtered cache -- mirroring
-// materializeSidecarSecret. A missing Secret surfaces as the read error, which
+// verbatim. When the SecretReader guard is wired it adopts the Secret first,
+// and only when it is not adopted already (adoptCredentialSecret: this runs on
+// every reconcile, and the identity's own controller normally adopted it), then
+// reads through the guard's LIVE reader -- a just-adopted label is not yet in
+// the filtered cache -- mirroring materializeSidecarSecret. A missing Secret surfaces as the read error, which
 // the caller fails closed on.
 func (r *Reconciler) readDirectCredSecret(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ns, name string) (map[string][]byte, error) {
 	var reader client.Reader = r.Client
 	if r.SecretReader != nil {
 		credRef := types.NamespacedName{Namespace: ns, Name: name}
 		ownerRef := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}
-		if aErr := adoptkit.AdoptSecret(ctx, r.SecretReader.Reader, r.Client, credRef, ownerRef, "AgentSession"); aErr != nil && !errors.IsNotFound(aErr) {
+		if aErr := r.adoptCredentialSecret(ctx, credRef, ownerRef); aErr != nil && !errors.IsNotFound(aErr) {
 			return nil, fmt.Errorf("adopt: %w", aErr)
 		}
 		reader = r.SecretReader.Reader
