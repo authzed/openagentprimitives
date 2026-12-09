@@ -1,0 +1,48 @@
+{
+  "name": "docs-link-reaches-the-agent",
+  "description": "An AgentClass's spec.docs link reaches the agent's own system prompt, so the agent can share it when asked how to use it.\n\nThe link travels CRD → runner → composed prompt, and the last hop is one option passed where the prompt is composed. Unit tests cover the section's rendering and the validation of the link; nothing else covers the wiring, so a compose site that stopped passing the link would leave the agent silently without it.\n\nWHY ASSERT ON THE PROMPT. The model here is scripted, so its reply repeats the link no matter what it was told — agentReplyContains would pass with the section missing. systemPromptContains reads the prompt the runner actually composed, off the request the provider received.\n\nTHE LINK IS IN ONE PLACE. The fixture class sets it only in spec.docs — not in its description, not in its authored prompt — so the documentation section is the only route by which the string can appear. The section's heading is asserted beside it so the link is known to have arrived in that section rather than anywhere else.",
+  "agentDir": "testdata/docs-link-reaches-the-agent",
+  "agentClass": "demo-guide",
+  "userTurns": [
+    "how do I use you?"
+  ],
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "how do I use you"
+      },
+      "reply": [
+        {
+          "text": "My documentation is at https://docs.example.com/agents/demo-guide#getting-started"
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "shared the documentation link"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "agentReplyContains": [
+      "https://docs.example.com/agents/demo-guide#getting-started"
+    ],
+    "systemPromptContains": [
+      "## Documentation for this agent",
+      "Documentation on how to use you is published at https://docs.example.com/agents/demo-guide#getting-started ."
+    ],
+    "planGate": {
+      "noRecords": true
+    }
+  }
+}
