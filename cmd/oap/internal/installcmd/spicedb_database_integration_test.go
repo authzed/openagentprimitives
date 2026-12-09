@@ -24,10 +24,6 @@ import (
 // way the install pipeline does, against a real API server, over each state a
 // re-run can find. A fake client cannot stand in here: only the API server
 // enforces that a Job's spec.template is immutable, which is the whole failure.
-//
-// mage test:integration does not list this package; run it by name:
-//
-//	go test -tags=integration -run TestSpiceDBDatabaseJob_ReinstallAgainstAPIServer ./cmd/oap/internal/installcmd/
 func TestSpiceDBDatabaseJob_ReinstallAgainstAPIServer(t *testing.T) {
 	env := testenv.Start(t)
 	ctx := context.Background()

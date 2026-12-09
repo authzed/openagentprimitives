@@ -32,10 +32,15 @@ module has a stake in them. Binary and image names are unaffected by where the
 source sits — `go build -o /out/ ./internal/cmd/operator` still emits
 `/out/operator` — so a running cluster never sees this layout.
 
-**Both roots are in the ship gate.** `mage test:unit` runs `./pkg/...`,
-`./internal/...`, `./cmd/...` and `./test/...`. Any tree-walking guard test must
-name `internal/` too: a scan rooted only at `cmd/` now sees the CLI alone and
-will keep passing while silently guarding nothing on the server side.
+**Both roots are in the ship gate.** `mage test:unit` and
+`mage test:integration` both run `./pkg/...`, `./internal/...`, `./cmd/...`,
+`./test/...` and `./toolkits/...`; `mage test:e2e` runs a shorter list of
+subtrees. All three lists live in `test/suitepatterns`, and its guard test walks
+the whole module and fails for a test file that no suite both compiles and
+selects — an integration-tagged test in a package `test:integration` never named
+was skipped by every suite without a word. Any tree-walking guard test must name
+`internal/` too: a scan rooted only at `cmd/` now sees the CLI alone and will
+keep passing while silently guarding nothing on the server side.
 
 `cmd/oap` is the user-facing CLI and is package `main` in name only: the command
 families live in `cmd/oap/internal/<family>cmd/`, with shared plumbing in
@@ -630,7 +635,7 @@ invisible in the mode everyone tests.** See
 suites are green:**
 
 ```bash
-mage test:unit         # go test -race ./pkg/...           (no build tags)
+mage test:unit         # go test -race, every root          (no build tags)
 mage test:integration  # -tags=integration + envtest        (apiserver/etcd)
 mage test:e2e          # -tags=e2e + envtest + SpiceDB       (in-process harness)
 ```

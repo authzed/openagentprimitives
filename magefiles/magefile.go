@@ -25,6 +25,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/test/envtestreap"
 	"github.com/authzed/openagentprimitives/test/suitelock"
+	"github.com/authzed/openagentprimitives/test/suitepatterns"
 	"github.com/authzed/openagentprimitives/test/testparallel"
 	"github.com/authzed/openagentprimitives/test/testpostgres"
 	"github.com/authzed/openagentprimitives/test/testspicedb"
@@ -434,9 +435,8 @@ func (Test) Unit() error {
 	// authzd, extractord, ...) and the user-facing CLI under ./cmd/oap. BOTH
 	// roots are required — dropping either one lets that half's regressions
 	// (e.g. fixtures not migrated to a new memory-capability approval) rot
-	// invisibly, since integration/e2e also only reach ./cmd/oap subsets.
-	// Build-tagged tests (cmd/oap e2e, cmd/oap/internal/manifests integration)
-	// are excluded here by their tags and run in the tiers below.
+	// invisibly. Build-tagged tests are excluded here by their tags and run in
+	// the tiers below.
 	// ./test/... holds the shared suite harnesses (envtest reaping, the SpiceDB
 	// container fixture, the suite lock). Their own untagged tests belong in the
 	// gate too, or a broken harness only surfaces as a confusing e2e failure.
@@ -446,7 +446,11 @@ func (Test) Unit() error {
 	// the gh api bypass guards, TestAll_HasCoreSet loading every shipped toolkit).
 	// Omitting it is how a live ResolveResourceID regression sat green for weeks:
 	// the gate never compiled the one package that was red.
-	if err := sh.RunV("go", "test", "-race", "-count=1", testParallel(4), "./pkg/...", "./internal/...", "./cmd/...", "./test/...", "./toolkits/..."); err != nil {
+	//
+	// The list itself lives in test/suitepatterns, whose guard test fails for a
+	// test file in a directory it does not name.
+	args := append([]string{"test", "-race", "-count=1", testParallel(4)}, suitepatterns.Unit()...)
+	if err := sh.RunV("go", args...); err != nil {
 		return err
 	}
 	return checkWebBundleFreshness()
@@ -582,20 +586,28 @@ func testIntegration() error {
 		envs[k] = v
 	}
 	reapEnvtestOrphans()
-	// ./pkg/... is the bulk of the envtest suite. pkg/platform/manifests is
-	// added explicitly so the RBAC sufficiency+minimality harness
-	// (TestRBACSufficiency) runs under a real RBAC-enforcing apiserver in CI —
-	// it proves every component role grants exactly what its code needs and no
+	// ./pkg/... is the bulk of the envtest suite — including
+	// pkg/platform/manifests, whose RBAC sufficiency+minimality harness
+	// (TestRBACSufficiency) runs under a real RBAC-enforcing apiserver in CI: it
+	// proves every component role grants exactly what its code needs and no
 	// more, catching an over- or under-tightened cluster role here instead of
 	// at deploy time.
+	//
+	// The patterns are every root, not the packages known to hold integration
+	// tests (test/suitepatterns). ./cmd/... and ./internal/... used to be
+	// missing, so an integration-tagged test under either was compiled by no
+	// suite at all: test:unit skips it for its tag, and this target never named
+	// its package. cmd/oap/internal/installcmd had one, with a comment telling
+	// the reader to run it by hand.
 	return withSpicedbSweep("test:integration", envs, func(envs map[string]string) error {
 		// -timeout is PER PACKAGE and defaults to 10m. That is too tight for the
 		// heaviest envtest packages under -race on a CI runner: pkg/platform/oap/install
 		// stands up install/uninstall control planes and clocks ~9m there, so
 		// normal variance tips it over 10m and fails the whole suite. e2e already
 		// sets an explicit budget for the same reason; match it here.
-		return sh.RunWithV(envs, "go", "test", "-race", "-count=1", "-tags=integration",
-			"-timeout=30m", testParallel(4), "./pkg/...", "./test/...", "./toolkits/...")
+		args := append([]string{"test", "-race", "-count=1", "-tags=integration",
+			"-timeout=30m", testParallel(4)}, suitepatterns.Integration()...)
+		return sh.RunWithV(envs, "go", args...)
 	})
 }
 
@@ -712,8 +724,9 @@ func testE2E() error {
 	// Found when a struct refactor of the worker's entry point needed exactly
 	// that test to verify the field mapping, and nothing in the gate ran it.
 	return withSpicedbSweep("test:e2e", envs, func(envs map[string]string) error {
-		err := sh.RunWithV(envs, "go", "test", "-count=1", "-tags=e2e",
-			"-timeout="+e2ePackageTimeout, envtestParallel(), "./test/e2e/...", "./pkg/channels/channelsd/e2e/...", "./internal/cmd/authzd/...")
+		args := append([]string{"test", "-count=1", "-tags=e2e",
+			"-timeout=" + e2ePackageTimeout, envtestParallel()}, suitepatterns.E2E()...)
+		err := sh.RunWithV(envs, "go", args...)
 		if err == nil {
 			// cmd/oap: run only the e2e-tagged tests (package compiles in full).
 			err = sh.RunWithV(envs, "go", "test", "-count=1", "-tags=e2e",
