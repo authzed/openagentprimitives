@@ -3,6 +3,7 @@ package admitter
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/admission"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 )
 
 const testClass = "demo-agent"
@@ -303,17 +305,26 @@ func (failingSource) Snapshot(context.Context) (admission.CapacityModel, error) 
 // reserve: a pod bound to a node is already in the snapshot; a pending or
 // missing one is not.
 func TestUnplacedDemand(t *testing.T) {
+	// A bundle SpiceboxSession named past what a label value holds: its pod
+	// carries the shortened value, which the lookup must derive the same way.
+	longSandbox := strings.Repeat("s", 60) + "-code"
+	require.NotEqual(t, longSandbox, podspec.SessionLabelValue(longSandbox), "fixture name must need shortening")
 	d := admission.Demand{Pods: []admission.PodDemand{
 		{Name: "bound", CPUMilli: 1}, {Name: "pending", CPUMilli: 2}, {Name: "missing", CPUMilli: 4},
 		// A sandbox pod adopted from a SandboxWarmPool: bound under a
 		// pool-minted name, found by its bundle SpiceboxSession's label.
 		{Name: "s1-code-pod", SandboxSession: "s1-code", CPUMilli: 8},
+		{Name: "long-code-pod", SandboxSession: longSandbox, CPUMilli: 16},
 	}}
 	pods := newPodIndex([]corev1.Pod{
 		{ObjectMeta: metav1.ObjectMeta{Name: "bound", Namespace: "default"}, Spec: corev1.PodSpec{NodeName: "node-a"}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "default"}},
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "warmpool-x7k2p", Namespace: "default", Labels: map[string]string{sandboxPodLabel: "s1-code"}},
+			Spec:       corev1.PodSpec{NodeName: "node-a"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "long-code-pod", Namespace: "default", Labels: map[string]string{sandboxPodLabel: podspec.SessionLabelValue(longSandbox)}},
 			Spec:       corev1.PodSpec{NodeName: "node-a"},
 		},
 	})
@@ -323,8 +334,8 @@ func TestUnplacedDemand(t *testing.T) {
 		known bool
 		want  []string
 	}{
-		{name: "pods listed: pending and missing pods are unplaced, the pool-named sandbox pod is placed", pods: pods, known: true, want: []string{"pending", "missing"}},
-		{name: "pod list failed: every pod counted unplaced", known: false, want: []string{"bound", "pending", "missing", "s1-code-pod"}},
+		{name: "pods listed: pending and missing pods are unplaced, the pool-named and long-named sandbox pods are placed", pods: pods, known: true, want: []string{"pending", "missing"}},
+		{name: "pod list failed: every pod counted unplaced", known: false, want: []string{"bound", "pending", "missing", "s1-code-pod", "long-code-pod"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

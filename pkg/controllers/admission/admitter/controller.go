@@ -37,6 +37,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/controllers/admission"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentstatus"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 )
 
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions,verbs=get;list;watch;patch
@@ -60,9 +61,14 @@ const resyncInterval = 15 * time.Second
 // (podspec.Build) and carry that SpiceboxSession's name under
 // sandboxPodLabel. A pod event with either can change a holder's unplaced
 // demand.
+//
+// The sandbox label's value is podspec.SessionLabelValue of the
+// SpiceboxSession's name, not the name itself: "<session>-<bundle>" can pass
+// the 63 bytes a label value may hold, and is shortened when it does. Every
+// lookup by that label derives the value the same way (sandboxKey).
 const (
 	sessionPodLabel = "agentprimitives.authzed.com/agentsession"
-	sandboxPodLabel = "agentprimitives.authzed.com/session"
+	sandboxPodLabel = podspec.LabelSession
 )
 
 // Reconciler runs the admission pass.
@@ -436,13 +442,20 @@ func indexSessionsWithPods(pods podIndex) sessionsWithPods {
 	return labelled
 }
 
+// sandboxKey is the index key of the sandbox pods serving the bundle
+// SpiceboxSession named spiceboxSession: the value its pods carry under
+// sandboxPodLabel.
+func sandboxKey(namespace, spiceboxSession string) types.NamespacedName {
+	return types.NamespacedName{Namespace: namespace, Name: podspec.SessionLabelValue(spiceboxSession)}
+}
+
 // has reports whether sess has a listed pod.
 func (l sessionsWithPods) has(sess *spiceboxv1alpha1.AgentSession) bool {
 	if l[types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}] {
 		return true
 	}
 	for _, b := range sess.Status.BundleSessions {
-		if l[types.NamespacedName{Namespace: sess.Namespace, Name: b.SpiceboxSessionName}] {
+		if l[sandboxKey(sess.Namespace, b.SpiceboxSessionName)] {
 			return true
 		}
 	}
@@ -746,7 +759,7 @@ func (idx podIndex) lookup(namespace string, p admission.PodDemand) *corev1.Pod 
 	if p.SandboxSession == "" {
 		return idx.byName[types.NamespacedName{Namespace: namespace, Name: p.Name}]
 	}
-	cands := idx.bySandbox[types.NamespacedName{Namespace: namespace, Name: p.SandboxSession}]
+	cands := idx.bySandbox[sandboxKey(namespace, p.SandboxSession)]
 	for _, pod := range cands {
 		if isBound(pod) {
 			return pod
