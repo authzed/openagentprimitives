@@ -27,6 +27,10 @@ import (
 
 const chromeToken = "chrome-test-token"
 
+// chromeStartTimeout bounds how long a test waits for the local Chrome it
+// launched to report its DevTools endpoint.
+const chromeStartTimeout = 90 * time.Second
+
 // requireLocalChrome skips the test unless a Chrome/Chromium binary can be
 // found, mirroring chromedp's own findExecPath search (PATH names on every OS
 // plus the macOS .app bundle paths). Spec §7 permits this skip, with a reason.
@@ -140,6 +144,10 @@ func startFixture(t *testing.T, handler http.Handler) *fixture {
 		chromedp.Flag("host-resolver-rules", "MAP site.test 127.0.0.1"),
 		chromedp.Flag("proxy-bypass-list", "site.test"),
 		chromedp.NoSandbox,
+		// The allocator gives Chrome 20s by default to print its DevTools URL.
+		// A cold Chrome start on a busy machine, with the race detector on and
+		// other packages' tests running beside it, has taken longer than that.
+		chromedp.WSURLReadTimeout(chromeStartTimeout),
 	)
 	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
 	t.Cleanup(allocCancel)
