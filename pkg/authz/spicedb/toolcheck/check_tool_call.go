@@ -52,8 +52,8 @@ type Checker struct {
 // the runner's permissive bypass honors the deny.
 func (c Checker) CheckToolCall(ctx context.Context, p authz.Permission, in authz.Inputs) authz.Result {
 	res := c.check(ctx, p, in)
-	if p.Check != nil && p.Check.EnforceMode == authz.EnforceAlways {
-		res.EnforceOverride = authz.EnforceAlways
+	if override := p.DeclaredEnforceOverride(); override != "" {
+		res.EnforceOverride = override
 	}
 	return res
 }
@@ -80,7 +80,7 @@ func (c Checker) check(ctx context.Context, p authz.Permission, in authz.Inputs)
 		// to a human.
 		//
 		// The grant leg is checked SPECIFICALLY, not the composed permission.
-		// That permission is `slot_grant_<p>->interact + owner`, which unions two
+		// That permission is `slot_grant_<p> + slot_grant_<p>->interact + owner`, which unions
 		// very different claims: one Check cannot tell "a human approved this
 		// instance for this session" from "the requester happens to own it".
 		// Consulting it was tried and reverted — it let ambient ownership

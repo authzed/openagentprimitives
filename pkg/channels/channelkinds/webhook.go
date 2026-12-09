@@ -68,6 +68,33 @@ type WebhookReceiver interface {
 	Translate(ctx context.Context, ch *spiceboxv1alpha1.Channel, r WebhookRequest) (*WebhookInbound, error)
 }
 
+// WebhookDeferralReporter is an optional WebhookReceiver capability for a
+// kind that can DEFER a delivery it would otherwise act on — accept it, start
+// nothing now, and expect a later delivery to start the work instead (github
+// defers a pull request stacked on another one until it is retargeted onto
+// the default branch). The webd route discovers it by type-asserting the
+// receiver, the same shape as TriggerFactProvider.
+//
+// It exists because a deferral is otherwise invisible: Translate's (nil, nil)
+// answers 204 and nothing is recorded, so a person waiting on the deferred
+// work sees nothing, and if the later delivery never comes (a provider
+// setting that suppresses it, a lost delivery) nothing ever will.
+type WebhookDeferralReporter interface {
+	// ReportDeferral is called after Translate returned (nil, nil) for a
+	// verified delivery. It decides — by the same rule Translate used —
+	// whether that delivery was deferred and, if it was, makes the deferral
+	// visible where the people waiting on it look (github: a queued check
+	// run on the pull request). A delivery that was simply uninteresting is
+	// a no-op returning nil. secrets is the Channel's resolved credentials
+	// Secret. providerAPIBaseURL overrides the provider's API host (tests, or
+	// a self-hosted instance); "" means the implementation's real default.
+	//
+	// An error means the deferral is NOT visible. It does not change the
+	// delivery's answer: the deferral itself already happened, and a retry
+	// would defer again.
+	ReportDeferral(ctx context.Context, ch *spiceboxv1alpha1.Channel, secrets WebhookSecrets, r WebhookRequest, providerAPIBaseURL string) error
+}
+
 // WebhookURLDriftChecker is an optional Kind capability for a kind whose
 // inbound webhook is registered out-of-band with a third-party provider (a
 // GitHub App's hook_attributes.url is the case that exists today) — a
@@ -193,6 +220,63 @@ type TriggerFactProvider interface {
 // ok=false, not a zero-valued subject, when the delivery names no account.
 type TriggerOwnerProvider interface {
 	TriggerOwnerSubject(ch *spiceboxv1alpha1.Channel, event string, body []byte) (subject string, ok bool, err error)
+}
+
+// TriggerOwnerTrustProvider is an OPTIONAL WebhookReceiver capability beside
+// TriggerOwnerProvider — discovered the same way, with the same (ch, event,
+// body) shape — that reports whether the provider vouches for the trigger
+// owner's relationship to the resource the trigger fired on (github: a pull
+// request author_association of MEMBER, OWNER or COLLABORATOR). The answer
+// lands on the session as spiceboxv1alpha1.AnnotationTriggerOwnerTrusted.
+//
+// Implementations MUST derive it only from provider-STRUCTURAL fields of a
+// verified delivery, and MUST answer false for a missing or unrecognized
+// value. A receiver that names an owner but does not implement this interface
+// leaves its sessions untrusted: consumers read the annotation fail-closed.
+type TriggerOwnerTrustProvider interface {
+	TriggerOwnerTrusted(ch *spiceboxv1alpha1.Channel, event string, body []byte) (bool, error)
+}
+
+// TriggerOwnerAnnotations derives the pre-turn annotations that name a
+// verified delivery's trigger owner — AnnotationTriggerOwnerSubject and, beside
+// it, AnnotationTriggerOwnerTrusted — through recv's optional
+// TriggerOwnerProvider / TriggerOwnerTrustProvider capabilities. It is the one
+// derivation every webhook inbound consumer shares, so the owner and the trust
+// bit can never be stamped by one consumer and forgotten by another.
+//
+// Returns nil when recv names no owner for this delivery. The trust bit is
+// written only alongside an owner, and is "false" unless the receiver
+// affirmatively vouches. A non-nil error is the caller's to log; the map
+// returned with it is still safe to stamp (an owner-derivation error yields
+// nil; a trust-derivation error yields the owner marked untrusted).
+func TriggerOwnerAnnotations(recv WebhookReceiver, ch *spiceboxv1alpha1.Channel, event string, body []byte) (map[string]string, error) {
+	op, ok := recv.(TriggerOwnerProvider)
+	if !ok {
+		return nil, nil
+	}
+	subject, has, err := op.TriggerOwnerSubject(ch, event, body)
+	if err != nil {
+		return nil, fmt.Errorf("derive trigger owner: %w", err)
+	}
+	if !has {
+		return nil, nil
+	}
+	out := map[string]string{
+		spiceboxv1alpha1.AnnotationTriggerOwnerSubject: subject,
+		spiceboxv1alpha1.AnnotationTriggerOwnerTrusted: spiceboxv1alpha1.AnnotationTriggerOwnerTrustedFalse,
+	}
+	tp, ok := recv.(TriggerOwnerTrustProvider)
+	if !ok {
+		return out, nil
+	}
+	trusted, err := tp.TriggerOwnerTrusted(ch, event, body)
+	if err != nil {
+		return out, fmt.Errorf("derive trigger owner trust: %w", err)
+	}
+	if trusted {
+		out[spiceboxv1alpha1.AnnotationTriggerOwnerTrusted] = spiceboxv1alpha1.AnnotationTriggerOwnerTrustedTrue
+	}
+	return out, nil
 }
 
 // TriggerOriginURLProvider is an OPTIONAL WebhookReceiver capability — the same

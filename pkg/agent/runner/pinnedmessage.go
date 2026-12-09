@@ -75,9 +75,9 @@ func equalPinned(a, b *spiceboxv1alpha1.PinnedMessageStatus) bool {
 // projection via the pure pinnedmessage.Derive, and invokes patch only when
 // the derived value differs from the last one this function wrote for sess.
 //
-// hasOpening is passed in rather than resolved here because it depends on the
-// session's input channel kind (chregistry.TriggerDescriberFor), which is a
-// caller concern (loop.go resolves it once from l.ChannelKind); this function
+// hasOpening is passed in rather than resolved here because it is a fact about
+// the AgentSession object (outputbind.HasSessionOpening), which is a caller
+// concern (loop.go reads it once from l.HasSessionOpening); this function
 // stays a pure reader of session state plus that one upstream fact.
 //
 // patch is a func rather than a *StatusPatcher so the unit test can drive

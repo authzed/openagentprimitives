@@ -42,6 +42,196 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
+  name: accesstokens.agentprimitives.authzed.com
+spec:
+  group: agentprimitives.authzed.com
+  names:
+    categories:
+    - authzed
+    - spicebox
+    kind: AccessToken
+    listKind: AccessTokenList
+    plural: accesstokens
+    shortNames:
+    - atok
+    singular: accesstoken
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.owner
+      name: Owner
+      type: string
+    - jsonPath: .spec.clientName
+      name: Client
+      type: string
+    - jsonPath: .spec.expiresAt
+      name: Expires
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AccessToken is the AUTHENTICATION record for one inbound delegated
+          credential minted at OAuth consent: hash → token identity, plus display
+          metadata and expiry. It deliberately carries NO role and NO scope — the
+          authorization truth lives entirely in SpiceDB on accesstoken:<name>
+          (see pkg/authz/spicedb/schema/schema.zed). Deleting this object is
+          revocation: the finalizer removes the SpiceDB tuples.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AccessTokenSpec is written once, by the mint path, and never changes:
+              every field is immutable. tokenHash and owner are the credential's
+              identity. expiresAt is mirrored by the SpiceDB tuples' expiration trait at
+              mint, so an edit would only make the two disagree — extending it keeps the
+              bearer authenticating after its grant is gone, shortening it has the
+              controller delete the token early. clientName and clientID are the record
+              of who the token was issued to, shown to the admin deciding whether to
+              revoke it. To change any of them, revoke the token and mint another.
+            properties:
+              clientID:
+                description: ClientID is the OAuth client the token was issued to.
+                type: string
+              clientName:
+                description: ClientName is the DCR-supplied display name, sanitized
+                  at mint.
+                type: string
+              expiresAt:
+                description: |-
+                  ExpiresAt is when the token stops authenticating. The SpiceDB tuples
+                  carry the same instant via the expiration trait; this copy gates the
+                  authentication (hash-lookup) step without a SpiceDB round trip.
+                format: date-time
+                type: string
+              owner:
+                description: Owner is the canonical user id the token acts as.
+                minLength: 1
+                type: string
+              tokenHash:
+                description: |-
+                  TokenHash is hex(sha256(bearer value)). The value itself is never
+                  stored server-side.
+                pattern: ^[0-9a-f]{64}$
+                type: string
+            required:
+            - expiresAt
+            - owner
+            - tokenHash
+            type: object
+            x-kubernetes-validations:
+            - message: tokenHash is immutable
+              rule: self.tokenHash == oldSelf.tokenHash
+            - message: owner is immutable
+              rule: self.owner == oldSelf.owner
+            - message: expiresAt is immutable
+              rule: self.expiresAt == oldSelf.expiresAt
+            - message: 'clientName is immutable: it cannot be added, removed or changed
+                after create'
+              rule: has(self.clientName) == has(oldSelf.clientName) && (!has(self.clientName)
+                || self.clientName == oldSelf.clientName)
+            - message: 'clientID is immutable: it cannot be added, removed or changed
+                after create'
+              rule: has(self.clientID) == has(oldSelf.clientID) && (!has(self.clientID)
+                || self.clientID == oldSelf.clientID)
+          status:
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              lastUsedAt:
+                description: |-
+                  LastUsedAt is observation, controller-owned, updated on meaningful
+                  change only (not every request).
+                format: date-time
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
   name: agentclasses.agentprimitives.authzed.com
 spec:
   group: agentprimitives.authzed.com
@@ -1811,6 +2001,103 @@ spec:
                   kubebuilder:validation:items:Enum to an array value, found object"), so
                   the AgentClass controller is the one authority on what a valid value is.
                 type: object
+              subagentSelector:
+                description: |-
+                  SubagentSelector adds to the roster every AgentClass in this namespace
+                  whose labels match, alongside the names in subagents. It is how a "front
+                  door" agent reaches specialists that were added after it was written:
+                  labelling a class (by convention
+                  agentprimitives.authzed.com/delegable: "true") is the specialist's half
+                  of the opt-in, and the selector is the front door's half.
+
+                  The effective roster is subagents plus the matches, minus this class
+                  itself, so a front door carrying the label it selects on is not a
+                  self-cycle. Every check that reads a roster reads the effective one:
+                  the admission DAG check, and at delegation time membership, the mode
+                  ceiling and the graph, which the SubagentRequest controller re-resolves
+                  live rather than trusting status.
+
+                  An empty selector would match every class in the namespace and is
+                  refused (Valid=False/RosterInvalid): delegation to everything is not a
+                  roster. So is a selector with no positive requirement. It must carry at
+                  least one matchLabels entry or one In or Exists expression, because
+                  NotIn and DoesNotExist alone match classes that were never labelled,
+                  and a class joins a roster only by carrying a label.
+
+                  Whoever may label an AgentClass in this namespace can add to this
+                  class's roster, and each match's displayName and description (both
+                  truncated) reach this class's agent as part of its instructions. Select
+                  only on a label that only people you trust can set on an AgentClass in
+                  this namespace.
+
+                  A matched class carries no digest pin. When settings require pinned
+                  delegation, delegation to a selector-only member is refused, the member
+                  is left off status.resolvedSubagents, and the class reports
+                  SubagentSelectorEffective=False.
+                properties:
+                  modes:
+                    description: |-
+                      Modes widens the delegation-mode ceiling for every matched class,
+                      exactly as a subagentModes entry does for one named class: single_turn
+                      is always permitted and needs no entry; every other mode must be listed.
+                      A class that is both named in subagents and matched here is permitted
+                      the union of the two.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  selector:
+                    description: |-
+                      Selector matches AgentClass labels in this class's namespace. Must not
+                      be empty, and must include at least one matchLabels entry or one In or
+                      Exists expression.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - selector
+                type: object
               subagents:
                 description: |-
                   Subagents is the closed set of AgentClass names this class may delegate
@@ -1832,6 +2119,10 @@ spec:
                   the SubagentRequest controller verifies the pin matches at delegation time.
                   Only a properly formed @sha256:<64 hex> suffix is recognized as a pin;
                   anything else stays part of the literal name (and the pattern below refuses it).
+
+                  When settings require pinned delegation, delegation to an entry without
+                  a pin is refused. The entry stays on status.resolvedSubagents, and the
+                  class reports SubagentsPinned=False naming the unpinned entries.
                 items:
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$
                   type: string
@@ -4020,6 +4311,49 @@ spec:
                   required:
                   - permission
                   - resourceType
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              resolvedSubagents:
+                description: |-
+                  ResolvedSubagents publishes this class's effective delegation roster
+                  (spec.subagents plus spec.subagentSelector matches), with each member's
+                  description and permitted modes, sorted by name. An OBSERVATION the
+                  runner renders into the delegating agent's prompt so it knows whom it
+                  may delegate to. Members that can never be delegated to are omitted:
+                  identityMode ask or dynamic, and, when settings require digest-pinned
+                  delegation, any member reached only through the selector. Delegation
+                  itself never trusts this list:
+                  the SubagentRequest controller re-resolves the roster live.
+                items:
+                  description: |-
+                    ResolvedSubagent is one member of a class's effective roster, as the
+                    AgentClass controller last resolved it. An OBSERVATION: the controller owns
+                    it, and the delegating agent's prompt is built from it.
+                  properties:
+                    description:
+                      description: Description is the member's spec.description, when
+                        set.
+                      type: string
+                    displayName:
+                      description: DisplayName is the member's spec.displayName, when
+                        set.
+                      type: string
+                    modes:
+                      description: |-
+                        Modes are the delegation modes this class may use with the member,
+                        single_turn first.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name is the member AgentClass's name, the value
+                        the delegate tool takes.
+                      type: string
+                  required:
+                  - modes
+                  - name
                   type: object
                 type: array
                 x-kubernetes-list-type: atomic
@@ -6685,6 +7019,17 @@ spec:
                 - reportSessionCost
                 - requireSubagentDigestPins
                 type: object
+              enforcedMaxDuration:
+                description: |-
+                  EnforcedMaxDuration is the budget.maxDuration the CURRENT runner pod is
+                  enforcing, written alongside runDuration. The runner reads its budget
+                  from status.effectiveSettings once at pod start, while the operator
+                  re-resolves effectiveSettings every reconcile, so the two diverge after a
+                  class or session budget edit. The operator's run-duration backstop
+                  compares runDuration against THIS value, the cap the runner actually
+                  holds, so a lowered class cap cannot fail a healthy session mid-run.
+                  Absent when the runner enforces no maxDuration.
+                type: string
               estimatedCost:
                 description: |-
                   EstimatedCost is the best-effort end-of-session USD cost estimate.
@@ -7629,7 +7974,8 @@ spec:
                         reason:
                           description: |-
                             Reason is the kubelet's terminal container Waiting reason, e.g.
-                            "CrashLoopBackOff" or "ImagePullBackOff".
+                            "CrashLoopBackOff" or "ImagePullBackOff", or "NotReadyDeadlineExceeded"
+                            for a pod that stayed not-Ready past the operator's deadline without one.
                           type: string
                       required:
                       - reason
@@ -9333,6 +9679,17 @@ spec:
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: 'metadata.name must be at most 63 characters: a session''s name
+            is stamped as a label on its pods, claims and network policies, and a
+            label value cannot be longer'
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || self.metadata.name.size() <= 63
+        - message: 'metadata.name must not contain a dot: a session''s name is one
+            token of its message subjects and part of its authorization object id,
+            and neither admits one'
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || !self.metadata.name.contains('.')
     served: true
     storage: true
     subresources:
@@ -10327,7 +10684,8 @@ spec:
                       refused — every delegation target must be pinned name@sha256:<digest>
                       and match its installed bundle digest. Requirement semantics fold
                       downward: any tier may add the requirement; no lower tier can remove
-                      one set above it. nil/false ⇒ not required.
+                      one set above it. nil/false ⇒ not required. An AgentClass that names
+                      an unpinned entry while this is in force reports SubagentsPinned=False.
                     type: boolean
                   toolGuard:
                     description: |-
@@ -11603,6 +11961,42 @@ spec:
                       true - so the one value a user reaches for when they DO want draft PRs
                       reviewed is the one value the field cannot hold. Same shape as
                       ChannelMetaagentSpec.Enabled in this file.
+                    type: boolean
+                  skipStacked:
+                    description: |-
+                      SkipStacked defers pull requests that are STACKED on another branch —
+                      whose base is not the repository's default branch, which is how a PR
+                      that depends on an earlier, still-open PR is opened. Nil means false,
+                      so a Channel written before this field existed keeps reviewing into
+                      every base branch; `oap channel create` writes `true` for a new one.
+
+                      When true, such a PR is not reviewed while it is stacked (opening it,
+                      pushing to it, or marking it ready all wait), and each deferred delivery
+                      leaves a queued check run on the PR saying what it is waiting for. It is
+                      reviewed when its base is changed to the default branch — an "edited"
+                      delivery, admitted without being listed in Events whenever Events lists
+                      any review action (opened, reopened, ready_for_review, synchronize). A
+                      retarget that arrives while the PR is a draft is dropped like any draft,
+                      so ready_for_review is admitted the same way when drafts are skipped. A
+                      renamed default branch moves every open PR and is indistinguishable from
+                      a retarget, so it re-reviews each, most finding their head commit
+                      already concluded.
+
+                      GitHub changes the base itself only when the PR it was stacked on
+                      merges AND that PR's branch is deleted, so pair this with the
+                      repository's "Automatically delete head branches" setting (or a
+                      stacking tool that retargets); otherwise, and when the lower PR is
+                      closed without merging, change the PR's base to the default branch by
+                      hand to start its review. Reviewing every PR of a ten-deep stack at
+                      once re-reviews each change in every PR above it, and starts a burst of
+                      sessions the cluster may not have room for.
+
+                      Leave it off for repositories that genuinely review into a non-default
+                      branch (release branches, long-lived integration branches): the check
+                      cannot tell those from a stack, and with it on they would never be
+                      reviewed. The same goes for the old default branch after the default is
+                      switched to a different branch: PRs still open against it are deferred
+                      until their base is changed.
                     type: boolean
                 required:
                 - appSlug
@@ -12894,7 +13288,8 @@ spec:
                       refused — every delegation target must be pinned name@sha256:<digest>
                       and match its installed bundle digest. Requirement semantics fold
                       downward: any tier may add the requirement; no lower tier can remove
-                      one set above it. nil/false ⇒ not required.
+                      one set above it. nil/false ⇒ not required. An AgentClass that names
+                      an unpinned entry while this is in force reports SubagentsPinned=False.
                     type: boolean
                   toolGuard:
                     description: |-
@@ -24427,6 +24822,12 @@ spec:
                     kind:
                       description: Kind is the channel kind, e.g. "slack".
                       type: string
+                    realName:
+                      description: |-
+                        RealName is the user's full name as the channel records it (Slack's
+                        profile.real_name), when known. DisplayName is often a handle
+                        ("jdoe"); this is what a "name:" user reference matches against.
+                      type: string
                   required:
                   - domain
                   - externalID
@@ -25965,32 +26366,34 @@ rules:
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
-  - agentclasses
-  - agentidentities
-  - agentsessions
-  - agentuis
-  - channels
-  - clusterskills
-  - mcpservers
-  - sidecartoolboxes
-  - skills
-  - spiceboxsessions
-  - spiceboxtoolkits
-  - spiceboxtoolspecs
-  - subagentrequests
-  - toolcalls
-  - workshops
+  - accesstokens
   verbs:
-  - create
   - delete
   - get
   - list
-  - patch
   - update
   - watch
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
+  - accesstokens/finalizers
+  - agentsessions/finalizers
+  - artifactrenders/finalizers
+  - credentialupdaterequests/finalizers
+  - publicendpoints/finalizers
+  - sidecartoolboxes/finalizers
+  - spiceboxsessions/finalizers
+  - spicedbbootstraps/finalizers
+  - toolcalls/finalizers
+  - useridentities/finalizers
+  - workshops/finalizers
+  - workspacesources/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - accesstokens/status
   - agentclasses/status
   - agentidentities/status
   - agentsessiongrants/status
@@ -26031,6 +26434,32 @@ rules:
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
+  - agentclasses
+  - agentidentities
+  - agentsessions
+  - agentuis
+  - channels
+  - clusterskills
+  - mcpservers
+  - sidecartoolboxes
+  - skills
+  - spiceboxsessions
+  - spiceboxtoolkits
+  - spiceboxtoolspecs
+  - subagentrequests
+  - toolcalls
+  - workshops
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
   - agentsessiongrants
   verbs:
   - create
@@ -26038,22 +26467,6 @@ rules:
   - list
   - update
   - watch
-- apiGroups:
-  - agentprimitives.authzed.com
-  resources:
-  - agentsessions/finalizers
-  - artifactrenders/finalizers
-  - credentialupdaterequests/finalizers
-  - publicendpoints/finalizers
-  - sidecartoolboxes/finalizers
-  - spiceboxsessions/finalizers
-  - spicedbbootstraps/finalizers
-  - toolcalls/finalizers
-  - useridentities/finalizers
-  - workshops/finalizers
-  - workspacesources/finalizers
-  verbs:
-  - update
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
@@ -26360,6 +26773,21 @@ rules:
   - agentidentities
   verbs:
   - get
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - accesstokens
+  verbs:
+  - create
+  - get
+  - list
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - accesstokens/status
+  verbs:
+  - update
+  - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -31325,6 +31753,27 @@ spec:
       app.kubernetes.io/name: spicebox-webd
   policyTypes:
   - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bootstrap
+  namespace: agentprimitives-system
+spec:
+  egress:
+  - ports:
+    - port: 443
+      protocol: TCP
+    - port: 6443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spicebox-bootstrap
+  policyTypes:
+  - Egress
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
