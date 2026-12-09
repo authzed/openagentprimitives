@@ -2121,10 +2121,13 @@ spec:
                   anything else stays part of the literal name (and the pattern below refuses it).
 
                   When settings require pinned delegation, delegation to an entry without
-                  a pin is refused, and the class reports SubagentsPinned=False naming the
-                  unpinned entries. Unlike a selector match, the entry is not hidden from
-                  status.resolvedSubagents for lacking a pin: it is published whenever it
-                  is otherwise eligible.
+                  a pin is refused. So, with or without that requirement, is delegation to
+                  a class named with two different pins, and to a pinned class whose
+                  recorded install digest is missing or different. The class reports
+                  SubagentsPinned=False naming each such entry and why. Unlike a selector
+                  match, the entry is not hidden from status.resolvedSubagents: it is
+                  published whenever it is otherwise eligible, with its refusal recorded
+                  beside it, and the agent is told it is unavailable.
                 items:
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$
                   type: string
@@ -4324,8 +4327,10 @@ spec:
                   runner renders into the delegating agent's prompt so it knows whom it
                   may delegate to. Members that can never be delegated to are omitted:
                   identityMode ask or dynamic, and, when settings require digest-pinned
-                  delegation, any member reached only through the selector. Delegation
-                  itself never trusts this list:
+                  delegation, any member reached only through the selector. A member
+                  named in spec.subagents that the digest pin check refuses is NOT
+                  omitted; it carries the refusal. Delegation itself never trusts this
+                  list:
                   the SubagentRequest controller re-resolves the roster live.
                 items:
                   description: |-
@@ -4352,6 +4357,17 @@ spec:
                     name:
                       description: Name is the member AgentClass's name, the value
                         the delegate tool takes.
+                      type: string
+                    refusal:
+                      description: |-
+                        Refusal says the digest pin check currently refuses every delegation to
+                        this member, and why: DigestPinRequired (no pin, and settings require
+                        one), DigestPinConflict (named with different pins), DigestUnrecorded
+                        (pinned, but the member has no recorded install digest) or
+                        DigestPinMismatch (installed at a different digest than the pin). Empty
+                        when the check passes. The delegating agent's instructions mark such a
+                        member unavailable so it is not asked to do work it will be refused.
+                        Only a member named in spec.subagents can carry one.
                       type: string
                   required:
                   - modes

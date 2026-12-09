@@ -775,7 +775,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	requirePins := tierSettings.RequireSubagentDigestPins
 	var resolvedSubagents []spiceboxv1alpha1.ResolvedSubagent
 	// What the digest pin check answers for each class spec.subagents names,
-	// for the SubagentsPinned condition below. Asked here because this block
+	// for the published roster and the SubagentsPinned condition below. Asked here because this block
 	// already holds the namespace's classes, whose install digests it reads.
 	var pinVerdicts map[string]spiceboxv1alpha1.SubagentPinVerdict
 	if ac.Spec.DelegatesAtAll() {
@@ -793,7 +793,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
 		pinVerdicts = namedSubagentPinVerdicts(&ac, classes.Items, requirePins)
-		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items, requirePins)
+		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items, requirePins, pinVerdicts)
 		if err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}

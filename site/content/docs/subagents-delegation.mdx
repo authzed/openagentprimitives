@@ -62,6 +62,11 @@ The same condition reports a pin that can't be honoured, whether or not pins are
 different digests, a pinned class with no recorded install digest, or one installed at a different digest than the
 pin. It is the check delegation itself runs, so what the condition names is exactly what would be refused.
 
+The agent is told too. A named member that would be refused still appears in its instructions, marked unavailable
+with the reason in a few fixed words, so it doesn't spend a call on a delegation that can't succeed and can say
+why when someone asks for that member. The same reason is published on the member's entry in
+`status.resolvedSubagents` as `refusal`.
+
 A specialist that only runs for a list of people (`authz.session.allowedStarters`) keeps that list when it is
 delegated to. The child runs as the person who asked the front door, so someone who couldn't start the
 specialist directly can't reach it by going through the front door.

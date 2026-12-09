@@ -314,7 +314,7 @@ func TestResolveSubagents(t *testing.T) {
 	assert.Equal(t, []string{"demo-writer", "demo-asker", "demo-coder"}, roster,
 		"named members first, then selector matches sorted; never the class itself or an unlabelled class")
 
-	got, err := resolveSubagents(&front, roster, classes, false)
+	got, err := resolveSubagents(&front, roster, classes, false, namedSubagentPinVerdicts(&front, classes, false))
 	require.NoError(t, err)
 	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
 		{Name: "demo-coder", DisplayName: "Coder", Description: "Fixes   code.\nRuns tests.",
@@ -323,12 +323,13 @@ func TestResolveSubagents(t *testing.T) {
 			Modes: []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask}},
 	}, got, "sorted by name; an ask-mode member is omitted because delegation to it is always refused")
 
-	pinned, err := resolveSubagents(&front, roster, classes, true)
+	pinned, err := resolveSubagents(&front, roster, classes, true, namedSubagentPinVerdicts(&front, classes, true))
 	require.NoError(t, err)
 	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
 		{Name: "demo-writer", DisplayName: "Writer", Description: "Drafts prose.",
-			Modes: []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask}},
-	}, pinned, "pins required: a member reached only through the selector is omitted because it can never be pinned; a named member is still listed")
+			Modes:   []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask},
+			Refusal: spiceboxv1alpha1.SubagentPinRefusalRequired},
+	}, pinned, "pins required: a member reached only through the selector is omitted because it can never be pinned; an unpinned named member is still listed, carrying the refusal")
 }
 
 func TestSubagentSelectorProblem(t *testing.T) {

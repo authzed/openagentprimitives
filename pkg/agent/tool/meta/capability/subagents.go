@@ -3,6 +3,7 @@ package capability
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -132,6 +133,28 @@ func oneLine(s string, limit int) string {
 	return s
 }
 
+// subagentUnavailable is what the roster section says about a member the
+// digest pin check refuses, keyed by the refusal the AgentClass controller
+// published. Fixed text on purpose: the refusal is a controller-owned value,
+// and nothing a member class wrote reaches the prompt through it. Phrased for
+// the delegating agent, whose roster it is.
+var subagentUnavailable = map[v1.SubagentPinRefusal]string{
+	v1.SubagentPinRefusalRequired:     "your roster does not pin it to a digest, which settings require",
+	v1.SubagentPinRefusalConflict:     "your roster pins it to conflicting digests",
+	v1.SubagentPinRefusalClassMissing: "the agent your roster pins does not exist",
+	v1.SubagentPinRefusalUnrecorded:   "it has no recorded install digest to check your roster's pin against",
+	v1.SubagentPinRefusalMismatch:     "its installed version is not the digest your roster pins",
+}
+
+// subagentUnavailableFallback stands in for a refusal this build has no words
+// for, so an unrecognized status value is never echoed into the prompt.
+const subagentUnavailableFallback = "delegation to it is currently refused"
+
+// subagentUnavailableNote is added to the section's instructions only when a
+// member is marked, so a roster with nothing refused reads as it always did.
+const subagentUnavailableNote = "A member marked unavailable is refused if you delegate to it: do not try, " +
+	"and if someone asks for it, tell them why it is unavailable so the agent's owner can fix the roster.\n"
+
 // subagentsSections renders the class's published roster. Nothing when the
 // roster is empty: the delegate tool's own refusal explains a miss, and an
 // empty list would only read as "you can delegate to nobody" while a selector
@@ -143,6 +166,9 @@ func subagentsSections(members []v1.ResolvedSubagent) []PromptSection {
 	var b strings.Builder
 	b.WriteString("Pass one of these names as `agent` to the delegate tool. Pick the one whose description fits the task; " +
 		"if none fits, do the work yourself or say so.\n")
+	if slices.ContainsFunc(members, func(m v1.ResolvedSubagent) bool { return m.Refusal != "" }) {
+		b.WriteString(subagentUnavailableNote)
+	}
 	for _, m := range members {
 		fmt.Fprintf(&b, "- `%s`", m.Name)
 		if dn := oneLine(m.DisplayName, maxSubagentDisplayName); dn != "" && dn != m.Name {
@@ -150,6 +176,14 @@ func subagentsSections(members []v1.ResolvedSubagent) []PromptSection {
 		}
 		if d := oneLine(m.Description, maxSubagentDescription); d != "" {
 			fmt.Fprintf(&b, ": %s", d)
+		}
+		if m.Refusal != "" {
+			why, ok := subagentUnavailable[m.Refusal]
+			if !ok {
+				why = subagentUnavailableFallback
+			}
+			fmt.Fprintf(&b, " — unavailable: %s\n", why)
+			continue
 		}
 		fmt.Fprintf(&b, " — modes: %s\n", strings.Join(m.Modes, ", "))
 	}

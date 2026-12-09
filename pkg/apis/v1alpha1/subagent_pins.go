@@ -38,7 +38,9 @@ func SubagentPinRefusals() []SubagentPinRefusal {
 	}
 }
 
-// SubagentPinVerdict is CheckSubagentPin's answer for one class.
+// SubagentPinVerdict is CheckSubagentPin's answer for one class. A value the
+// controllers pass around, never stored on an object, so it gets no deepcopy.
+// +kubebuilder:object:generate=false
 type SubagentPinVerdict struct {
 	// Refusal is why delegation is refused; empty when the pin check passes.
 	Refusal SubagentPinRefusal

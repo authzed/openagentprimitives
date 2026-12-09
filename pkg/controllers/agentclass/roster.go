@@ -270,7 +270,11 @@ func validateSubagentSelector(ac *spiceboxv1alpha1.AgentClass) (string, string) 
 // member reached only through the selector is skipped for that same reason: a
 // match carries no digest pin, so every delegation to it is refused. A NAMED
 // member is listed whether or not it is pinned, as it always was.
-func resolveSubagents(ac *spiceboxv1alpha1.AgentClass, roster []string, classes []spiceboxv1alpha1.AgentClass, requirePins bool) ([]spiceboxv1alpha1.ResolvedSubagent, error) {
+//
+// pinVerdicts is namedSubagentPinVerdicts' answer for ac. A named member the
+// digest pin check refuses is still listed, with the refusal on its entry, so
+// the agent's instructions can say it is unavailable and why.
+func resolveSubagents(ac *spiceboxv1alpha1.AgentClass, roster []string, classes []spiceboxv1alpha1.AgentClass, requirePins bool, pinVerdicts map[string]spiceboxv1alpha1.SubagentPinVerdict) ([]spiceboxv1alpha1.ResolvedSubagent, error) {
 	byName := make(map[string]*spiceboxv1alpha1.AgentClass, len(classes))
 	for i := range classes {
 		byName[classes[i].Name] = &classes[i]
@@ -297,6 +301,7 @@ func resolveSubagents(ac *spiceboxv1alpha1.AgentClass, roster []string, classes 
 			DisplayName: child.Spec.DisplayName,
 			Description: child.Spec.Description,
 			Modes:       ac.PermittedSubagentModesFor(name, selected),
+			Refusal:     pinVerdicts[name].Refusal,
 		})
 	}
 	slices.SortFunc(out, func(a, b spiceboxv1alpha1.ResolvedSubagent) int { return strings.Compare(a.Name, b.Name) })
