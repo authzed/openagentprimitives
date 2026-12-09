@@ -103,41 +103,55 @@ func subagentSelectorProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) 
 // condition message is read in one line of CLI output.
 const maxSubagentsNamedPerPinProblem = 5
 
-// subagentPinProblems are the ways the digest pin check refuses a class named
-// in spec.subagents, in the order the condition message lists them. reason is
-// the condition Reason when it is the only kind present; label is how the
-// message introduces its members.
+// subagentPinProblems says, for each way the digest pin check refuses a class
+// named in spec.subagents, how the SubagentsPinned condition reports it, in the
+// order the message lists them. reason is the condition Reason when it is the
+// only kind present; label is how the message introduces its members.
+//
+// One row per spiceboxv1alpha1.SubagentPinRefusal, which a test holds this to.
+// A missing class has a row for that reason only: ValidateRoster has already
+// marked the class invalid before the condition is computed.
 var subagentPinProblems = []struct {
-	kind   string
-	reason string
-	label  string
+	refusal spiceboxv1alpha1.SubagentPinRefusal
+	reason  string
+	label   string
 }{
-	{pinProblemUnpinned, spiceboxv1alpha1.ReasonSubagentsUnpinned, "no pin, which settings require"},
-	{pinProblemConflict, spiceboxv1alpha1.ReasonSubagentPinsConflicting, "conflicting pins"},
+	{spiceboxv1alpha1.SubagentPinRefusalRequired, spiceboxv1alpha1.ReasonSubagentsUnpinned, "no pin, which settings require"},
+	{spiceboxv1alpha1.SubagentPinRefusalConflict, spiceboxv1alpha1.ReasonSubagentPinsConflicting, "conflicting pins"},
+	{spiceboxv1alpha1.SubagentPinRefusalClassMissing, spiceboxv1alpha1.ReasonSubagentPinsRefused, "pinned class does not exist"},
+	{spiceboxv1alpha1.SubagentPinRefusalUnrecorded, spiceboxv1alpha1.ReasonSubagentDigestsUnrecorded, "pinned, but no install digest is recorded to check it against"},
+	{spiceboxv1alpha1.SubagentPinRefusalMismatch, spiceboxv1alpha1.ReasonSubagentDigestsMismatched, "installed digest does not match the pin"},
 }
 
-const (
-	pinProblemUnpinned = "unpinned"
-	pinProblemConflict = "conflict"
-)
-
-// subagentPinProblem is the kind of pin problem a named member has, or "" for
-// none: no pin where settings require one, or more than one distinct pin,
-// which is contradictory and refused whatever the settings say.
-func subagentPinProblem(pins []string, requirePins bool) string {
-	switch {
-	case len(pins) > 1:
-		return pinProblemConflict
-	case len(pins) == 0 && requirePins:
-		return pinProblemUnpinned
+// namedSubagentPinVerdicts asks the digest pin check about every class named
+// in ac's spec.subagents and returns the answer per name. It is the same
+// CheckSubagentPin the SubagentRequest controller enforces at delegation, read
+// against classes, ac's namespace's AgentClass list the roster block already
+// holds, so it costs no read of its own. Pure.
+func namedSubagentPinVerdicts(ac *spiceboxv1alpha1.AgentClass, classes []spiceboxv1alpha1.AgentClass, requirePins bool) map[string]spiceboxv1alpha1.SubagentPinVerdict {
+	names := ac.Spec.RosterNames()
+	if len(names) == 0 {
+		return nil
 	}
-	return ""
+	byName := make(map[string]*spiceboxv1alpha1.AgentClass, len(classes))
+	for i := range classes {
+		byName[classes[i].Name] = &classes[i]
+	}
+	out := make(map[string]spiceboxv1alpha1.SubagentPinVerdict, len(names))
+	for _, name := range names {
+		// The lookup reads a map and cannot fail, so neither can the check.
+		out[name], _ = ac.Spec.CheckSubagentPin(name, requirePins, func() (*spiceboxv1alpha1.AgentClass, error) {
+			return byName[name], nil
+		})
+	}
+	return out
 }
 
 // subagentsPinnedProblem reports (reason, message, names) for
-// AgentClassConditionSubagentsPinned, or ("", "", nil) when the digest pin
-// check would refuse no class named in spec.subagents. Such a member is
-// refused on every delegation, and nothing about the class said so.
+// AgentClassConditionSubagentsPinned from namedSubagentPinVerdicts' answers,
+// or ("", "", nil) when the digest pin check would refuse no class named in
+// spec.subagents. Such a member is refused on every delegation, and nothing
+// about the class said so.
 //
 // The reason is the single kind of problem present, or
 // ReasonSubagentPinsRefused when there are several. The message groups the
@@ -145,12 +159,11 @@ func subagentPinProblem(pins []string, requirePins bool) string {
 // reconcile, and names at most maxSubagentsNamedPerPinProblem per group. names
 // is every refused member, sorted, for the log line. Pure — safe to call from
 // Reconcile.
-func subagentsPinnedProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) (reason, message string, names []string) {
-	pins := ac.Spec.RosterPins()
-	byKind := map[string][]string{}
-	for _, name := range ac.Spec.RosterNames() {
-		if kind := subagentPinProblem(pins[name], requirePins); kind != "" {
-			byKind[kind] = append(byKind[kind], name)
+func subagentsPinnedProblem(verdicts map[string]spiceboxv1alpha1.SubagentPinVerdict) (reason, message string, names []string) {
+	byRefusal := map[spiceboxv1alpha1.SubagentPinRefusal][]string{}
+	for name, v := range verdicts {
+		if v.Refused() {
+			byRefusal[v.Refusal] = append(byRefusal[v.Refusal], name)
 			names = append(names, name)
 		}
 	}
@@ -160,7 +173,7 @@ func subagentsPinnedProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) (
 	slices.Sort(names)
 	var groups []string
 	for _, p := range subagentPinProblems {
-		members := byKind[p.kind]
+		members := byRefusal[p.refusal]
 		if len(members) == 0 {
 			continue
 		}
@@ -178,7 +191,7 @@ func subagentsPinnedProblem(ac *spiceboxv1alpha1.AgentClass, requirePins bool) (
 	}
 	return reason, fmt.Sprintf(
 		"the digest pin check refuses every delegation to %d of the classes spec.subagents names — %s — "+
-			"write each entry once as name@sha256:<digest>",
+			"write each entry once as name@sha256:<digest>, with the digest the class was installed with",
 		len(names), strings.Join(groups, "; ")), names
 }
 

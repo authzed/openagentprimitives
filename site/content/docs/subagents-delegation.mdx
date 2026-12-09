@@ -58,6 +58,10 @@ A member named in `subagents` without a pin is treated differently, because its 
 fix it. It is refused under the same requirement, and the class reports `SubagentsPinned=False` naming the entries
 that still need a pin. Lacking a pin does not hide it: it is listed whenever it would be otherwise.
 
+The same condition reports a pin that can't be honoured, whether or not pins are required: a class named twice with
+different digests, a pinned class with no recorded install digest, or one installed at a different digest than the
+pin. It is the check delegation itself runs, so what the condition names is exactly what would be refused.
+
 A specialist that only runs for a list of people (`authz.session.allowedStarters`) keeps that list when it is
 delegated to. The child runs as the person who asked the front door, so someone who couldn't start the
 specialist directly can't reach it by going through the front door.

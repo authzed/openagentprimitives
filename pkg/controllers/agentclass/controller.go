@@ -774,6 +774,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	tierSettings, _ := settings.Resolve(settings.Inputs{Cluster: clusterTier, Namespace: namespaceTier})
 	requirePins := tierSettings.RequireSubagentDigestPins
 	var resolvedSubagents []spiceboxv1alpha1.ResolvedSubagent
+	// What the digest pin check answers for each class spec.subagents names,
+	// for the SubagentsPinned condition below. Asked here because this block
+	// already holds the namespace's classes, whose install digests it reads.
+	var pinVerdicts map[string]spiceboxv1alpha1.SubagentPinVerdict
 	if ac.Spec.DelegatesAtAll() {
 		var classes spiceboxv1alpha1.AgentClassList
 		if err := r.Client.List(ctx, &classes, client.InNamespace(ac.Namespace)); err != nil {
@@ -788,6 +792,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := ValidateRoster(ac.Name, rosters, r.MaxDelegationDepth); err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
+		pinVerdicts = namedSubagentPinVerdicts(&ac, classes.Items, requirePins)
 		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items, requirePins)
 		if err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
@@ -1416,13 +1421,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// A named member the digest pin check will refuse: settings require a pin
-	// and the spec.subagents entry carries none, or the class is named with
-	// pins that contradict each other. Unlike a selector
+	// and the spec.subagents entry carries none, the class is named with pins
+	// that contradict each other, or its installed digest is unrecorded or
+	// not the pinned one. Unlike a selector
 	// match, the member is not dropped from status.resolvedSubagents for
 	// lacking a pin: the author wrote the entry and fixes it by adding one,
 	// so the gap is said out loud here, not hidden. Purely diagnostic, same
 	// posture as the two above.
-	if reason, msg, refused := subagentsPinnedProblem(&ac, requirePins); reason == "" {
+	if reason, msg, refused := subagentsPinnedProblem(pinVerdicts); reason == "" {
 		conditions.SetTrue(&ac, &ac.Status.Conditions,
 			spiceboxv1alpha1.AgentClassConditionSubagentsPinned, spiceboxv1alpha1.ReasonSubagentsPinned)
 	} else {
@@ -1734,6 +1740,11 @@ func oapInstallEqual(a, b *spiceboxv1alpha1.OapInstallStatus) bool {
 // that just stopped matching (label removed) looks identical to one that never
 // did, and its parent must still drop it from status.resolvedSubagents.
 // Selector bearers are front doors, so few per namespace.
+//
+// The watch this serves has no predicate, so it also fires when the changed
+// class's STATUS moves. That is what brings a parent back when a member it
+// pins has its install digest recorded or replaced, which the parent's
+// SubagentsPinned condition and published roster both read.
 func dependentClasses(classes []spiceboxv1alpha1.AgentClass, changed string) []reconcile.Request {
 	var out []reconcile.Request
 	for i := range classes {

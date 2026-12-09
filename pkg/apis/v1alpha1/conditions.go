@@ -321,9 +321,11 @@ const (
 	// AgentClassConditionSubagentsPinned is True when the digest pin check
 	// would refuse no class named in spec.subagents. False when it would
 	// refuse at least one, with the message saying which and why: the entry
-	// has no pin and settings require digest-pinned delegation, or the class
-	// is named more than once with different pins. Every delegation to such a
-	// member is refused. Lacking a pin does not hide the member from
+	// has no pin and settings require digest-pinned delegation, the class is
+	// named more than once with different pins, or the entry is pinned and
+	// the class's installed digest is unrecorded or different. Every
+	// delegation to such a member is refused; the answer comes from
+	// AgentClassSpec.CheckSubagentPin, the check delegation itself enforces. Lacking a pin does not hide the member from
 	// status.resolvedSubagents the way it hides a selector match, because the
 	// entry is the author's own and is fixed by adding a pin; a member that is
 	// left off for another reason (identityMode ask or dynamic, or the class
@@ -509,6 +511,13 @@ const (
 	// nothing, so delegation to that class is refused whether or not settings
 	// require pins.
 	ReasonSubagentPinsConflicting = "SubagentPinsConflicting"
+	// ReasonSubagentDigestsUnrecorded is set when spec.subagents pins a class
+	// that has no recorded install digest, so there is nothing to compare the
+	// pin with and delegation to it is refused.
+	ReasonSubagentDigestsUnrecorded = "SubagentDigestsUnrecorded"
+	// ReasonSubagentDigestsMismatched is set when spec.subagents pins a class
+	// whose installed digest is not the pinned one.
+	ReasonSubagentDigestsMismatched = "SubagentDigestsMismatched"
 	// ReasonSubagentPinsRefused is set when the named classes the digest pin
 	// check refuses have more than one kind of problem between them; the
 	// message says which class has which.
