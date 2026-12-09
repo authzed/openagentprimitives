@@ -2924,7 +2924,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// browserTerminalFailure marks a browser pod wedged unrecoverably after the
 	// runner has started. Like a terminally failed sidecar it must not gate
 	// anything — waiting on a pod that will not recover would strand the session
-	// — so it only sets a relaxed requeue and leaves the record on status.
+	// — so it only sets a relaxed requeue while the runner surfaces the failure.
 	browserTerminalFailure := false
 	if len(ac.Spec.BrowserToolboxes) > 0 {
 		for _, ref := range ac.Spec.BrowserToolboxes {
@@ -2983,18 +2983,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				}
 				// Before the runner exists nothing can relay the failure, so the
 				// terminal phase (which channelsd relays) is the only way a human
-				// learns why the session is stuck. Once a runner has run, the record
-				// stays on status and this pass holds nothing: a live runner keeps
-				// serving (its browser calls fail at the gate), and a runner booted
-				// afterwards, on a wake for one, reads the record and fails the
-				// session with this reason rather than waiting for an IP.
+				// learns why the session is stuck. Once a runner has run there is an
+				// agent to tell, so the session keeps serving: the record stays on
+				// status, this pass holds nothing, and the runner reports it to the
+				// agent and the user off this record, whether it was already live or
+				// boots afterwards on a wake.
 				if !podAlreadyStarted(&sess) {
 					return r.markBootFailed(ctx, &sess,
 						spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
 						fmt.Sprintf("browser %q pod %q failed to start: %s", rt.Ref, rt.BrowserPodName, detail))
 				}
 				browserTerminalFailure = true
-				log.FromContext(ctx).Info("browser pod terminally failed; recorded on status",
+				log.FromContext(ctx).Info("browser pod terminally failed; recorded for the runner to surface",
 					"session", sess.Namespace+"/"+sess.Name, "browser", rt.Ref, "pod", rt.BrowserPodName, "detail", detail)
 			} else if podState.PodIP == "" {
 				// Created but not Ready yet; requeue and reflect the PodIP on a later
