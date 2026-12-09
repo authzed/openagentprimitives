@@ -2543,6 +2543,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	// A wake that resumes a session holding no admission — slept, archived, or
+	// otherwise released — is consumed HERE, ahead of the sidecar and detector
+	// stages. Those stages run on the wake's own pass while the phase is still
+	// Idle, above the wake handler and out of the admission gate's reach (it
+	// gates a booting phase), so left to run they would create the session's
+	// separate-pod sidecars and detector pods, and wait for them to be Ready,
+	// before the session had even rejoined its line. Consumed now, the session
+	// goes Pending with nothing created and meets the gate on its next pass. A
+	// warm wake (still Admitted=True) is untouched and takes the usual route.
+	if r.wakeAwaitsAdmission(&sess) {
+		return r.consumeWake(ctx, req, &sess)
+	}
+
 	// 4d. Sidecar toolboxes: resolve each referenced SidecarToolbox CR, allocate
 	// loopback ports, materialize the per-session cred Secret each in-pod sidecar
 	// envFrom's, and snapshot the result into status. Those Secrets MUST be
@@ -3144,88 +3157,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// isTerminalForPodLifecycle guard, or a session with a fresh wake annotation
 	// is parked prematurely.
 	if shouldWake(&sess) {
-		// Captured before anything below mutates the Idle condition:
-		// ArchivedBySweep reads its current reason, which the SetFalse further
-		// down overwrites with WakeRequested.
-		wasArchivedBySweep := spiceboxv1alpha1.ArchivedBySweep(&sess)
-		// Idle/AwaitingRetry → Pending: record WakeRequested and let the
-		// projection put phase back to Pending.
-		//
-		// On a provider-error RETRY the same turn is replayed, and WakeRequested
-		// cannot be finely ordered against that turn's events, so a completed
-		// retry raw-folds to Pending — see the same-turn retry note on
-		// operatorOrderKey. The steady-state reconcilePhase corrects it, refusing
-		// to demote a runner-written Idle, so the CR-visible phase stays Idle. An
-		// Idle wake is a new user turn: it bumps memTurnIndex and folds to Running.
-		if err := r.applyEvent(ctx, &sess, lifecyclecore.WakeRequested{}); err != nil {
-			return ctrl.Result{}, err
-		}
-		// Don't bump RunnerRestarts: wake-from-Idle is a normal user-driven
-		// event, not a crash. The pod's RestartCount, synced by reflectRunnerPod,
-		// is the source of truth for real container crashes, and the
-		// maxRunnerRestarts kill-switch must fire only on those.
-		sess.Status.LastIdleAt = nil
-		// A slept or archived session's pods are gone. One reaped before
-		// admission knew of it has no Admitted condition, and with SleptAt
-		// cleared its stale pod names would read as pre-admission: record the
-		// release here, in the wake's own status write, so it queues instead.
-		if sess.Status.SleptAt != nil || wasArchivedBySweep {
-			r.releaseUnrecordedAdmission(&sess)
-		}
-		// Clear SleptAt explicitly, not just via the LastIdleAt catch-all: this
-		// path nils LastIdleAt in the same pass that applies WakeRequested, and
-		// that catch-all ran earlier in this call while phase was still Idle, so
-		// it never observes phase != Idle && LastIdleAt != nil. Without this, a
-		// session that slept once would have SleptAt stuck non-nil forever —
-		// idleSleepDue reads a non-nil SleptAt as "already slept, not due" — and
-		// could never sleep again on a later Idle period.
-		sess.Status.SleptAt = nil
-		idleWakeMessage := ""
-		if wasArchivedBySweep {
-			// Un-archive: the sweep stamped a terminal outcome on a session that is
-			// resuming. Leaving FinishedAt set would make a live session look
-			// completed to the CLI, the admin UI, and session GC.
-			sess.Status.FinishedAt = nil
-			idleWakeMessage = "resumed from archive by a new inbound"
-		}
-		conditions.SetFalse(&sess, &sess.Status.Conditions,
-			spiceboxv1alpha1.AgentSessionConditionIdle,
-			spiceboxv1alpha1.ReasonAgentSessionWakeRequested, idleWakeMessage)
-		conditions.SetFalse(&sess, &sess.Status.Conditions,
-			spiceboxv1alpha1.AgentSessionConditionAwaitingRetry,
-			spiceboxv1alpha1.ReasonAgentSessionWakeRequested, "")
-		now := metav1.Now()
-		sess.Status.LastWakeAt = &now
-		if err := r.applyStatus(ctx, &sess); err != nil {
-			return ctrl.Result{}, err
-		}
-		// Clear the TTL annotation on successful retry wake so the next
-		// ProviderError starts a fresh 30-minute window.
-		r.clearRetrySinceAnnotation(ctx, &sess)
-		// Tear down the prior runner — a Completed pod or stale goroutine —
-		// before spawning the wake's replacement. The pod-create path below uses
-		// the fixed name `<sess>-runner`, so without this Start returns
-		// AlreadyExists for the Completed pod and the session sits in Pending
-		// forever.
-		if err := r.RunnerFactory.Stop(ctx, &sess); err != nil {
-			return ctrl.Result{}, fmt.Errorf("stop prior runner for wake: %w", err)
-		}
-		// Re-read so the requeued reconcile (below) observes the persisted
-		// Pending phase rather than the stale in-memory Idle copy.
-		if cont, err := apreconcile.LoadInto(ctx, r.Client, req.NamespacedName, &sess); !cont {
-			return ctrl.Result{}, err
-		}
-		// Stop here rather than falling through to the runner start. The sleep
-		// reaper deleted a slept session's bundle SpiceboxSessions while
-		// status.BundleSessions still names them, and bundle provisioning runs
-		// only when sandboxProvisioningDesired(phase), so it was gated off this
-		// pass while phase was still Idle. Starting the runner now would spawn it
-		// against bundles that do not exist: it Gets each name at startup and
-		// crash-loops. Returning lets the now-Pending phase reach bundle
-		// provisioning on the NEXT reconcile, and wait for Ready, before the
-		// runner ever starts. It cannot loop — shouldWake requires
-		// Idle/AwaitingRetry, and WakeRequested just folded phase to Pending.
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		return r.consumeWake(ctx, req, &sess)
 	}
 
 	// 5a'. AwaitingRetry TTL and lifecycle reconcile, reached only when shouldWake
@@ -3421,6 +3353,95 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// sidecar sits terminally failed. Neither holds the runner — the sidecar step
 	// does not return early for them — so this only schedules the next look.
 	return ctrl.Result{RequeueAfter: sidecarRequeue}, r.applyStatus(ctx, &sess)
+}
+
+// consumeWake applies a pending wake: Idle/AwaitingRetry (or an archive-swept
+// Succeeded) back to Pending, the prior runner stopped, and the pass ended so
+// the now-Pending phase reaches the admission gate and bundle provisioning on
+// the NEXT reconcile. The caller has checked shouldWake(sess).
+func (r *Reconciler) consumeWake(ctx context.Context, req ctrl.Request, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {
+	// Captured before anything below mutates the Idle condition:
+	// ArchivedBySweep reads its current reason, which the SetFalse further
+	// down overwrites with WakeRequested.
+	wasArchivedBySweep := spiceboxv1alpha1.ArchivedBySweep(sess)
+	// Idle/AwaitingRetry → Pending: record WakeRequested and let the
+	// projection put phase back to Pending.
+	//
+	// On a provider-error RETRY the same turn is replayed, and WakeRequested
+	// cannot be finely ordered against that turn's events, so a completed
+	// retry raw-folds to Pending — see the same-turn retry note on
+	// operatorOrderKey. The steady-state reconcilePhase corrects it, refusing
+	// to demote a runner-written Idle, so the CR-visible phase stays Idle. An
+	// Idle wake is a new user turn: it bumps memTurnIndex and folds to Running.
+	if err := r.applyEvent(ctx, sess, lifecyclecore.WakeRequested{}); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Don't bump RunnerRestarts: wake-from-Idle is a normal user-driven
+	// event, not a crash. The pod's RestartCount, synced by reflectRunnerPod,
+	// is the source of truth for real container crashes, and the
+	// maxRunnerRestarts kill-switch must fire only on those.
+	sess.Status.LastIdleAt = nil
+	// A slept or archived session's pods are gone. One reaped before
+	// admission knew of it has no Admitted condition, and with SleptAt
+	// cleared its stale pod names would read as pre-admission: record the
+	// release here, in the wake's own status write, so it queues instead.
+	if sess.Status.SleptAt != nil || wasArchivedBySweep {
+		r.releaseUnrecordedAdmission(sess)
+	}
+	// Clear SleptAt explicitly, not just via the LastIdleAt catch-all: this
+	// path nils LastIdleAt in the same pass that applies WakeRequested, and
+	// that catch-all ran earlier in this call while phase was still Idle, so
+	// it never observes phase != Idle && LastIdleAt != nil. Without this, a
+	// session that slept once would have SleptAt stuck non-nil forever —
+	// idleSleepDue reads a non-nil SleptAt as "already slept, not due" — and
+	// could never sleep again on a later Idle period.
+	sess.Status.SleptAt = nil
+	idleWakeMessage := ""
+	if wasArchivedBySweep {
+		// Un-archive: the sweep stamped a terminal outcome on a session that is
+		// resuming. Leaving FinishedAt set would make a live session look
+		// completed to the CLI, the admin UI, and session GC.
+		sess.Status.FinishedAt = nil
+		idleWakeMessage = "resumed from archive by a new inbound"
+	}
+	conditions.SetFalse(sess, &sess.Status.Conditions,
+		spiceboxv1alpha1.AgentSessionConditionIdle,
+		spiceboxv1alpha1.ReasonAgentSessionWakeRequested, idleWakeMessage)
+	conditions.SetFalse(sess, &sess.Status.Conditions,
+		spiceboxv1alpha1.AgentSessionConditionAwaitingRetry,
+		spiceboxv1alpha1.ReasonAgentSessionWakeRequested, "")
+	now := metav1.Now()
+	sess.Status.LastWakeAt = &now
+	if err := r.applyStatus(ctx, sess); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Clear the TTL annotation on successful retry wake so the next
+	// ProviderError starts a fresh 30-minute window.
+	r.clearRetrySinceAnnotation(ctx, sess)
+	// Tear down the prior runner — a Completed pod or stale goroutine —
+	// before spawning the wake's replacement. The pod-create path below uses
+	// the fixed name `<sess>-runner`, so without this Start returns
+	// AlreadyExists for the Completed pod and the session sits in Pending
+	// forever.
+	if err := r.RunnerFactory.Stop(ctx, sess); err != nil {
+		return ctrl.Result{}, fmt.Errorf("stop prior runner for wake: %w", err)
+	}
+	// Re-read so the requeued reconcile (below) observes the persisted
+	// Pending phase rather than the stale in-memory Idle copy.
+	if cont, err := apreconcile.LoadInto(ctx, r.Client, req.NamespacedName, sess); !cont {
+		return ctrl.Result{}, err
+	}
+	// Stop here rather than falling through to the runner start. The sleep
+	// reaper deleted a slept session's bundle SpiceboxSessions while
+	// status.BundleSessions still names them, and bundle provisioning runs
+	// only when sandboxProvisioningDesired(phase), so it was gated off this
+	// pass while phase was still Idle. Starting the runner now would spawn it
+	// against bundles that do not exist: it Gets each name at startup and
+	// crash-loops. Returning lets the now-Pending phase reach bundle
+	// provisioning on the NEXT reconcile, and wait for Ready, before the
+	// runner ever starts. It cannot loop — shouldWake requires
+	// Idle/AwaitingRetry, and WakeRequested just folded phase to Pending.
+	return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 }
 
 func (r *Reconciler) finalize(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {

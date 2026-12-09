@@ -51,6 +51,16 @@ func (r *Reconciler) awaitingAdmission(sess *spiceboxv1alpha1.AgentSession) bool
 	return sess.Status.Phase == "" || sess.Status.Phase == spiceboxv1alpha1.AgentSessionPhasePending
 }
 
+// wakeAwaitsAdmission reports whether sess has a pending wake that must rejoin
+// its line before anything is provisioned: admission is on, and the session
+// neither holds admission nor is a pre-admission session with pods still up.
+// That is a cold wake — the session's pods were reaped when it slept, was
+// archived or was released — as opposed to a warm one, which never gave up its
+// place.
+func (r *Reconciler) wakeAwaitsAdmission(sess *spiceboxv1alpha1.AgentSession) bool {
+	return r.AdmissionEnabled && shouldWake(sess) && !admission.IsAdmitted(sess) && !admission.PreAdmission(sess)
+}
+
 // waitForAdmission is the whole reconcile tail of a booting session that is
 // not admitted: mark its arrival in line, give up once it has waited past the
 // capacity-hold timeout, otherwise surface the wait and requeue. It creates
