@@ -59,6 +59,7 @@ var notProjectedFields = map[string]bool{
 	"Authz":                  true,
 	"Subagents":              true,
 	"SubagentModes":          true,
+	"SubagentSelector":       true,
 	"ToolGuard":              true,
 	"Capabilities":           true,
 	"CompletionRequirements": true,
