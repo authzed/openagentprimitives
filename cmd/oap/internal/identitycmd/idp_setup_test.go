@@ -393,6 +393,48 @@ func TestApplyClusterIdentityProvider_StatusWriteBetweenReadAndUpdate_Retries(t 
 	assert.Equal(t, spiceboxv1alpha1.ConditionIdPValid, got.Status.Conditions[0].Type)
 }
 
+// TestApplyClusterIdentityProvider_CreatedBetweenReadAndCreate_Updates: a
+// first-time apply reads, finds nothing, and creates. If something else
+// creates the object in between, the create is refused as AlreadyExists — and
+// the apply must then do what it would have done had it read a moment later:
+// update the object that is there with the caller's spec.
+func TestApplyClusterIdentityProvider_CreatedBetweenReadAndCreate_Updates(t *testing.T) {
+	name := spiceboxv1alpha1.ClusterIdentityProviderName
+	var creates int
+	c := fake.NewClientBuilder().
+		WithScheme(aptest.Scheme(t)).
+		WithStatusSubresource(&spiceboxv1alpha1.ClusterIdentityProvider{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*spiceboxv1alpha1.ClusterIdentityProvider); ok {
+					creates++
+					if creates == 1 {
+						// The other setup wins the race with a spec of its own.
+						require.NoError(t, cl.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
+							ObjectMeta: metav1.ObjectMeta{Name: name},
+							Spec: spiceboxv1alpha1.ClusterIdentityProviderSpec{
+								Kind: "oidc", Issuer: "https://login.example.com", ClientID: "other-client-id",
+							},
+						}), "the staged competing create must land")
+					}
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	want := spiceboxv1alpha1.ClusterIdentityProviderSpec{
+		Kind: "oidc", Issuer: "https://login.example.com", ClientID: "new-client-id",
+	}
+	require.NoError(t, ApplyClusterIdentityProvider(context.Background(), c, want),
+		"losing a first-time create race must fall back to updating, not fail with AlreadyExists")
+	assert.Equal(t, 1, creates, "the retry reads the object that now exists and updates it; it does not create again")
+
+	var got spiceboxv1alpha1.ClusterIdentityProvider
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: name}, &got))
+	assert.Equal(t, "new-client-id", got.Spec.ClientID, "the caller's spec must be the one applied")
+}
+
 // TestIdpSetup_SecretProbeError_Returns verifies that a non-NotFound error
 // probing the existing client-secret Secret is surfaced (not swallowed as
 // "secret absent").
