@@ -161,7 +161,14 @@ type BrowserAccess struct {
 	// reference. Identity name syntax and existence are not checked here --
 	// that is the Task 7 BrowserToolbox reconciler's job (Valid=False when
 	// the reference is missing or has no directCredentials credential).
+	//
+	// MinLength=1 makes an explicit `identity: ""` unrepresentable. CEL's
+	// has() only asks whether a field was set, so without it an explicit empty
+	// string satisfied the persistent-requires-identity rule above while every
+	// Go reader treats "" as no identity bound, granting a reap-surviving
+	// cookie jar to a browser with no identity.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	Identity string `json:"identity,omitempty"`
 
 	// IdentitySites, when true, folds every host Identity's directCredentials
