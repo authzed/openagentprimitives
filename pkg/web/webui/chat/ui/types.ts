@@ -672,3 +672,7 @@ export interface SessionNotice {
   // nextStep is what the user can DO, absent when there is nothing but wait.
   nextStep?: string;
 }
+
+// INTERACTION_SCREENSHOT_PATH is webd's interaction screenshot route
+// (channelevents.InteractionScreenshotPath).
+export const INTERACTION_SCREENSHOT_PATH = "/interaction-screenshot";

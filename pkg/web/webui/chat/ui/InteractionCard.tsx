@@ -22,6 +22,7 @@ import type {
   InteractionItem,
   InteractionRequestInner,
 } from "./types";
+import { INTERACTION_SCREENSHOT_PATH } from "./types";
 
 // outcomeIcon maps an InteractionAppliedInner.outcome (channelevents.Outcome*)
 // to its resolved-state glyph, mirroring MessageList's planItemIcon. Unknown
@@ -316,7 +317,10 @@ export function screenshotLink(raw: string | undefined): string {
   if (!raw) return "";
   try {
     const u = new URL(raw);
-    if ((u.protocol === "https:" || u.protocol === "http:") && u.pathname === "/interaction-screenshot") {
+    // This page is served by webd, so webd's configured address is this
+    // page's origin: a link on any other origin (scheme, host or port) is not
+    // shown.
+    if (u.origin === window.location.origin && u.pathname === INTERACTION_SCREENSHOT_PATH) {
       return u.toString();
     }
   } catch {

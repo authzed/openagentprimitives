@@ -2160,6 +2160,9 @@ func (h *Harness) startChannelsdPlumbing(t *testing.T, mgrCtx context.Context) {
 		// Deliverable condition, so scenarios exercise the same status
 		// writes the live relay makes.
 		RecordDeliverability: true,
+		// The runner builds screenshot links on the harness's placeholder
+		// webd address (inprocess_runner_factory.go).
+		WebdBaseURL: func() string { return "https://webd.example.invalid" },
 	}
 	if err := relay.Start(mgrCtx); err != nil {
 		t.Fatalf("e2e: outbound relay start: %v", err)

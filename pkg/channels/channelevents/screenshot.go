@@ -71,6 +71,24 @@ func ParseInteractionScreenshotQuery(q url.Values) (sess SessionRef, requestRef 
 	return SessionRef{Namespace: ns, Name: name}, requestRef, true
 }
 
+// ScreenshotURLOnWebd reports whether raw is served by webd at base: the same
+// scheme and host as webd's own external address. base "" (webd's address is
+// unknown) matches nothing.
+func ScreenshotURLOnWebd(raw, base string) bool {
+	if base == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	b, err := url.Parse(strings.TrimRight(base, "/"))
+	if err != nil || b.Host == "" {
+		return false
+	}
+	return u.Scheme == b.Scheme && strings.EqualFold(u.Host, b.Host)
+}
+
 // ScreenshotURLNames reports whether raw is an interaction screenshot link for
 // exactly this session and request: an absolute http(s) URL on the screenshot
 // path whose query names them. A surface places a link only when this holds,

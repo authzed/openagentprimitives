@@ -861,6 +861,10 @@ func run(rootCtx context.Context, cfg *config) error {
 	// plan_update) are folded into the silence-watchdog machine via ApplyEvent /
 	// OnTurnActivity instead of (or before) reaching a Sender, so stale/post-yield
 	// captions are gated from one ordered place.
+	webdURLProvider := externalurl.NewProviderFor(csClient, logger,
+		spiceboxv1alpha1.WebdExternalURLConfigMap, spiceboxv1alpha1.WebdTrustedURLKey, "")
+	go webdURLProvider.Run(rootCtx)
+
 	relay := &outbound.Relay{
 		NC:               nc,
 		K8s:              relayCli,
@@ -873,6 +877,8 @@ func run(rootCtx context.Context, cfg *config) error {
 		// Deliverable condition; webd's chat relay and `oap agent chat` stay
 		// read-only on cluster state.
 		RecordDeliverability: true,
+		// A screenshot link is kept only when it points at webd itself.
+		WebdBaseURL: webdURLProvider.Get,
 	}
 	if err := relay.Start(rootCtx); err != nil {
 		return fmt.Errorf("relay start: %w", err)
@@ -981,9 +987,8 @@ func run(rootCtx context.Context, cfg *config) error {
 	// it may be absent until that task runs, in which case
 	// credential-request + portal-access messages are silently skipped
 	// (logged by the respective watcher/sender).
-	webdURLProvider := externalurl.NewProviderFor(csClient, logger,
-		spiceboxv1alpha1.WebdExternalURLConfigMap, spiceboxv1alpha1.WebdTrustedURLKey, "")
-	go webdURLProvider.Run(rootCtx)
+	// webdURLProvider is constructed above, before the outbound relay, which
+	// also reads it.
 
 	// Set the channelManager's portal-link minter now that signer +
 	// webdURLProvider exist. The slack App Home renderer uses this to
