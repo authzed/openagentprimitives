@@ -519,8 +519,10 @@ const (
 	// whose installed digest is not the pinned one.
 	ReasonSubagentDigestsMismatched = "SubagentDigestsMismatched"
 	// ReasonSubagentPinsRefused is set when the named classes the digest pin
-	// check refuses have more than one kind of problem between them; the
-	// message says which class has which.
+	// check refuses have more than one kind of problem between them, or when
+	// the only problem is a pinned class that does not exist; the message
+	// says which class has which. (The second case is not reached today: a
+	// named class that does not exist marks the class invalid first.)
 	ReasonSubagentPinsRefused = "SubagentPinsRefused"
 )
 
