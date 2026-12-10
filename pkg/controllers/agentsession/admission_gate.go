@@ -153,6 +153,64 @@ func (r *Reconciler) releaseAdmissionOnReclaim(sess *spiceboxv1alpha1.AgentSessi
 	return true
 }
 
+// neverProvisioned reports whether sess has been given nothing to run in: it
+// is not admitted, and its status names no runner pod and no bundle
+// SpiceboxSession (neither is ever cleared once set). That is a session still
+// waiting in line for the first time, or held before it got there. It has no
+// workspace either, since the claim is created with the first bundle.
+func (r *Reconciler) neverProvisioned(sess *spiceboxv1alpha1.AgentSession) bool {
+	if !r.AdmissionEnabled || admission.IsAdmitted(sess) || sess.Status.RunnerPodName != "" {
+		return false
+	}
+	for _, b := range sess.Status.BundleSessions {
+		if b.SpiceboxSessionName != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// holdDecidedAtGate reports whether this pass must settle a SessionHold
+// before the admission gate rather than at the hold step far below it: the
+// session is waiting to be admitted, or it was parked Held from that wait and
+// has still never been provisioned.
+//
+// The gate ends the pass for a waiting session, so without this a hold on one
+// would not be seen until after it was admitted: it would keep its place,
+// could be admitted while held, and its wait would run out while a human had
+// deliberately frozen it. And a session parked from the wait must not fall
+// through to the stages between the gate and the hold step on its way to
+// being parked again.
+func (r *Reconciler) holdDecidedAtGate(sess *spiceboxv1alpha1.AgentSession) bool {
+	if r.awaitingAdmission(sess) {
+		return true
+	}
+	return sess.Status.Phase == spiceboxv1alpha1.AgentSessionPhaseHeld && r.neverProvisioned(sess)
+}
+
+// releaseAdmissionOnHold is releaseAdmissionOnReclaim for a session going
+// Held, which must also take a session that is only WAITING out of its line:
+// Admitted=False/Queued becomes False/Reclaimed, and its wait-in-line notice
+// is released with it. The admitter considers only queued sessions, so this
+// is what keeps a held session from being admitted; and the gate does not run
+// for a Held phase, so its wait cannot expire while it is held. When the hold
+// is released the session reaches the gate again and is queued afresh
+// (markQueued), its wait measured from that arrival rather than from before
+// it was held. Its place in line is unchanged: admission.JoinedAt is its
+// creation or last wake, which a hold does not move — a hold is not the
+// session's doing. Reports whether it changed sess.
+func (r *Reconciler) releaseAdmissionOnHold(sess *spiceboxv1alpha1.AgentSession) bool {
+	if r.releaseAdmissionOnReclaim(sess) {
+		return true
+	}
+	if !r.AdmissionEnabled || !admission.IsQueued(sess) {
+		return false
+	}
+	r.setAdmissionReclaimed(sess)
+	r.releaseCapacityHoldFor(sess, spiceboxv1alpha1.ReasonCapacityHoldWaitingAdmission)
+	return true
+}
+
 // releaseUnrecordedAdmission records Admitted=False/Reclaimed on a session
 // that is resuming from a reap admission never saw — slept, archived or Held
 // before admission was switched on, or while it was off — and so carries no
@@ -172,7 +230,8 @@ func (r *Reconciler) releaseUnrecordedAdmission(sess *spiceboxv1alpha1.AgentSess
 	return true
 }
 
-// setAdmissionReclaimed writes Admitted=False/Reclaimed onto sess.
+// setAdmissionReclaimed writes Admitted=False/Reclaimed onto sess: it holds
+// no admission, and is not in line until it next reaches the gate.
 func (r *Reconciler) setAdmissionReclaimed(sess *spiceboxv1alpha1.AgentSession) {
 	// r.now() for the transition time: admission.JoinedAt and WaitingSince
 	// compare it against status.lastWakeAt, and the admitter orders the line
@@ -181,7 +240,7 @@ func (r *Reconciler) setAdmissionReclaimed(sess *spiceboxv1alpha1.AgentSession) 
 		Type:               spiceboxv1alpha1.AgentSessionConditionAdmitted,
 		Status:             metav1.ConditionFalse,
 		Reason:             spiceboxv1alpha1.ReasonAdmissionReclaimed,
-		Message:            "the session's pods were reclaimed; a later wake rejoins the line",
+		Message:            "the session gave up its admission or its place in line; it rejoins the line when it resumes",
 		LastTransitionTime: metav1.NewTime(r.now()),
 	})
 }

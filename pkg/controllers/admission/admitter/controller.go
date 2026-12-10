@@ -44,6 +44,7 @@ import (
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=subagentrequests,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=sessionholds,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
@@ -207,6 +208,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 		// cap-reclaim candidate during an API blip.
 		return requeue, errors.Join(append(errs, err)...)
 	}
+	held, err := r.listHeld(ctx)
+	if err != nil {
+		// Deferred for the same reason: without the holds, a session a human
+		// has just frozen could be admitted before its reconciler parks it.
+		return requeue, errors.Join(append(errs, err)...)
+	}
+	waiting = slices.DeleteFunc(waiting, func(sess *spiceboxv1alpha1.AgentSession) bool {
+		return held[client.ObjectKeyFromObject(sess)]
+	})
 	pods, podsKnown := r.listPods(ctx)
 	adopted, adoptErrs := r.adoptPreAdmission(ctx, preAdmission, pods, podsKnown, now)
 	errs = append(errs, adoptErrs...)
@@ -598,6 +608,29 @@ func (r *Reconciler) requestReclaim(ctx context.Context, sess *spiceboxv1alpha1.
 	return nil
 }
 
+// listHeld indexes every session an unreleased SessionHold names. Such a
+// session is never admitted: its reconciler takes it out of its line when it
+// parks it (Admitted=False/Reclaimed), and this covers the moment between the
+// hold being created and that park landing. A list error is returned and the
+// caller defers the whole pass, as for delegations.
+func (r *Reconciler) listHeld(ctx context.Context) (map[types.NamespacedName]bool, error) {
+	var list spiceboxv1alpha1.SessionHoldList
+	if err := r.Client.List(ctx, &list); err != nil {
+		log.FromContext(ctx).Info("admission: list SessionHolds failed; deferring this admission pass", "err", err.Error())
+		return nil, fmt.Errorf("admission pass: list SessionHolds: %w", err)
+	}
+	held := make(map[types.NamespacedName]bool, len(list.Items))
+	for i := range list.Items {
+		h := &list.Items[i]
+		if !h.IsReleased() {
+			// The hold lives in its session's namespace and names it; the
+			// AgentSession reconciler matches the same way (holdsFor).
+			held[types.NamespacedName{Namespace: h.Namespace, Name: h.Spec.SessionRef.Name}] = true
+		}
+	}
+	return held, nil
+}
+
 // delegation is what a SubagentRequest's status records about the child it
 // created: the request (its UID, which the child's controller owner reference
 // names) and the parent it delegated for.
@@ -892,6 +925,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Named("admission").
 		Watches(&spiceboxv1alpha1.AgentSession{}, toKey).
 		Watches(&spiceboxv1alpha1.SubagentRequest{}, toKey).
+		Watches(&spiceboxv1alpha1.SessionHold{}, toKey).
 		Watches(&corev1.Pod{}, toKey, builder.WithPredicates(sessionPod)).
 		Complete(r)
 }

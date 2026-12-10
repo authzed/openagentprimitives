@@ -1807,6 +1807,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// until the admitter sets Admitted=True. Everything above (settings, the
 	// start/identity/credential gates, owner resolution) has already run: the
 	// admitter needs status.effectiveSettings to size the session's demand.
+	//
+	// A SessionHold is settled first. The gate ends the pass, and the hold
+	// step proper sits far below it, so a hold on a waiting session would
+	// otherwise go unseen until the session was admitted. reconcileHold parks
+	// it (Held, out of its line) or, once the hold is released, puts it back
+	// to Pending so it meets the gate again on the next pass.
+	if r.holdDecidedAtGate(&sess) {
+		if res, proceed, err := r.reconcileHold(ctx, &sess); err != nil || !proceed {
+			return res, err
+		}
+	}
 	if r.awaitingAdmission(&sess) {
 		return r.waitForAdmission(ctx, &sess)
 	}

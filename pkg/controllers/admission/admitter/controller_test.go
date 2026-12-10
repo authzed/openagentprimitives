@@ -1065,3 +1065,84 @@ func TestAdmitterClearsStalePosition(t *testing.T) {
 	assert.Nil(t, getSession(t, c, "sess-failed").Status.Admission, "a Failed session holds no line position")
 	assert.Nil(t, getSession(t, c, "sess-parked").Status.Admission, "a parked session holds no line position")
 }
+
+// holdOn is a SessionHold naming the session, in the session's namespace.
+func holdOn(session, phase string) *spiceboxv1alpha1.SessionHold {
+	return &spiceboxv1alpha1.SessionHold{
+		ObjectMeta: metav1.ObjectMeta{Name: session + "-hold", Namespace: "default"},
+		Spec: spiceboxv1alpha1.SessionHoldSpec{
+			SessionRef: spiceboxv1alpha1.NamespacedRef{Namespace: "default", Name: session},
+			Reason:     "denial streak",
+		},
+		Status: spiceboxv1alpha1.SessionHoldStatus{Phase: phase},
+	}
+}
+
+// TestAdmitterNeverAdmitsAHeldSession pins the admitter's half of a hold on a
+// waiting session: while an unreleased SessionHold names it, it is not
+// admitted, whether or not its reconciler has parked it yet, and it holds no
+// room that a session behind it could use.
+func TestAdmitterNeverAdmitsAHeldSession(t *testing.T) {
+	// parkedFromLine is a session its reconciler has already parked from its
+	// line: Held, Admitted=False/Reclaimed.
+	parkedFromLine := func(name string) *spiceboxv1alpha1.AgentSession {
+		s := waitingSession(name, 0)
+		s.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseHeld
+		s.Status.Conditions[0].Reason = spiceboxv1alpha1.ReasonAdmissionReclaimed
+		return s
+	}
+	cases := []struct {
+		name string
+		head *spiceboxv1alpha1.AgentSession
+		hold *spiceboxv1alpha1.SessionHold
+		// wantHeadAdmitted is whether the head of the line is admitted; the
+		// session behind it is admitted exactly when the head is not.
+		wantHeadAdmitted bool
+	}{
+		{
+			name: "queued with an active hold its reconciler has not parked yet: not admitted, the session behind it is",
+			head: waitingSession("s1", 0), hold: holdOn("s1", spiceboxv1alpha1.SessionHoldPhaseActive),
+		},
+		{
+			name: "queued with a hold not yet stamped Active: not admitted, the session behind it is",
+			head: waitingSession("s1", 0), hold: holdOn("s1", ""),
+		},
+		{
+			name: "parked from its line by its hold: neither waiting nor holding, the session behind it is admitted",
+			head: parkedFromLine("s1"), hold: holdOn("s1", spiceboxv1alpha1.SessionHoldPhaseActive),
+		},
+		{
+			name: "queued again after its hold was released: admitted ahead of the session behind it",
+			head: waitingSession("s1", 0), hold: holdOn("s1", spiceboxv1alpha1.SessionHoldPhaseReleased),
+			wantHeadAdmitted: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, c, _ := newReconciler(t, true, roomFor(1), tc.head, waitingSession("s2", time.Second), tc.hold)
+			runPass(t, r)
+			runPass(t, r)
+
+			head, behind := getSession(t, c, "s1"), getSession(t, c, "s2")
+			assert.Equal(t, tc.wantHeadAdmitted, admission.IsAdmitted(head), "the held session's admission")
+			assert.Equal(t, !tc.wantHeadAdmitted, admission.IsAdmitted(behind), "the one place goes to whoever may take it")
+		})
+	}
+}
+
+// A SessionHold list that fails defers the whole pass: admitting from a view
+// that cannot see holds could admit a session a human has just frozen.
+func TestAdmitterDefersWhenHoldsCannotBeListed(t *testing.T) {
+	r, c, _ := newReconciler(t, true, roomFor(1), waitingSession("s1", 0))
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*spiceboxv1alpha1.SessionHoldList); ok {
+				return fmt.Errorf("sessionholds is forbidden")
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	})
+	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: Key})
+	require.Error(t, err, "the pass must report that it could not see holds")
+	assert.False(t, admission.IsAdmitted(getSession(t, c, "s1")), "nothing is admitted on a pass that could not see holds")
+}

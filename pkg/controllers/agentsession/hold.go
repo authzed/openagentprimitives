@@ -203,7 +203,19 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 	// snapshot has landed, or the freeze destroys the thing it exists to keep.
 	// hold.Status.SnapshotHandle is set only on success, so it also doubles as
 	// the guard against launching a second snapshot Job on a later reconcile.
-	if hold.Status.SnapshotHandle == "" {
+	//
+	// A session that was never provisioned — held while it waited to be
+	// admitted — has no workspace to keep: the claim is created with its first
+	// bundle. Launching the snapshot Job against a claim that does not exist
+	// would leave the Job's pod Pending for good and this park requeuing
+	// behind it, never reaching Held. There is nothing to snapshot and nothing
+	// to reap, so the park goes straight to the projection.
+	if r.neverProvisioned(sess) {
+		if sess.Status.Phase != spiceboxv1alpha1.AgentSessionPhaseHeld {
+			logger.Info("holding a session that was never provisioned; no workspace snapshot to take",
+				"session", sess.Namespace+"/"+sess.Name, "hold", hold.Name)
+		}
+	} else if hold.Status.SnapshotHandle == "" {
 		done, serr := r.ensureHoldSnapshot(ctx, sess, hold)
 		switch {
 		case serr != nil:
@@ -223,12 +235,16 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 	// The reap below gives the session's admission back
 	// (Admitted=False/Reclaimed), recorded in the status write that persists
 	// the Held projection — a held session reserves nothing for its line, and
-	// on release it rejoins the back of the line through the gate like any
-	// cold wake. Decided before the projection: a pre-admission session is
-	// recognised only while its phase is not yet Held. A session admission
-	// never knew of is left without a condition. Idempotent on later passes:
-	// a released session is no longer Admitted=True.
-	r.releaseAdmissionOnReclaim(sess)
+	// on release it rejoins the line through the gate, in the place it had (a
+	// hold moves neither its creation nor its last wake, which order the
+	// line) and with its wait measured afresh from that arrival. Decided
+	// before the projection: a pre-admission session is recognised only while
+	// its phase is not yet Held. A session admission never knew of is left
+	// without a condition. A session held while it was only waiting in line
+	// leaves the line the same way, so it is not admitted while held.
+	// Idempotent on later passes: a released session is neither Admitted=True
+	// nor queued.
+	r.releaseAdmissionOnHold(sess)
 
 	// Project the Held phase through the lifecycle machine, exactly as the
 	// other early-return paths do, so phase stays a projection of the log

@@ -67,7 +67,7 @@ func fakeReconcilerWithFuncs(t *testing.T, clock func() time.Time, funcs interce
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(objs...).
-		WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}, &spiceboxv1alpha1.SpiceboxSession{}).
+		WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}, &spiceboxv1alpha1.SpiceboxSession{}, &spiceboxv1alpha1.SessionHold{}).
 		// The detector path server-side-applies its deny-all-egress
 		// NetworkPolicy (ensureDetectorNetworkPolicy), like every other
 		// per-session policy. The fake client's DEFAULT converter pair rejects
