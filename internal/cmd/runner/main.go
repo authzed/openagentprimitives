@@ -73,6 +73,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/plans"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/authfail"
+	browsertoolboxsynth "github.com/authzed/openagentprimitives/pkg/agent/tool/browser"
 	mcpdispatch "github.com/authzed/openagentprimitives/pkg/agent/tool/mcp"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability"
@@ -133,6 +134,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack" // register slack kind
 	"github.com/authzed/openagentprimitives/pkg/channels/notice"
 	"github.com/authzed/openagentprimitives/pkg/cli/clikit"
+	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/httpclient"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/all"
@@ -1506,6 +1508,118 @@ func run(cfg *config) error {
 		bootSynthedSidecars[rt.Name] = rt.SidecarPodIP
 	}
 
+	// Build browser-toolbox tools.
+	//
+	// Mirrors the sidecar block above: the operator creates the runner pod and
+	// any per-session browser pods in parallel, so at runner boot a browser
+	// pod may not yet be Ready — its BrowserPodIP is empty in the session
+	// status snapshot (`sess`) read earlier in run(). Poll the AgentSession
+	// until the IP is reflected, bounded by browserPodIPTimeout (same wait
+	// shape/constants as sidecarPodIPTimeout/sidecarPodIPPollInterval).
+	const browserPodIPTimeout = 120 * time.Second
+	const browserPodIPPollInterval = 2 * time.Second
+
+	// synthBrowser builds one Ready browser toolbox's tools. Shared by the boot
+	// pass below and the mid-session refresher, so a pod recreated mid-session
+	// is reached exactly the way the first one was.
+	//
+	// It reads the per-session gate token Secret the operator minted
+	// (mintBrowserToken) — the runner's per-session Role is pinned to exactly
+	// this Secret's deterministic name. The Secret's one data key is "token"
+	// (pkg/controllers/agentsession's browserTokenSecretKey is unexported, so
+	// the literal is duplicated here deliberately).
+	//
+	// acceptsImages gates the screenshot observation tool (spec §3.2). The
+	// browser gate's screenshot op returns a PNG (synthesize.go's
+	// screenshotOp), so the predicate is exactly "does this session's
+	// resolved model accept a native image/png content block" —
+	// llm.Provider.NativeInputMIMEs(model), the same cheap/no-network
+	// provider method that resolves modelCaps a bit further down in this
+	// function, just asked about MIME support instead of Capability
+	// flags. Fail-closed: an unknown model yields an empty MIMESet, so
+	// Has returns false and the screenshot tool is withheld rather than
+	// offered to a model that cannot consume it.
+	browserAcceptsImages := provider.NativeInputMIMEs(sess.Status.EffectiveSettings.Model.Name).Has("image/png")
+	synthBrowser := func(ctx context.Context, rt spiceboxv1alpha1.ResolvedBrowserToolbox) ([]tool.Tool, error) {
+		var tokenSecret corev1.Secret
+		if gerr := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: agentsession.BrowserTokenSecretName(&sess, rt.Ref)}, &tokenSecret); gerr != nil {
+			return nil, fmt.Errorf("get token secret: %w", gerr)
+		}
+		token := string(tokenSecret.Data["token"])
+		if token == "" {
+			// The operator always writes the "token" key (mintBrowserToken),
+			// so an empty value means the Secret was tampered with or the
+			// contract drifted. Fail loudly rather than letting every browser
+			// call die later on an opaque gate 401.
+			return nil, fmt.Errorf("token secret %q has an empty %q key", tokenSecret.Name, "token")
+		}
+		gateURL := fmt.Sprintf("http://%s:%d", rt.BrowserPodIP, rt.GatePort)
+		return browsertoolboxsynth.Synthesize(rt, gateURL, token, browserAcceptsImages)
+	}
+
+	browserTools := []tool.Tool{}
+	// bootSynthedBrowsers records each browser the boot pass synthesized and the
+	// pod IP it was synthesized against. It seeds the mid-session refresher so a
+	// browser boot already brought up is not re-synthesized until its pod is
+	// recreated under a new address. A browser boot skips below is deliberately
+	// absent: the refresher picks it up if its pod recovers.
+	bootSynthedBrowsers := map[string]string{}
+	for _, rt := range sess.Status.ResolvedBrowserToolboxes {
+		action := browserBootDecision(rt)
+		if action == browserBootPoll {
+			slog.Info("browser toolbox IP not yet reflected; polling",
+				"browser", rt.Name, "timeout", browserPodIPTimeout)
+			deadline := time.Now().Add(browserPodIPTimeout)
+			for action == browserBootPoll && time.Now().Before(deadline) {
+				select {
+				case <-rootCtx.Done():
+					return rootCtx.Err()
+				case <-time.After(browserPodIPPollInterval):
+				}
+				var refreshed spiceboxv1alpha1.AgentSession
+				if rerr := c.Get(rootCtx, sessKey, &refreshed); rerr != nil {
+					return fmt.Errorf("poll AgentSession for browser toolbox %q IP: %w", rt.Name, rerr)
+				}
+				for _, rrt := range refreshed.Status.ResolvedBrowserToolboxes {
+					if rrt.Name == rt.Name {
+						rt = rrt
+						break
+					}
+				}
+				action = browserBootDecision(rt)
+			}
+		}
+		switch action {
+		case browserBootPoll:
+			// Browser pod created but never became Ready within the
+			// timeout — treat as boot failure, same as the sidecar case.
+			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
+				fmt.Sprintf("browser toolbox %q: BrowserPodIP not reflected after %s", rt.Name, browserPodIPTimeout)); werr != nil {
+				return werr
+			}
+			return nil
+		case browserBootSkip:
+			// The operator recorded this browser's pod as terminally failed.
+			// Boot without it: the tool refresher tells the agent at the top of
+			// the first turn (and the user, once per failure), and picks the
+			// browser up if its pod ever recovers.
+			slog.Info("browser pod terminally failed; booting without it",
+				"browser", rt.Name, "reason", rt.PodFailure.Reason)
+			continue
+		}
+
+		built, serr := synthBrowser(rootCtx, rt)
+		if serr != nil {
+			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
+				fmt.Sprintf("browser toolbox %q: %v", rt.Name, serr)); werr != nil {
+				return werr
+			}
+			return nil
+		}
+		browserTools = append(browserTools, built...)
+		bootSynthedBrowsers[rt.Name] = rt.BrowserPodIP
+	}
+
 	// Resolve opted-in skills for this agent class. The ceiling enforcement
 	// (AllowedSkills/DeniedSkills) is already done upstream by the webhook and
 	// controller; the runner trusts class.Spec.Skills as validated. Fail-closed:
@@ -2002,7 +2116,7 @@ func run(cfg *config) error {
 		Session:      &sess,
 		Binding:      bindingOrNil,
 		Env:          env,
-		NonMetaTools: append(append(append([]tool.Tool{}, sandboxTools...), mcpTools...), sidecarTools...),
+		NonMetaTools: append(append(append(append([]tool.Tool{}, sandboxTools...), mcpTools...), sidecarTools...), browserTools...),
 		Logger:       logr.FromSlogHandler(slog.Default().Handler()),
 	})
 	mergedTools := assembled.Tools
@@ -3138,6 +3252,21 @@ func run(cfg *config) error {
 		// is reported there directly so the user learns of it even if the model
 		// does not relay the advisory.
 		loop.ToolRefresher = newSidecarToolRefresher(c, sessKey, mcpProbeFunc, bootSynthedSidecars, provenanceState, statusPatcher, mcpSessionCache, sidecarNoticeSink(loop, sessKey))
+	}
+	// The same for browser toolboxes. A browser pod is recreated by the operator
+	// under a new address after an eviction or a node drain, and one the
+	// operator has recorded as failed never gets an address at all; without a
+	// refresher the runner would keep tools pointed at the old pod and the agent
+	// would never be told the browser is gone. Armed whenever the session has a
+	// browser toolbox, and chained with the sidecar refresher when both exist:
+	// the loop has one refresher slot.
+	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
+		browserRefresher := newBrowserToolRefresher(c, sessKey, synthBrowser, bootSynthedBrowsers, sidecarNoticeSink(loop, sessKey))
+		if loop.ToolRefresher != nil {
+			loop.ToolRefresher = chainToolRefreshers(sessKey, loop.ToolRefresher, browserRefresher)
+		} else {
+			loop.ToolRefresher = browserRefresher
+		}
 	}
 
 	// SERVE-ONLY: everything above this line is the runner's privileged core —
