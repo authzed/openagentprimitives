@@ -275,6 +275,13 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 			return errResult("invalid arguments: %v", err), nil
 		}
 	}
+	if isActingOp(t.op) {
+		reviewed, refusal, ok := t.reviewedContext(ctx, raw)
+		if !ok {
+			return refusal, nil
+		}
+		return t.act(ctx, reviewed, a.Ref, a.Text, a.Key, a.Option), nil
+	}
 	switch t.op {
 	case "navigate":
 		if a.URL == "" {
@@ -297,21 +304,33 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 		return t.waitFor(ctx, a.Text, a.Ref, a.TimeoutSeconds), nil
 	case "query_logins":
 		return t.queryLogins(a.Filter, a.Host, a.Page), nil
-	case "type":
-		return t.afterAct(ctx, t.typeInto(ctx, a.Ref, a.Text)), nil
-	case "click":
-		return t.afterAct(ctx, t.click(ctx, a.Ref)), nil
-	case "press":
-		return t.afterAct(ctx, t.press(ctx, a.Key)), nil
-	case "select":
-		return t.afterAct(ctx, t.selectOption(ctx, a.Ref, a.Option)), nil
-	case "submit":
-		return t.afterAct(ctx, t.submit(ctx, a.Ref)), nil
 	case requestHumanStepOp:
 		return t.requestHumanStep(ctx, a.Kind, a.Prompt, a.Ref), nil
 	default:
 		return errResult("unknown browser tool %q", t.op), nil
 	}
+}
+
+// act runs one acting op. The op runs under reviewed, whose critical sections
+// first confirm the page still matches what was reviewed; the after-action
+// work runs under ctx, since the action itself changes the page.
+func (t *browserTool) act(ctx, reviewed context.Context, ref, text, key, option string) agenttool.Result {
+	var res agenttool.Result
+	switch t.op {
+	case "type":
+		res = t.typeInto(reviewed, ref, text)
+	case "click":
+		res = t.click(reviewed, ref)
+	case "press":
+		res = t.press(reviewed, key)
+	case "select":
+		res = t.selectOption(reviewed, ref, option)
+	case "submit":
+		res = t.submit(reviewed, ref)
+	default:
+		return errResult("unknown browser tool %q", t.op)
+	}
+	return t.afterAct(ctx, res)
 }
 
 // StateCapturer is implemented by a browser tool whose toolbox is `persistent`:

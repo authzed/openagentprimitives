@@ -1,0 +1,162 @@
+package browser
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+
+	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
+)
+
+// ReviewableAction is implemented by a browser tool whose acting calls are
+// reviewed before they run (the runner's browser action review hook).
+//
+// The review and the action are separate steps — the review may wait minutes
+// for a person — so the page can change in between. The tool closes that gap
+// itself: the reviewer records the facts it judged for the call
+// (ExpectReviewed), and when the call runs the tool re-reads them inside the
+// same browser-session critical section as the action and refuses if they
+// differ. Once review is required, an acting call with no recorded review is
+// refused too.
+type ReviewableAction interface {
+	// ReviewFacts returns the facts of the action this call would take on the
+	// current page. acting is false for a call that does not act on a page
+	// (read, find, navigate…), which needs no review.
+	ReviewFacts(ctx context.Context, args json.RawMessage) (facts ActionFacts, acting bool, err error)
+	// ExpectReviewed records facts as what was judged for the call callID.
+	ExpectReviewed(callID string, facts ActionFacts)
+	// RequireReview makes every acting call of this tool's browser session
+	// refuse to run without a recorded review.
+	RequireReview()
+}
+
+var _ ReviewableAction = (*browserTool)(nil)
+
+// reviewState is a browser session's record of reviewed calls.
+type reviewState struct {
+	mu       sync.Mutex
+	required bool
+	expected map[string]ActionFacts
+}
+
+func (r *reviewState) require() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.required = true
+}
+
+func (r *reviewState) expect(callID string, f ActionFacts) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.expected == nil {
+		r.expected = map[string]ActionFacts{}
+	}
+	r.expected[callID] = f
+}
+
+// take returns and forgets the review recorded for callID. required reports
+// whether this session requires one at all.
+func (r *reviewState) take(callID string) (f ActionFacts, ok, required bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, ok = r.expected[callID]
+	delete(r.expected, callID)
+	return f, ok, r.required
+}
+
+// reviewArgs are the arguments of an acting call a review reads.
+type reviewArgs struct {
+	Ref    string `json:"ref"`
+	Text   string `json:"text"`
+	Key    string `json:"key"`
+	Option string `json:"option"`
+}
+
+// ReviewFacts implements ReviewableAction.
+func (t *browserTool) ReviewFacts(ctx context.Context, raw json.RawMessage) (ActionFacts, bool, error) {
+	if !isActingOp(t.op) {
+		return ActionFacts{}, false, nil
+	}
+	var a reviewArgs
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return ActionFacts{}, true, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	f, err := t.sess.ActionFacts(ctx, t.op, a.Ref, a.Key)
+	if err != nil {
+		return ActionFacts{}, true, err
+	}
+	f.Value = reviewValue(t.op, a)
+	return f, true, nil
+}
+
+func reviewValue(op string, a reviewArgs) string {
+	switch op {
+	case "type":
+		return a.Text
+	case "select":
+		return a.Option
+	default:
+		return ""
+	}
+}
+
+// ExpectReviewed implements ReviewableAction.
+func (t *browserTool) ExpectReviewed(callID string, f ActionFacts) { t.sess.review.expect(callID, f) }
+
+// RequireReview implements ReviewableAction.
+func (t *browserTool) RequireReview() { t.sess.review.require() }
+
+// errPageChanged is the refusal when the page no longer matches what was
+// reviewed. Nothing was done.
+var errPageChanged = errors.New("the page changed after this action was reviewed, so it was not taken; read the page again and retry")
+
+// errNotReviewed is the refusal for an acting call nobody reviewed.
+var errNotReviewed = errors.New("this action was not reviewed before it ran, so it was not taken")
+
+// reviewedContext returns the context an acting call runs its operation with:
+// one whose every critical section first re-reads the target's facts and
+// refuses if they no longer match what was reviewed. ok=false is a refusal,
+// already formatted as the call's result.
+func (t *browserTool) reviewedContext(ctx context.Context, raw json.RawMessage) (context.Context, agenttool.Result, bool) {
+	expected, found, required := t.sess.review.take(agenttool.CallIDFrom(ctx))
+	if !required {
+		return ctx, agenttool.Result{}, true
+	}
+	if !found {
+		return ctx, errResult("%v", errNotReviewed), false
+	}
+	var a reviewArgs
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return ctx, errResult("invalid arguments: %v", err), false
+		}
+	}
+	op := t.op
+	return withActionCheck(ctx, func(c context.Context) error {
+		current, err := t.sess.actionFactsLocked(c, op, a.Ref, a.Key)
+		if err != nil {
+			return fmt.Errorf("%w (%v)", errPageChanged, err)
+		}
+		if !current.SameTarget(expected) {
+			return errPageChanged
+		}
+		return nil
+	}), agenttool.Result{}, true
+}
+
+type actionCheckKey struct{}
+
+// withActionCheck makes every Session.do run under ctx call check first,
+// inside the critical section, before the operation's own function.
+func withActionCheck(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, actionCheckKey{}, check)
+}
+
+func actionCheckFrom(ctx context.Context) func(context.Context) error {
+	f, _ := ctx.Value(actionCheckKey{}).(func(context.Context) error)
+	return f
+}

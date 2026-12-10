@@ -48,6 +48,9 @@ type Session struct {
 	gateURL string
 	token   string
 
+	// review records the acting calls reviewed before they run (review.go).
+	review reviewState
+
 	// newAllocator creates the chromedp allocator for parent. Overridable only
 	// for tests; production always dials the gate's /json/version with the token.
 	newAllocator func(parent context.Context) (context.Context, context.CancelFunc)
@@ -240,6 +243,13 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 	// into the chromedp run, which is parented on the long-lived browser ctx.
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
+	// A reviewed acting call re-checks, inside this same critical section and
+	// before acting, that the page still shows what was reviewed (review.go).
+	if check := actionCheckFrom(ctx); check != nil {
+		if err := check(runCtx); err != nil {
+			return err
+		}
+	}
 	return fn(runCtx)
 }
 

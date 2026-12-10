@@ -407,6 +407,10 @@ func (l *Loop) executeToolContained(
 	// exit including a panic, is what keeps that leak unrepresentable.
 	ctx, releaseProbes := toolguard.WithProbeLedger(ctx)
 	defer releaseProbes()
+	// The call's id rides the context into the tool, so a tool can match the
+	// call it runs to what a pre-call hook recorded for it (a browser action's
+	// review, say).
+	ctx = tool.WithCallID(ctx, useID)
 
 	host := newRunnerHost(l, hostSession{
 		Namespace: sess.Namespace,
