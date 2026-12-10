@@ -28,147 +28,214 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/platform/workspacekinds/git"
 )
 
+const (
+	fixtureNamespace = "team"
+	fixtureLocator   = "https://example.com/repo.git"
+	fixtureRevision  = "main"
+	fixtureImage     = "alpine/git:2.47"
+	fixtureJobSA     = "ap-snapshotter"
+)
+
+// workspaceFixture is a session bound to a ready git workspace source, the
+// AgentClass that binds it, and a scheme that knows both and Jobs.
+func workspaceFixture(t *testing.T, sessionName string) (*runtime.Scheme, *v1.AgentSession, *v1.AgentClass) {
+	t.Helper()
+	s := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(s))
+	require.NoError(t, batchv1.AddToScheme(s))
+	session := &v1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: sessionName, Namespace: fixtureNamespace, UID: types.UID("uid1")},
+		Spec:       v1.AgentSessionSpec{Class: "demo-class"},
+	}
+	session.Status.ResolvedWorkspaceSource = &v1.ResolvedWorkspaceSource{
+		Kind: "git", Locator: fixtureLocator, Revision: fixtureRevision, OverlayCut: true,
+		ReconcileImage: fixtureImage, ReconcileServiceAccount: fixtureJobSA,
+	}
+	class := &v1.AgentClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-class", Namespace: fixtureNamespace},
+		Spec: v1.AgentClassSpec{
+			SystemPrompt:    v1.PromptSource{Inline: "you are an agent"},
+			WorkspaceSource: &v1.AgentClassWorkspaceSourceRef{Ref: "demo-source"},
+		},
+	}
+	return s, session, class
+}
+
+// runWorkspaceTools runs the runner's real sync_workspace and apply_workspace
+// tools for session and returns each tool's result and every Job they sent to
+// the API server. Created Jobs are stored already succeeded so the tools' poll
+// returns at once.
+func runWorkspaceTools(t *testing.T, s *runtime.Scheme, session *v1.AgentSession) ([]tool.Result, []*batchv1.Job) {
+	t.Helper()
+	var created []*batchv1.Job
+	runnerClient := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if job, ok := obj.(*batchv1.Job); ok {
+				created = append(created, job.DeepCopy())
+				job.Status.Succeeded = 1
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}).Build()
+	sessCtx := &tool.SessionContext{
+		Namespace: session.Namespace, Name: session.Name, AgentSessionUID: session.UID, K8sClient: runnerClient,
+	}
+	overlayPVC := podspec.WorkspaceClaimName(session)
+	tools := []tool.Tool{
+		meta.NewSyncWorkspace("git", fixtureLocator, fixtureRevision, "/workspace", overlayPVC, fixtureImage, fixtureJobSA),
+		meta.NewApplyWorkspace("git", fixtureLocator, fixtureRevision, "/workspace", overlayPVC,
+			v1.PassthroughCredentialSecretName(session.Name), fixtureImage, fixtureJobSA),
+	}
+	var results []tool.Result
+	for _, tl := range tools {
+		res, err := tl.Execute(context.Background(), nil, sessCtx)
+		require.NoError(t, err, "%s must not return a Go error", tl.Name())
+		results = append(results, res)
+	}
+	return results, created
+}
+
+// jobRules returns the batch/jobs rules of the session's Role, split into the
+// ones that pin resourceNames and the ones that grant get or delete without a
+// pin (which would reach every Job in the namespace).
+func jobRules(t *testing.T, session *v1.AgentSession, class *v1.AgentClass) (pinned []string, unpinnedGetDelete bool, runnerUser string) {
+	t.Helper()
+	sa, role, _, _, _ := agentsession.BuildRunnerRBAC(session, class, "tok", nil, nil, "", "", "", "", "", "", nil)
+	for _, rule := range role.Rules {
+		if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "batch" {
+			continue
+		}
+		if len(rule.ResourceNames) > 0 {
+			pinned = append(pinned, rule.ResourceNames...)
+			continue
+		}
+		for _, verb := range rule.Verbs {
+			if verb == "get" || verb == "delete" {
+				unpinnedGetDelete = true
+			}
+		}
+	}
+	return pinned, unpinnedGetDelete, "system:serviceaccount:" + session.Namespace + ":" + sa.Name
+}
+
+func admit(t *testing.T, w *Webhook, username string, job *batchv1.Job) admission.Response {
+	t.Helper()
+	raw, err := json.Marshal(job)
+	require.NoError(t, err)
+	return w.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Operation: admissionv1.Create, Namespace: job.Namespace,
+		UserInfo: authenticationv1.UserInfo{Username: username},
+		Object:   runtime.RawExtension{Raw: raw},
+	}})
+}
+
 // Three parties name a session's reconcile Jobs: the runner creates them, the
 // session's Role pins the runner's get and delete to them, and this webhook
 // admits a runner's Job only under them. Each side is driven for real here
 // (the tool's own Execute, BuildRunnerRBAC, Handle) rather than compared
 // through the naming function, so a side that goes back to building the name
-// itself fails this test for exactly the sessions whose names need shortening.
+// itself fails this test.
 func TestRunnerJobNameIsTheOneTheRoleAndWebhookAccept(t *testing.T) {
-	const (
-		namespace = "team"
-		locator   = "https://example.com/repo.git"
-		revision  = "main"
-		image     = "alpine/git:2.47"
-		jobSA     = "ap-snapshotter"
-	)
 	cases := []struct {
 		name        string
 		sessionName string
 	}{
 		{name: "short session name: the Job the runner creates is admitted and pinned", sessionName: "demo-session"},
-		{name: "54-byte session name, the longest whose apply Job fits unshortened: admitted and pinned", sessionName: strings.Repeat("a", 54)},
-		{name: "55-byte session name, apply Job shortened and sync Job not: admitted and pinned", sessionName: strings.Repeat("a", 55)},
-		{name: "56-byte session name, both Jobs shortened: admitted and pinned", sessionName: strings.Repeat("a", 56)},
-		{name: "63-byte session name, the longest a session may have: admitted and pinned", sessionName: strings.Repeat("a-", 31) + "z"},
+		{name: "45-byte session name: admitted and pinned", sessionName: strings.Repeat("a", 45)},
+		{
+			name:        "54-byte session name, the longest a new session may have: admitted and pinned",
+			sessionName: strings.Repeat("a-", v1.AgentSessionNameMaxLength/2-1) + "az",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := runtime.NewScheme()
-			require.NoError(t, v1.AddToScheme(s))
-			require.NoError(t, batchv1.AddToScheme(s))
+			require.LessOrEqual(t, len(tc.sessionName), v1.AgentSessionNameMaxLength)
+			s, session, class := workspaceFixture(t, tc.sessionName)
 
-			session := &v1.AgentSession{
-				ObjectMeta: metav1.ObjectMeta{Name: tc.sessionName, Namespace: namespace, UID: types.UID("uid1")},
-				Spec:       v1.AgentSessionSpec{Class: "demo-class"},
-			}
-			session.Status.ResolvedWorkspaceSource = &v1.ResolvedWorkspaceSource{
-				Kind: "git", Locator: locator, Revision: revision, OverlayCut: true,
-				ReconcileImage: image, ReconcileServiceAccount: jobSA,
-			}
-			class := &v1.AgentClass{
-				ObjectMeta: metav1.ObjectMeta{Name: "demo-class", Namespace: namespace},
-				Spec: v1.AgentClassSpec{
-					SystemPrompt:    v1.PromptSource{Inline: "you are an agent"},
-					WorkspaceSource: &v1.AgentClassWorkspaceSourceRef{Ref: "demo-source"},
-				},
-			}
-
-			// The runner's client: every Job it creates is recorded as sent,
-			// and stored already succeeded so the tool's poll returns at once.
-			var created []*batchv1.Job
-			runnerClient := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
-				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if job, ok := obj.(*batchv1.Job); ok {
-						created = append(created, job.DeepCopy())
-						job.Status.Succeeded = 1
-					}
-					return c.Create(ctx, obj, opts...)
-				},
-			}).Build()
-			sessCtx := &tool.SessionContext{
-				Namespace: namespace, Name: tc.sessionName, AgentSessionUID: session.UID, K8sClient: runnerClient,
-			}
-			overlayPVC := podspec.WorkspaceClaimName(session)
-			tools := []tool.Tool{
-				meta.NewSyncWorkspace("git", locator, revision, "/workspace", overlayPVC, image, jobSA),
-				meta.NewApplyWorkspace("git", locator, revision, "/workspace", overlayPVC,
-					v1.PassthroughCredentialSecretName(tc.sessionName), image, jobSA),
-			}
-			for _, tl := range tools {
-				res, err := tl.Execute(context.Background(), nil, sessCtx)
-				require.NoError(t, err, "%s must not return a Go error", tl.Name())
-				require.False(t, res.IsError, "%s: %s", tl.Name(), res.Content)
+			results, created := runWorkspaceTools(t, s, session)
+			for _, res := range results {
+				require.False(t, res.IsError, "%s", res.Content)
 			}
 			require.Len(t, created, 2, "one Job each for sync_workspace and apply_workspace")
 
-			sa, role, _, _, _ := agentsession.BuildRunnerRBAC(session, class, "tok", nil, nil, "", "", "", "", "", "", nil)
-			var pinned []string
-			for _, rule := range role.Rules {
-				if len(rule.APIGroups) == 1 && rule.APIGroups[0] == "batch" && len(rule.ResourceNames) > 0 {
-					pinned = append(pinned, rule.ResourceNames...)
-				}
-			}
+			pinned, unpinned, runner := jobRules(t, session, class)
+			assert.False(t, unpinned, "get and delete must never be granted unpinned")
 
 			w := New(fake.NewClientBuilder().WithScheme(s).WithObjects(session).Build(), admission.NewDecoder(s))
-			runner := "system:serviceaccount:" + namespace + ":" + sa.Name
 			var names []string
 			for _, job := range created {
 				names = append(names, job.Name)
 				assert.Empty(t, validation.IsDNS1123Subdomain(job.Name), "Job %q must be a valid Job name", job.Name)
 				assert.LessOrEqual(t, len(job.Name), validation.LabelValueMaxLength,
 					"Job %q must fit the label the Job controller stamps on its pods", job.Name)
-
-				raw, err := json.Marshal(job)
-				require.NoError(t, err)
-				resp := w.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
-					Operation: admissionv1.Create, Namespace: namespace,
-					UserInfo: authenticationv1.UserInfo{Username: runner},
-					Object:   runtime.RawExtension{Raw: raw},
-				}})
+				resp := admit(t, w, runner, job)
 				assert.True(t, resp.Allowed, "the webhook must admit the runner's own Job %q: %v", job.Name, resp.Result)
 			}
+			assert.ElementsMatch(t, []string{"ws-sync-" + tc.sessionName, "ws-apply-" + tc.sessionName}, names,
+				"the Job names are the plain concatenation, unchanged from before")
 			assert.ElementsMatch(t, names, pinned,
 				"the Role must pin get and delete to exactly the names the runner creates")
 		})
 	}
 }
 
-// A runner may create only its own two Jobs. Once a long session name is
-// shortened, the bare concatenation is no longer one of them, and neither is
-// another session's shortened name.
-func TestLongSessionNameAdmitsOnlyItsOwnBoundedJobNames(t *testing.T) {
-	const namespace = "team"
-	sessionName := strings.Repeat("a", 59) + "-one"
-	s := runtime.NewScheme()
-	require.NoError(t, v1.AddToScheme(s))
-	require.NoError(t, batchv1.AddToScheme(s))
-	session := &v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: sessionName, Namespace: namespace, UID: types.UID("uid1")}}
-	session.Status.ResolvedWorkspaceSource = &v1.ResolvedWorkspaceSource{
-		Kind: "git", Locator: "https://example.com/repo.git", Revision: "main", OverlayCut: true,
-	}
-	w := New(fake.NewClientBuilder().WithScheme(s).WithObjects(session).Build(), admission.NewDecoder(s))
-
+// A session named past the limit (created while it was 63) has no reconcile
+// Job name. Its runner's tools fail with a message that states the limit and
+// create nothing, its Role grants no get or delete on Jobs at all, and the
+// webhook admits no Job for it: neither the plain concatenation it used to
+// try, nor the name of the shorter session its shortened name once equalled.
+func TestSessionNamedPastTheLimitCannotReachAnyWorkspaceJob(t *testing.T) {
 	cases := []struct {
-		name    string
-		jobName string
+		name        string
+		sessionName string
+		denied      []string
 	}{
-		{name: "unbounded sync concatenation: denied", jobName: "ws-sync-" + sessionName},
-		{name: "unbounded apply concatenation: denied", jobName: "ws-apply-" + sessionName},
-		{name: "bare truncation without the hash: denied", jobName: ("ws-sync-" + sessionName)[:63]},
-		{name: "sibling session sharing the kept prefix: denied", jobName: "ws-sync-" + strings.Repeat("a", 46) + "-00000000"},
+		{
+			name:        "55-byte session: tools refuse, nothing pinned, the sibling's apply Job denied",
+			sessionName: strings.Repeat("a", 55),
+			denied: []string{
+				"ws-sync-" + strings.Repeat("a", 55),
+				"ws-apply-" + strings.Repeat("a", 55),
+				// The plain apply Job of the 54-byte session the shortened name
+				// collided with; that session is allowed, its Job is its own.
+				"ws-apply-" + strings.Repeat("a", 45) + "-18ba463b",
+			},
+		},
+		{
+			name:        "56-byte session: tools refuse, nothing pinned, the old shortened sync name denied",
+			sessionName: strings.Repeat("a", 56),
+			denied: []string{
+				"ws-sync-" + strings.Repeat("a", 46) + "-b5ee638b",
+				"ws-sync-" + strings.Repeat("a", 55),
+			},
+		},
+		{
+			name:        "63-byte session, the old limit: tools refuse, nothing pinned, plain names denied",
+			sessionName: strings.Repeat("a", 60) + "-zz",
+			denied:      []string{"ws-sync-" + strings.Repeat("a", 60) + "-zz", ("ws-apply-" + strings.Repeat("a", 60) + "-zz")[:63]},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := json.Marshal(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: tc.jobName, Namespace: namespace}})
-			require.NoError(t, err)
-			resp := w.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
-				Operation: admissionv1.Create, Namespace: namespace,
-				UserInfo: authenticationv1.UserInfo{Username: "system:serviceaccount:" + namespace + ":" + sessionName + "-runner-sa"},
-				Object:   runtime.RawExtension{Raw: raw},
-			}})
-			require.False(t, resp.Allowed)
-			assert.Contains(t, resp.Result.Message, "only its own workspace reconcile Jobs")
+			s, session, class := workspaceFixture(t, tc.sessionName)
+
+			results, created := runWorkspaceTools(t, s, session)
+			for _, res := range results {
+				assert.True(t, res.IsError, "the tool must fail, not report success: %s", res.Content)
+				assert.Contains(t, res.Content, "at most 54", "the failure must state the limit")
+			}
+			assert.Empty(t, created, "no Job may be created under a name the Role and webhook do not hold")
+
+			pinned, unpinned, runner := jobRules(t, session, class)
+			assert.Empty(t, pinned, "there is no Job name to pin")
+			assert.False(t, unpinned, "an unpinned get/delete would reach every Job in the namespace")
+
+			w := New(fake.NewClientBuilder().WithScheme(s).WithObjects(session).Build(), admission.NewDecoder(s))
+			for _, name := range tc.denied {
+				resp := admit(t, w, runner, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace}})
+				assert.False(t, resp.Allowed, "Job %q must be denied", name)
+				assert.Contains(t, resp.Result.Message, "at most 54")
+			}
 		})
 	}
 }

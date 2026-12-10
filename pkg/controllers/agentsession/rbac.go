@@ -356,8 +356,12 @@ func BuildRunnerRBAC(
 		// operator-derived session template; it must remain fail-closed.
 		//
 		// The two names come from the same functions the runner names its Jobs
-		// with (workspace.SyncJobName / ApplyJobName), so pinning costs nothing
-		// and the pin follows the name when a long session name is shortened.
+		// with (workspace.SyncJobName / ApplyJobName), so pinning costs nothing.
+		//
+		// A session named before the name limit was lowered has no reconcile
+		// Job name (the functions refuse it, and the runner's tools fail with
+		// that reason). It then gets NO get/delete rule: a rule with an empty
+		// resourceNames would match every Job in the namespace.
 		//
 		// SPLIT, because resourceNames cannot authorize every verb and a single
 		// pinned rule silently REFUSED the ones it cannot.
@@ -377,13 +381,17 @@ func BuildRunnerRBAC(
 		// CREATE remains unpinned because Kubernetes cannot authorize it with
 		// resourceNames. The workspacejob webhook validates the name, owner,
 		// image, ServiceAccount, volumes and commands at admission instead.
-		role.Rules = append(role.Rules,
-			rbacv1.PolicyRule{
+		syncJob, syncErr := workspace.SyncJobName(s.Name)
+		applyJob, applyErr := workspace.ApplyJobName(s.Name)
+		if syncErr == nil && applyErr == nil {
+			role.Rules = append(role.Rules, rbacv1.PolicyRule{
 				APIGroups:     []string{"batch"},
 				Resources:     []string{"jobs"},
-				ResourceNames: []string{workspace.SyncJobName(s.Name), workspace.ApplyJobName(s.Name)},
+				ResourceNames: []string{syncJob, applyJob},
 				Verbs:         []string{"get", "delete"},
-			},
+			})
+		}
+		role.Rules = append(role.Rules,
 			rbacv1.PolicyRule{
 				APIGroups: []string{"batch"},
 				Resources: []string{"jobs"},

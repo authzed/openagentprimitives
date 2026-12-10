@@ -169,12 +169,21 @@ func runWorkspaceReconcile(ctx context.Context, sess *tool.SessionContext, b wsT
 			return wsErr("workspace apply: driver " + b.kind + " does not support apply"), nil
 		}
 		cmds, err = ap.ApplyCommands(spec, b.workDir)
-		jobName = workspace.ApplyJobName(sess.Name)
 	} else {
 		cmds, err = drv.SyncCommands(spec, b.workDir)
-		jobName = workspace.SyncJobName(sess.Name)
 	}
 	if err != nil {
+		return wsErr("workspace " + op + ": " + err.Error()), nil
+	}
+	if op == "apply" {
+		jobName, err = workspace.ApplyJobName(sess.Name)
+	} else {
+		jobName, err = workspace.SyncJobName(sess.Name)
+	}
+	if err != nil {
+		// A session named before the limit was lowered: no Job name exists
+		// that the Role and webhook would accept, so refuse rather than make
+		// one up.
 		return wsErr("workspace " + op + ": " + err.Error()), nil
 	}
 

@@ -1,6 +1,7 @@
 package agentsession_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -89,4 +90,25 @@ func TestBuildRunnerRBAC_NoJobsRuleWithoutAWorkspaceSource(t *testing.T) {
 
 	assert.Nil(t, findRuleForResource(role.Rules, "batch", "jobs"),
 		"a non-workspace agent must not receive batch/jobs at all")
+}
+
+// A session named past the limit (created while it was 63) has no workspace
+// Job name. Its Role then carries no get/delete rule on Jobs at all: a pinned
+// rule with no names to pin would be an UNPINNED rule, reaching every Job in
+// the namespace. Create stays, as for every workspace-bound session; the
+// workspacejob webhook refuses every name such a runner could send.
+func TestBuildRunnerRBAC_SessionNamedPastTheLimitGetsNoJobGetOrDelete(t *testing.T) {
+	sess, ac := workspaceSession(t)
+	sess.Name = strings.Repeat("a", spiceboxv1alpha1.AgentSessionNameMaxLength+1)
+
+	_, role, _, _, _ := agentsession.BuildRunnerRBAC(sess, ac, "tok", nil, nil, "", "", "", "", "", "", nil)
+
+	for _, r := range role.Rules {
+		if !containsStr(r.APIGroups, "batch") || !containsStr(r.Resources, "jobs") {
+			continue
+		}
+		assert.Empty(t, r.ResourceNames, "there is no Job name to pin")
+		assert.NotContains(t, r.Verbs, "get", "an unpinned get would read every Job in the namespace")
+		assert.NotContains(t, r.Verbs, "delete", "an unpinned delete would reach every Job in the namespace")
+	}
 }

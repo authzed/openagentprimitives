@@ -1073,7 +1073,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// backs off exponentially and retries forever, but neither of
 			// these is something a retry can fix. IsInvalid is a permanently
 			// malformed object -- e.g. a hand-written request whose name
-			// leaves sr.Name+"-child" past the 63 characters a session name
+			// leaves sr.Name+"-child" past the characters a new session name
 			// may have (v1.AgentSessionNameMaxLength); IsForbidden is
 			// an RBAC denial of the controller's own identity, not a
 			// transient API hiccup. Route both through fail() so the request

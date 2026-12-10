@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -9,39 +10,51 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/workspacekinds"
 	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 const reconcileMountPath = "/workspace"
 
-// SyncJobName is the deterministic name of the Job that runs sync_workspace
-// for the session named sessionName: "ws-sync-<session>".
+// SyncJobName is the name of the Job that runs sync_workspace for the session
+// named sessionName: "ws-sync-<session>".
 //
-// Bounded to the 63 bytes a Job name may have (the Job controller stamps the
-// name on the Job's pods as a label). A session may itself be named with 63,
-// so the bare concatenation passes the limit for a session named with 56 or
-// more, and the API server then refuses the Job every time the tool is called.
-// A name that fits is returned as the concatenation it always was; a longer
-// one keeps a readable prefix and a hash of the whole name
-// (boundedname.Shorten).
-//
-// Three parties have to agree on this name, and each must take it from here
-// rather than rebuild it: the runner, which creates the Job and polls it; the
+// Three parties have to agree on this name, and each takes it from here rather
+// than building it: the runner, which creates the Job and polls it; the
 // session's Role, which pins the runner's get and delete to it; and the
 // workspacejob admission webhook, which admits a runner's Job only under it.
-// One of them deriving it differently fails exactly the sessions whose names
-// needed shortening.
-func SyncJobName(sessionName string) string {
-	return boundedname.Shorten("ws-sync-"+sessionName, boundedname.LabelValueMaxLength)
+//
+// It is always the plain concatenation, never shortened. A session may be
+// created with at most v1alpha1.AgentSessionNameMaxLength bytes, which leaves
+// room for either prefix inside the 63 a Job name may have. A shortened name
+// (a prefix and a hash) would itself be the plain name of some other, shorter
+// session, and the Role and webhook would then hand that session's runner this
+// one's Job. A session named longer than the limit (one created while it was
+// higher) has no reconcile Job name at all: the error says why, and no party
+// may make one up.
+func SyncJobName(sessionName string) (string, error) {
+	return reconcileJobName(spiceboxv1alpha1.WorkspaceSyncJobNamePrefix, sessionName)
 }
 
-// ApplyJobName is the deterministic name of the Job that runs apply_workspace
-// for the session named sessionName: "ws-apply-<session>". Bounded the same
-// way as SyncJobName, for the same reason and with the same three readers; the
-// bare concatenation passes the limit for a session named with 55 or more.
-func ApplyJobName(sessionName string) string {
-	return boundedname.Shorten("ws-apply-"+sessionName, boundedname.LabelValueMaxLength)
+// ApplyJobName is the name of the Job that runs apply_workspace for the
+// session named sessionName: "ws-apply-<session>". Same three readers, same
+// rules, as SyncJobName.
+func ApplyJobName(sessionName string) (string, error) {
+	return reconcileJobName(spiceboxv1alpha1.WorkspaceApplyJobNamePrefix, sessionName)
+}
+
+// ErrSessionNameTooLongForWorkspaceJobs is returned for a session whose name
+// leaves no room for a reconcile Job name.
+var ErrSessionNameTooLongForWorkspaceJobs = errors.New("session name too long for workspace reconcile Jobs")
+
+func reconcileJobName(prefix, sessionName string) (string, error) {
+	if len(sessionName) > spiceboxv1alpha1.AgentSessionNameMaxLength {
+		return "", fmt.Errorf("%w: session %q is %d bytes; a session must be named with at most %d to sync or apply its workspace, because its reconcile Job is named %q plus the session name and a Job name may be at most %d (this session was created before that limit; start a new session to use the workspace tools)",
+			ErrSessionNameTooLongForWorkspaceJobs, sessionName, len(sessionName),
+			spiceboxv1alpha1.AgentSessionNameMaxLength, prefix, boundedname.LabelValueMaxLength)
+	}
+	return prefix + sessionName, nil
 }
 
 // BuildReconcileJob runs a workspace-source driver's sync/apply commands (argv,

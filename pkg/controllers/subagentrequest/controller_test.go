@@ -256,9 +256,10 @@ func TestBuildChild_StaysTiedToItsParentAtTheLongestNames(t *testing.T) {
 		parentName string
 	}{
 		{name: "short parent", parentName: "demo-parent"},
-		{name: "44-byte parent, the longest named in full", parentName: strings.Repeat("a", 44)},
-		{name: "45-byte parent", parentName: strings.Repeat("a", 45)},
-		{name: "63-byte parent, the longest session name", parentName: strings.Repeat("a", v1.AgentSessionNameMaxLength)},
+		{name: "35-byte parent, the longest named in full", parentName: strings.Repeat("a", 35)},
+		{name: "36-byte parent", parentName: strings.Repeat("a", 36)},
+		{name: "54-byte parent, the longest new session name", parentName: strings.Repeat("a", v1.AgentSessionNameMaxLength)},
+		{name: "63-byte parent, named under the old limit", parentName: strings.Repeat("a", 63)},
 	}
 	for _, tc := range cases {
 		for _, mode := range []string{v1.SubagentModeSingleTurn, v1.SubagentModeTask, v1.SubagentModeAttended} {

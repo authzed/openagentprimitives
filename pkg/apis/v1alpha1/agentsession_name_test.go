@@ -1,6 +1,8 @@
 package v1alpha1
 
 import (
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -23,11 +25,12 @@ func TestSubagentRequestGenerateName(t *testing.T) {
 		wantParent bool // the parent's whole name appears in the result
 	}{
 		{name: "short parent: named in full", parent: "demo-lead-0123abcd", wantParent: true},
-		{name: "43 bytes, one under the room there is: named in full", parent: strings.Repeat("a", 43), wantParent: true},
-		{name: "44 bytes, exactly the room there is: named in full", parent: strings.Repeat("a", 44), wantParent: true},
-		{name: "45 bytes, one over: prefix plus hash", parent: strings.Repeat("a", 45)},
+		{name: "34 bytes, one under the room there is: named in full", parent: strings.Repeat("a", 34), wantParent: true},
+		{name: "35 bytes, exactly the room there is: named in full", parent: strings.Repeat("a", 35), wantParent: true},
+		{name: "36 bytes, one over: prefix plus hash", parent: strings.Repeat("a", 36)},
 		{name: "49 bytes, the longest channel-minted name: prefix plus hash", parent: strings.Repeat("a", 40) + "-0123abcd"},
-		{name: "63 bytes, the longest session name: prefix plus hash", parent: strings.Repeat("a", AgentSessionNameMaxLength)},
+		{name: "54 bytes, the longest new session name: prefix plus hash", parent: strings.Repeat("a", AgentSessionNameMaxLength)},
+		{name: "63 bytes, a session named under the old limit: prefix plus hash", parent: strings.Repeat("a", 63)},
 		{
 			name:   "a delegated child delegating again: prefix plus hash",
 			parent: SubagentRequestGenerateName(strings.Repeat("a", AgentSessionNameMaxLength)) + random + DelegatedChildNameSuffix,
@@ -70,8 +73,8 @@ func TestNewClassSessionName(t *testing.T) {
 		wantPrefix string // "" when the class name has to be shortened
 	}{
 		{name: "short class: named in full", class: "demo-agent", wantPrefix: "demo-agent-"},
-		{name: "49 bytes, exactly the room there is: named in full", class: strings.Repeat("a", 49), wantPrefix: strings.Repeat("a", 49) + "-"},
-		{name: "50 bytes, one over: prefix plus hash", class: strings.Repeat("a", 50)},
+		{name: "45 bytes, exactly the room there is: named in full", class: strings.Repeat("a", 45), wantPrefix: strings.Repeat("a", 45) + "-"},
+		{name: "46 bytes, one over: prefix plus hash", class: strings.Repeat("a", 46)},
 		{name: "short dotted class: dots become dashes", class: "team.demo-agent", wantPrefix: "team-demo-agent-"},
 		{name: "100 bytes with dots: prefix plus hash, no dot", class: strings.Repeat("team.agent", 10)},
 		{name: "253 bytes, the longest a class may be named: prefix plus hash", class: strings.Repeat("a", 253)},
@@ -104,4 +107,22 @@ func TestNewClassSessionName_LongClassesSharingAPrefixStayDistinct(t *testing.T)
 	prefix := strings.Repeat("a", 60)
 
 	assert.NotEqual(t, classSessionPrefix(prefix+"-one"), classSessionPrefix(prefix+"-two"))
+}
+
+// The CRD's creation rule and AgentSessionNameMaxLength are the same limit in
+// two places: a marker on the type, which cannot name a Go constant, and the
+// constant every composer is sized against. If they part, either the platform
+// composes names its own CRD refuses, or the CRD admits names whose workspace
+// Jobs cannot be created. Both the marker and the generated CRD are checked.
+func TestAgentSessionNameRuleMatchesTheLimit(t *testing.T) {
+	assert.Equal(t, 54, AgentSessionNameMaxLength,
+		"63 (a Job name, a label value) less len(\"ws-apply-\"), the longer workspace Job prefix")
+	rule := fmt.Sprintf("oldSelf.hasValue() || self.metadata.name.size() <= %d", AgentSessionNameMaxLength)
+	message := fmt.Sprintf("metadata.name must be at most %d characters", AgentSessionNameMaxLength)
+	for _, path := range []string{"agentsession_types.go", "../../../config/crds/agentprimitives.authzed.com_agentsessions.yaml"} {
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.True(t, strings.Contains(string(raw), rule), "%s must carry the rule %q", path, rule)
+		assert.True(t, strings.Contains(string(raw), message), "%s must state %q", path, message)
+	}
 }

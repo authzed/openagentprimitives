@@ -102,9 +102,11 @@ func NewRestartPublisher(publish channelevents.PublishFunc, k8s client.Client, s
 const forkSuffixLen = 9
 
 // maxParentLen is how many bytes of the parent session's name a child's name
-// may carry before that suffix. A session name is capped at 63
+// may carry before that suffix. A new session's name is capped at 54
 // (AgentSessionNameMaxLength: it is stamped as a label value on everything the
-// session owns), so the parent's share is 54.
+// session owns, and leaves room for its workspace Job prefixes), so the
+// parent's share is 45. A parent named before the cap was lowered may be
+// longer than 54 itself; it is shortened here like any other.
 //
 // It used to be 244, sized for the 253 an object NAME allows. That let a child
 // be created and then never run: each generation adds 9 bytes, so a
@@ -115,9 +117,8 @@ const maxParentLen = spiceboxv1alpha1.AgentSessionNameMaxLength - forkSuffixLen
 // forkParentPart is the part of parent a child's name carries: all of it when
 // it leaves room for the suffix, and otherwise a readable prefix plus a hash
 // of the WHOLE parent name. The hash is what a plain cut lacked: two parents
-// sharing their first 54 bytes, restarted with the same text, would otherwise
-// be given the same child. A parent that fits is untouched, so every child
-// name that was ever usable is still computed exactly as before. The child's
+// sharing their first 45 bytes, restarted with the same text, would otherwise
+// be given the same child. A parent that fits is untouched. The child's
 // spec.forkedFrom carries the parent's name in full either way.
 func forkParentPart(parent string) string {
 	return boundedname.Shorten(parent, maxParentLen)
@@ -133,7 +134,7 @@ func forkParentPart(parent string) string {
 // AlreadyExists harmlessly.
 //
 // A parent longer than maxParentLen is shortened first (forkParentPart) so
-// the resulting name never exceeds the 63 characters a session name may have.
+// the resulting name never exceeds AgentSessionNameMaxLength.
 func deterministicForkName(parent string, cutTurn int, newText string) string {
 	parent = forkParentPart(parent)
 	h := sha256.New()
