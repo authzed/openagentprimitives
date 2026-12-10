@@ -131,7 +131,8 @@ MCP servers, validated against a toolspec.
   site `unattended` (`BrowserSite.Unattended`), which skips asking a person and
   nothing else: the grant is bound at session start through the same path an
   approval uses, is limited to the sites declared, and is recorded as an
-  authorization decision naming the toolbox
+  authorization decision naming the toolbox; it covers site access only, so a
+  class that requires an approved plan still asks for the phase
   (`pkg/agent/runner/browser_unattended.go`). A credentialed browser (default
   `persistent` when an identity is bound) captures cookies + localStorage after
   each acting call and on graceful stop into a per-session Secret — the one

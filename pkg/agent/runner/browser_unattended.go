@@ -177,6 +177,14 @@ type UnattendedGrantDeps struct {
 //
 // The grants are ordinary slot grants: they expire, are revoked and are torn
 // down with the session exactly as an approved one is.
+//
+// DO NOT extend this to clear a plan gate. An unattended site covers access to
+// the site and nothing else. A class that requires an approved plan still
+// requires one: the plan gate asks for the phase even when every site it names
+// was granted here, and that is intended. This function writes no plan-gate
+// record and wires no derived approval, and
+// TestPlanGateEnforcing_StillAsksForAPhaseWhoseSitesAreAllUnattended
+// (pkg/authz/hooks) pins the gate's side of it.
 func GrantUnattendedBrowserSites(ctx context.Context, deps UnattendedGrantDeps, toolboxes []spiceboxv1alpha1.ResolvedBrowserToolbox) error {
 	grants := UnattendedBrowserSiteGrants(toolboxes, deps.Class)
 	if len(grants) == 0 {

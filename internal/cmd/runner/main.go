@@ -2823,6 +2823,9 @@ func run(cfg *config) error {
 	// recorded as a decision naming the toolbox that granted it. Placed here
 	// because it writes through the SlotBinder just wired. A failure is not
 	// fatal: the sites simply stay ungranted, and acting on one asks a person.
+	// This grants site access only. It does not approve a plan phase: a class
+	// whose plan gate is enforcing still asks a person for the phase, whatever
+	// sites the phase names. Deliberate; see GrantUnattendedBrowserSites.
 	if err := runner.GrantUnattendedBrowserSites(rootCtx, runner.UnattendedGrantDeps{
 		Mem:               loop.Mem,
 		Writer:            loop.SlotBinder,
