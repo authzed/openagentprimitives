@@ -5,9 +5,10 @@ import (
 	"slices"
 	"strings"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"github.com/dustin/go-humanize/english"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/selection"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
@@ -42,18 +43,32 @@ type Capabilities struct {
 	// sha256:<12 hex>)" when the roster entry pins a digest. Bundled roster
 	// members are in Agents instead.
 	Subagents []string
-	// SubagentSelectors are the label selectors (spec.subagentSelector) by
-	// which a bundled AgentClass can also reach agents already on the
-	// cluster, one per class, as "<required labels>" or "<required labels>,
-	// but not <label> or <label>".
-	SubagentSelectors []string
+	// SubagentRules are the label rules (spec.subagentSelector) by which a
+	// bundled AgentClass can also reach agents already on the cluster, one
+	// per distinct rule.
+	SubagentRules []SubagentRule
+}
+
+// SubagentRule is one subagentSelector in words. An agent is reachable when
+// every Required clause holds for it and no Excluded clause does. Each clause
+// is a complete phrase about one label ("whose label team is support", "it
+// has the label restricted"), in label-key order. A renderer may leave
+// trailing clauses out, but only whole ones and only if it says so: a rule
+// shown with a clause silently missing describes a different rule.
+type SubagentRule struct {
+	Required []string
+	Excluded []string
+}
+
+func (r SubagentRule) equal(o SubagentRule) bool {
+	return slices.Equal(r.Required, o.Required) && slices.Equal(r.Excluded, o.Excluded)
 }
 
 // Empty reports whether the graph grants nothing worth listing.
 func (c Capabilities) Empty() bool {
 	return len(c.MCPServers)+len(c.SidecarToolboxes)+len(c.Toolspecs)+len(c.Network)+
 		len(c.Credentials)+len(c.Secrets)+len(c.ClusterDeps)+len(c.Agents)+
-		len(c.Subagents)+len(c.SubagentSelectors) == 0
+		len(c.Subagents)+len(c.SubagentRules) == 0
 }
 
 // SummarizeCapabilities walks root and its dependencies (parents first, so the
@@ -200,45 +215,63 @@ func (c *Capabilities) addDelegation(class *unstructured.Unstructured, bundled m
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &sel); err != nil {
 		return fmt.Errorf("spec.subagentSelector: %w", err)
 	}
-	described, err := describeSubagentSelector(&sel)
+	rule, err := describeSubagentSelector(&sel)
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(c.SubagentSelectors, described) {
-		c.SubagentSelectors = append(c.SubagentSelectors, described)
+	if !slices.ContainsFunc(c.SubagentRules, rule.equal) {
+		c.SubagentRules = append(c.SubagentRules, rule)
 	}
 	return nil
 }
 
-// describeSubagentSelector renders sel for a person: the labels a matched
-// agent must carry, in Kubernetes selector syntax, then any exclusions. An
-// exclusion is stated as the label that rules an agent out ("but not env in
-// (prod) or restricted"), each one alone, because any single one excludes.
-// A selector the cluster would refuse (see SubagentSelector.Compile) is an
-// error here too: nothing readable can be said about what it reaches.
-func describeSubagentSelector(sel *spiceboxv1alpha1.SubagentSelector) (string, error) {
-	if _, err := sel.Compile(); err != nil {
-		return "", err
+// describeSubagentSelector puts sel into words, one clause per requirement of
+// the COMPILED selector, so only what the cluster itself would accept and
+// match on is described, in the library's own order (by label key). A
+// selector the cluster would refuse (see SubagentSelector.Compile) is an
+// error: nothing true can be said about what it reaches.
+//
+// NotIn and DoesNotExist become exclusions stated as the label that rules an
+// agent out. That is exact, not a paraphrase: "env notin (prod)" matches an
+// agent with no env label at all, which is precisely "unless its label env is
+// prod".
+func describeSubagentSelector(sel *spiceboxv1alpha1.SubagentSelector) (SubagentRule, error) {
+	compiled, err := sel.Compile()
+	if err != nil {
+		return SubagentRule{}, err
 	}
-	required := metav1.LabelSelector{MatchLabels: sel.Selector.MatchLabels}
-	var excluded []string
-	for _, req := range sel.Selector.MatchExpressions {
-		switch req.Operator {
-		case metav1.LabelSelectorOpNotIn:
-			req.Operator = metav1.LabelSelectorOpIn
-		case metav1.LabelSelectorOpDoesNotExist:
-			req.Operator = metav1.LabelSelectorOpExists
+	reqs, _ := compiled.Requirements()
+	var rule SubagentRule
+	for _, req := range reqs {
+		is := fmt.Sprintf("label %s is %s", req.Key(), labelValues(req.ValuesUnsorted()))
+		has := "the label " + req.Key()
+		switch req.Operator() {
+		case selection.Equals, selection.DoubleEquals, selection.In:
+			rule.Required = append(rule.Required, "whose "+is)
+		case selection.Exists:
+			rule.Required = append(rule.Required, "which has "+has)
+		case selection.NotIn, selection.NotEquals:
+			rule.Excluded = append(rule.Excluded, "its "+is)
+		case selection.DoesNotExist:
+			rule.Excluded = append(rule.Excluded, "it has "+has)
 		default:
-			required.MatchExpressions = append(required.MatchExpressions, req)
-			continue
+			// A LabelSelector cannot express any other operator today. One
+			// that could not be worded must not be dropped from the rule.
+			return SubagentRule{}, fmt.Errorf("spec.subagentSelector: no wording for operator %q on label %q", req.Operator(), req.Key())
 		}
-		excluded = append(excluded, metav1.FormatLabelSelector(&metav1.LabelSelector{
-			MatchExpressions: []metav1.LabelSelectorRequirement{req},
-		}))
 	}
-	out := metav1.FormatLabelSelector(&required)
-	if len(excluded) > 0 {
-		out += ", but not " + strings.Join(excluded, " or ")
+	return rule, nil
+}
+
+// labelValues words a requirement's value set: "gold", "gold or silver",
+// "bronze, gold or silver". An empty label value is a legal value and is
+// named rather than shown as nothing.
+func labelValues(values []string) string {
+	words := slices.Sorted(slices.Values(values))
+	for i, w := range words {
+		if w == "" {
+			words[i] = "empty"
+		}
 	}
-	return out, nil
+	return english.WordSeries(words, "or")
 }

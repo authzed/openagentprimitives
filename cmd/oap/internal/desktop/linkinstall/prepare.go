@@ -6,6 +6,7 @@
 package linkinstall
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"errors"
@@ -288,20 +289,25 @@ func writeCapabilities(b *strings.Builder, c oap.Capabilities) {
 	for _, line := range []struct {
 		label string
 		items []string
+		// max overrides maxCapabilityRunes for this line's items.
+		max int
 	}{
-		{"MCP servers", c.MCPServers},
-		{"Sidecar toolboxes", c.SidecarToolboxes},
-		{"Sandbox tools", c.Toolspecs},
-		{"Network access", c.Network},
-		{"Credentials", c.Credentials},
-		{"Secrets you'll be asked for", c.Secrets},
-		{"Shared cluster resources", c.ClusterDeps},
-		{"Bundled agents", c.Agents},
+		{label: "MCP servers", items: c.MCPServers},
+		{label: "Sidecar toolboxes", items: c.SidecarToolboxes},
+		{label: "Sandbox tools", items: c.Toolspecs},
+		{label: "Network access", items: c.Network},
+		{label: "Credentials", items: c.Credentials},
+		{label: "Secrets you'll be asked for", items: c.Secrets},
+		{label: "Shared cluster resources", items: c.ClusterDeps},
+		{label: "Bundled agents", items: c.Agents},
 		// Delegation reaches agents the bundle does not contain, which the
 		// person approving has no other way to see, so both lines say where
 		// those agents are.
-		{"Can hand work to these agents already on your cluster", c.Subagents},
-		{"Can also hand work to any agent already on your cluster whose labels match", c.SubagentSelectors},
+		{label: "Can hand work to these agents already on your cluster", items: c.Subagents},
+		// A label rule is longer than a name and subagentRuleText has
+		// already bounded it clause by clause; cutting it again at the item
+		// cap would hide the end of a rule without saying so.
+		{label: "Can also hand work to any agent already on your cluster", items: subagentRuleTexts(c.SubagentRules), max: maxRuleRunes},
 	} {
 		if len(line.items) == 0 {
 			continue
@@ -312,7 +318,7 @@ func writeCapabilities(b *strings.Builder, c oap.Capabilities) {
 		}
 		parts := make([]string, len(shown))
 		for i, item := range shown {
-			parts[i] = sanitize(item, maxCapabilityRunes)
+			parts[i] = sanitize(item, cmp.Or(line.max, maxCapabilityRunes))
 		}
 		fmt.Fprintf(b, "\u2022 %s: %s", line.label, strings.Join(parts, "; "))
 		if more := len(line.items) - len(shown); more > 0 {
@@ -320,4 +326,78 @@ func writeCapabilities(b *strings.Builder, c oap.Capabilities) {
 		}
 		b.WriteString("\n")
 	}
+}
+
+const (
+	// maxRuleRunes caps one label rule in the dialog.
+	maxRuleRunes = 300
+	// ruleContinues ends a rule some of whose clauses did not fit, so a rule
+	// is never shown looking complete when it is not.
+	ruleContinues = " (the rule continues with more conditions not shown here)"
+	// ruleTooLong stands in for a rule whose first clause does not fit.
+	ruleTooLong = "by a label rule too long to show here (see the bundle)"
+)
+
+func subagentRuleTexts(rules []oap.SubagentRule) []string {
+	out := make([]string, len(rules))
+	for i, r := range rules {
+		out[i] = subagentRuleText(r)
+	}
+	return out
+}
+
+// subagentRuleText renders r as the end of the sentence "can also hand work
+// to any agent already on your cluster ...": the required clauses joined by
+// "and", then "unless" and the exclusions joined by "or" (any one excludes).
+// Clauses are added whole, in order, while the text stays within
+// maxRuleRunes; when one does not fit, the rest are left out and the text
+// ends with ruleContinues. Exclusions come last, so they are what a long
+// rule loses first; a rule shown without one would read as reaching more
+// agents than it does, and one shown without a requirement likewise, hence
+// the marker. A clause is never cut part-way: a label name or value shown
+// truncated would be a different label.
+func subagentRuleText(r oap.SubagentRule) string {
+	budget := maxRuleRunes - len([]rune(ruleContinues))
+	var b strings.Builder
+	used, shown := 0, 0
+	add := func(sep, clause string) bool {
+		clause = sanitize(clause, maxRuleRunes)
+		n := len([]rune(sep)) + len([]rune(clause))
+		if used+n > budget {
+			return false
+		}
+		b.WriteString(sep)
+		b.WriteString(clause)
+		used += n
+		shown++
+		return true
+	}
+	total := len(r.Required) + len(r.Excluded)
+	fits := true
+	for i, clause := range r.Required {
+		sep := ""
+		if i > 0 {
+			sep = ", and "
+		}
+		if fits = add(sep, clause); !fits {
+			break
+		}
+	}
+	for i, clause := range r.Excluded {
+		if !fits {
+			break
+		}
+		sep := ", unless "
+		if i > 0 {
+			sep = ", or "
+		}
+		fits = add(sep, clause)
+	}
+	switch {
+	case shown == 0:
+		return ruleTooLong
+	case shown < total:
+		return b.String() + ruleContinues
+	}
+	return b.String()
 }

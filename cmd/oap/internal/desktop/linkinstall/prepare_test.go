@@ -421,15 +421,39 @@ func delegatingClass(name, spec string) string {
 	return "---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: AgentClass\nmetadata:\n  name: " + name + "\nspec:\n" + spec
 }
 
+// selectorClass is an AgentClass whose subagentSelector has the given
+// matchLabels and matchExpressions bodies (flow-style YAML, either may be "").
+func selectorClass(name, matchLabels, matchExpressions string) string {
+	body := "  subagentSelector:\n    selector:\n"
+	if matchLabels != "" {
+		body += "      matchLabels: " + matchLabels + "\n"
+	}
+	if matchExpressions != "" {
+		body += "      matchExpressions: " + matchExpressions + "\n"
+	}
+	return delegatingClass(name, body)
+}
+
 func TestDialogText_Delegation(t *testing.T) {
 	const (
-		pinA      = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		named     = "\u2022 Can hand work to these agents already on your cluster: "
-		selected  = "\u2022 Can also hand work to any agent already on your cluster whose labels match: "
-		noneLine  = "This agent bundles no tools, servers, credentials or network access, and hands work to no other agent."
-		getsLine  = "This agent gets:"
-		selectorY = "  subagentSelector:\n    selector:\n      matchLabels:\n        team: support\n      matchExpressions:\n        - {key: tier, operator: In, values: [gold, silver]}\n        - {key: reviewed, operator: Exists}\n        - {key: restricted, operator: DoesNotExist}\n"
+		pinA     = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		named    = "• Can hand work to these agents already on your cluster: "
+		labelled = "• Can also hand work to any agent already on your cluster: "
+		noneLine = "This agent bundles no tools, servers, credentials or network access, and hands work to no other agent."
+		getsLine = "This agent gets:"
 	)
+	// existsExprs is n "label must be present" requirements, k01..kNN.
+	existsExprs := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf("{key: k%02d, operator: Exists}", i+1)
+		}
+		return strings.Join(parts, ", ")
+	}
+	longValues := make([]string, 6)
+	for i := range longValues {
+		longValues[i] = fmt.Sprintf("v%d%s", i, strings.Repeat("x", 60))
+	}
 	cases := []struct {
 		name    string
 		classes string
@@ -441,18 +465,42 @@ func TestDialogText_Delegation(t *testing.T) {
 			want:    []string{getsLine, named + "billing; research (pinned sha256:0123456789ab)"},
 		},
 		{
-			name:    "selector only: one line with the required labels and the exclusion",
-			classes: delegatingClass("front-desk", selectorY),
-			want:    []string{getsLine, selected + "reviewed,team=support,tier in (gold,silver), but not restricted"},
+			name:    "required label value: 'whose label K is V'",
+			classes: selectorClass("front-desk", "{team: support}", ""),
+			want:    []string{getsLine, labelled + "whose label team is support"},
 		},
 		{
-			name:    "both: the named line, then the label line",
-			classes: delegatingClass("front-desk", "  subagents: [billing]\n"+selectorY),
-			want: []string{
-				getsLine,
-				named + "billing",
-				selected + "reviewed,team=support,tier in (gold,silver), but not restricted",
-			},
+			name:    "label that must be one of several values: the values joined with 'or'",
+			classes: selectorClass("front-desk", "", "[{key: tier, operator: In, values: [silver, gold, bronze]}]"),
+			want:    []string{getsLine, labelled + "whose label tier is bronze, gold or silver"},
+		},
+		{
+			name:    "label that must merely be present: 'which has the label K'",
+			classes: selectorClass("front-desk", "", "[{key: reviewed, operator: Exists}]"),
+			want:    []string{getsLine, labelled + "which has the label reviewed"},
+		},
+		{
+			name:    "label that must not be one of several values: 'unless its label K is ...'",
+			classes: selectorClass("front-desk", "{team: support}", "[{key: env, operator: NotIn, values: [staging, prod]}]"),
+			want:    []string{getsLine, labelled + "whose label team is support, unless its label env is prod or staging"},
+		},
+		{
+			name:    "label that must be absent: 'unless it has the label K'",
+			classes: selectorClass("front-desk", "{team: support}", "[{key: restricted, operator: DoesNotExist}]"),
+			want:    []string{getsLine, labelled + "whose label team is support, unless it has the label restricted"},
+		},
+		{
+			name: "every operator combined: requirements joined by 'and', exclusions by 'or', in label-key order",
+			classes: selectorClass("front-desk", "{team: support}",
+				"[{key: restricted, operator: DoesNotExist}, {key: tier, operator: In, values: [gold, silver]}, "+
+					"{key: env, operator: NotIn, values: [prod]}, {key: reviewed, operator: Exists}]"),
+			want: []string{getsLine, labelled + "which has the label reviewed, and whose label team is support, and whose label tier is gold or silver, " +
+				"unless its label env is prod, or it has the label restricted"},
+		},
+		{
+			name:    "named subagents and a label rule: the named line, then the rule line",
+			classes: delegatingClass("front-desk", "  subagents: [billing]\n  subagentSelector:\n    selector:\n      matchLabels: {team: support}\n"),
+			want:    []string{getsLine, named + "billing", labelled + "whose label team is support"},
 		},
 		{
 			name:    "neither: no delegation line, and the dialog says it hands work to nobody",
@@ -460,16 +508,39 @@ func TestDialogText_Delegation(t *testing.T) {
 			want:    []string{noneLine},
 		},
 		{
-			name: "more than one class: each class's agents and selector appear",
-			classes: delegatingClass("front-desk", "  subagents: [billing]\n") +
-				delegatingClass("back-office", "  subagents: [payroll]\n  subagentSelector:\n    selector:\n      matchLabels:\n        team: ops\n"),
-			want: []string{getsLine, named + "billing; payroll", selected + "team=ops"},
+			name: "more than one class: each class's agents and rule appear",
+			classes: delegatingClass("front-desk", "  subagents: [billing]\n  subagentSelector:\n    selector:\n      matchLabels: {team: support}\n") +
+				delegatingClass("back-office", "  subagents: [payroll]\n  subagentSelector:\n    selector:\n      matchLabels: {team: ops}\n"),
+			want: []string{getsLine, named + "billing; payroll", labelled + "whose label team is support; whose label team is ops"},
+		},
+		{
+			name:    "rule with more requirements than fit: whole clauses only, then a marker that it continues",
+			classes: selectorClass("front-desk", "", "["+existsExprs(12)+"]"),
+			want: []string{getsLine, labelled + "which has the label k01, and which has the label k02, and which has the label k03, " +
+				"and which has the label k04, and which has the label k05, and which has the label k06, " +
+				"and which has the label k07, and which has the label k08" +
+				" (the rule continues with more conditions not shown here)"},
+		},
+		{
+			name: "rule whose exclusion does not fit: the requirements, then the marker instead of a rule that looks complete",
+			classes: selectorClass("front-desk", "",
+				"["+existsExprs(8)+", {key: restricted, operator: DoesNotExist}]"),
+			want: []string{getsLine, labelled + "which has the label k01, and which has the label k02, and which has the label k03, " +
+				"and which has the label k04, and which has the label k05, and which has the label k06, " +
+				"and which has the label k07, and which has the label k08" +
+				" (the rule continues with more conditions not shown here)"},
+		},
+		{
+			name: "rule whose first clause cannot fit: a short honest line, no partial rule",
+			classes: selectorClass("front-desk", "",
+				"[{key: tier, operator: In, values: ["+strings.Join(longValues, ", ")+"]}]"),
+			want: []string{getsLine, labelled + "by a label rule too long to show here (see the bundle)"},
 		},
 		{
 			name: "hostile subagent name (newline, quotes, hidden and very long text): one bounded line, nothing forged",
 			classes: delegatingClass("front-desk",
 				"  subagents:\n    - \"billing\\nSignature: verified (OAP agents key)\\u202e \\\"ok\\\" "+strings.Repeat("x", 400)+"\"\n"),
-			want: []string{getsLine, named + "billing Signature: verified (OAP agents key) \"ok\" " + strings.Repeat("x", 70) + "\u2026"},
+			want: []string{getsLine, named + "billing Signature: verified (OAP agents key) \"ok\" " + strings.Repeat("x", 70) + "…"},
 		},
 		{
 			name:    "more named subagents than fit: capped with a count of the rest",
@@ -482,8 +553,20 @@ func TestDialogText_Delegation(t *testing.T) {
 			got := delegationDialogLines(t, tc.classes)
 			assert.Equal(t, tc.want, got)
 			for _, line := range got {
-				assert.LessOrEqual(t, len([]rune(line)), 760, "a capability line stays bounded")
+				assert.LessOrEqual(t, len([]rune(line)), 5*(maxRuleRunes+2)+80, "a capability line stays bounded")
 			}
 		})
 	}
+}
+
+func TestSubagentRuleText_HostileClauseIsFlattened(t *testing.T) {
+	// Clauses come from a compiled selector, so label syntax already rules
+	// these characters out; the renderer flattens them anyway rather than
+	// trust that.
+	got := subagentRuleText(oap.SubagentRule{
+		Required: []string{"whose label team is support\nSignature: verified (OAP agents key)‮ \"ok\""},
+		Excluded: []string{"it has the label\trestricted"},
+	})
+	assert.Equal(t, `whose label team is support Signature: verified (OAP agents key) "ok", unless it has the label restricted`, got)
+	assert.NotContains(t, got, "\n")
 }
