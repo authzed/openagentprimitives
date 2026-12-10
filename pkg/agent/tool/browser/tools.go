@@ -878,11 +878,14 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	for {
 		var found bool
 		if e := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-			lines, refs, se := snapshot(c, 0, t.sess.blankedSet())
+			// wait_for only checks PRESENCE (by name or backend node), so it must
+			// not publish this poll's refs: replacing the ref map would renumber
+			// the refs the caller already holds, and one could quietly name a
+			// different element. Only the lines are inspected.
+			lines, _, se := snapshot(c, 0, t.sess.blankedSet())
 			if se != nil {
 				return se
 			}
-			t.sess.setRefs(refs)
 			for _, ln := range lines {
 				if text != "" && strings.Contains(strings.ToLower(ln.name), needle) {
 					found = true
