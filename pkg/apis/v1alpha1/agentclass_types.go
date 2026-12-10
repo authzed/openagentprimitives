@@ -60,6 +60,23 @@ type AgentClassSpec struct {
 	// +optional
 	Description string `json:"description,omitempty"`
 
+	// Docs is a link to documentation on how to use this agent. It is shown
+	// to users where the agent is presented (the Slack Home tab) and given to
+	// the agent itself, so it can share the link when asked how to use it.
+	//
+	// The link must be safe to follow as a plain GET: https only, a dotted DNS
+	// hostname with an optional port (an IP-address literal or a bare name
+	// like "localhost" is refused; a dotted name that resolves to a private
+	// address is not, so internal docs sites work), an optional path and
+	// #fragment — and no query string, no user:password@ portion. Path and
+	// fragment are plain URL characters; anything else must be
+	// percent-encoded. See ValidateAgentClassDocs, which enforces the same
+	// shape wherever the value is read.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https://([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?(#([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?$`
+	Docs string `json:"docs,omitempty"`
+
 	// Model is optional: when omitted, the class inherits the resolved tier
 	// default model (see status.effectiveSettings.model). At least one of the
 	// class or a settings tier must supply a model before a session runs.
@@ -465,6 +482,44 @@ type ToolBundle struct {
 	// current behaviour.
 	// +optional
 	StageSkills []string `json:"stageSkills,omitempty"`
+}
+
+// BundleAgentIdentity returns the name of the AgentIdentity bundle b draws its
+// credentials from when the session runs as the agent: the bundle's own
+// agentIdentity when it names one, the class's otherwise. Empty means the
+// bundle has no identity at all.
+//
+// This is the one statement of the override rule. The runner resolves each
+// bundle's credential descriptors from the identity this names, and the
+// per-session Role grants the runner `get` on the names
+// BundleAgentIdentityOverrides returns, so the read and the grant cannot name
+// different identities.
+func (s *AgentClassSpec) BundleAgentIdentity(b ToolBundle) string {
+	if b.AgentIdentity != "" || s == nil {
+		return b.AgentIdentity
+	}
+	return s.AgentIdentity
+}
+
+// BundleAgentIdentityOverrides returns every AgentIdentity a ToolBundle of
+// this class names for itself, each once, sorted. Bundles that inherit the
+// class's identity contribute nothing; spec.agentIdentity is the caller's to
+// account for.
+//
+// Sorted and deduplicated so the per-session Role built from it is identical
+// across reconciles whatever order the bundles are listed in.
+func (s *AgentClassSpec) BundleAgentIdentityOverrides() []string {
+	if s == nil {
+		return nil
+	}
+	var names []string
+	for _, b := range s.ToolBundles {
+		if b.AgentIdentity != "" {
+			names = append(names, b.AgentIdentity)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // AgentSkill is one skill this class opts into: a local handle plus a
@@ -1946,6 +2001,58 @@ func (s *AgentClassSpec) GetOwnerCeiling() *OwnerCeiling {
 		return nil
 	}
 	return s.Authz.OwnerCeiling
+}
+
+// ResolvesCredentialsInRunner reports whether any tool this class offers
+// resolves its upstream credential inside the runner: MCPServers (auth
+// headers) and ToolBundles (sandbox env). Only then does the runner read the
+// class's AgentIdentity, and only then does the per-session Role grant it.
+// SidecarToolboxes resolve controller-side and do not count.
+//
+// The runner and the AgentSession controller MUST both gate on this one
+// predicate. When they disagreed, a sidecar-only class's runner read an
+// AgentIdentity its Role never granted, and every session failed with
+// MCPAuthResolutionFailed.
+func (s *AgentClassSpec) ResolvesCredentialsInRunner() bool {
+	if s == nil {
+		return false
+	}
+	return len(s.MCPServers) > 0 || len(s.ToolBundles) > 0
+}
+
+// ConsumesAgentIdentity reports whether anything this class offers draws a
+// credential from its class-level AgentIdentity:
+//
+//   - SidecarToolboxes, always: the controller resolves a sidecar's upstream
+//     credential from the class identity in every identityMode.
+//   - MCPServers, unless identityMode is userPassthrough, where they resolve
+//     against the session user's identity instead.
+//   - A ToolBundle that names no agentIdentity of its own, under the same
+//     userPassthrough exception. A bundle naming its own identity never
+//     touches the class one.
+//
+// It feeds only the diagnostic AgentIdentityInUse condition and gates
+// nothing. It is deliberately NOT ResolvesCredentialsInRunner, which decides
+// the runner's read and the Role grant and stays the coarser, safe superset.
+func (s *AgentClassSpec) ConsumesAgentIdentity() bool {
+	if s == nil {
+		return false
+	}
+	if len(s.SidecarToolboxes) > 0 {
+		return true
+	}
+	if s.IdentityMode == IdentityModeUserPassthrough {
+		return false
+	}
+	if len(s.MCPServers) > 0 {
+		return true
+	}
+	for _, b := range s.ToolBundles {
+		if b.AgentIdentity == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // rosterPinRE matches the one pin form a roster entry may carry. Anything

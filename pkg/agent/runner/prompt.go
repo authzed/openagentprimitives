@@ -455,6 +455,9 @@ func ComposeSystem(userPrompt string, tools []tool.Tool, skills []SkillMetadata,
 	if cfg.selfMention != "" {
 		sections = append([]capability.PromptSection{selfMentionSection(cfg.selfMention)}, sections...)
 	}
+	if cfg.docsURL != "" {
+		sections = append([]capability.PromptSection{docsLinkSection(cfg.docsURL)}, sections...)
+	}
 	for _, s := range sections {
 		// Both newlines belong to the heading: the modality blocks above end
 		// with no trailing newline, so a single one would run the first
@@ -548,6 +551,11 @@ type composeConfig struct {
 	// when it has none. Rendered as a section ahead of the capability ones.
 	// Set via WithSelfMention.
 	selfMention string
+
+	// docsURL is the class's validated documentation link, "" when it has
+	// none. Rendered as a section ahead of the capability ones. Set via
+	// WithDocsURL.
+	docsURL string
 }
 
 // WithFineGrainedInfoLeakage appends the provenance-preservation rules for the
