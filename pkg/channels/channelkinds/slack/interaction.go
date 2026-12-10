@@ -118,7 +118,7 @@ type interactionSender struct {
 	membersFingerprint string
 
 	// tickMu guards tickCancel. The request path (sendRequest → launchExpiryTicker)
-	// writes it; the applied path (sendApplied → cancelExpiryTicker) and each
+	// writes it; the applied path (sendApplied → stopExpiryTicker) and each
 	// ticker goroutine's self-cleanup read+delete it, on different goroutines —
 	// so the map is mutex-guarded (see interaction_ticker.go).
 	tickMu sync.Mutex
@@ -556,7 +556,7 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		// note to caption (only tool_approval sets PublicNote today). It
 		// periodically edits the note's deliveryRef with publicNoteBody plus an
 		// elapsed caption, and is cancelled when the interaction_applied edit
-		// for this RequestRef arrives (sendApplied → cancelExpiryTicker) or
+		// for this RequestRef arrives (sendApplied → stopExpiryTicker) or
 		// self-stops on max duration / an edit error. A skipped public note (no
 		// channel context → empty deliveryRef) has nothing to caption.
 		if p.ExpiresAt != nil && p.Audience.PublicNote && publicNote.TS != "" {
@@ -581,13 +581,16 @@ func (s *interactionSender) sendApplied(ctx context.Context, sess channelkinds.S
 	}
 
 	// The interaction is resolved: stop its public-post expiry ticker (if any)
-	// BEFORE editing any surface, so a straggler tick can't overwrite the
-	// resolved note. A no-op when no ticker was launched (only ExpiresAt +
+	// BEFORE editing any surface, and wait for it — a tick Slack has already
+	// received would otherwise land after the resolved edit and put the
+	// pending text and live buttons back on a note nothing edits again. If the
+	// ticker cannot be shown to be finished (logged by stopExpiryTicker) the
+	// resolution goes ahead regardless: the outcome must still be shown. A no-op when no ticker was launched (only ExpiresAt +
 	// PublicNote interactions have one) — covers every applied category, not just
 	// the decision path below. A decision rejection (sendRejected) deliberately
 	// does NOT cancel: a rejected click leaves the prompt pending, so the ticker
 	// must keep running.
-	s.cancelExpiryTicker(p.RequestRef)
+	s.stopExpiryTicker(p.RequestRef, logger)
 
 	if p.Category != "credential_link" {
 		return s.sendDecisionApplied(ctx, sess, p, logger)

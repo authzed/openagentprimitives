@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -880,66 +881,197 @@ func TestReshownRequestSupersedesItsEarlierNote(t *testing.T) {
 	}
 }
 
-// blockingUpdateClient is a Slack client whose chat.update blocks until it is
-// released, and ignores cancellation meanwhile — an update Slack has already
-// accepted and is still applying.
-type blockingUpdateClient struct {
+// inFlightUpdateClient models a chat.update Slack has received but not yet
+// applied, the way the real client sees it. The FIRST update blocks: Slack
+// applies it (it lands in the fake's record) only when the test releases it,
+// and that happens whether or not our side is still waiting — cancelling the
+// request context returns our call early, exactly as slack-go does, but does
+// not take the update back from Slack. Every later update goes straight
+// through.
+type inFlightUpdateClient struct {
 	*fakeSlackClient
 	entered chan struct{}
 	release chan struct{}
+	// applied is closed once Slack has applied the blocked update.
+	applied chan struct{}
+	once    sync.Once
 }
 
-func (c *blockingUpdateClient) UpdateMessageContext(ctx context.Context, channelID, ts string, opts ...slackapi.MsgOption) (string, string, string, error) {
-	select {
-	case c.entered <- struct{}{}:
-	default:
+func newInFlightUpdateClient() *inFlightUpdateClient {
+	return &inFlightUpdateClient{
+		fakeSlackClient: &fakeSlackClient{},
+		entered:         make(chan struct{}),
+		release:         make(chan struct{}),
+		applied:         make(chan struct{}),
 	}
-	<-c.release
-	return c.fakeSlackClient.UpdateMessageContext(ctx, channelID, ts, opts...)
 }
 
-// TestStoppingTheTickerWaitsForATickInFlight verifies retiring a note cannot
-// lose a race with that note's own ticker. A tick already inside its
-// chat.update when the ticker is cancelled would land after the retiring edit
-// and put "pending" back, so stopping must not return until that update has
-// finished — and must still return, reporting failure, if it never does.
-func TestStoppingTheTickerWaitsForATickInFlight(t *testing.T) {
-	fc := &blockingUpdateClient{fakeSlackClient: &fakeSlackClient{}, entered: make(chan struct{}, 1), release: make(chan struct{})}
-	s := &interactionSender{client: fc}
+func (c *inFlightUpdateClient) UpdateMessageContext(ctx context.Context, channelID, ts string, opts ...slackapi.MsgOption) (string, string, string, error) {
+	first := false
+	c.once.Do(func() { first = true })
+	if !first {
+		return c.fakeSlackClient.UpdateMessageContext(ctx, channelID, ts, opts...)
+	}
+	// Slack has the request. It applies it when released, independent of us.
+	go func() {
+		<-c.release
+		_, _, _, _ = c.fakeSlackClient.UpdateMessageContext(context.Background(), channelID, ts, opts...)
+		close(c.applied)
+	}()
+	close(c.entered)
+	select {
+	case <-c.applied:
+		return channelID, ts, "", nil
+	case <-ctx.Done():
+		return "", "", "", ctx.Err()
+	}
+}
 
-	// A ticker whose first tick is immediate, registered as launchExpiryTicker
-	// registers one.
+// startTickerInFlight starts a ticker for requestRef on note, registered as
+// launchExpiryTicker registers one but with an immediate first tick, and
+// returns once that tick is inside its update.
+func startTickerInFlight(t *testing.T, s *interactionSender, c *inFlightUpdateClient, requestRef string, note deliveryRef, actions ...slackapi.BlockElement) {
+	t.Helper()
 	tickCtx, cancel := context.WithCancel(context.Background())
 	h := &tickerHandle{cancel: cancel, done: make(chan struct{})}
-	s.tickCancel = map[string]*tickerHandle{"r1": h}
+	s.tickMu.Lock()
+	if s.tickCancel == nil {
+		s.tickCancel = map[string]*tickerHandle{}
+	}
+	s.tickCancel[requestRef] = h
+	s.tickMu.Unlock()
 	go func() {
 		defer close(h.done)
-		s.runInteractionTicker(tickCtx, deliveryRef{ChannelID: "CHAN", TS: "2.2"}, time.Now(), time.Millisecond, publicNoteCopy, logr.Discard())
+		h.uncertain = s.runInteractionTicker(tickCtx, note, time.Now(), time.Millisecond, publicNoteCopy, logr.Discard(), actions...)
 	}()
 	select {
-	case <-fc.entered:
+	case <-c.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the ticker never started an update")
 	}
+}
+
+// TestStoppingTheTickerWaitsForATickInFlight verifies retiring a note cannot
+// lose a race with that note's own ticker. A tick Slack has already received
+// would land after the retiring edit and put "pending" back, so stopping must
+// not return until that update has actually completed — not merely until our
+// side has stopped waiting for it, which cancelling the request achieves at
+// once without taking the update back from Slack.
+func TestStoppingTheTickerWaitsForATickInFlight(t *testing.T) {
+	c := newInFlightUpdateClient()
+	s := &interactionSender{client: c}
+	startTickerInFlight(t, s, c, "r1", deliveryRef{ChannelID: "CHAN", TS: "2.2"})
 
 	stopped := make(chan bool, 1)
 	go func() { stopped <- s.stopExpiryTicker("r1", logr.Discard()) }()
 	select {
 	case <-stopped:
-		t.Fatal("stopExpiryTicker returned while a tick was still inside its update")
+		t.Fatal("stopExpiryTicker returned while Slack had not yet applied the tick's update")
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	close(fc.release)
+	close(c.release)
 	select {
 	case ok := <-stopped:
-		assert.True(t, ok, "once the in-flight update finishes the ticker is known to have stopped")
+		assert.True(t, ok, "once the in-flight update completes the ticker is known to have stopped")
 	case <-time.After(5 * time.Second):
-		t.Fatal("stopExpiryTicker did not return after the in-flight update finished")
+		t.Fatal("stopExpiryTicker did not return after the in-flight update completed")
 	}
-	landed := len(fc.snapshotUpdateCalls())
+	<-c.applied
+	landed := len(c.snapshotUpdateCalls())
 	assert.Equal(t, 1, landed, "only the tick that was in flight landed")
 	time.Sleep(20 * time.Millisecond)
-	assert.Len(t, fc.snapshotUpdateCalls(), landed, "and none lands after the ticker is reported stopped")
+	assert.Len(t, c.snapshotUpdateCalls(), landed, "and none lands after the ticker is reported stopped")
 	assert.True(t, s.stopExpiryTicker("r1", logr.Discard()), "stopping a ticker that is not running is a no-op")
+}
+
+// unansweredUpdateClient never answers a chat.update; it returns only when
+// the request's own context ends, as the real client does.
+type unansweredUpdateClient struct {
+	*fakeSlackClient
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *unansweredUpdateClient) UpdateMessageContext(ctx context.Context, _, _ string, _ ...slackapi.MsgOption) (string, string, string, error) {
+	c.once.Do(func() { close(c.entered) })
+	<-ctx.Done()
+	return "", "", "", ctx.Err()
+}
+
+// TestStoppingTheTickerReportsAnUpdateSlackNeverAnswered verifies the one case
+// where waiting cannot settle the question: the tick's update ran out of time
+// without an answer, so whether Slack applied it is unknown. Stopping then
+// reports false — which makes a superseded note be recorded as not retired,
+// so the resolution settles it — and still returns within its bound.
+func TestStoppingTheTickerReportsAnUpdateSlackNeverAnswered(t *testing.T) {
+	c := &unansweredUpdateClient{fakeSlackClient: &fakeSlackClient{}, entered: make(chan struct{})}
+	s := &interactionSender{client: c}
+	tickCtx, cancel := context.WithCancel(context.Background())
+	h := &tickerHandle{cancel: cancel, done: make(chan struct{})}
+	s.tickCancel = map[string]*tickerHandle{"r1": h}
+	go func() {
+		defer close(h.done)
+		h.uncertain = s.runInteractionTicker(tickCtx, deliveryRef{ChannelID: "CHAN", TS: "2.2"}, time.Now(), time.Millisecond, publicNoteCopy, logr.Discard())
+	}()
+	select {
+	case <-c.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ticker never started an update")
+	}
+
+	started := time.Now()
+	stopped := s.stopExpiryTicker("r1", logr.Discard())
+	waited := time.Since(started)
+
+	assert.False(t, stopped, "an update that was never answered leaves the note's state unknown")
+	assert.GreaterOrEqual(t, waited, tickUpdateTimeout/2, "the in-flight update was given its time rather than cut off")
+	assert.Less(t, waited, tickerStopTimeout+time.Second, "and stopping still returned within its bound")
+}
+
+// TestSendAppliedWaitsForATickInFlight verifies resolving a request cannot be
+// overtaken by its note's ticker either. A tick Slack has already received
+// when the outcome arrives must land BEFORE the note is edited to the
+// outcome, or it would put "pending" and the live button back on a resolved
+// request that nothing edits again.
+func TestSendAppliedWaitsForATickInFlight(t *testing.T) {
+	withRealCategories(t)
+	note := deliveryRef{ChannelID: "CHAN", TS: "2.2"}
+	request := noteCarryingRequest(t, categories.ToolApproval, "U_PRESENT")
+
+	c := newInFlightUpdateClient()
+	s := &interactionSender{client: c, delivery: newInteractionDeliveryStore()}
+	s.delivery.record(request.RequestRef, nil, note)
+	s.delivery.recordRequest(request.RequestRef, request)
+	startTickerInFlight(t, s, c, request.RequestRef, note, notePromptActions(request, "default/sess-1")...)
+
+	sent := make(chan error, 1)
+	go func() {
+		_, err := s.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"),
+			interactionEnvelope(t, channelevents.KindInteractionApplied, channelevents.InteractionAppliedPayload{
+				Category: request.Category, RequestRef: request.RequestRef, Outcome: channelevents.OutcomeApproved,
+				DecidedBy: &channelevents.ExternalIdentity{Kind: identity.KindSlack, ExternalID: "U_PRESENT"},
+			}))
+		sent <- err
+	}()
+	// Give the resolution every chance to run ahead of the tick.
+	time.Sleep(100 * time.Millisecond)
+	close(c.release)
+	select {
+	case err := <-sent:
+		require.NoError(t, err, "resolve")
+	case <-time.After(10 * time.Second):
+		t.Fatal("resolution did not finish")
+	}
+	<-c.applied
+
+	var last string
+	for _, call := range c.snapshotUpdateCalls() {
+		if call.channelID == note.ChannelID && call.ts == note.TS {
+			last = unescapedBlocksJSON(t, call.opts)
+		}
+	}
+	require.NotEmpty(t, last, "the note was edited")
+	assert.Contains(t, last, "Approved", "the note's final state is the outcome")
+	assert.NotContains(t, last, `"action_id"`, "with no live button left on it")
 }
