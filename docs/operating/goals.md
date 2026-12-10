@@ -196,8 +196,10 @@ delegates, so the manager approves the hand-off along with the rest of the run.
 - Its turns and tokens count against the limits the manager approved for the
   run. It starts with what the run has left, and a run that has used its
   limits cannot delegate.
-- It cannot be handed to a person (attended mode), and the goal's managers own
-  it, so any approval it asks for goes to them.
+- The run hands over one self-contained task and waits for the result
+  (single-turn mode); it cannot hold a conversation with the other agent or
+  hand it to a person. The other agent cannot delegate again.
+- The goal's managers own it, so any approval it asks for goes to them.
 
 A resource the standing plan grants to the run is not yet granted to the agent
 it delegates to. An agent that needs one asks the goal's managers on every run.
