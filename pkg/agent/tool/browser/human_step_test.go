@@ -41,7 +41,7 @@ func (f *fakeHumanStep) RequestCode(_ context.Context, prompt string, _ BrowserS
 	return f.codeOutcome, f.codeErr
 }
 
-func (f *fakeHumanStep) Captcha(_ context.Context, prompt string, _ BrowserScreenshotCapturer) error {
+func (f *fakeHumanStep) Captcha(_ context.Context, prompt string) error {
 	f.captchaCalls++
 	f.captchaPrompt = prompt
 	return f.captchaErr
@@ -158,6 +158,10 @@ func TestRequestHumanStepCode_OutcomeMapping(t *testing.T) {
 		{name: "denied → fail-closed", outcome: HumanStepCodeOutcome{Denied: true}, wantIsError: true, wantContains: "declined"},
 		{name: "timed out → fail-closed (not a silent success)", outcome: HumanStepCodeOutcome{TimedOut: true}, wantIsError: true, wantContains: "timed out"},
 		{name: "approved but no code → fail-closed", outcome: HumanStepCodeOutcome{Approved: true, Code: ""}, wantIsError: true, wantContains: "no code"},
+		// The restart case: the person answered, the code was delivered once to
+		// a runner that is gone, and nothing kept it. The step fails and tells
+		// the agent how to proceed; it must not read as "no code was given".
+		{name: "approved, code lost in delivery → fail-closed, ask again", outcome: HumanStepCodeOutcome{Approved: true, CodeLost: true}, wantIsError: true, wantContains: "Call request_human_step again to ask for a new code"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

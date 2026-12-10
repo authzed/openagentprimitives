@@ -1,30 +1,21 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
-	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 )
 
 // browserScreenshotTestScheme builds a scheme carrying the ArtifactRender CRD
-// type. package runner (this file) cannot reuse another file's internal-test
-// scheme helper across _test.go files of the same package that declare their
-// own (see apptoolsGrantTestScheme's doc comment) — each file in this
-// package's test suite mints its own, so this one does too.
+// type, for the dispatch tests' fake client.
 func browserScreenshotTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -32,143 +23,100 @@ func browserScreenshotTestScheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
-// fakeScreenshotPutter is a minimal screenshotArtifactPutter recorder: it
-// never touches real storage, just remembers the keys/bytes it was asked to
-// Put and hands back a fixed Ref.
-type fakeScreenshotPutter struct {
-	ref   artifactstore.Ref
+// fakeScreenshotStore records what the runner hands the operator.
+type fakeScreenshotStore struct {
+	mu    sync.Mutex
 	err   error
-	calls []struct {
-		key   string
-		bytes []byte
+	calls []fakeScreenshotPut
+}
+
+type fakeScreenshotPut struct {
+	ns, session, requestRef string
+	png                     []byte
+}
+
+func (f *fakeScreenshotStore) PutInteractionScreenshot(_ context.Context, ns, session, requestRef string, png []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeScreenshotPut{ns: ns, session: session, requestRef: requestRef, png: png})
+	return f.err
+}
+
+func (f *fakeScreenshotStore) puts() []fakeScreenshotPut {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeScreenshotPut(nil), f.calls...)
+}
+
+func TestCaptureBrowserScreenshot(t *testing.T) {
+	sess := channelevents.SessionRef{Namespace: "ns", Name: "s"}
+	png := []byte("\x89PNG\r\n\x1a\nPIXELS")
+	webd := func() string { return "https://webd.example" }
+
+	cases := []struct {
+		name        string
+		store       *fakeScreenshotStore
+		noStore     bool
+		webd        func() string
+		captureErr  error
+		wantLink    bool
+		wantNote    string
+		wantCapture int
+		wantPuts    int
+	}{
+		{name: "stored through the operator: link to this request, no note",
+			store: &fakeScreenshotStore{}, webd: webd, wantLink: true, wantCapture: 1, wantPuts: 1},
+		{name: "no screenshot storage: nothing captured, a note says so",
+			noStore: true, webd: webd, wantNote: "no storage for screenshots"},
+		{name: "webd address unknown: nothing captured, a note says so",
+			store: &fakeScreenshotStore{}, wantNote: "address is not configured"},
+		{name: "capture fails: nothing stored, a note says so",
+			store: &fakeScreenshotStore{}, webd: webd, captureErr: errors.New("cdp: target closed"), wantNote: "could not be captured", wantCapture: 1},
+		{name: "store fails: no link, a note says so",
+			store: &fakeScreenshotStore{err: errors.New("operator answered 500")}, webd: webd, wantNote: "could not be saved", wantCapture: 1, wantPuts: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &Loop{WebdBaseURL: tc.webd}
+			if !tc.noStore {
+				l.ScreenshotStore = tc.store
+			}
+			cap := &fakeCapturer{png: png, err: tc.captureErr}
+			link, note := l.captureBrowserScreenshotFn(sess, cap)(context.Background(), "req-1")
+
+			assert.Equal(t, tc.wantCapture, cap.callCount())
+			if tc.wantLink {
+				assert.True(t, channelevents.ScreenshotURLNames(link, sess, "req-1"))
+				assert.Empty(t, note)
+			} else {
+				assert.Empty(t, link)
+				assert.Contains(t, note, tc.wantNote)
+			}
+			if tc.store != nil {
+				puts := tc.store.puts()
+				require.Len(t, puts, tc.wantPuts)
+				if tc.wantPuts > 0 {
+					assert.Equal(t, fakeScreenshotPut{ns: "ns", session: "s", requestRef: "req-1", png: png}, puts[0],
+						"the exact bytes, for exactly this session's request")
+				}
+			}
+		})
 	}
 }
 
-func (f *fakeScreenshotPutter) Put(_ context.Context, key string, r io.Reader) (artifactstore.Ref, error) {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return "", err
-	}
-	f.calls = append(f.calls, struct {
-		key   string
-		bytes []byte
-	}{key: key, bytes: b})
-	if f.err != nil {
-		return "", f.err
-	}
-	return f.ref, nil
-}
+func TestWithScreenshot_NoteRidesTheFieldsOnlyWithoutALink(t *testing.T) {
+	base := []channelevents.InteractionField{{Label: "Site", Value: "example.com"}}
 
-func TestStoreScreenshotArtifact_InlineVsRef(t *testing.T) {
-	scheme := browserScreenshotTestScheme(t)
-	sess := channelevents.SessionRef{Namespace: "default", Name: "s1"}
+	link, fields := withScreenshot(context.Background(), func(context.Context, string) (string, string) {
+		return "https://webd.example/interaction-screenshot?request=r&session=ns%2Fs", ""
+	}, "r", base)
+	assert.NotEmpty(t, link)
+	assert.Equal(t, base, fields)
 
-	t.Run("PNG under the 256 KiB cap is stored inline", func(t *testing.T) {
-		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		putter := &fakeScreenshotPutter{ref: "mem://should-not-be-used"}
-		deps := screenshotStoreDeps{
-			Client:        c,
-			ArtifactStore: putter,
-			SessionUID:    types.UID("sess-uid-1"),
-		}
-		small := bytes.Repeat([]byte{0xAB}, 1024) // < 256 KiB
-
-		ref, err := storeScreenshotArtifact(context.Background(), deps, sess, small)
-		require.NoError(t, err)
-		require.NotNil(t, ref)
-
-		assert.NotEmpty(t, ref.RenderName)
-		assert.NotEmpty(t, ref.ArtifactID)
-		assert.Equal(t, "image/png", ref.MIME)
-		assert.Equal(t, "page.png", ref.Filename)
-		assert.Equal(t, "current page (credential fields redacted)", ref.AltText)
-
-		var cr spiceboxv1alpha1.ArtifactRender
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: sess.Namespace, Name: ref.RenderName}, &cr),
-			"the created ArtifactRender must be readable back by the returned RenderName")
-		assert.Equal(t, ref.RenderName, cr.Name)
-		assert.Equal(t, "image", cr.Spec.Kind)
-		assert.Equal(t, small, []byte(cr.Spec.Payload), "small PNG must be inline")
-		assert.Empty(t, cr.Spec.PayloadRef, "small PNG must not set PayloadRef")
-		assert.Equal(t, ref.ArtifactID, cr.Labels["artifact.agentprimitives.authzed.com/id"])
-		assert.Empty(t, putter.calls, "artifactstore.Put must not be called for an inline-sized PNG")
-	})
-
-	t.Run("PNG over the 256 KiB cap is stored by ref", func(t *testing.T) {
-		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		putter := &fakeScreenshotPutter{ref: "mem://default/s1/screenshot.png"}
-		deps := screenshotStoreDeps{
-			Client:        c,
-			ArtifactStore: putter,
-			SessionUID:    types.UID("sess-uid-1"),
-		}
-		big := bytes.Repeat([]byte{0xCD}, 300*1024) // > 256 KiB
-
-		ref, err := storeScreenshotArtifact(context.Background(), deps, sess, big)
-		require.NoError(t, err)
-		require.NotNil(t, ref)
-		assert.Equal(t, "image/png", ref.MIME)
-
-		var cr spiceboxv1alpha1.ArtifactRender
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: sess.Namespace, Name: ref.RenderName}, &cr))
-		assert.Nil(t, cr.Spec.Payload, "big PNG must not be inlined")
-		assert.Equal(t, "mem://default/s1/screenshot.png", cr.Spec.PayloadRef, "big PNG must be stored by ref")
-
-		require.Len(t, putter.calls, 1, "artifactstore.Put must be called exactly once for an oversized PNG")
-		assert.Equal(t, big, putter.calls[0].bytes, "the exact PNG bytes must reach the artifact store")
-	})
-
-	t.Run("artifact store Put failure is returned, not swallowed", func(t *testing.T) {
-		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		putErr := errors.New("boom: store unavailable")
-		putter := &fakeScreenshotPutter{err: putErr}
-		deps := screenshotStoreDeps{
-			Client:        c,
-			ArtifactStore: putter,
-			SessionUID:    types.UID("sess-uid-1"),
-		}
-		big := bytes.Repeat([]byte{0xEF}, 300*1024)
-
-		ref, err := storeScreenshotArtifact(context.Background(), deps, sess, big)
-		require.Error(t, err)
-		assert.Nil(t, ref)
-		assert.ErrorIs(t, err, putErr)
-	})
-
-	t.Run("CR Create failure is returned, not swallowed", func(t *testing.T) {
-		createErr := errors.New("boom: create refused")
-		c := fake.NewClientBuilder().WithScheme(scheme).
-			WithInterceptorFuncs(interceptor.Funcs{
-				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					return createErr
-				},
-			}).
-			Build()
-		deps := screenshotStoreDeps{
-			Client:     c,
-			SessionUID: types.UID("sess-uid-1"),
-		}
-		small := bytes.Repeat([]byte{0x01}, 16)
-
-		ref, err := storeScreenshotArtifact(context.Background(), deps, sess, small)
-		require.Error(t, err)
-		assert.Nil(t, ref)
-	})
-
-	t.Run("deterministic name/id seams are honored", func(t *testing.T) {
-		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		deps := screenshotStoreDeps{
-			Client:        c,
-			ArtifactStore: &fakeScreenshotPutter{},
-			SessionUID:    types.UID("sess-uid-1"),
-			NewRenderName: func(session string) string { return "ar-" + session + "-fixed" },
-			NewArtifactID: func() string { return "artifact-fixed" },
-		}
-		small := bytes.Repeat([]byte{0x02}, 16)
-
-		ref, err := storeScreenshotArtifact(context.Background(), deps, sess, small)
-		require.NoError(t, err)
-		assert.Equal(t, "ar-s1-fixed", ref.RenderName)
-		assert.Equal(t, "artifact-fixed", ref.ArtifactID)
-	})
+	link, fields = withScreenshot(context.Background(), func(context.Context, string) (string, string) {
+		return "", "Not available: this installation has no storage for screenshots."
+	}, "r", base)
+	assert.Empty(t, link)
+	require.Len(t, fields, 2)
+	assert.Equal(t, screenshotUnavailableLabel, fields[1].Label)
 }

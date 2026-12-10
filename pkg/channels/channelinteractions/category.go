@@ -108,11 +108,43 @@ const (
 	SurfaceDMOnly SurfaceType = "dm_only"
 )
 
+// Private reports whether a prompt delivered by this surface is seen only by
+// the people it is addressed to. Both surfaces above are: an ephemeral is shown
+// to its one recipient and a DM is a DM. A surface added later that posts a
+// prompt where a whole channel can see it (a public note with a private review
+// step, say) must answer false, and private detail is then left off that
+// message and shown only in its private step.
+func (s SurfaceType) Private() bool {
+	switch s {
+	case SurfaceEphemeralDMFallback, SurfaceDMOnly:
+		return true
+	default:
+		return false
+	}
+}
+
 // Category describes one interaction type. Rows are PURELY declarative:
 // decision plumbing does NOT live on this struct — handlers close over their
 // dependencies and attach at process start via Bind/HandlerFor in decision.go,
 // the registry-vs-DI split used across the repo.
 type Category struct {
+	// PlanConsent permits this category to be included in a plan approval.
+	PlanConsent bool
+	// IncludesConsents permits a plan card to carry exact child requests.
+	IncludesConsents bool
+	// ChannelDecisionOnly refuses a decider the CLI process only asserts
+	// (identity.Kind.SelfAsserted: `oap session approve`'s typed approver
+	// email, `oap agent chat`'s OS-username fallback), directly or through a
+	// plan card that includes this category. Such a decider can say who
+	// decided but cannot prove it. A category whose
+	// whole point is that a specific human decided must be decided on a
+	// channel transport that authenticates that human.
+	//
+	// This is a refusal of the CLI's own path, not a bus boundary: the CLI's
+	// NATS credentials can publish any component decision, so a holder who
+	// forges a non-CLI decider still gets through. Binding the CLI decision to
+	// a verified login is the follow-up that would make it one.
+	ChannelDecisionOnly bool
 	// Name is the registry key, snake_case ("tool_approval").
 	Name string
 	// Park is the AgentSession phase this category parks the session in
@@ -122,6 +154,10 @@ type Category struct {
 	Deciders DeciderPolicy
 	// Resurface says how a pending interaction re-reaches a returning user.
 	Resurface ResurfacePolicy
+	// Response says what the decision pipe does with a free-text answer the
+	// decider typed alongside their decision. The zero value declares none, which
+	// is every category that is decided by a button alone.
+	Response ResponseHandling
 	// Surface hints how rich surfaces deliver this category's prompt.
 	Surface SurfaceType
 	// Resume says how the RUNNER wakes when this category's decision is applied.
@@ -206,6 +242,12 @@ func (c Category) Validate() error {
 	}
 	// A notice row and a prompt row are two different contracts. Branch once
 	// here rather than threading `if c.Notice` through every check.
+	if c.PlanConsent && (c.Notice || c.Deciders != DecideRequester || c.Resume != ResumeNone || c.Resurface != ResurfaceCached) {
+		return fmt.Errorf("interaction category %q: plan consent requires a cached requester decision without runner resume", c.Name)
+	}
+	if c.IncludesConsents && (c.Notice || c.Resume != ResumeApproval || c.Deciders != DecideApprovers) {
+		return fmt.Errorf("interaction category %q: composed consent requires an approver plan gate", c.Name)
+	}
 	if c.Notice {
 		return c.validateNotice()
 	}
@@ -217,6 +259,18 @@ func (c Category) Validate() error {
 	default:
 		return fmt.Errorf("interaction category %q: unknown resurface policy %q", c.Name, c.Resurface)
 	}
+	switch c.Response {
+	case ResponseNone:
+	case ResponseTransient:
+		// The answer reaches the runner on a live message timed to the applied
+		// envelope that resumes it. A category the runner does not resume on has
+		// no reader for it.
+		if c.Resume != ResumeApproval {
+			return fmt.Errorf("interaction category %q: a transient response requires an approval the runner resumes on", c.Name)
+		}
+	default:
+		return fmt.Errorf("interaction category %q: unknown response handling %d", c.Name, c.Response)
+	}
 	switch c.Surface {
 	case SurfaceEphemeralDMFallback, SurfaceDMOnly:
 	default:
@@ -224,3 +278,27 @@ func (c Category) Validate() error {
 	}
 	return nil
 }
+
+// ResponseHandling is a category's declaration of what happens to the
+// free-text answer a decider may type alongside their decision
+// (InteractionDecisionPayload.ResponseText).
+//
+// It is declared here, on the category, so the decision pipe has ONE rule to
+// apply and no consumer of a decision or of its resolution has to know which
+// categories carry a secret.
+type ResponseHandling int
+
+const (
+	// ResponseNone is the zero value: the category takes no typed answer. One
+	// sent anyway is discarded by the decision pipe before the decision is
+	// looked at, and the category is handled exactly as it was before typed
+	// answers existed.
+	ResponseNone ResponseHandling = iota
+	// ResponseTransient declares the answer sensitive and single-use: a login
+	// code, for one. It is delivered to the session's runner once, on a
+	// KindInteractionResponse message, and held nowhere else. The applied
+	// envelope, and so everything built from it (the retained resolution a
+	// re-interacting reader is shown, the interaction history, every channel
+	// surface), records only that an answer was supplied.
+	ResponseTransient
+)

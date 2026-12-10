@@ -49,6 +49,13 @@ const (
 	// AuthNone it permits POST, so use it only where the credential is carried in
 	// the request itself and there is no ambient-cookie CSRF vector.
 	AuthHandlerManaged
+	// AuthOptional: the framework authenticates the request when it carries a
+	// credential and injects the subject, and otherwise serves the route with
+	// no subject. It never challenges: no 401, no login redirect. GET/HEAD
+	// only. For a route that must answer an anonymous request exactly as it
+	// answers a refused one, so that the response reveals nothing to a link
+	// preview fetcher or anyone else not signed in.
+	AuthOptional
 )
 
 func (a AuthLevel) String() string {
@@ -63,6 +70,8 @@ func (a AuthLevel) String() string {
 		return "login-if-necessary"
 	case AuthHandlerManaged:
 		return "handler-managed"
+	case AuthOptional:
+		return "optional"
 	default:
 		return "unknown"
 	}

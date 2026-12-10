@@ -60,11 +60,19 @@ export interface SessionDetail {
 }
 
 // TimelineItem is one ordered entry of a replayed conversation from
-// GET .../messages: a user/agent message or a plan-card snapshot. Mirrors
+// GET .../messages: a message, plan-card snapshot, or session notice. Mirrors
 // chat's timelineEntry (Go).
 export type TimelineItem =
-  | { kind: "message"; role: "user" | "agent"; text: string; createdAt: string }
+  | { kind: "interaction"; interactionRequest: InteractionRequestInner; interactionApplied?: InteractionAppliedInner; createdAt: string }
+  | { kind: "opening"; opening: SessionOpening; createdAt: string }
+  | { kind: "notice"; notice: NoticeWire; createdAt: string }
+  | { kind: "message"; role: "user" | "agent"; text: string; createdAt: string; operationID?: string }
   | { kind: "plan"; plan: PlanUpdateInner; createdAt: string };
+
+export interface SessionOpening {
+  summary: string;
+  instructions: string;
+}
 
 // MessagesResponse is the GET .../messages response body: the ordered timeline
 // replayed when a conversation is opened or resynced after a reconnect.
@@ -96,6 +104,7 @@ export interface MsgAttachment {
 // reply (the runner's respond_to_user), NOT a user send — the name is a
 // historical artifact of the builtin render-event vocabulary.
 export interface UserMessagePayload {
+  delivery?: { id: string };
   session: SessionRef;
   text: string;
   attachments?: MsgAttachment[];
@@ -420,21 +429,6 @@ export interface InteractionAction {
   url?: string;
 }
 
-// InteractionScreenshot mirrors channelevents.AttachmentRef as carried on
-// InteractionRequestPayload.Screenshot: a redacted page screenshot taken at
-// the moment a browser interaction (e.g. a tool approval) was raised. Refs
-// only — the bytes are fetched same-origin via /artifact-download, gated by
-// the viewer's CheckView, same as an outbound message's attachments
-// (ChatView's artifactDownloadURL). artifactId/filename are the fields that
-// URL needs; mime/altText are display hints only.
-export interface InteractionScreenshot {
-  renderName: string;
-  artifactId?: string;
-  mime: string;
-  filename: string;
-  altText?: string;
-}
-
 // InteractionRequestInner mirrors channelevents.InteractionRequestPayload —
 // the semantic request body (Lead/Body/Fields/Excerpt/Actions/Audience) that
 // replaced the per-prompt-type kind families (tool approval, credential
@@ -450,15 +444,25 @@ export interface InteractionRequestInner {
   excerpt?: InteractionExcerpt;
   actions?: InteractionAction[];
   details?: unknown;
+  consents?: InteractionRequestInner[];
   audience: { scope: string };
   expiresAt?: string;
   interruptible?: boolean;
-  // screenshot, when set, is a redacted page screenshot taken when a browser
-  // interaction was raised (a tool approval's "what does the page look like
-  // right now"). Absent for every non-browser category and for a browser
-  // interaction whose capture failed (best-effort — see
-  // channelevents.InteractionRequestPayload.Screenshot).
-  screenshot?: InteractionScreenshot;
+  // screenshotUrl, when set, links to the redacted page screenshot taken when
+  // a browser action raised this request (channelevents.
+  // InteractionRequestPayload.ScreenshotURL). It names the request, not the
+  // image, and carries no credential: webd opens it only for someone who
+  // could decide the request, and answers everyone else "not found".
+  screenshotUrl?: string;
+}
+
+// InteractionScreenshotPayload is the server's per-viewer offer of a request's
+// screenshot link (chat's interactionScreenshotMsg). It is sent only to a tab
+// whose viewer could decide the request; the shared interaction_request frame
+// never carries the link.
+export interface InteractionScreenshotPayload {
+  requestRef: string;
+  url: string;
 }
 
 // InteractionRequestPayload mirrors builtin.MsgInteractionRequest
@@ -509,7 +513,7 @@ export interface ExternalIdentity {
 // click (the clicker lacked standing, the prompt was already resolved by
 // someone else, a category mismatch, or the bound handler failed — e.g. a
 // tool_approval grant-write error). class is machine-readable:
-// "not_authorized" | "already_resolved" | "handler_error" |
+// "not_authorized" | "already_resolved" | "expired" | "handler_error" |
 // "category_mismatch". originalDecider/originalOutcome are set only for the
 // already_resolved class, naming who actually resolved it.
 export interface InteractionDecisionRejectedInner {
@@ -537,6 +541,7 @@ export interface InteractionDecisionRejectedPayload {
 // arrive as the fallback variant below and are ignored (not an error: they're
 // simply outside v1's rendered vocabulary, not a malformed frame).
 export type ChatFrame =
+  | { type: "session_opening"; session: SessionRef; payload: { session: SessionRef; opening: SessionOpening } }
   | { type: "user_message"; session: SessionRef; payload: UserMessagePayload }
   | { type: "user_echo"; session: SessionRef; payload: UserEchoPayload }
   | { type: "notification"; session: SessionRef; payload: NotificationPayload }
@@ -553,6 +558,7 @@ export type ChatFrame =
   | { type: "interaction_request"; session: SessionRef; payload: InteractionRequestPayload }
   | { type: "interaction_applied"; session: SessionRef; payload: InteractionAppliedPayload }
   | { type: "interaction_decision_rejected"; session: SessionRef; payload: InteractionDecisionRejectedPayload }
+  | { type: "interaction_screenshot"; session: SessionRef; payload: InteractionScreenshotPayload }
   | { type: "tool_session_event"; session: SessionRef; payload: ToolSessionEventPayload }
   | { type: "tool_session_delta"; session: SessionRef; payload: ToolSessionDeltaPayload }
   | { type: string; session: SessionRef; payload?: unknown };
@@ -569,9 +575,11 @@ export type ChatLineRole =
   | "plan"
   | "interaction"
   | "notice"
+  | "opening"
   | "toolSession";
 
 export interface ChatLine {
+  operationId?: string;
   id: string;
   role: ChatLineRole;
   text: string;
@@ -599,6 +607,7 @@ export interface ChatLine {
   // tone-styled card. Unlike `interactionRequest` it is never updated in place
   // — a notice is terminal by construction (nothing decides it).
   notice?: NoticeWire;
+  opening?: SessionOpening;
   // queued is set on a role==="user" line sent while the agent was already
   // working the current turn: it POSTed immediately (the P1a backend holds it
   // server-side), but MessageList renders it grayed with a "Queued" label

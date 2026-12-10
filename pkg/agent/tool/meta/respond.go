@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/deliveries"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/sandbox"
@@ -23,6 +24,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
+	"github.com/authzed/openagentprimitives/pkg/channels/delivery"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 )
@@ -36,11 +38,22 @@ const defaultMaxAttachments = 10
 // memory client. Capabilities and ChannelKind shape the JSON schema and
 // description so the model sees an honest description of what's supported.
 type RespondConfig struct {
-	Capabilities      []string // {"text","markdown","asset:text/html",...}
-	ChannelKind       string   // "fake", "slack", etc.
-	NATSPublish       func(ctx context.Context, subject string, payload []byte) error
-	NATSSubjectPrefix string // e.g., "ap.session.default.foo"
-	AppendSystemNote  func(ctx context.Context, content map[string]any) error
+	// AcceptReply, when set, commits a durable transport acceptance before the
+	// live notification. Bounded goal replies require this path; publication
+	// alone is not their delivery evidence. A nil receipt with a nil error is
+	// an unconfirmed hand-off (a group goal on a transport without a delivery
+	// receiver): the envelope is published once for the relay to post, and
+	// the result says delivery is not confirmed.
+	AcceptReply func(context.Context, channelevents.OutboundUserMessagePayload) (*delivery.Receipt, error)
+	// ReplyPublishFailed, when set, records that a handed-off reply (AcceptReply
+	// returned no receipt) could not be published, so the run's record says
+	// publish_failed instead of a hand-off the relay never received.
+	ReplyPublishFailed func(context.Context, channelevents.OutboundUserMessagePayload) error
+	Capabilities       []string // {"text","markdown","asset:text/html",...}
+	ChannelKind        string   // "fake", "slack", etc.
+	NATSPublish        func(ctx context.Context, subject string, payload []byte) error
+	NATSSubjectPrefix  string // e.g., "ap.session.default.foo"
+	AppendSystemNote   func(ctx context.Context, content map[string]any) error
 
 	// EnvelopeSigner signs every envelope respond_to_user publishes with the
 	// session's identity key. Nil-safe: a nil signer leaves the envelope
@@ -88,10 +101,16 @@ func New(cfg RespondConfig) tool.Tool {
 }
 
 type respondTool struct {
-	cfg      RespondConfig
-	schema   json.RawMessage
-	desc     string
-	hasAsset bool
+	cfg           RespondConfig
+	schema        json.RawMessage
+	desc          string
+	hasAsset      bool
+	hasComponents bool
+	// components validates and projects agent-authored `blocks`. Resolved from
+	// the outbound kind at construction; nil when the kind advertises no
+	// "components" capability, or (a wiring bug) advertises it without a
+	// validator — Execute fails closed on the latter.
+	components channelkinds.ComponentValidator
 }
 
 func newRespondTool(cfg RespondConfig) *respondTool {
@@ -109,27 +128,33 @@ func newRespondTool(cfg RespondConfig) *respondTool {
 		}
 	}
 
+	// WHAT a reply may carry and HOW it is authored are the KIND's facts, not
+	// this tool's: the rules land in model-facing prompt text the runner
+	// presents as channel-specific and authoritative, so asking the registry
+	// keeps that promise for every registered kind. An unregistered name yields
+	// a nil Kind — TextFormattingInstructionsFor answers with the generic
+	// CommonMark line, and ComponentValidatorFor answers with nil.
+	kind, _ := chregistry.Get(cfg.ChannelKind)
+
 	props := map[string]any{}
 	required := []string{"text"}
 	textDesc := "The message text."
 	if hasMarkdown {
-		// WHICH markup dialect this surface speaks is the KIND's fact, not this
-		// tool's: the rules land in model-facing prompt text the runner presents
-		// as channel-specific and authoritative, so asking the registry keeps
-		// that promise for every registered kind. An unregistered name yields a
-		// nil Kind, which TextFormattingInstructionsFor answers with the generic
-		// CommonMark line.
-		kind, _ := chregistry.Get(cfg.ChannelKind)
 		textDesc += " " + channelkinds.TextFormattingInstructionsFor(kind)
 	} else {
 		textDesc += " Plain text only — markdown will be sent literally."
 	}
 	props["text"] = map[string]any{"type": "string", "description": textDesc}
 
+	var components channelkinds.ComponentValidator
 	if hasComponents {
+		components = channelkinds.ComponentValidatorFor(kind)
+		desc := "Optional structured UI components in the channel-kind's native format, rendered as the message body with `text` as the notification preview and fallback. " +
+			channelkinds.ComponentFormattingInstructionsFor(kind)
 		props["blocks"] = map[string]any{
 			"type":        "array",
-			"description": "Optional structured components in the channel-kind's native format.",
+			"description": desc,
+			"items":       map[string]any{"type": "object"},
 		}
 	}
 
@@ -156,6 +181,9 @@ func newRespondTool(cfg RespondConfig) *respondTool {
 	} else {
 		descParts = " Plain text only on this channel."
 	}
+	if hasComponents {
+		descParts += " Structured `blocks` components are supported."
+	}
 	desc := fmt.Sprintf(
 		"Send a reply to the user via the %s channel.%s Call this whenever you have a message to surface. "+
 			"After your reply is complete, call await_user_message to yield until the user responds, "+
@@ -163,7 +191,7 @@ func newRespondTool(cfg RespondConfig) *respondTool {
 		cfg.ChannelKind, descParts,
 	)
 
-	return &respondTool{cfg: cfg, schema: schemaBytes, desc: desc, hasAsset: hasAsset}
+	return &respondTool{cfg: cfg, schema: schemaBytes, desc: desc, hasAsset: hasAsset, hasComponents: hasComponents, components: components}
 }
 
 func (t *respondTool) Name() string                 { return "respond_to_user" }
@@ -194,12 +222,57 @@ func (t *respondTool) Execute(ctx context.Context, args json.RawMessage, sess *t
 		// Attached are artifact handles to attach; each is gated on the channel's
 		// asset:* capability.
 		Attached []string `json:"attached,omitempty"`
+		// Blocks are agent-authored structured components in the channel-kind's
+		// native format, gated on the channel's "components" capability and
+		// validated by the kind before publish.
+		Blocks json.RawMessage `json:"blocks,omitempty"`
 	}
 	if res, ok := tool.ParseArgs(args, &in, t.Name(), `{"text": "the message body"}`); !ok {
 		return res, nil
 	}
+	// Models routinely send an empty optional array ("blocks": [] or null); the
+	// raw bytes "[]"/"null" are non-empty, so a later len(in.Blocks) > 0 would
+	// treat them as a present-but-invalid payload and error an otherwise-fine
+	// plain-text reply (or reject on a non-components channel). Normalize "none"
+	// to absent so every downstream len()>0 check agrees it isn't there.
+	in.Blocks = normalizeOptionalBlocks(in.Blocks)
 	if strings.TrimSpace(in.Text) == "" {
 		return tool.Result{Content: "respond_to_user: `text` is required and must be non-empty. Pass the full message body you want the user to see, e.g. {\"text\": \"Here are the results: …\"}. If your previous reply was truncated, you may need to shorten it before retrying.", IsError: true, Trusted: true}, nil
+	}
+
+	// Validate agent-authored components BEFORE anything is published: a
+	// rejection returns IsError with a detailed, correctable message and leaves
+	// no envelope on the wire, exactly like the attachment-resolution guard
+	// below. Only the kind knows its component format, so the kind's validator
+	// (resolved from the outbound binding at construction) is the authority.
+	//
+	// pt markup is model-facing only, so the blocks a human sees are the
+	// STRIPPED copy — and that copy, not the tagged one, is what the validator
+	// must judge. Stripping can rejoin a guarded token the markers had split
+	// ("<!chan" + a pt region holding "nel>" publishes as "<!channel>"), so
+	// validating the tagged bytes would pass a payload whose published form a
+	// check exists to refuse. The tagged in.Blocks still feeds the leakage gate
+	// below, which needs the tags to decide, exactly as it does for in.Text.
+	outBlocks, _ := toolenvelope.StripPtJSON(in.Blocks)
+	if len(in.Blocks) > 0 {
+		if !t.hasComponents {
+			return tool.Result{Content: "respond_to_user: `blocks` (structured components) are not supported on this channel. Put your reply in `text` instead.", IsError: true, Trusted: true}, nil
+		}
+		if len(in.Attached) > 0 {
+			// blocks + attached in one reply is not supported yet: the
+			// attachment delivery path posts only Text, so the blocks would be
+			// silently dropped. Reject with a correctable error rather than lose
+			// them. Full blocks+files-in-one-reply support is deferred.
+			return tool.Result{Content: "respond_to_user: `blocks` and `attached` can't be combined in one reply on this channel yet. Send the structured layout in one respond_to_user call and the attachment(s) in another.", IsError: true, Trusted: true}, nil
+		}
+		if t.components == nil {
+			// Advertised "components" but no validator: a wiring bug, not the
+			// model's fault. Fail closed rather than publish unvalidated blocks.
+			return tool.Result{Trusted: true}, fmt.Errorf("respond_to_user: channel kind %q advertises components but supplies no validator", t.cfg.ChannelKind)
+		}
+		if err := t.components.ValidateComponents(outBlocks); err != nil {
+			return tool.Result{Content: err.Error(), IsError: true, Trusted: true}, nil
+		}
 	}
 
 	// Resolve attached artifact handles BEFORE publishing — any failure
@@ -233,7 +306,23 @@ func (t *respondTool) Execute(ctx context.Context, args json.RawMessage, sess *t
 	// internal config (approver subject, SpiceDB endpoint) that must not reach
 	// channel members.
 	if t.cfg.LeakageGate != nil {
-		if err := t.cfg.LeakageGate(ctx, sess, in.Text, attachments); err != nil {
+		// The gate measures TEXT. Components carry their own text, so feed the
+		// gate the block content too (projected to plain text by the kind) —
+		// otherwise an agent could route blockable content through `blocks` and
+		// bypass the gate, a fail-open egress path. Appended to the TAGGED
+		// in.Text the gate already runs on; if the agent copied pt-tagged
+		// content into a block it stays tagged in the projection and gets the
+		// same tag-aware treatment as tagged in.Text, otherwise it falls to the
+		// gate's coarse check like an attachment. pt markup is stripped from the
+		// published blocks (outBlocks, validated above in its stripped form),
+		// mirroring outText, so a human never sees the markup either way.
+		gateText := in.Text
+		if len(in.Blocks) > 0 && t.components != nil {
+			if projected := t.components.ComponentsPlainText(in.Blocks); projected != "" {
+				gateText = in.Text + "\n\n" + projected
+			}
+		}
+		if err := t.cfg.LeakageGate(ctx, sess, gateText, attachments); err != nil {
 			logger := log.FromContext(ctx)
 			pub := func(subject string, data []byte) error {
 				return publishWithRetry(ctx, t.cfg.NATSPublish, subject, data)
@@ -296,8 +385,11 @@ func (t *respondTool) Execute(ctx context.Context, args json.RawMessage, sess *t
 	}
 
 	// pt markup is model-facing only: strip any pt-untrusted envelope before the
-	// human sees the reply. The LeakageGate above ran on the TAGGED in.Text (it
-	// needs the tags to decide), so the strip is on the outbound copy only.
+	// human sees the reply. The LeakageGate above ran on the TAGGED in.Text and
+	// the TAGGED block projection (it needs the tags to decide), so the strip is
+	// on the outbound copies only — BOTH text and blocks (outBlocks, stripped
+	// and validated before the gate), so neither surface renders provenance
+	// markup to a human.
 	outText := in.Text
 	if stripped, had := toolenvelope.StripPt(in.Text); had {
 		outText = stripped
@@ -308,16 +400,59 @@ func (t *respondTool) Execute(ctx context.Context, args json.RawMessage, sess *t
 	if ids, ok := sandbox.IDsFromCtx(ctx); ok {
 		toolUseID = ids.ToolUseID
 	}
+	payload := channelevents.OutboundUserMessagePayload{Text: outText, Attachments: attachments, Components: outBlocks}
+	if sess.AgentSessionUID != "" && toolUseID != "" {
+		var err error
+		payload.Delivery, err = channelevents.NewDeliveryOperation(string(sess.AgentSessionUID), toolUseID, payload)
+		if err != nil {
+			return tool.Result{Trusted: true}, err
+		}
+	}
+	var receipt *delivery.Receipt
+	handedOff := false
+	if t.cfg.AcceptReply != nil {
+		if payload.Delivery == nil {
+			return tool.Result{Trusted: true}, errors.New("durable reply identity unavailable")
+		}
+		accepted, err := t.cfg.AcceptReply(ctx, payload)
+		switch {
+		case errors.Is(err, goals.ErrReplyHandedOff):
+			// Only this conflict means a reply went out. Any other one (the
+			// run is no longer current, its approval is no longer bound) sent
+			// nothing, and falls to the unconfirmed text below.
+			return tool.Result{Trusted: true, IsError: true, Content: "A reply for this run was already handed off for posting; a goal run sends one reply. Do not send another."}, nil
+		case errors.Is(err, ErrGoalReplyPublishFailed):
+			return tool.Result{Trusted: true, IsError: true, Content: "This run's reply was handed off earlier but could not be published, so nothing was posted; the run records it as publish_failed. Do not resend."}, nil
+		case err != nil:
+			return tool.Result{Trusted: true, IsError: true, Content: "Goal reply acceptance is unconfirmed: " + err.Error() + ". Do not blindly resend."}, nil
+		}
+		if accepted == nil {
+			handedOff = true
+		} else {
+			if accepted.OperationID != payload.Delivery.ID || accepted.SessionUID != payload.Delivery.SessionUID || accepted.PayloadDigest != payload.Delivery.PayloadDigest || accepted.Transport == "" || accepted.Reference == "" || accepted.AcceptedAt.IsZero() {
+				return tool.Result{Trusted: true}, delivery.ErrConflict
+			}
+			receipt = accepted
+		}
+	}
 	logger.Info("respond_to_user: publishing user_message envelope",
-		"session", sess.Namespace+"/"+sess.Name, "toolUseID", toolUseID, "textLen", len(outText), "attachments", len(attachments))
+		"session", sess.Namespace+"/"+sess.Name, "toolUseID", toolUseID, "textLen", len(outText), "attachments", len(attachments), "components", len(in.Blocks) > 0)
 	publish := func(subject string, data []byte) error {
 		return publishWithRetry(ctx, t.cfg.NATSPublish, subject, data)
 	}
+	published := true
 	if err := t.cfg.EnvelopeSigner.PublishOut(publish, sess.Namespace, sess.Name,
 		channelevents.KindUserMessage,
-		channelevents.OutboundUserMessagePayload{Text: outText, Attachments: attachments},
+		payload,
 	); err != nil {
-		return tool.Result{Content: fmt.Sprintf("publish failed: %v", err), IsError: true, Trusted: true}, nil
+		if handedOff {
+			return t.handOffPublishFailed(ctx, sess, payload, err), nil
+		}
+		if receipt == nil {
+			return tool.Result{Content: fmt.Sprintf("publish failed: %v", err), IsError: true, Trusted: true}, nil
+		}
+		published = false
+		logger.Info("durable reply accepted; live notification failed", "session", sess.Namespace+"/"+sess.Name, "operation", receipt.OperationID, "error", err)
 	}
 
 	// Record WHICH renders this reply carried, now that the envelope is on the
@@ -368,9 +503,16 @@ func (t *respondTool) Execute(ctx context.Context, args json.RawMessage, sess *t
 	// exists to prevent.
 	if t.cfg.AppendSystemNote != nil {
 		if ids, ok := sandbox.IDsFromCtx(ctx); ok && ids.ToolUseID != "" {
-			if err := t.cfg.AppendSystemNote(ctx, map[string]any{
+			note := map[string]any{
 				"delivered": []string{ids.ToolUseID},
-			}); err != nil {
+			}
+			if published && payload.Delivery != nil {
+				note["replyPublication"] = payload.Delivery
+			}
+			if receipt != nil {
+				note["replyReceipt"] = receipt
+			}
+			if err := t.cfg.AppendSystemNote(ctx, note); err != nil {
 				log.FromContext(ctx).Info(
 					"respond_to_user: failed to record delivered system_note; resume may re-publish",
 					"session", sess.Namespace+"/"+sess.Name,
@@ -381,7 +523,34 @@ func (t *respondTool) Execute(ctx context.Context, args json.RawMessage, sess *t
 		}
 	}
 
+	if receipt != nil {
+		return tool.Result{Content: "Private reply accepted by " + receipt.Transport + ". Receipt: " + receipt.Reference + ". This does not prove the user read it.", Trusted: true}, nil
+	}
+	if handedOff {
+		return tool.Result{Content: "Reply handed to the channel for posting. This transport gives no delivery receipt, so delivery is not confirmed; do not resend it.", Trusted: true}, nil
+	}
 	return tool.Result{Content: "delivered", IsError: false, Terminal: false, Trusted: true}, nil
+}
+
+// handOffPublishFailed handles a goal reply that was handed off for posting
+// but whose envelope never reached the relay. Nothing was posted, so the
+// run's record moves to publish_failed rather than staying an unconfirmed
+// hand-off; both the failure and any failure to record it are logged.
+func (t *respondTool) handOffPublishFailed(ctx context.Context, sess *tool.SessionContext, payload channelevents.OutboundUserMessagePayload, publishErr error) tool.Result {
+	logger := log.FromContext(ctx)
+	logger.Info("respond_to_user: goal reply handed off but not published; nothing was posted",
+		"session", sess.Namespace+"/"+sess.Name, "operation", payload.Delivery.ID, "err", publishErr.Error())
+	recorded := "the run records the reply as publish_failed"
+	if t.cfg.ReplyPublishFailed == nil {
+		recorded = "the run could not record it, so its reply record still reads unconfirmed"
+		logger.Info("respond_to_user: no publish-failure recorder; goal reply record left unconfirmed",
+			"session", sess.Namespace+"/"+sess.Name, "operation", payload.Delivery.ID)
+	} else if err := t.cfg.ReplyPublishFailed(ctx, payload); err != nil {
+		recorded = "recording that failed too, so its reply record may still read unconfirmed"
+		logger.Info("respond_to_user: recording goal reply publish failure failed",
+			"session", sess.Namespace+"/"+sess.Name, "operation", payload.Delivery.ID, "err", err.Error())
+	}
+	return tool.Result{IsError: true, Trusted: true, Content: fmt.Sprintf("publish failed: %v. The reply was handed off for posting but never reached the channel, so nothing was posted; %s. Do not resend.", publishErr, recorded)}
 }
 
 // resolveAttachments fetches each ArtifactRender CR by name in
@@ -524,6 +693,18 @@ func ownedBySessionNamed(refs []metav1.OwnerReference, name string) bool {
 		}
 	}
 	return false
+}
+
+// normalizeOptionalBlocks returns nil for a blocks value the model meant as
+// "none" — absent, whitespace, JSON null, or an empty array — so downstream
+// len()>0 checks treat it as absent rather than as a present-but-empty payload
+// that would error the call. A non-empty array is returned unchanged.
+func normalizeOptionalBlocks(raw json.RawMessage) json.RawMessage {
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", "[]":
+		return nil
+	}
+	return raw
 }
 
 func publishWithRetry(ctx context.Context, publish func(ctx context.Context, subject string, payload []byte) error, subject string, payload []byte) error {

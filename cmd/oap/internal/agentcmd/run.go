@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -89,7 +88,7 @@ func runAgentRun(
 
 	// 3. Build + apply AgentSession.
 	if sessionName == "" {
-		sessionName = fmt.Sprintf("%s-%s", agentName, uuid.New().String()[:8])
+		sessionName = spiceboxv1alpha1.NewClassSessionName(agentName)
 	}
 	// TypeMeta is required by server-side apply: Patch+client.Apply needs
 	// apiVersion + kind on the wire, which the typed struct only carries

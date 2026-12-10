@@ -4,10 +4,13 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/contentguard"
 	"github.com/authzed/openagentprimitives/pkg/authz/hooks"
 	"github.com/authzed/openagentprimitives/pkg/authz/toolguard"
 	"github.com/authzed/openagentprimitives/pkg/authz/trifecta"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/plangateaudit"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
 )
 
@@ -45,12 +48,36 @@ func init() {
 		return out
 	}})
 
+	// undispatchable_call is unconditional: it is registered in every tool-call
+	// mode and every plan-gate mode, because each gate behind it activates on
+	// its own setting and any of them can be the one that would otherwise act
+	// on a call that cannot run. Registered HERE, directly after content_guard,
+	// on purpose — the two share an order value and the registry keeps ties in
+	// registration order; see hooks.OrderUndispatchableCall.
+	RegisterHook(HookFactory{Name: "undispatchable_call", Order: hooks.OrderUndispatchableCall, Build: func(l *Loop) []pipeline.Hook {
+		return []pipeline.Hook{hooks.NewUndispatchableCall(l.toolCallAuthzDeps())}
+	}})
+
 	// plan_gate activates on its OWN resolved mode, independent of
 	// toolCalls.mode. Wiring it behind ToolCallAuthz would make it evaporate
 	// silently whenever tool-call authz is permissive or disabled.
 	RegisterHook(HookFactory{Name: "plan_gate", Order: hooks.OrderPlanGate, Build: func(l *Loop) []pipeline.Hook {
 		if l.PlanGateMode == "" || l.PlanGateMode == "disabled" {
 			return nil
+		}
+		// The SlotBinder is a *spicedb.RelationWriter in production, which
+		// implements authz.SlotPinner; the card uses it to read the current pin
+		// and render a move. Type-asserted into an interface variable rather than
+		// assigned as a pointer, so a nil or non-pinner binder yields a true nil
+		// interface (never a typed-nil that would panic on ReadPin) — the gate
+		// then renders every card as a first-fill, which is correct.
+		var slotPinner authz.SlotPinner
+		if sp, ok := l.SlotBinder.(authz.SlotPinner); ok {
+			slotPinner = sp
+		}
+		var bindStanding func(context.Context, plangateaudit.Content, identity.Principal) error
+		if l.PlanGateBindsStanding {
+			bindStanding = newRunnerHost(l, hostSession{Namespace: l.SessionKey.Namespace, Name: l.SessionKey.Name, Class: l.AgentName}).bindApprovedPhase
 		}
 		return []pipeline.Hook{hooks.NewPlanGate(hooks.PlanGateDeps{
 			Mode:        l.PlanGateMode,
@@ -80,21 +107,30 @@ func init() {
 			// can tell when two slots of different types are one instance —
 			// git names a repository by URL and gh by OWNER/NAME, and a human
 			// deciding should see one target, not two.
-			SlotValueTransforms:   l.PlanGateSlotTransforms,
-			PermissionTitles:      l.PlanGatePermissionTitles,
-			ResourceDisplays:      l.PlanGateResourceDisplays,
-			WebHostIdentityLabels: l.PlanGateWebHostIdentityLabels,
-			Resolve:               l.planGateHandleResolver(),
+			SlotValueTransforms:  l.PlanGateSlotTransforms,
+			PermissionTitles:     l.PlanGatePermissionTitles,
+			ResourceDisplays:     l.PlanGateResourceDisplays,
+			SlotActingIdentities: l.PlanGateSlotActingIdentities,
+			Resolve:              l.planGateHandleResolver(),
 			// Records makes the active phase a FOLD of the log rather than a
 			// value the gate holds. Without it the gate would sit on state a
 			// restart loses and the agent's document could contradict.
 			// CurrentPlan must be a live read: the frozen plan appears mid-session
 			// when the agent declares phases, so a snapshot here would pin the gate
 			// to the whole-surface fallback forever.
-			CurrentPlan: l.ActiveFrozenPlanNow,
-			Records:     l.PlanGateRecords,
-			Recorder:    planGateRecorder{l: l},
-			Logger:      slog.Default(),
+			CurrentPlan:    l.ActiveFrozenPlanNow,
+			Records:        l.PlanGateRecords,
+			DeriveApproval: l.PlanApprovalDeriver,
+			BindStanding:   bindStanding,
+			Recorder:       planGateRecorder{l: l},
+			Logger:         slog.Default(),
+			// Advisory: used only to render a slot MOVE on the card. The MovePin
+			// MUST_MATCH at decision time, not this read, is what makes the move
+			// safe; a nil pinner just renders first-fills.
+			SlotPinner: slotPinner,
+			// Which slots may never move by approval, so the card offers no move
+			// for them. Read once at hook-build, like the other slot maps.
+			SlotRebind: l.slotRebindByType(),
 		})}
 	}})
 

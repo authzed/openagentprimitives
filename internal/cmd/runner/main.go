@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -32,6 +34,7 @@ import (
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/derivevalidator"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
@@ -67,6 +70,7 @@ import (
 	// Registers the "openingsummary" state kind, which the enrichment tool
 	// writes and the runner reads to keep a triggered session's pinned
 	// opening message current.
+	goalmodel "github.com/authzed/openagentprimitives/pkg/agent/goals"
 	_ "github.com/authzed/openagentprimitives/pkg/agent/session/state/openingsummary"
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/plans"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
@@ -126,6 +130,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"    // register fake kind (tests/e2e)
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"  // register github kind: input-only, but its INPUT binding is what the trigger-status capability resolves
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"   // register local (TUI) kind
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack" // register slack kind
@@ -139,6 +144,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/infoleakagetaint"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/label"
 	lifecyclekind "github.com/authzed/openagentprimitives/pkg/memory/kinds/lifecycle"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/plangateaudit"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/systemprompt"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/toolsession"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/turn"
@@ -258,7 +264,7 @@ func main() {
 	deplogs.Silence()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	slog.SetDefault(logger)
+	installLogging(logger.Handler())
 
 	// run() owns its own context + manual SIGTERM/SIGINT handling (see below),
 	// so the root command uses Execute() rather than ExecuteContext() — the
@@ -330,6 +336,26 @@ func newCommand() *cobra.Command {
 	return cmd
 }
 
+// installLogging makes h the destination for both slog's default logger and
+// controller-runtime's global logger. Without the second half, every
+// log.FromContext call in runner-side code (respond_to_user's fallback-notice
+// failures, the dispatch loop, authz slot promotion) on a context that carries
+// no logger of its own is discarded.
+func installLogging(h slog.Handler) {
+	slog.SetDefault(slog.New(h))
+	ctrl.SetLogger(logr.FromSlogHandler(h))
+}
+
+// newRootContext returns run()'s cancellable root context, carrying a logr view
+// of h. log.FromContext prefers a context's own logger over the global one
+// installLogging sets, so this is defence in depth: nothing in this binary is
+// known to claim controller-runtime's first-write-wins global ahead of main,
+// but the lines routed here are error reports, and a context-carried logger
+// keeps them reaching stderr even if a dependency someday does.
+func newRootContext(h slog.Handler) (context.Context, context.CancelFunc) {
+	return context.WithCancel(logf.IntoContext(context.Background(), logr.FromSlogHandler(h)))
+}
+
 func run(cfg *config) error {
 	hostname := cfg.hostname
 	ns := cfg.agentSessionNamespace
@@ -387,7 +413,7 @@ func run(cfg *config) error {
 	// SIGTERM handling. The signal-consuming goroutine is started below, once
 	// the signing memory + session scope exist, so it can record an explicit
 	// Stopped lifecycle transition before cancelling the loop.
-	rootCtx, cancel := context.WithCancel(context.Background())
+	rootCtx, cancel := newRootContext(slog.Default().Handler())
 	defer cancel()
 
 	// loopRef is stored once the runner Loop is fully constructed (below). The
@@ -502,7 +528,7 @@ func run(cfg *config) error {
 		cancel()
 	}()
 
-	statusPatcher := runner.NewStatusPatcher(c, sessKey)
+	statusPatcher := runner.NewStatusPatcher(c, sessKey).WithPod(hostname)
 
 	// failSession is this file's ONE terminal-failure path. Every boot-time
 	// failure below goes through it rather than calling WriteFailed directly,
@@ -1414,59 +1440,68 @@ func run(cfg *config) error {
 		// Resolve the probe URL for this sidecar entry.
 		probeURL, ready := sidecarProbeURL(rt, os.Getenv)
 
-		if !ready {
-			if rt.AwaitingSecret {
-				// Secret not yet produced; sidecar pod doesn't exist yet. Skip
-				// silently — this is the normal AwaitingSecret steady state, not
-				// a boot failure.
-				slog.Info("sidecar toolbox awaiting secret; skipping this pass",
-					"sidecar", rt.Name)
-				continue
-			}
-			if rt.RunMode == "separate-pod" {
-				// Pod exists (AwaitingSecret==false) but IP not yet reflected in
-				// status. Poll the AgentSession until it appears.
-				slog.Info("separate-pod sidecar IP not yet reflected; polling",
-					"sidecar", rt.Name, "timeout", sidecarPodIPTimeout)
-				deadline := time.Now().Add(sidecarPodIPTimeout)
-				for time.Now().Before(deadline) {
-					select {
-					case <-rootCtx.Done():
-						return rootCtx.Err()
-					case <-time.After(sidecarPodIPPollInterval):
-					}
-					var refreshed spiceboxv1alpha1.AgentSession
-					if rerr := c.Get(rootCtx, sessKey, &refreshed); rerr != nil {
-						return fmt.Errorf("poll AgentSession for sidecar %q IP: %w", rt.Name, rerr)
-					}
-					for _, rrt := range refreshed.Status.ResolvedSidecarToolboxes {
-						if rrt.Name == rt.Name {
-							rt = rrt
-							break
-						}
-					}
-					probeURL, ready = sidecarProbeURL(rt, os.Getenv)
-					if ready {
+		// sidecarBootDecision owns the per-sidecar branch; it is re-evaluated on
+		// each refreshed snapshot while polling.
+		action := sidecarBootDecision(rt, ready)
+		if action == sidecarBootPoll {
+			// Pod exists (AwaitingSecret==false) but IP not yet reflected in
+			// status. Poll the AgentSession until it appears, or until the
+			// operator records the pod as terminally failed.
+			slog.Info("separate-pod sidecar IP not yet reflected; polling",
+				"sidecar", rt.Name, "timeout", sidecarPodIPTimeout)
+			deadline := time.Now().Add(sidecarPodIPTimeout)
+			for action == sidecarBootPoll && time.Now().Before(deadline) {
+				select {
+				case <-rootCtx.Done():
+					return rootCtx.Err()
+				case <-time.After(sidecarPodIPPollInterval):
+				}
+				var refreshed spiceboxv1alpha1.AgentSession
+				if rerr := c.Get(rootCtx, sessKey, &refreshed); rerr != nil {
+					return fmt.Errorf("poll AgentSession for sidecar %q IP: %w", rt.Name, rerr)
+				}
+				for _, rrt := range refreshed.Status.ResolvedSidecarToolboxes {
+					if rrt.Name == rt.Name {
+						rt = rrt
 						break
 					}
 				}
-				if !ready {
-					// Sidecar pod created (not AwaitingSecret) but never became
-					// Ready within the timeout — treat as boot failure.
-					if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
-						fmt.Sprintf("separate-pod sidecar %q: SidecarPodIP not reflected after %s", rt.Name, sidecarPodIPTimeout)); werr != nil {
-						return werr
-					}
-					return nil
-				}
-			} else {
-				// In-pod sidecar: MCP_PORT_* env missing — always a boot error.
+				probeURL, ready = sidecarProbeURL(rt, os.Getenv)
+				action = sidecarBootDecision(rt, ready)
+			}
+			if action == sidecarBootPoll {
+				// Sidecar pod created (not AwaitingSecret) but never became
+				// Ready within the timeout — treat as boot failure.
 				if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
-					fmt.Sprintf("runner: missing MCP_PORT env for in-pod sidecar %q", rt.Name)); werr != nil {
+					fmt.Sprintf("separate-pod sidecar %q: SidecarPodIP not reflected after %s", rt.Name, sidecarPodIPTimeout)); werr != nil {
 					return werr
 				}
 				return nil
 			}
+		}
+		switch action {
+		case sidecarBootSkip:
+			if rt.AwaitingSecret {
+				// Secret not yet produced; sidecar pod doesn't exist yet. This is
+				// the normal AwaitingSecret steady state, not a boot failure.
+				slog.Info("sidecar toolbox awaiting secret; skipping this pass",
+					"sidecar", rt.Name)
+			} else {
+				// The operator recorded this sidecar's pod as terminally failed.
+				// Boot without it: the tool refresher tells the agent at the top
+				// of the first turn (and the user, once per failure), and picks
+				// the sidecar up if its pod ever recovers.
+				slog.Info("separate-pod sidecar terminally failed; booting without it",
+					"sidecar", rt.Name, "reason", rt.PodFailure.Reason)
+			}
+			continue
+		case sidecarBootFail:
+			// In-pod sidecar: MCP_PORT_* env missing — always a boot error.
+			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
+				fmt.Sprintf("runner: missing MCP_PORT env for in-pod sidecar %q", rt.Name)); werr != nil {
+				return werr
+			}
+			return nil
 		}
 
 		// Probe + synthesize this sidecar's tools via the single shared core
@@ -1503,88 +1538,43 @@ func run(cfg *config) error {
 	const browserPodIPTimeout = 120 * time.Second
 	const browserPodIPPollInterval = 2 * time.Second
 
-	browserTools := []tool.Tool{}
-	// browserCapturers accumulates the persistent toolboxes' SIGTERM-time state
-	// capturers, published to browserCapturersRef after the loop.
-	var browserCapturers []browsertoolboxsynth.StateCapturer
-	// browserSections carries each resolved toolbox's one-line prompt fragment
-	// (spec §5.1 — query_logins' catalog size, and the allowed-host count in
-	// allowlist mode). The browser toolbox is hand-wired here rather than
-	// through capability.Capability/SectionOfferer (see
-	// browsertoolboxsynth.PromptSection's doc comment), so this is a second,
-	// independent source of PromptSections alongside assembled.Sections below
-	// — merged at the WithPromptSections call rather than decided there.
-	var browserSections []capability.PromptSection
-	for _, rt := range sess.Status.ResolvedBrowserToolboxes {
-		if rt.BrowserPodIP == "" {
-			slog.Info("browser toolbox IP not yet reflected; polling",
-				"browser", rt.Name, "timeout", browserPodIPTimeout)
-			deadline := time.Now().Add(browserPodIPTimeout)
-			for time.Now().Before(deadline) && rt.BrowserPodIP == "" {
-				select {
-				case <-rootCtx.Done():
-					return rootCtx.Err()
-				case <-time.After(browserPodIPPollInterval):
-				}
-				var refreshed spiceboxv1alpha1.AgentSession
-				if rerr := c.Get(rootCtx, sessKey, &refreshed); rerr != nil {
-					return fmt.Errorf("poll AgentSession for browser toolbox %q IP: %w", rt.Name, rerr)
-				}
-				for _, rrt := range refreshed.Status.ResolvedBrowserToolboxes {
-					if rrt.Name == rt.Name {
-						rt = rrt
-						break
-					}
-				}
-			}
-			if rt.BrowserPodIP == "" {
-				// Browser pod created but never became Ready within the
-				// timeout — treat as boot failure, same as the sidecar case.
-				if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-					fmt.Sprintf("browser toolbox %q: BrowserPodIP not reflected after %s", rt.Name, browserPodIPTimeout)); werr != nil {
-					return werr
-				}
-				return nil
-			}
-		}
-
-		// Read the per-session gate token Secret the operator minted
-		// (mintBrowserToken) — the runner's per-session Role is pinned to
-		// exactly this Secret's deterministic name. The Secret's one data key
-		// is "token" (pkg/controllers/agentsession's browserTokenSecretKey is
-		// unexported, so the literal is duplicated here deliberately).
+	// synthBrowser builds one Ready browser toolbox's tools. Shared by the boot
+	// pass below and the mid-session refresher, so a pod recreated mid-session
+	// is reached exactly the way the first one was.
+	//
+	// It reads the per-session gate token Secret the operator minted
+	// (mintBrowserToken) — the runner's per-session Role is pinned to exactly
+	// this Secret's deterministic name. The Secret's one data key is "token"
+	// (pkg/controllers/agentsession's browserTokenSecretKey is unexported, so
+	// the literal is duplicated here deliberately).
+	//
+	// acceptsImages gates the screenshot observation tool (spec §3.2). The
+	// browser gate's screenshot op returns a PNG (synthesize.go's
+	// screenshotOp), so the predicate is exactly "does this session's
+	// resolved model accept a native image/png content block" —
+	// llm.Provider.NativeInputMIMEs(model), the same cheap/no-network
+	// provider method that resolves modelCaps a bit further down in this
+	// function, just asked about MIME support instead of Capability
+	// flags. Fail-closed: an unknown model yields an empty MIMESet, so
+	// Has returns false and the screenshot tool is withheld rather than
+	// offered to a model that cannot consume it.
+	// browserCapturers holds each persistent toolbox's SIGTERM-time state
+	// capturer by toolbox name; synthBrowser publishes it to browserCapturersRef.
+	browserCapturers := map[string]browsertoolboxsynth.StateCapturer{}
+	browserAcceptsImages := provider.NativeInputMIMEs(sess.Status.EffectiveSettings.Model.Name).Has("image/png")
+	synthBrowser := func(ctx context.Context, rt spiceboxv1alpha1.ResolvedBrowserToolbox) ([]tool.Tool, error) {
 		var tokenSecret corev1.Secret
-		if gerr := c.Get(rootCtx, client.ObjectKey{Namespace: ns, Name: agentsession.BrowserTokenSecretName(&sess, rt.Ref)}, &tokenSecret); gerr != nil {
-			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-				fmt.Sprintf("browser toolbox %q: get token secret: %v", rt.Name, gerr)); werr != nil {
-				return werr
-			}
-			return nil
+		if gerr := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: agentsession.BrowserTokenSecretName(&sess, rt.Ref)}, &tokenSecret); gerr != nil {
+			return nil, fmt.Errorf("get token secret: %w", gerr)
 		}
 		token := string(tokenSecret.Data["token"])
 		if token == "" {
 			// The operator always writes the "token" key (mintBrowserToken),
 			// so an empty value means the Secret was tampered with or the
-			// contract drifted. Fail the boot loudly rather than letting
-			// every browser call die later on an opaque gate 401.
-			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-				fmt.Sprintf("browser toolbox %q: token secret %q has an empty %q key", rt.Name, tokenSecret.Name, "token")); werr != nil {
-				return werr
-			}
-			return nil
+			// contract drifted. Fail loudly rather than letting every browser
+			// call die later on an opaque gate 401.
+			return nil, fmt.Errorf("token secret %q has an empty %q key", tokenSecret.Name, "token")
 		}
-
-		// acceptsImages gates the screenshot observation tool (spec §3.2). The
-		// browser gate's screenshot op returns a PNG (synthesize.go's
-		// screenshotOp), so the predicate is exactly "does this session's
-		// resolved model accept a native image/png content block" —
-		// llm.Provider.NativeInputMIMEs(model), the same cheap/no-network
-		// provider method that resolves modelCaps a bit further down in this
-		// function, just asked about MIME support instead of Capability
-		// flags. Fail-closed: an unknown model yields an empty MIMESet, so
-		// Has returns false and the screenshot tool is withheld rather than
-		// offered to a model that cannot consume it.
-		acceptsImages := provider.NativeInputMIMEs(sess.Status.EffectiveSettings.Model.Name).Has("image/png")
 		gateURL := fmt.Sprintf("http://%s:%d", rt.BrowserPodIP, rt.GatePort)
 		// The credential-filler Fetch seam: resolves {{login...}} placeholders at
 		// use time against the bound identity's directcred source. nil when the
@@ -1601,7 +1591,86 @@ func run(cfg *config) error {
 		// disables capture/inject in Synthesize. The operator created the Secret
 		// empty and pinned the runner Role's get;update to exactly it.
 		store := newBrowserStateStore(c, ns, &sess, rt)
-		built, serr := browsertoolboxsynth.Synthesize(rt, gateURL, token, acceptsImages, fetch, humanStep, store)
+		built, serr := browsertoolboxsynth.Synthesize(rt, gateURL, token, browserAcceptsImages, fetch, humanStep, store)
+		if serr != nil {
+			return nil, serr
+		}
+		// Publish this toolbox's state capturer for the SIGTERM handler (one per
+		// toolbox; every tool of a toolbox shares one Session, so the first built
+		// tool is enough). Keyed by toolbox so a pod recreated mid-session
+		// replaces its capturer rather than leaving the handler one that points at
+		// a browser that is gone. A fresh slice is stored each time: the handler
+		// reads the pointer from another goroutine.
+		if store != nil && len(built) > 0 {
+			if sc, ok := built[0].(browsertoolboxsynth.StateCapturer); ok {
+				browserCapturers[rt.Name] = sc
+				published := slices.Collect(maps.Values(browserCapturers))
+				browserCapturersRef.Store(&published)
+			}
+		}
+		return built, nil
+	}
+
+	browserTools := []tool.Tool{}
+	// browserSections carries each resolved toolbox's one-line prompt fragment
+	// (spec §5.1 — query_logins' catalog size, and the allowed-host count in
+	// allowlist mode). The browser toolbox is hand-wired here rather than
+	// through capability.Capability/SectionOfferer (see
+	// browsertoolboxsynth.PromptSection's doc comment), so this is a second,
+	// independent source of PromptSections alongside assembled.Sections below
+	// — merged at the WithPromptSections call rather than decided there.
+	var browserSections []capability.PromptSection
+	// bootSynthedBrowsers records each browser the boot pass synthesized and the
+	// pod IP it was synthesized against. It seeds the mid-session refresher so a
+	// browser boot already brought up is not re-synthesized until its pod is
+	// recreated under a new address. A browser boot skips below is deliberately
+	// absent: the refresher picks it up if its pod recovers.
+	bootSynthedBrowsers := map[string]string{}
+	for _, rt := range sess.Status.ResolvedBrowserToolboxes {
+		action := browserBootDecision(rt)
+		if action == browserBootPoll {
+			slog.Info("browser toolbox IP not yet reflected; polling",
+				"browser", rt.Name, "timeout", browserPodIPTimeout)
+			deadline := time.Now().Add(browserPodIPTimeout)
+			for action == browserBootPoll && time.Now().Before(deadline) {
+				select {
+				case <-rootCtx.Done():
+					return rootCtx.Err()
+				case <-time.After(browserPodIPPollInterval):
+				}
+				var refreshed spiceboxv1alpha1.AgentSession
+				if rerr := c.Get(rootCtx, sessKey, &refreshed); rerr != nil {
+					return fmt.Errorf("poll AgentSession for browser toolbox %q IP: %w", rt.Name, rerr)
+				}
+				for _, rrt := range refreshed.Status.ResolvedBrowserToolboxes {
+					if rrt.Name == rt.Name {
+						rt = rrt
+						break
+					}
+				}
+				action = browserBootDecision(rt)
+			}
+		}
+		switch action {
+		case browserBootPoll:
+			// Browser pod created but never became Ready within the
+			// timeout — treat as boot failure, same as the sidecar case.
+			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
+				fmt.Sprintf("browser toolbox %q: BrowserPodIP not reflected after %s", rt.Name, browserPodIPTimeout)); werr != nil {
+				return werr
+			}
+			return nil
+		case browserBootSkip:
+			// The operator recorded this browser's pod as terminally failed.
+			// Boot without it: the tool refresher tells the agent at the top of
+			// the first turn (and the user, once per failure), and picks the
+			// browser up if its pod ever recovers.
+			slog.Info("browser pod terminally failed; booting without it",
+				"browser", rt.Name, "reason", rt.PodFailure.Reason)
+			continue
+		}
+
+		built, serr := synthBrowser(rootCtx, rt)
 		if serr != nil {
 			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
 				fmt.Sprintf("browser toolbox %q: %v", rt.Name, serr)); werr != nil {
@@ -1610,20 +1679,10 @@ func run(cfg *config) error {
 			return nil
 		}
 		browserTools = append(browserTools, built...)
-		// Collect the state capturer for the SIGTERM handler (one per toolbox; every
-		// tool of a toolbox shares one Session, so the first built tool is enough).
-		if store != nil && len(built) > 0 {
-			if sc, ok := built[0].(browsertoolboxsynth.StateCapturer); ok {
-				browserCapturers = append(browserCapturers, sc)
-			}
-		}
+		bootSynthedBrowsers[rt.Name] = rt.BrowserPodIP
 		if sec := browsertoolboxsynth.PromptSection(rt); sec != nil {
 			browserSections = append(browserSections, *sec)
 		}
-	}
-	// Publish the persistent-browser capturers for the late-bound SIGTERM handler.
-	if len(browserCapturers) > 0 {
-		browserCapturersRef.Store(&browserCapturers)
 	}
 
 	// Resolve opted-in skills for this agent class. The ceiling enforcement
@@ -1737,6 +1796,21 @@ func run(cfg *config) error {
 	}
 
 	env := capability.RunnerEnv{
+		GoalsCaller: func(ctx context.Context, req goalmodel.Request) (goalmodel.Response, error) {
+			// Stamped here, never by the tool: the turn's originating inbound
+			// is runner state, not something the model may choose. Before the
+			// Loop exists there is no turn, and an empty ref is refused.
+			req.TurnRef = ""
+			if l := loopRef.Load(); l != nil {
+				req.TurnRef = l.TurnRef()
+			}
+			resp, err := memHTTP.Goals(ctx, ns, name, req)
+			// The goal server answers ErrConflict with 409. Rebuild it so a
+			// tool can tell a domain refusal from a transport failure, and
+			// respond_to_user's one-reply-per-run refusal (ErrReplyHandedOff)
+			// from every other conflict.
+			return resp, httpclient.GoalConflict(err)
+		},
 		NATSPublish:      pubFn,
 		EnvelopeSigner:   envSigner,
 		NATSRequest:      natsRequestFn,
@@ -1875,7 +1949,17 @@ func run(cfg *config) error {
 			if l == nil {
 				return nil, fmt.Errorf("plan gate is not ready for this session")
 			}
-			return l.FreezeAndRecordPhases(ctx, runner.AuthoredPhasesFrom(phases))
+			authored, err := runner.PreparePlanReminders(ctx, phases, func(ctx context.Context, req goalmodel.Request) (goalmodel.Response, error) {
+				return memHTTP.Goals(ctx, ns, name, req)
+			}, sess.Spec.GoalExecution == nil && sess.Spec.Parent == nil)
+			if err != nil {
+				return nil, err
+			}
+			notices, err := l.FreezeAndRecordPhases(ctx, authored)
+			if err != nil {
+				return notices, err
+			}
+			return notices, l.RequestPlanReminderApproval(ctx)
 		},
 		ActivePlan: func(ctx context.Context) (plangate.Plan, bool) {
 			if l := loopRef.Load(); l != nil {
@@ -2101,6 +2185,26 @@ func run(cfg *config) error {
 		Logger:       logr.FromSlogHandler(slog.Default().Handler()),
 	})
 	mergedTools := assembled.Tools
+	// groupGoalRun: this session runs a group goal, so a phase its standing
+	// plan covers is approved by the goal server and bound here (the plan
+	// gate's BindStanding), with the plan's approving manager as delegator.
+	groupGoalRun := false
+	if sess.Spec.GoalExecution != nil {
+		authority, err := memHTTP.Goals(rootCtx, ns, name, goalmodel.Request{Operation: "authorize_execution"})
+		if err != nil {
+			return fmt.Errorf("read goal execution terms: %w", err)
+		}
+		if authority.ExecutionTerms == nil {
+			return fmt.Errorf("goal execution terms unavailable")
+		}
+		groupGoalRun = authority.ExecutionTerms.Group != nil
+		mergedTools = meta.BoundedGoalToolsForTerms(mergedTools, sess.Spec.GoalExecution.ConsentDigest, *authority.ExecutionTerms, func(ctx context.Context) error {
+			_, err := memHTTP.Goals(ctx, ns, name, goalmodel.Request{Operation: "authorize_execution"})
+			return err
+		}, func(ctx context.Context, req goalmodel.Request) (goalmodel.Response, error) {
+			return memHTTP.Goals(ctx, ns, name, req)
+		})
+	}
 
 	// toolLookupFn late-binds now that mergedTools is final, so a
 	// request_credential_update call mid-session resolves against the complete
@@ -2216,6 +2320,10 @@ func run(cfg *config) error {
 	composeOpts = append(composeOpts, runner.WithAuthoredExamples(runner.AuthoredExamplesOf(&class)))
 	composeOpts = append(composeOpts, runner.WithPlanningNotes(runner.PlanningNotesOf(&class)))
 	composeOpts = append(composeOpts, runner.WithUserProfileActive(profileActive))
+	// Not a capability section: a summoning message opens with the agent's own
+	// token whether or not the class offers lookup_user_for_mention, so the
+	// warning about it cannot ride with that tool.
+	composeOpts = append(composeOpts, runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)))
 	composeOpts = append(composeOpts, runner.WithFineGrainedInfoLeakage(runner.FineGrainedInfoLeakageActive(&class)))
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -2339,9 +2447,13 @@ func run(cfg *config) error {
 	}
 
 	loop := &runner.Loop{
-		Provider: provider,
-		Memory:   turnAppender,
-		Mem:      memSigned,
+		WebdBaseURL: func() string { return cfg.webdBaseURL },
+		// The operator keeps a browser ask's screenshot for this session; the
+		// runner can only hand it over (see runner.ScreenshotStore).
+		ScreenshotStore: memHTTP,
+		Provider:        provider,
+		Memory:          turnAppender,
+		Mem:             memSigned,
 		// LifecycleMemory is the session-signed facade the runner sequencer
 		// Puts typed lifecycle transition events through (publisher
 		// session:<ns/name>). Same signing memory as Mem; named separately for
@@ -2366,6 +2478,7 @@ func run(cfg *config) error {
 		Model:              sess.Status.EffectiveSettings.Model.Name,
 		Routing:            routingToLLM(sess.Status.EffectiveSettings.ModelRouting),
 		ReportSessionCost:  sess.Status.EffectiveSettings.ReportSessionCost,
+		RecordSessionCost:  sess.Spec.GoalExecution != nil,
 		ModelInputPerMTok:  sess.Status.EffectiveSettings.ModelInputPerMTok,
 		ModelOutputPerMTok: sess.Status.EffectiveSettings.ModelOutputPerMTok,
 		UserID:             string(sess.UID),
@@ -2407,14 +2520,40 @@ func run(cfg *config) error {
 		PlanGateSlotStanding:       runner.SlotStandingOf(&class),
 		PlanGatePermissionTitles:   runner.PermissionTitlesOf(&class),
 		PlanGateResourceDisplays:   runner.ResourceDisplaysOf(&class),
+		ResourceStandings:          runner.ResourceStandingsOf(&class),
+		PlanGateMaxCardHandles:     runner.PlanGateMaxCardHandles(sess.Status.EffectiveSettings),
+		PlanGateMaxAutoApprove: func() int {
+			if sess.Spec.GoalExecution != nil {
+				return 0
+			}
+			return runner.PlanGateMaxAutoApprove(sess.Status.EffectiveSettings)
+		}(),
+		PlanGateRequirePlan: runner.PlanGateRequirePlan(sess.Status.EffectiveSettings),
+		PlanApprovalDeriver: func() func(context.Context, plangate.Plan, int) (*plangateaudit.ApprovalAuthority, error) {
+			if sess.Spec.GoalExecution == nil {
+				return nil
+			}
+			return runner.GoalPlanApprovalDeriver(func(ctx context.Context, req goalmodel.Request) (goalmodel.Response, error) {
+				return memHTTP.Goals(ctx, ns, name, req)
+			})
+		}(),
+		PlanGateBindsStanding: groupGoalRun,
+		GroupGoalRun:          groupGoalRun,
+		// A group run reports blocked itself when an approval it raised
+		// expires undecided; nil for every other session.
+		GroupRunReport: func() func(context.Context, goalmodel.RunProposal) error {
+			if !groupGoalRun {
+				return nil
+			}
+			return func(ctx context.Context, p goalmodel.RunProposal) error {
+				_, err := memHTTP.Goals(ctx, ns, name, goalmodel.Request{Operation: "report_execution_result", Proposal: p})
+				return err
+			}
+		}(),
 		// Display only (C8): names the signing identity on the web_host#act
 		// card line, from the resolved toolboxes' own catalog -- not from the
 		// class, since the identity binding is a BrowserToolbox concern.
-		PlanGateWebHostIdentityLabels: runner.BrowserHostIdentityLabels(sess.Status.ResolvedBrowserToolboxes),
-		ResourceStandings:             runner.ResourceStandingsOf(&class),
-		PlanGateMaxCardHandles:        runner.PlanGateMaxCardHandles(sess.Status.EffectiveSettings),
-		PlanGateMaxAutoApprove:        runner.PlanGateMaxAutoApprove(sess.Status.EffectiveSettings),
-		PlanGateRequirePlan:           runner.PlanGateRequirePlan(sess.Status.EffectiveSettings),
+		PlanGateSlotActingIdentities: runner.BrowserSlotActingIdentities(sess.Status.ResolvedBrowserToolboxes),
 
 		// Live CR pointers, so the loop can dispatch autofill and
 		// per-user-message binding. Nil disables those paths, as a defence
@@ -2622,25 +2761,6 @@ func run(cfg *config) error {
 		}
 	}
 
-	// Unattended browser sites (C8): write their web_host#act grant
-	// UNCONDITIONALLY at session cold start — no Check, no human card. An
-	// operator's BrowserSite.Unattended declaration IS the authorization,
-	// exactly like an approved plan-gate card writes its grant directly (see
-	// authz.BindApproved) — never through BindClassDefaults above, whose
-	// admissibleCandidates gate Checks each candidate against the subject's
-	// EXISTING standing. web_host's own standing arm is inert (its `owner`
-	// relation is never written — see browserschema.Resource), so that Check
-	// would always deny and drop every unattended candidate before any grant
-	// existed. See engine.Engine.GrantUnattendedSlots's doc for the same
-	// reasoning at the interface boundary.
-	if unattended := runner.UnattendedBrowserSlotBindings(sess.Status.ResolvedBrowserToolboxes, runner.SlotTransformsOf(&class)); len(unattended) > 0 {
-		sessRef := authz.SessionRef{Namespace: sess.Namespace, Name: sess.Name}
-		if err := loop.Engine.GrantUnattendedSlots(rootCtx, sessRef, unattended); err != nil {
-			slog.Info("authz GrantUnattendedSlots failed: unattended browser site(s) will not be acted on until a human approves",
-				"session", sess.Namespace+"/"+sess.Name, "bindings", len(unattended), "err", err.Error())
-		}
-	}
-
 	// The per-session authz config snapshot (authz_session_config) is NOT
 	// written here. authzd derives this session's cold-start authorization
 	// policy from that record, so the runner authoring it would let a
@@ -2656,9 +2776,11 @@ func run(cfg *config) error {
 	// short-circuit through the IsError path instead.
 	loop.Approval = approval.New()
 	loop.StartedByCanonical = spiceboxv1alpha1.ResolveStartedByCanonical(&sess)
+	loop.StarterMention = sess.Annotations[spiceboxv1alpha1.AnnotationStarterMention]
 	if sess.Spec.InputChannel != nil {
 		loop.ChannelKind = sess.Spec.InputChannel.Kind
 	}
+	loop.HasSessionOpening = outputbind.HasSessionOpening(&sess)
 	// Same closure-over-the-stamped-value the capability.RunnerEnv.WebdBaseURL
 	// above uses (the address can arrive after this process started); consulted
 	// only when the per-turn pinned-message recompute has a concluded trigger
@@ -2698,6 +2820,32 @@ func run(cfg *config) error {
 	// amendment reads at-least-as-fresh as the grant instead of a pre-write
 	// snapshot — see Loop.AdvanceAuthzFloor.
 	loop.SlotBinder = spdbCli.RelationsWithFloor(loop.AdvanceAuthzFloor)
+	// Unattended browser sites: an operator's BrowserSite.Unattended setting
+	// skips asking a person and nothing else. The grant is limited to the sites
+	// the toolbox declares, goes through the bind an approved plan phase uses
+	// (same occupancy, preconditions, expiry and session-scope record), and is
+	// recorded as a decision naming the toolbox that granted it. Placed here
+	// because it writes through the SlotBinder just wired. A failure is not
+	// fatal: the sites simply stay ungranted, and acting on one asks a person.
+	// This grants site access only. It does not approve a plan phase: a class
+	// whose plan gate is enforcing still asks a person for the phase, whatever
+	// sites the phase names. Deliberate; see GrantUnattendedBrowserSites.
+	if err := runner.GrantUnattendedBrowserSites(rootCtx, runner.UnattendedGrantDeps{
+		Mem:               loop.Mem,
+		Writer:            loop.SlotBinder,
+		Session:           authz.SessionRef{Namespace: sess.Namespace, Name: sess.Name},
+		Class:             &class,
+		SessionExpiration: sess.Status.EffectiveSettings.Budget.SessionExpiration.Duration,
+		Logger:            logr.FromSlogHandler(slog.Default().Handler()),
+	}, sess.Status.ResolvedBrowserToolboxes); err != nil {
+		slog.Info("unattended browser sites were not all granted or recorded; an ungranted site will ask a person before it is acted on",
+			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+	}
+	// Mirror onto status.slotPins any pin the cold-start BindClassDefaults
+	// above produced — display-only, read back from SpiceDB per declared
+	// single-occupancy type. Placed here rather than beside the bind because
+	// the mirror reads through the SlotBinder just wired.
+	loop.MirrorDeclaredSlotPins(rootCtx)
 
 	// Info-leakage gate wiring. Resolve the policy from AgentClass spec, set up
 	// helpers that bind the gate to the current session's scope.
@@ -2924,44 +3072,16 @@ func run(cfg *config) error {
 			return natsRT.conn.Publish(subject, body)
 		}
 		loop.TimeoutAppliedPublish = func(_ context.Context, envNS, envName string, env channelevents.Envelope) error {
-			prefix := channelevents.SubjectPrefix(envNS, envName)
-			// IN: channelsd's Handle*Applied handler clears the pending queue +
-			// condition for this kind. OUT: the outbound relay hands it to the
-			// channel sender to edit the pending prompt to "expired" (a no-op
-			// when no channel is bound); the runner's own applied subscriber
-			// ignores it because the orchestrator already forgot this request.
-			//
-			// Sign is called once per subject (not once for the shared body):
-			// the signature is bound to the exact subject it travels on, so the
-			// IN and OUT copies each need their own signature over their own
-			// digest, computed and marshalled independently.
-			inSubj := channelevents.SubjectIn(prefix, env.Kind)
-			if err := envSigner.Sign(inSubj, &env); err != nil {
-				return fmt.Errorf("sign envelope: %w", err)
-			}
-			inBody, err := json.Marshal(env)
-			if err != nil {
-				return fmt.Errorf("marshal timeout applied envelope: %w", err)
-			}
-			if err := natsRT.conn.Publish(inSubj, inBody); err != nil {
-				return fmt.Errorf("publish timeout applied on IN: %w", err)
-			}
-			outSubj := channelevents.SubjectOut(prefix, env.Kind)
-			if err := envSigner.Sign(outSubj, &env); err != nil {
-				return fmt.Errorf("sign envelope: %w", err)
-			}
-			outBody, err := json.Marshal(env)
-			if err != nil {
-				return fmt.Errorf("marshal timeout applied envelope: %w", err)
-			}
-			if err := natsRT.conn.Publish(outSubj, outBody); err != nil {
-				return fmt.Errorf("publish timeout applied on OUT: %w", err)
-			}
-			return nil
+			return runner.PublishTimeoutApplied(natsRT.conn.Publish, envSigner.Sign, envNS, envName, env)
 		}
+
 		// tool_approval, info_leakage, and content_inspection all resume via the
 		// generic subscribeInteractionApplied bridge.
 		go subscribeInteractionApplied(rootCtx, natsRT, loop.Approval, ns, name)
+		// The typed answer to a request whose category declares its response
+		// transient (a login code) arrives here, on its own live message, and
+		// nowhere else. Started beside the applied subscription it is timed to.
+		go subscribeInteractionResponse(rootCtx, natsRT, loop.Approval, ns, name)
 	}
 
 	if chanAttached && natsRT != nil && natsRT.conn != nil {
@@ -3166,7 +3286,8 @@ func run(cfg *config) error {
 				}
 			},
 			OnEvent: buildToolSessionEventPublisher(
-				rootCtx, pub, memSigned, scope, class.Spec.ToolSessionLog, hooksNS, hooksName, envSigner),
+				rootCtx, pub, memSigned, scope, class.Spec.ToolSessionLog, hooksNS, hooksName, envSigner,
+				loop.AddToolCost),
 			Register: toolSessionReg.register,
 		}
 	}
@@ -3235,6 +3356,21 @@ func run(cfg *config) error {
 		// is reported there directly so the user learns of it even if the model
 		// does not relay the advisory.
 		loop.ToolRefresher = newSidecarToolRefresher(c, sessKey, mcpProbeFunc, bootSynthedSidecars, provenanceState, statusPatcher, mcpSessionCache, sidecarNoticeSink(loop, sessKey))
+	}
+	// The same for browser toolboxes. A browser pod is recreated by the operator
+	// under a new address after an eviction or a node drain, and one the
+	// operator has recorded as failed never gets an address at all; without a
+	// refresher the runner would keep tools pointed at the old pod and the agent
+	// would never be told the browser is gone. Armed whenever the session has a
+	// browser toolbox, and chained with the sidecar refresher when both exist:
+	// the loop has one refresher slot.
+	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
+		browserRefresher := newBrowserToolRefresher(c, sessKey, synthBrowser, bootSynthedBrowsers, sidecarNoticeSink(loop, sessKey))
+		if loop.ToolRefresher != nil {
+			loop.ToolRefresher = chainToolRefreshers(sessKey, loop.ToolRefresher, browserRefresher)
+		} else {
+			loop.ToolRefresher = browserRefresher
+		}
 	}
 
 	// SERVE-ONLY: everything above this line is the runner's privileged core —
@@ -3423,6 +3559,7 @@ func buildToolSessionEventPublisher(
 	logMode string,
 	ns, name string,
 	signer *channelevents.EnvelopeSigner,
+	onResult func(outerTool string, costUSD float64, costReported, subscriptionEquivalent bool),
 ) func(toolCallRef, reason, outerTool string, ev toolkitstream.Event) {
 	return func(toolCallRef, reason, outerTool string, ev toolkitstream.Event) {
 		// NATS -> channelsd -> Slack — unchanged, always runs.
@@ -3468,6 +3605,14 @@ func buildToolSessionEventPublisher(
 				"session", ns+"/"+name,
 				"toolCallRef", toolCallRef,
 				"eventType", string(ev.Type))
+		}
+
+		// Fold this interactive toolkit's own provider-reported cost into the
+		// session total. Fires on the terminal result event only, and regardless
+		// of the ToolSessionLog persist gate above — accumulation must not depend
+		// on logging being on.
+		if ev.Type == toolkitstream.EventResult && onResult != nil {
+			onResult(outerTool, ev.CostUSD, ev.CostReported, ev.SubscriptionEquivalent)
 		}
 	}
 }
@@ -4202,5 +4347,42 @@ func captureBrowserStateOnStop(capturers *[]browsertoolboxsynth.StateCapturer) {
 			slog.Info("browser: capture-on-stop failed (best-effort)", "err", err.Error())
 		}
 		cancel()
+	}
+}
+
+// interactionResponseSubject is the IN subject a decider's typed answer arrives
+// on for a session. Inbound, because the outbound side is what channelsd's
+// relay hands to channel surfaces and to the interaction history, and a typed
+// answer must reach neither.
+func interactionResponseSubject(ns, name string) string {
+	return channelevents.SubjectIn(
+		channelevents.SubjectPrefix(ns, name), channelevents.KindInteractionResponse)
+}
+
+// subscribeInteractionResponse subscribes to this session's inbound
+// KindInteractionResponse messages. Returns when ctx is cancelled. A failed
+// subscription is logged and not fatal: a step that needed a typed answer then
+// reports it lost rather than hanging.
+func subscribeInteractionResponse(ctx context.Context, rt *natsRuntime, orch *approval.Orchestrator, ns, name string) {
+	if rt == nil || rt.conn == nil || orch == nil {
+		return
+	}
+	sub, err := rt.conn.Subscribe(
+		interactionResponseSubject(ns, name),
+		func(m *nats.Msg) {
+			// The message carries a secret. Only the error is logged, and it is
+			// written to describe the message without quoting it.
+			if derr := orch.DeliverResponseEnvelope(m.Data); derr != nil {
+				slog.Info("interaction-response: dropped", "err", derr.Error())
+			}
+		},
+	)
+	if err != nil {
+		slog.Info("interaction-response subscribe failed", "err", err.Error())
+		return
+	}
+	<-ctx.Done()
+	if derr := sub.Drain(); derr != nil {
+		slog.Info("interaction-response: drain subscription", "err", derr.Error())
 	}
 }

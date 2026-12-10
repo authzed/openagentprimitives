@@ -9,7 +9,6 @@ import (
 	"time"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
-	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/infoleakageaudit"
 	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
@@ -51,8 +50,9 @@ type runnerHost struct {
 	// never returned as a tool result, logged, or shown to the model. Guarded by
 	// humanStepCodeMu because AwaitDecision's goroutine writes it and RequestCode
 	// reads it. Mirrors approvalDenyReason's capture-on-the-host handoff exactly.
-	humanStepCodeMu sync.Mutex
-	humanStepCode   string
+	humanStepCodeMu   sync.Mutex
+	humanStepCode     string
+	humanStepCodeLost bool
 
 	// coldStart* capture the SessionStart ColdStartScope hook's turn-0 placement
 	// (place cleaned / place raw / place nothing) so it reaches Run() after the
@@ -94,16 +94,14 @@ type runnerHost struct {
 	approvalEvent func(approvalObservation)
 
 	// captureScreenshot, when non-nil, captures a redacted screenshot of the
-	// live browser page and stores it as an ArtifactRender, returning the
-	// AttachmentRef to attach to a browser interaction's payload (or nil on
-	// ANY capture/store failure — best-effort, never blocks the approval).
-	// Set once in executeToolContained ONLY when the dispatched tool
-	// implements browser.ScreenshotProvider with a non-nil capturer (D-R3) —
-	// so it is nil for every non-browser tool call, which is the browser-only
-	// gate: buildPlanGatePending / buildLoginHumanStepPending attach a
-	// screenshot only when this is set. Never mutated after being set, like
-	// approvalEvent above.
-	captureScreenshot func(context.Context) *channelevents.AttachmentRef
+	// live browser page, stores it as the screenshot of the given request, and
+	// returns that request's screenshot link for the payload's ScreenshotURL
+	// (or "" on ANY failure — best-effort, never blocks the approval). Set once
+	// in executeToolContained ONLY when the dispatched tool implements
+	// browser.ScreenshotProvider with a non-nil capturer (D-R3) — so it is nil
+	// for every non-browser tool call, which is the browser-only gate. Never
+	// mutated after being set, like approvalEvent above.
+	captureScreenshot func(ctx context.Context, requestRef string) (link, unavailable string)
 }
 
 // setColdStartPlacement records the SessionStart hook's turn-0 placement
@@ -167,21 +165,25 @@ func (h *runnerHost) setApprovalDenyReason(reason string) {
 
 // setHumanStepCode captures the human's typed login code during AwaitDecision's
 // login_human_step resolution. SECRET — see the field doc.
-func (h *runnerHost) setHumanStepCode(code string) {
+//
+// lost records that the person supplied a code which did not reach this
+// process, so RequestCode can say so instead of reporting that none was given.
+func (h *runnerHost) setHumanStepCode(code string, lost bool) {
 	h.humanStepCodeMu.Lock()
 	defer h.humanStepCodeMu.Unlock()
 	h.humanStepCode = code
+	h.humanStepCodeLost = lost
 }
 
 // takeHumanStepCode returns and CLEARS the captured login code, so the secret
 // does not linger on the host after RequestCode has typed it into the page. It is
 // the humanStepCodeHost capability humanStepRequester.RequestCode reads back.
-func (h *runnerHost) takeHumanStepCode() string {
+func (h *runnerHost) takeHumanStepCode() (code string, lost bool) {
 	h.humanStepCodeMu.Lock()
 	defer h.humanStepCodeMu.Unlock()
-	c := h.humanStepCode
-	h.humanStepCode = ""
-	return c
+	code, lost = h.humanStepCode, h.humanStepCodeLost
+	h.humanStepCode, h.humanStepCodeLost = "", false
+	return code, lost
 }
 
 // newRunnerHost constructs a runnerHost for the given Loop and session.

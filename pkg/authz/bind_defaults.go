@@ -79,6 +79,14 @@ type BoundEntitySpec struct {
 	// constructs a BoundEntitySpec, and why a guard test refuses a second
 	// construction site.
 	Requires []precondition.Rule
+
+	// Occupancy and Rebind carry the slot's single-vs-multi commitment and its
+	// rebind policy (AgentClass slot `occupancy`/`rebind`) through to the
+	// SlotBinding each fill source emits, so the GrantSlots pinning gate sees
+	// them. Empty Occupancy reads as single — the fail-closed default every
+	// reader agrees on (see SlotBinding / occupancyOf).
+	Occupancy string
+	Rebind    string
 }
 
 // AutoFillArgSpec mirrors v1alpha1.EntityAutoFillArg for FillToolArgs.
@@ -182,9 +190,16 @@ func BindClassDefaults(
 				ResourceID:   id,
 				RawID:        def,
 				Requires:     et.Requires,
+				Occupancy:    et.Occupancy,
+				Rebind:       et.Rebind,
 			})
 		}
 	}
+	// When subject is the session itself (a group goal run, a userless
+	// session), a grant the session already holds on a candidate satisfies
+	// this check via the composed slot permission's direct leg — so a re-bind
+	// renews its own prior grant, the same way a human member's does via
+	// slot_grant_<p>->interact.
 	bound := admissibleCandidates(ctx, mem, memScope, chk, subject, string(scope.SourceDefault), logger, cands)
 	return bindSlots(ctx, mem, memScope, sess, w, scope.SourceDefault, logger, now, SlotGrantExpiry(now(), sessionExpiration), bound)
 }

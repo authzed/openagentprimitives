@@ -57,6 +57,9 @@ type fakeDeps struct {
 	// failure). Zero value (nil sink) keeps the silent Discard behavior every
 	// other test relies on.
 	logger logr.Logger
+	// screenshotStanding, when set, answers ScreenshotStanding; nil refuses
+	// everyone ("no standing").
+	screenshotStanding func(ctx context.Context, req channelevents.InteractionRequestPayload, subject string) (string, error)
 	// checkInteract, when set, backs CheckInteract() so a test can script
 	// allow/deny/error per (ns, name, subject) call. A nil func defaults to
 	// "always allow" — the multiplayer-equivalent of the old owner-only
@@ -71,6 +74,13 @@ func (d *fakeDeps) Authz() pipeline.Authz { return d.authz }
 func (d *fakeDeps) OperatorURL() string   { return d.operatorURL }
 func (d *fakeDeps) MemoryToken() string   { return d.memoryToken }
 func (d *fakeDeps) TrustedOrigin() string { return "https://trusted.example" }
+func (d *fakeDeps) ScreenshotStanding(ctx context.Context, req channelevents.InteractionRequestPayload, subject string) (string, error) {
+	if d.screenshotStanding != nil {
+		return d.screenshotStanding(ctx, req, subject)
+	}
+	return "no standing", nil
+}
+
 func (d *fakeDeps) CheckInteract(ctx context.Context, ns, name, subject string) (bool, error) {
 	if d.checkInteract != nil {
 		return d.checkInteract(ctx, ns, name, subject)

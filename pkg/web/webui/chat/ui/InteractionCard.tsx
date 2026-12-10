@@ -14,32 +14,14 @@ import {
 } from "lucide-react";
 import { Button, cn } from "@ap/design";
 import { CardExcerpt } from "./cardParts";
+import { compactConsentReview, ConsentReview } from "./consentReview";
 import type {
   InteractionAction,
   InteractionAppliedInner,
   InteractionField,
   InteractionItem,
   InteractionRequestInner,
-  InteractionScreenshot,
-  SessionRef,
 } from "./types";
-
-// screenshotDownloadURL builds the same-origin download link for the
-// interaction's screenshot attachment — same shape as ChatView's
-// artifactDownloadURL (not exported from there, so replicated here rather
-// than reached across files): gated by the logged-in session + the viewer's
-// CheckView, no signed link needed. /artifact-download sets
-// Content-Disposition: attachment, but that only affects a top-level
-// navigation/click, not an <img src> sub-resource load, so it still renders
-// inline here.
-function screenshotDownloadURL(session: SessionRef, shot: InteractionScreenshot): string {
-  const params = new URLSearchParams({
-    artifactId: shot.artifactId ?? "",
-    sessionRef: `${session.namespace}/${session.name}`,
-    fn: shot.filename || shot.renderName,
-  });
-  return `/artifact-download?${params.toString()}`;
-}
 
 // outcomeIcon maps an InteractionAppliedInner.outcome (channelevents.Outcome*)
 // to its resolved-state glyph, mirroring MessageList's planItemIcon. Unknown
@@ -327,6 +309,22 @@ function anyExternal(fields: InteractionField[] | undefined): boolean {
   return (fields ?? []).some((f) => walk(f.items));
 }
 
+// screenshotLink returns the payload's screenshot URL only when it is an
+// http(s) link to webd's interaction-screenshot route, else "". The payload is
+// publisher-authored; this keeps any other URL off the card.
+export function screenshotLink(raw: string | undefined): string {
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    if ((u.protocol === "https:" || u.protocol === "http:") && u.pathname === "/interaction-screenshot") {
+      return u.toString();
+    }
+  } catch {
+    // not a URL
+  }
+  return "";
+}
+
 // InteractionCard renders one channelevents interaction prompt: the generic
 // request/applied envelope that replaced the per-prompt-type kind families
 // (tool approval, credential link, info leakage, identity choice, ...).
@@ -349,6 +347,8 @@ export function InteractionCard(props: {
   footer?: React.ReactNode;
 }) {
   const { request, applied, onDecision, footer } = props;
+  const consentReview = compactConsentReview(request);
+  const displayFields = consentReview?.parentFields ?? request.fields;
   // A card that asks about reach whose effects leave the session and cannot be
   // undone gets the strongest treatment on the surface. Derived from the tone
   // the publisher already set on the line, so this stays category-agnostic —
@@ -405,24 +405,11 @@ export function InteractionCard(props: {
 
       {request.body && <div className="text-xs leading-snug text-muted-foreground">{request.body}</div>}
 
-      {request.screenshot && (
-        // The screenshot is a visual aid for the approver's judgment call — a
-        // redacted snapshot of the page at the moment the interaction was
-        // raised. Capped at max-height so a tall page can't blow out the
-        // card's layout; a bad/missing src just shows a broken-image glyph
-        // (acceptable — a best-effort render, never worth throwing over).
-        <img
-          src={screenshotDownloadURL(request.agentSessionRef, request.screenshot)}
-          alt={request.screenshot.altText || "current page screenshot"}
-          className="max-h-64 w-full rounded-md border border-border/60 object-contain object-top"
-        />
-      )}
-
       {footer}
 
-      {request.fields && request.fields.length > 0 && (
+      {displayFields && displayFields.length > 0 && (
         <div className="flex flex-col gap-2.5">
-          {request.fields.map((f, i) => {
+          {displayFields.map((f, i) => {
             // Structure wins when the publisher sent it. A plan-gate What is a
             // list of phases, each with its permissions and the resources it
             // reaches, and printing that as one newline-joined paragraph made
@@ -507,7 +494,47 @@ export function InteractionCard(props: {
 
       {/* UNTRUSTED — rendered as literal text inside <pre><code>, never as
           markup. See the file-top SECURITY CONTRACT note and cardParts.tsx. */}
-      <CardExcerpt excerpt={request.excerpt} />
+      {consentReview ? (
+        <>
+          <ConsentReview review={consentReview} />
+          <details className="text-xs leading-snug">
+            <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+              View goal outcomes and evidence
+            </summary>
+            <CardExcerpt excerpt={request.excerpt} />
+          </details>
+        </>
+      ) : <CardExcerpt excerpt={request.excerpt} />}
+
+      {screenshotLink(request.screenshotUrl) && (
+        // A LINK, never an <img>: the screenshot is private detail that opens
+        // only for someone who could decide this request, and an inline image
+        // would make every participant's browser fetch it (and render a broken
+        // image for each one refused). webd checks standing when it is opened.
+        <div className="text-xs leading-snug">
+          <a
+            href={screenshotLink(request.screenshotUrl)}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerPolicy="no-referrer"
+            className="underline text-muted-foreground hover:text-foreground"
+          >
+            View the page screenshot
+          </a>{" "}
+          <span className="text-muted-foreground">(opens for people who can decide this request)</span>
+        </div>
+      )}
+
+      {!!request.consents?.length && (
+        <details className="text-xs leading-snug">
+          <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+            View exact requests included in this approval
+          </summary>
+          <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-words">
+            {JSON.stringify(request.details, null, 2)}
+          </pre>
+        </details>
+      )}
 
       {resolved ? (
         <div className={cn("text-xs", applied.outcome === "denied" ? "text-destructive" : "text-muted-foreground")}>

@@ -15,6 +15,13 @@ type Decision struct {
 	Session channelevents.SessionRef
 	Payload channelevents.InteractionDecisionPayload
 	Request *channelevents.InteractionRequestPayload
+
+	// Response is the free-text answer the decider typed, for a category whose
+	// Response handling declares one. The pipe lifts it off the payload before
+	// it builds this Decision, so Payload.ResponseText is always empty here and
+	// this field is the only place a handler can read the answer. Empty for a
+	// category that declares none.
+	Response string
 }
 
 // Outcome is a handler's verdict; the pipe turns it into the
@@ -25,13 +32,12 @@ type Outcome struct {
 	Reason      string
 	MintedURL   string
 
-	// ResponseText is a FREE-TEXT answer a handler carries from the decision
-	// through to the applied envelope — distinct from the closed OutcomeText.
-	// Today only login_human_step's kind:code handler sets it (the human's typed
-	// login code). SECURITY: a secret on that path; the pipe places it on the
-	// OUTBOUND applied (the leg the runner resumes off) only, stripped from the IN
-	// cleanup copy, never rendered, never logged. Empty for every other handler.
-	ResponseText string
+	// Response is the decider's typed answer as the handler chooses to pass it on
+	// (Decision.Response, or nothing: a declined request passes none). The pipe
+	// delivers it by the category's declared ResponseHandling and never copies
+	// it onto the applied envelope. Setting it for a category that declares
+	// ResponseNone is a programming error the pipe refuses.
+	Response string
 
 	// Suppressed marks an ASYNC category whose real resolution is out-of-band
 	// (queued_messages fires a KindInterruptRequest; the eventual
@@ -59,8 +65,9 @@ func (o Outcome) Validate() error {
 type DecisionHandler func(ctx context.Context, d Decision) (Outcome, error)
 
 var (
-	bindMu   sync.RWMutex
-	handlers = map[string]DecisionHandler{}
+	bindMu     sync.RWMutex
+	handlers   = map[string]DecisionHandler{}
+	validators = map[string]DecisionValidator{}
 )
 
 // Bind attaches the decision handler for a registered category. Unknown
@@ -94,4 +101,29 @@ func ResetBindings() {
 	bindMu.Lock()
 	defer bindMu.Unlock()
 	handlers = map[string]DecisionHandler{}
+	validators = map[string]DecisionValidator{}
+}
+
+// DecisionValidator preflights an included consent without recording a decision
+// or granting authority. Every composable category must bind one.
+type DecisionValidator func(context.Context, Decision) error
+
+func BindValidator(category string, validator DecisionValidator) {
+	cat, ok := Get(category)
+	if !ok || !cat.PlanConsent || validator == nil {
+		panic("invalid plan consent validator")
+	}
+	bindMu.Lock()
+	defer bindMu.Unlock()
+	if _, dup := validators[category]; dup {
+		panic("duplicate plan consent validator")
+	}
+	validators[category] = validator
+}
+
+func ValidatorFor(category string) (DecisionValidator, bool) {
+	bindMu.RLock()
+	defer bindMu.RUnlock()
+	validator, ok := validators[category]
+	return validator, ok
 }

@@ -43,10 +43,15 @@ func TestBrowserFragment_ComposesWebHostSessionOnlySlot(t *testing.T) {
 	assert.Contains(t, block, "relation slot_grant_act: agentsession with expiration",
 		"the grant relation a slot write targets must exist with expiration")
 
-	// The composer OWNS the act permission line: interact (the session member
-	// set) + the inert owner leg — byte-identical in shape to git_repo push.
-	assert.Contains(t, block, "permission act = slot_grant_act->interact + owner",
+	// The composer OWNS the act permission line, in the shape it gives every
+	// slot: the named session itself, the session's member set (interact), and
+	// the inert owner leg.
+	assert.Contains(t, block, "permission act = slot_grant_act + slot_grant_act->interact + owner",
 		"act must resolve through the slot grant plus the inert owner leg")
+	// And the pin relation single-occupancy binding records the one instance
+	// on, which the composer adds to every slot type whatever its occupancy.
+	assert.Contains(t, block, "relation slot_pin: agentsession",
+		"the pin relation must exist, or a single-occupancy class could not bind a host at all")
 }
 
 // The builtin fragment is session-only standing, so resolveStandingFor returns

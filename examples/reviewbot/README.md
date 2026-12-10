@@ -210,6 +210,16 @@ oap channel create --kind slack  --name demo-reviewbot-slack --namespace <ns> --
 (Do not run either with a different `--name` — see "Why `demo-reviewbot-gh` is
 not a free choice", below.)
 
+On OAP Desktop the github channel also needs the cluster's public tunnel, which
+`oap agent install` opens on demand and which needs an ngrok authtoken. A
+non-interactive install with no token to use — none in `NGROK_AUTHTOKEN`, none
+in the `ngrok-authtoken` Secret — opens no tunnel and does not wait for one: the
+agent is installed, and the github channel's entry in the summary says the
+tunnel is missing. Exporting `NGROK_AUTHTOKEN` and re-running the install opens
+the tunnel and nothing more: the github channel is still not created until you
+run the github command above (or re-run the install at a terminal, where it asks
+for the token and the channel's answers both).
+
 `--role` is not decoration on the slack line. No channel wizard asks for a role,
 so a `oap channel create` without one leaves the Channel on `spec.role`'s `both`
 default — and a `both` Channel is deliberately not an output-binding candidate,
@@ -229,9 +239,23 @@ already reviewed this commit?") has a single Check Run history to read.
 deliberately delivered like any other PR — declining an interesting PR is
 different from ignoring an uninteresting event, and only the former can be made
 visible. The AgentClass's system prompt (step 0, the "fork gate") recognizes a
-fork head branch and declines to check out or run its code, concluding the
-trigger `could_not_finish` with an explanation, plus a one-line note to the
-Slack thread — never a silent drop.
+fork head branch and permits review only when the verified event's structural
+preamble says `Fork review eligibility: allowed`. The GitHub receiver computes
+that result from the signed `pull_request.author_association`: `MEMBER` means
+the PR author belongs to the organization that owns the base repository. An org
+member's fork is reviewed normally, fetching the PR head from the base
+repository rather than cloning the fork. Outside collaborators and previous
+contributors do not qualify; missing or unknown associations fail closed. Other
+forks are declined without checking out or running their code, concluding the
+trigger `could_not_finish` with an explanation and a one-line note to the Slack
+thread — never a silent drop.
+
+This uses GitHub's membership classification, independently of Actions workflow
+approval settings. No additional App permissions or directory-sync setup are
+needed. The receiver also records `review_allowed` alongside `head_is_fork` as
+an envelope fact on the PR and its head commit, for authorization preconditions.
+The shipped example's fork gate is a system-prompt policy; computing and
+recording facts does not by itself install a sandbox execution guard.
 
 ### Why `demo-reviewbot-gh` is not a free choice
 
@@ -315,10 +339,20 @@ thread.
 1. A pull request event — `opened`, `synchronize`, `reopened`, or
    `ready_for_review` by default (`spec.github.events`, and draft PRs are
    skipped unless the Channel opts in with `skipDrafts: false`) — delivers a
-   verified webhook. reviewbot claims the review with `claim_trigger_status`, a
-   no-argument call: the github channel kind owns the Check Run on the head
-   commit, so which pull request, which commit, and where the status lives all
-   come from the event rather than from anything the agent assembles.
+   verified webhook. With `skipStacked: true` (which `oap channel create` sets
+   for a new Channel; an existing one without the field keeps reviewing every
+   base branch), a PR stacked on another open PR (its base is not the default
+   branch) waits, with a queued Check Run on the PR saying what it is waiting
+   for: it is reviewed once its base becomes the default branch, and when the PR
+   beneath it merged, only the commits after the previous base are reviewed.
+   GitHub retargets it automatically only when the PR beneath it merges and that
+   PR's branch is deleted, so turn on the repository's "Automatically delete
+   head branches" setting, or change the base by hand. Leave it off for
+   repositories that review into release branches. reviewbot claims the review
+   with `claim_trigger_status`, a no-argument call: the github channel kind owns
+   the Check Run on the head commit, so which pull request, which commit, and
+   where the status lives all come from the event rather than from anything the
+   agent assembles.
 2. It clones the repository read-only (`gitlike_git`) — a **blobless partial**
    clone (`--filter=blob:none`) that keeps the full commit history — and checks
    out the head commit, diffing against a previously reviewed SHA (read back
@@ -375,13 +409,38 @@ included — at the next reconcile.
 
 5. It concludes with `conclude_trigger_status`, supplying only a judgement —
    `clean` when nothing blocking was found, `problems_found` when something was,
-   `could_not_finish` when it could not review at all (fork PR, clone failure,
-   wedged tests, budget exhausted). That is the whole call: the published
-   summary and details link are composed for it, per the outcome, never
-   model-written. The github kind maps the outcome onto the Check Run's own
-   conclusion and records the reviewed commit in its `external_id`. When the
+   `could_not_finish` when it could not review at all (ineligible fork PR, clone
+   failure, wedged tests, budget exhausted). That is the whole call: the
+   published summary and details link are composed for it, per the outcome,
+   never model-written. The github kind maps the outcome onto the Check Run's
+   own conclusion and records the reviewed commit in its `external_id`. When the
    outcome is `could_not_finish`, the reason is always posted to the Slack
    thread as well — the thread, not the check run, is where it is visible.
+
+A check run can be re-answered without a new push: reply in the thread where
+that pull request's reviews are delivered and ask for a re-review. That thread
+belongs to the session the webhook opened, so the re-review runs with the
+trigger-status tools and its conclusion replaces the one on the head commit. A
+review asked for anywhere else (a fresh thread, a direct message) is a separate
+session with no check-run access, and is delivered to its thread only.
+
+This widens who can change a check result, and that is a trust decision to make
+knowingly. Before, a check run changed only when someone pushed a commit. Now
+anyone who can interact with that session — everyone able to post in its thread
+— can ask for a re-review, as often as they like; nothing bounds the number of
+retries. A completed re-review replaces the old result in either direction: a
+clean one clears a red check on unchanged code, and one that finds problems
+turns a green check red.
+
+A re-review that cannot be completed is the exception, and it is one-sided.
+Could-not-finish is published as a `neutral` check run, and GitHub counts
+`neutral` as passing a required check, so it never replaces a RED result: a pull
+request blocked by a problems-found review stays blocked when someone asks for a
+re-review and it fails — a clone error, an exhausted budget — and the agent says
+in the thread that the earlier result stands. It does replace a green result,
+which turns could-not-finish and still passes. Only a re-review that actually
+finishes clean clears a red check, so if the check is required for merging,
+treat access to the review thread as access to that gate.
 
 ## Deferred / known limitations
 
@@ -413,6 +472,27 @@ included — at the next reconcile.
   feeds into. **Any future bundle should do the same** for every
   `SpiceboxClass`, `SpiceboxToolspec` (and any other cluster-scoped kind) it
   declares, rather than reusing a generic name another example might also use.
+- **A re-review asked for in the thread has four known gaps**, none of which a
+  review started by a push has:
+  - The check run keeps showing the previous result for as long as the re-review
+    runs, and keeps it if the session dies first. It is not moved back to in
+    progress, so a pull request can be merged on a green result that a re-review
+    in flight is about to turn red.
+  - Nothing holds a re-review to its conclusion. The session already recorded an
+    outcome for the earlier review, so the `trigger-status-concluded`
+    requirement is met before the re-review starts; if the agent skips the
+    conclude step, or the call fails, the turn still finishes and the previous
+    result stays. Any fix must still let a re-review that finds a newer head
+    commit finish without concluding.
+  - It can end a stacked pull request's deferral early. If a pull request was
+    reviewed, then retargeted onto another pull request's branch and pushed, the
+    deferral leaves a queued check run on the new head; a re-review adopts and
+    completes that run before the pull request lands on the default branch.
+    Whether a person's request should override a deferral is undecided.
+  - A commit pushed in the moment between the re-review's last head check and
+    its conclusion receives the conclusion without having been reviewed, because
+    the conclusion is written to whatever the head is at that instant. A review
+    started by a push has the same race.
 - **No webhook replay dedup.** GitHub retries a failed delivery, and a retry
   whose publish succeeded but whose HTTP response was lost is reprocessed. This
   produces a repeated turn in the same session (bounded by the

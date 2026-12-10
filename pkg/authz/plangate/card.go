@@ -117,6 +117,22 @@ type CardLine struct {
 	// than by convention. https only; a non-URL, non-https, or ineligible
 	// Detail leaves this empty and Detail renders as plain text.
 	Href string `json:"href,omitempty"`
+
+	// MovedFrom, on a RESOURCE line, is the display label of the instance this
+	// approval displaces: the session is pinned to it on a single-occupancy
+	// slot, and approving moves the pin to Detail and revokes this session's
+	// access to MovedFrom. Structural rather than folded into Detail so Detail
+	// stays the instance itself (and Href stays byte-identical to it), and so a
+	// surface renders the revocation as its own line instead of losing it.
+	MovedFrom string `json:"movedFrom,omitempty"`
+
+	// PinnedImmovable, on a RESOURCE line, is the display label of the instance a
+	// `rebind: never` slot is pinned to while this card names a different one
+	// (Detail). Approving does NOT move it — the pin is fixed for the session's
+	// life — so Detail cannot be granted here. A surface renders this as a
+	// blocked line ("pinned to PinnedImmovable, cannot change it; start a new
+	// session"), never as a grant. Mutually exclusive with MovedFrom.
+	PinnedImmovable string `json:"pinnedImmovable,omitempty"`
 }
 
 func (c Card) JSON() (string, error) {
@@ -242,17 +258,17 @@ type CardInput struct {
 	// pre-existing behavior: the dedup never merges on a guess.
 	SlotValueTransforms map[string][]string
 
-	// WebHostIdentityLabels maps a web_host slot's host (its resource id) to
-	// the display label of the bound identity login that signs in on it — the
-	// RESOLVED BrowserLoginRef.Label a human reads as "signing in as <label>"
-	// (C8). Keyed by host rather than by resource type because, unlike every
-	// other map on this struct, the detail that varies is PER INSTANCE: a
-	// phase naming two web_host slots for two different hosts can have two
-	// different signing identities, or none at all for a host no login
-	// matches. Display only, and read nowhere but the web_host card line — see
-	// buildSlotSection. Absent (nil, or a host missing from it) renders the
-	// line with no signing-in clause, never a guessed identity.
-	WebHostIdentityLabels map[string]string
+	// SlotActingIdentities names, for a slot instance, the identity the session
+	// signs in with when it exercises that grant: resource type → instance id
+	// (the value a Slot carries) → display label. A phase naming two instances
+	// of one type can have two different identities, or none, which is why this
+	// is per instance where every other map on this struct is per type.
+	//
+	// It is a property of the grant the caller supplies, for any resource type
+	// whose instances are used under a bound identity; this package attaches no
+	// meaning to a type name. Display only. An instance absent from it gets no
+	// signing-in line, never a guessed identity.
+	SlotActingIdentities map[string]map[string]string
 }
 
 // BuildCard renders an approval card.
@@ -311,7 +327,7 @@ func BuildCard(in CardInput) Card {
 	} else {
 		what = buildWhat(phase, impact, described, sev, in.MaxSingleCardHandles)
 		what += buildSlotSection(withConstantInstances(phase.Slots, phase.Permissions, constants),
-			in.SlotStanding, in.SlotPermissions, in.ResourceDisplays, nil, in.WebHostIdentityLabels)
+			in.SlotStanding, in.SlotPermissions, in.ResourceDisplays, nil, in.SlotActingIdentities)
 		why = buildWhySection(phase)
 	}
 	if len(in.AddedHandles) > 0 || len(in.AddedSlots) > 0 {
@@ -351,7 +367,7 @@ func BuildCard(in CardInput) Card {
 		what += buildSlotSection(
 			withConstantInstances(in.AddedSlots, parseHandles(in.AddedHandles), constants),
 			in.SlotStanding, in.SlotPermissions, in.ResourceDisplays,
-			grantingPermissions(in.AddedHandles), in.WebHostIdentityLabels)
+			grantingPermissions(in.AddedHandles), in.SlotActingIdentities)
 		why = in.AgentJustification
 	}
 
@@ -436,6 +452,9 @@ func buildProjectedPlanWhat(
 	}
 	var b strings.Builder
 	var deferred []int
+	// Set when any rendered resource is a `rebind: never` slot pinned elsewhere —
+	// named, but not grantable here — so the coverage line does not over-claim.
+	blocked := false
 	phases := make([]CardPhase, 0, len(visible))
 
 	for _, i := range visible {
@@ -485,6 +504,41 @@ func buildProjectedPlanWhat(
 		// the DERIVED id, so it can only merge slots that genuinely resolve to
 		// the same object; a type with no declared chain falls back to its raw
 		// value and merges with nothing.
+		// A MOVE is a per-TYPE property — the pin lives on one resource type — but
+		// the dedup below collapses every type that resolves to ONE instance onto a
+		// single line. So a move recorded on one of those types (git_repo keyed on
+		// the remote URL) has to render on the one kept line even when a DIFFERENT
+		// type of the same instance (github_repo keyed on owner/name) sorts first
+		// and wins the dedup. Pre-scan for the move per derived id so whichever
+		// slot the dedup keeps still shows it: without this, a whole-plan card
+		// rendered a re-point as a plain first-fill while the approval it recorded
+		// revoked the displaced instance — the approver authorizing a revocation
+		// they were never shown.
+		// An IMMOVABLE pin (a `rebind: never` slot pinned elsewhere) is carried the
+		// same way, and for the same dedup reason: whichever type wins the merge,
+		// the one kept line must say the instance cannot be granted here.
+		type pinInstance struct {
+			resourceType string
+			from         string
+		}
+		movedByID := make(map[string]pinInstance, len(ordered))
+		immovableByID := make(map[string]pinInstance, len(ordered))
+		for _, s := range ordered {
+			if s.ID == "" {
+				continue
+			}
+			id, _ := derivedInstanceID(slotValueTransforms, s.Type, s.ID)
+			if s.MovedFrom != "" {
+				if _, ok := movedByID[id]; !ok {
+					movedByID[id] = pinInstance{resourceType: s.Type, from: s.MovedFrom}
+				}
+			}
+			if s.PinnedImmovable != "" {
+				if _, ok := immovableByID[id]; !ok {
+					immovableByID[id] = pinInstance{resourceType: s.Type, from: s.PinnedImmovable}
+				}
+			}
+		}
 		slotSeen := make(map[string]bool, len(ordered))
 		for _, s := range ordered {
 			id, shown := derivedInstanceID(slotValueTransforms, s.Type, s.ID)
@@ -507,8 +561,31 @@ func buildProjectedPlanWhat(
 				// explicit rather than relying on that fallthrough.
 				href = ""
 			}
-			b.WriteString("\n  reaches " + text + " — " + detail)
-			out.Resources = append(out.Resources, CardLine{Text: text, Detail: detail, Icon: icon, Href: href})
+			line := CardLine{Text: text, Detail: detail, Icon: icon, Href: href}
+			if mv, moving := movedByID[id]; moving && shown != "" {
+				// A MOVE, rendered exactly as the single-phase and amendment
+				// cards render it (buildSlotSection): both instances, and the
+				// revocation the approver must not miss. The displaced label is
+				// resolved through the type that actually carries the move (its
+				// pin is the one repointing), not whichever type won the dedup.
+				displaced := displacedLabel(resourceDisplays, mv.resourceType, mv.from)
+				line.MovedFrom = displaced
+				b.WriteString("\n  reaches " + text + " — " + displaced + " → " + detail)
+				b.WriteString("\n    Approving moves the pin and revokes this session's access to " + displaced + ".")
+			} else if im, stuck := immovableByID[id]; stuck && shown != "" {
+				// A `rebind: never` slot pinned elsewhere: the named instance
+				// cannot be granted here. Say so — the instance, then why and the
+				// route out — rather than render a grantable-looking line.
+				pinnedLabel := displacedLabel(resourceDisplays, im.resourceType, im.from)
+				line.PinnedImmovable = pinnedLabel
+				blocked = true
+				b.WriteString("\n  reaches " + text + " — " + detail)
+				b.WriteString("\n    Cannot be granted: this session is pinned to " + pinnedLabel +
+					" for its life and cannot change it. Start a new session to reach " + detail + ".")
+			} else {
+				b.WriteString("\n  reaches " + text + " — " + detail)
+			}
+			out.Resources = append(out.Resources, line)
 		}
 
 		// Instances the CEILING names on EVERY call, which no slot declared.
@@ -568,6 +645,11 @@ func buildProjectedPlanWhat(
 		}
 		coverage = "Approving covers the phases whose target is named. " +
 			strings.Join(names, ", ") + " names no target yet and will ask again once it does."
+	}
+	if blocked {
+		// A named-but-immovable resource is not covered by this approval, so the
+		// coverage line must not let "covers every phase" be read as covering it.
+		coverage += " Resources marked as blocked above cannot be granted in this session; start a new session to reach them."
 	}
 	coverage += "\nApproving grants only the resources you have access to; the rest go to their owners."
 	b.WriteString("\n" + coverage)
@@ -701,7 +783,7 @@ func buildSlotSection(
 	standing, permission map[string]string,
 	displays map[string]ResourceDisplay,
 	granting map[string]string,
-	webHostIdentityLabels map[string]string,
+	actingIdentities map[string]map[string]string,
 ) string {
 	if len(slots) == 0 {
 		return ""
@@ -717,48 +799,101 @@ func buildSlotSection(
 	var b strings.Builder
 	b.WriteString("\n\nAlso asks to reach:")
 	unnamed := 0
+	blocked := 0
 	for _, s := range ordered {
 		text, _, _ := resolveResourceLine(displays, s.Type, s.ID)
 		b.WriteString("\n  " + text + " — ")
 		// The declared value, not the object id. See the freeze site: the chain
 		// that turns one into the other is injective, so this value is the only
 		// one that can spend the approval.
-		if s.ID == "" {
+		//
+		// A MOVE (MovedFrom set on a named slot) renders both instances as
+		// "<current> → <proposed>": the session is already pinned to a different
+		// instance of this single-occupancy slot, and approving repoints it. A
+		// first-fill (MovedFrom empty) renders the proposed instance alone,
+		// byte-identically to the pre-move card. An IMMOVABLE pin
+		// (PinnedImmovable set) renders the named instance too, but is a BLOCK
+		// rather than a grant — see below.
+		switch {
+		case s.ID == "":
 			unnamed++
 			b.WriteString(unnamedTarget)
-		} else {
+		case s.MovedFrom != "":
+			b.WriteString(displacedLabel(displays, s.Type, s.MovedFrom) + " → " + s.ID)
+		default:
 			b.WriteString(s.ID)
+		}
+		// A `rebind: never` slot pinned to a DIFFERENT instance cannot be granted
+		// here at all: the pin is fixed for the session's life. Say exactly that —
+		// the named instance, then why it can't take and the route out — in place
+		// of the grant sentence a first-fill would get, so the approver is not
+		// shown a line that reads as grantable when it never will be.
+		if s.ID != "" && s.PinnedImmovable != "" {
+			blocked++
+			b.WriteString("\n    Cannot be granted: this session is pinned to " +
+				displacedLabel(displays, s.Type, s.PinnedImmovable) +
+				" for its life and cannot change it. Start a new session to reach " + s.ID + ".")
+			continue
 		}
 		perm := permission[s.Type]
 		if p, ok := granting[s.Type]; ok && p != "" {
 			perm = p
 		}
-		sentence := slotSentence(standing[s.Type], perm)
-		// The browser toolbox's web_host#act line names the signing identity
-		// (C8), which no other slot type does: every other sentence is a
-		// per-TYPE statement reused verbatim across every instance of that
-		// type (deliberately, per slotSentence's own "never takes a resource
-		// type or an instance id" guard — see TestSlotSentence_LeaksNoInternalVocabulary).
-		// web_host is the one instance-level exception, built here rather than
-		// inside slotSentence so that guard stays true for every other
-		// permission.
-		if s.Type == webHostResourceType && perm == webHostActPermission {
-			sentence = webHostActSentence(s.ID, webHostIdentityLabels[s.ID])
+		b.WriteString("\n    " + slotSentence(standing[s.Type], perm))
+		// The revocation is the half of a move an approver must not miss: the
+		// displaced instance loses this session's access when the pin moves. A
+		// card naming only the new target would describe the grant and hide what
+		// it costs the current one.
+		if s.ID != "" && s.MovedFrom != "" {
+			b.WriteString("\n    Approving moves the pin and revokes this session's access to " + displacedLabel(displays, s.Type, s.MovedFrom) + ".")
 		}
-		b.WriteString("\n    " + sentence)
+		// Some grants are exercised under an identity the session signs in with
+		// on that one instance. When the caller names it, say so: an approver
+		// deciding whether a session may act somewhere should know who it will be
+		// there. The label comes with the slot instance (SlotActingIdentities),
+		// not from anything this package knows about a resource type.
+		if label := actingIdentities[s.Type][s.ID]; s.ID != "" && label != "" {
+			b.WriteString("\n    It signs in there as " + label + ".")
+		}
 	}
 
 	// The coverage state is the actual question being answered: does saying yes
 	// finish this, or is it the first of several prompts? An approver who is not
 	// told cannot tell the two apart, and the whole point of naming targets in
-	// the plan is that the first case becomes possible.
-	if unnamed == 0 {
-		b.WriteString("\nEvery resource above is named, so this approval covers them.")
-	} else {
+	// the plan is that the first case becomes possible. A blocked (immovable)
+	// resource is named yet NOT covered, so it must not be swept into "covers
+	// them" — that would contradict the block line printed right above.
+	switch {
+	case unnamed > 0:
 		b.WriteString("\nSome resources are not named yet, so this phase will ask again once they are.")
+	case blocked > 0:
+		b.WriteString("\nThe resources above that are not marked blocked are covered by this approval.")
+	default:
+		b.WriteString("\nEvery resource above is named, so this approval covers them.")
 	}
 	b.WriteString("\n" + slotStandingSummary(ordered, standing))
 	return b.String()
+}
+
+// displacedLabel renders the instance a move DISPLACES — Slot.MovedFrom, which
+// is a DERIVED object id read off the pin, not the raw declared value the rest
+// of the slot line shows. Rendered naively, a move reads as "<escaped derived
+// id> → <declared value>": two spellings of the resource in one arrow, in front
+// of the approver who most needs to recognise what they are repointing.
+//
+// So it runs MovedFrom through the SAME display path the proposed instance uses
+// (resolveResourceLine): a type that declared a Label deriver gets a per-instance
+// label, recovering the readable form where the derivation happens to be
+// recoverable. When no label is recoverable (resolveResourceLine can only return
+// the bare type name), it falls back to the derived id itself rather than the
+// type name — the approver must still see WHICH instance is being displaced, not
+// merely its kind.
+func displacedLabel(displays map[string]ResourceDisplay, resourceType, movedFrom string) string {
+	text, _, _ := resolveResourceLine(displays, resourceType, movedFrom)
+	if text == resourceType {
+		return movedFrom
+	}
+	return text
 }
 
 // isRequiredStanding reports whether standing names the `required` mode. Any
@@ -809,52 +944,12 @@ func humanVerb(permission string) string {
 	case "contact_access":
 		return "contact"
 	case "act":
-		// The browser toolbox's acting permission (web_host#act). Reads "act on
-		// <host>" on the card — a click/type/submit that leaves the session.
-		return "act on"
+		// Acting on the instance the slot names (a click, a keypress, a form
+		// submit on a web page): something that leaves the session.
+		return "act on it"
 	default:
 		return permission
 	}
-}
-
-// webHostResourceType and webHostActPermission are literal mirrors of
-// pkg/tools/browserschema.WebHostType / ActPermission, duplicated here
-// (rather than imported) for the same reason resource_display.go's
-// knownIcons registry does not import browserschema either: this package
-// deliberately stays decoupled from any one CRD-specific resource type, the
-// same way it already hardcodes "git_repo"-shaped assumptions nowhere and
-// "act" as a literal in humanVerb above. Must stay byte-identical to
-// browserschema's constants.
-const (
-	webHostResourceType  = "web_host"
-	webHostActPermission = "act"
-)
-
-// webHostActSentence renders the ONE instance-level exception to
-// slotSentence's otherwise per-type, no-instance-data sentence: the web_host
-// acting line names which host is being acted on and, when a login matches
-// it, who is signing in (C8's "act on aa.com, signing in as <label>").
-//
-// Kept OUT of slotSentence itself — see the guard this would otherwise
-// violate, TestSlotSentence_LeaksNoInternalVocabulary — so every other
-// permission keeps that property.
-//
-// host is the derived instance id (already a bare canonical hostname for
-// web_host, never a raw agent string — see Session.CurrentHost), so it carries
-// none of the internal vocabulary (relation names, escaped object ids) that
-// guard is protecting against. label is the matching BrowserLoginRef's
-// display name, or "" when no login in the toolbox's catalog matches this
-// host — in which case the sentence omits the clause entirely rather than
-// naming an identity nobody confirmed.
-func webHostActSentence(host, label string) string {
-	verb := "act on"
-	if host != "" {
-		verb += " " + host
-	}
-	if label != "" {
-		verb += ", signing in as " + label
-	}
-	return "This session will be able to " + verb + " for as long as it runs."
 }
 
 // slotStandingSummary states what saying yes to this SECTION actually buys,

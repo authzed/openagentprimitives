@@ -106,6 +106,7 @@ func TestHumanStepRequester_RequestCode_OutcomeMapping(t *testing.T) {
 		by            string
 		timedOut      bool
 		hostCode      string
+		hostCodeLost  bool
 		want          browsertool.HumanStepCodeOutcome
 		wantTakeCalls int
 	}{
@@ -113,6 +114,14 @@ func TestHumanStepRequester_RequestCode_OutcomeMapping(t *testing.T) {
 			name:     "approve: Approved with the decider's id and the typed code",
 			approved: true, by: "YWxpY2U", hostCode: "123456",
 			want:          browsertool.HumanStepCodeOutcome{Approved: true, DecidedBy: "YWxpY2U", Code: "123456"},
+			wantTakeCalls: 1,
+		},
+		{
+			// A runner that restarted resumes on a replay: approved, a code was
+			// supplied, and the code is gone. The outcome must say lost.
+			name:     "approve, but the code was lost in delivery: Approved with CodeLost and no code",
+			approved: true, by: "YWxpY2U", hostCodeLost: true,
+			want:          browsertool.HumanStepCodeOutcome{Approved: true, DecidedBy: "YWxpY2U", CodeLost: true},
 			wantTakeCalls: 1,
 		},
 		{
@@ -130,7 +139,7 @@ func TestHumanStepRequester_RequestCode_OutcomeMapping(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			host := &fakeApprovalHost{approved: tc.approved, by: tc.by, timedOut: tc.timedOut, code: tc.hostCode}
+			host := &fakeApprovalHost{approved: tc.approved, by: tc.by, timedOut: tc.timedOut, code: tc.hostCode, codeLost: tc.hostCodeLost}
 			req := NewHumanStepRequester(host, nil, time.Second)
 
 			got, err := req.RequestCode(context.Background(), "enter the code", nil)
@@ -202,7 +211,7 @@ func TestNewLateBoundHumanStepRequester_LoopNotReady_FailsClosed(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not ready")
 
-	cerr := req.Captcha(context.Background(), "there is a captcha", nil)
+	cerr := req.Captcha(context.Background(), "there is a captcha")
 	require.Error(t, cerr)
 	assert.Contains(t, cerr.Error(), "not ready")
 }
