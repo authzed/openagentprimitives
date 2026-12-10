@@ -19,9 +19,20 @@ var agentClassDocsRE = regexp.MustCompile(AgentClassDocsPattern)
 
 // ValidateAgentClassDocs reports whether raw is an acceptable
 // AgentClass.spec.docs link: one that is safe to hand a user to follow as a
-// plain GET. It must be https, name a dotted DNS host (no IP address, no bare
-// name such as "localhost"), and carry neither a query string nor a
-// user:password@ portion; a path and a #fragment are allowed.
+// plain GET. It must be https, name a dotted DNS hostname, and carry neither a
+// query string nor a user:password@ portion; a path and a #fragment are
+// allowed.
+//
+// The host rule is about how the host is WRITTEN, not where it resolves. It
+// refuses IP-address literals ("10.0.0.1", "[::1]") and bare single-label
+// names ("localhost"). It does not, and cannot, refuse a dotted name that
+// resolves to a private or loopback address: "docs.corp.internal",
+// "x.svc.cluster.local" and "127.0.0.1.nip.io" all pass. That is deliberate:
+// internal documentation sites are a legitimate target, and nothing in the
+// platform fetches this link server-side — it is only shown to a person (the
+// Slack Home tab, oap agent show) or repeated as text by the agent. Anything
+// that ever does fetch it must apply its own egress controls rather than
+// trust this check.
 //
 // Path and fragment are a positive list of printable ASCII rather than a list
 // of exclusions: the link is repeated verbatim in the agent's system prompt,
