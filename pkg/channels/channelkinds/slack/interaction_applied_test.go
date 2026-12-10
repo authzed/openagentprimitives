@@ -57,19 +57,17 @@ func approvedToolCallApplied() channelevents.InteractionAppliedPayload {
 	}
 }
 
-// approvedLoginHumanStepCodeApplied is the OUTBOUND applied envelope a
-// login_human_step kind:code card produces on approve — the exact leg the Slack
-// interaction sender consumes to edit the card. It CARRIES the human's typed code
-// in ResponseText, because that is the real wire shape the renderer is handed (the
-// pipe puts the code on the outbound applied so the runner can resume off it). The
-// renderer must never surface it.
+// approvedLoginHumanStepCodeApplied is the applied envelope a login_human_step
+// code card produces on approve, as the Slack interaction sender receives it to
+// edit the card. It says a code was supplied and does not contain it: the code
+// never rides an applied envelope, so no surface is ever handed it.
 func approvedLoginHumanStepCodeApplied() channelevents.InteractionAppliedPayload {
 	return channelevents.InteractionAppliedPayload{
-		AgentSessionRef: channelevents.SessionRef{Namespace: "agents", Name: "demo"},
-		Category:        "login_human_step",
-		RequestRef:      "req-login-1",
-		Outcome:         channelevents.OutcomeApproved,
-		ResponseText:    "123456", // the SECRET the renderer must not leak
+		AgentSessionRef:  channelevents.SessionRef{Namespace: "agents", Name: "demo"},
+		Category:         "login_human_step",
+		RequestRef:       "req-login-1",
+		Outcome:          channelevents.OutcomeApproved,
+		ResponseSupplied: true,
 		DecidedBy: &channelevents.ExternalIdentity{
 			Kind: identity.KindSlack, ExternalID: identity.RawExternalID("U_APPROVER"),
 		},
@@ -95,32 +93,31 @@ func loginHumanStepRequest() channelevents.InteractionRequestPayload {
 	}
 }
 
-// TestBuildInteractionAppliedBlocks_NeverLeaksTheHumanStepCode is the C7
-// defense-in-depth guard (Review Focus 3, renderer leg): the Slack interaction
-// renderer is handed the OUTBOUND login_human_step applied payload WITH the human's
-// typed code in ResponseText, and the rendered output — the FULL marshaled block
-// payload that would go to Slack, not just its visible text — must not contain the
-// code anywhere. No renderer reads ResponseText today; this pins that invariant so a
-// future renderer that serialized the whole payload (or added a debug dump into a
-// block_id/value field) fails CI instead of silently posting the code to the channel.
-func TestBuildInteractionAppliedBlocks_NeverLeaksTheHumanStepCode(t *testing.T) {
+// A resolved login-code card names the outcome and who decided, and nothing
+// about the code: not the code (the renderer is never given it) and not the
+// wire field that records one was supplied, which is plumbing for the runner.
+// The whole marshaled block payload is checked, not only its visible text, so a
+// future renderer that serialized the payload into a block_id or a button value
+// fails here.
+func TestBuildInteractionAppliedBlocks_ResolvedCodeCardShowsNothingOfTheCode(t *testing.T) {
 	req := loginHumanStepRequest()
 	applied := approvedLoginHumanStepCodeApplied()
-	require.Equal(t, "123456", applied.ResponseText, "fixture must carry the code the renderer is tempted to leak")
+
+	// The payload a surface receives has no field that could hold the code.
+	// Pinned by shape: marshal it and look for the one key that used to.
+	rawApplied, err := json.Marshal(applied)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawApplied), "responseText",
+		"an applied envelope must have no typed-response field for a surface to be handed")
 
 	blocks := buildInteractionAppliedBlocks(applied, &req)
 
-	// The FULL wire payload, not just visible text: a leak into a block_id, an
-	// action value, or any serialized field is caught here even if it never renders
-	// as human-readable copy.
 	wire, err := json.Marshal(blocks)
 	require.NoError(t, err)
-	assert.NotContains(t, string(wire), "123456",
-		"the typed login code must never reach the Slack block payload — no renderer may serialize ResponseText")
+	assert.NotContains(t, string(wire), "responseSupplied", "the renderer must not serialize the payload into its blocks")
+	assert.NotContains(t, string(wire), "esponseSupplied", "in any casing")
 
-	// And the visible text, belt-and-suspenders, still names the outcome/decider.
 	text := concatBlockText(blocks)
-	assert.NotContains(t, text, "123456", "the code must not render as visible copy")
 	assert.Contains(t, text, "<@U_APPROVER>", "the resolved card still names who approved")
 }
 

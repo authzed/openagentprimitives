@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 )
@@ -47,16 +48,22 @@ type Decision struct {
 	// approvals, where Approved alone determines the outcome.
 	Action string
 
-	// ResponseText is a FREE-TEXT answer the human typed, distinct from the closed
-	// Action (which names a declared choice). Today only login_human_step kind:code
-	// sets it — the emailed/SMS code the person entered — which the runner types
-	// into the page element the agent named.
+	// ResponseSupplied reports that the decider typed a free-text answer for a
+	// category that declares its response transient (a login code). The applied
+	// envelope carries only this fact.
+	ResponseSupplied bool
+
+	// Response is that answer, when it reached this process: the Orchestrator
+	// attaches it from the live KindInteractionResponse message (DeliverResponse)
+	// before handing the decision to the waiter. ResponseSupplied with an empty
+	// Response means the answer was lost, which is what a waiter sees after a
+	// restart, when the decision it resumes on is a replay of the retained
+	// resolution and the live message is long gone. A waiter must then fail the
+	// step; it must never carry on as though no answer had been required.
 	//
-	// SECURITY: a secret on the code path. It reaches the blocked gate ONLY through
-	// FromApplied's ResumeApproval arm and is consumed by the runner's human-step
-	// handler; it is NEVER returned as a tool result, logged, written to the
-	// transcript, or shown to the model. Empty for every approve/deny/timeout.
-	ResponseText string
+	// A secret. It is never logged, never returned as a tool result, and is
+	// dropped from the Orchestrator the moment the waiter takes its decision.
+	Response string
 }
 
 // Request describes a single approval pause. RequestID is the unique
@@ -77,14 +84,50 @@ type Orchestrator struct {
 	mu      sync.Mutex
 	pending map[string]chan Decision
 	bySess  map[string]map[string]struct{}
+
+	// responses holds a typed answer that arrived ahead of the decision it
+	// belongs to, and held a decision that arrived ahead of its answer. Both are
+	// keyed by request id, exist only for a request that is being awaited, and
+	// are dropped when the await ends (forget).
+	responses map[string]string
+	held      map[string]heldDecision
+
+	// responseGrace is how long a decision that says an answer was supplied
+	// waits for that answer before it is delivered without one.
+	responseGrace time.Duration
 }
+
+// heldDecision is a decision waiting for the typed answer it says was supplied.
+type heldDecision struct {
+	decision Decision
+	timer    *time.Timer
+}
+
+// defaultResponseGrace bounds the wait for a typed answer that should already
+// be here. channelsd publishes the answer immediately before the decision, on
+// the same connection; the two arrive on different subscriptions, so the
+// decision can overtake the answer by a dispatch, not by seconds. Long enough
+// to absorb that, short enough that a runner resuming on a replayed decision
+// (whose answer will never come) fails its step promptly.
+const defaultResponseGrace = 5 * time.Second
 
 // New returns an empty Orchestrator.
 func New() *Orchestrator {
 	return &Orchestrator{
-		pending: map[string]chan Decision{},
-		bySess:  map[string]map[string]struct{}{},
+		pending:       map[string]chan Decision{},
+		bySess:        map[string]map[string]struct{}{},
+		responses:     map[string]string{},
+		held:          map[string]heldDecision{},
+		responseGrace: defaultResponseGrace,
 	}
+}
+
+// SetResponseGrace overrides how long a decision waits for its typed answer.
+// For tests and harnesses that must not wait out the default.
+func (o *Orchestrator) SetResponseGrace(d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.responseGrace = d
 }
 
 // Await registers an approval request, optionally publishes it (via
@@ -126,15 +169,79 @@ func (o *Orchestrator) Await(ctx context.Context, r Request) (Decision, error) {
 // DeliverDecision routes d to the Awaiter blocked on requestID, if any.
 // Unknown / already-resolved request IDs are silently dropped — this is
 // expected for late-arriving decisions on timed-out awaits.
+//
+// A decision that says a typed answer was supplied is delivered WITH that
+// answer when DeliverResponse has already brought it, and otherwise held for
+// responseGrace so an answer a dispatch behind can catch up. When the grace
+// passes it is delivered without one, and the waiter treats the answer as lost.
 func (o *Orchestrator) DeliverDecision(requestID string, d Decision) {
 	o.mu.Lock()
 	ch, ok := o.pending[requestID]
-	o.mu.Unlock()
 	if !ok {
+		o.mu.Unlock()
+		return
+	}
+	if d.ResponseSupplied && d.Response == "" {
+		if text, have := o.responses[requestID]; have {
+			d.Response = text
+			delete(o.responses, requestID)
+		} else if _, already := o.held[requestID]; !already {
+			o.held[requestID] = heldDecision{
+				decision: d,
+				timer:    time.AfterFunc(o.responseGrace, func() { o.releaseHeld(requestID) }),
+			}
+			o.mu.Unlock()
+			return
+		}
+	}
+	o.mu.Unlock()
+	select {
+	case ch <- d:
+	default:
+	}
+}
+
+// DeliverResponse brings the typed answer for requestID, from the live
+// KindInteractionResponse message. It is kept only for a request that is being
+// awaited right now: an answer for anything else is dropped unread, so a
+// process that is not waiting on the request never holds the secret.
+func (o *Orchestrator) DeliverResponse(requestID, text string) {
+	o.mu.Lock()
+	ch, ok := o.pending[requestID]
+	if !ok {
+		o.mu.Unlock()
+		return
+	}
+	h, waiting := o.held[requestID]
+	if !waiting {
+		// The decision has not arrived yet; DeliverDecision will pick this up.
+		o.responses[requestID] = text
+		o.mu.Unlock()
+		return
+	}
+	delete(o.held, requestID)
+	o.mu.Unlock()
+	h.timer.Stop()
+	h.decision.Response = text
+	select {
+	case ch <- h.decision:
+	default:
+	}
+}
+
+// releaseHeld delivers a held decision whose typed answer did not arrive in
+// time, without the answer.
+func (o *Orchestrator) releaseHeld(requestID string) {
+	o.mu.Lock()
+	h, waiting := o.held[requestID]
+	ch, ok := o.pending[requestID]
+	delete(o.held, requestID)
+	o.mu.Unlock()
+	if !waiting || !ok {
 		return
 	}
 	select {
-	case ch <- d:
+	case ch <- h.decision:
 	default:
 	}
 }
@@ -165,6 +272,13 @@ func (o *Orchestrator) forget(requestID, sessionRef string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	delete(o.pending, requestID)
+	// Nothing outlives the await: an answer nobody took, or a held decision
+	// whose waiter gave up, is dropped here.
+	delete(o.responses, requestID)
+	if h, ok := o.held[requestID]; ok {
+		h.timer.Stop()
+		delete(o.held, requestID)
+	}
 	if sessionRef != "" {
 		if set, ok := o.bySess[sessionRef]; ok {
 			delete(set, requestID)

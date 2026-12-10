@@ -94,10 +94,10 @@ func WebHostValueTransforms() []string {
 //   - relation owner: user — the inert leg. Nothing ever writes a web_host
 //     owner tuple, exactly as nothing writes one for a git remote URL, so the
 //     `+ owner` arm ComposeSlots appends never fires; it is present only so the
-//     composed `permission act = slot_grant_act->interact + owner` mirrors
+//     composed `permission act = slot_grant_act + slot_grant_act->interact + owner` mirrors
 //     git_repo push byte-for-byte.
 //   - permission act = owner — the BASE expression. ComposeSlots REPLACES it
-//     with `slot_grant_act->interact + owner` for any AgentClass that declares
+//     with `slot_grant_act + slot_grant_act->interact + owner` for any AgentClass that declares
 //     the slot, and injects `relation slot_grant_act: agentsession with
 //     expiration` alongside. Before any slot is declared the definition is
 //     inert (act resolves to the empty owner set), which is correct: a type

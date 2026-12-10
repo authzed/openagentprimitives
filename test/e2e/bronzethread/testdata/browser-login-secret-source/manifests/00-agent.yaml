@@ -92,6 +92,9 @@ spec:
     # to WRITE the grant on the escaped host id the acting tool's Check resolves.
     slots:
       - resourceType: web_host
+        # A browser may be granted several sites at once, each by its own grant.
+        # The default (single) would commit the session to the first site.
+        occupancy: multi
         description: "A web host the browser may act on (click, type, submit)"
         permission: act
     # Enforcing: every acting call is gated against the frozen plan. One approval

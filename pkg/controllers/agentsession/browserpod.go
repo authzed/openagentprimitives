@@ -31,7 +31,6 @@ import (
 	credkindregistry "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/registry"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/directcred"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
-	"github.com/authzed/openagentprimitives/pkg/tools/adoptkit"
 	"github.com/authzed/openagentprimitives/pkg/tools/browsergate"
 	"github.com/authzed/openagentprimitives/pkg/tools/browserpolicy"
 )
@@ -79,9 +78,9 @@ const (
 
 // BrowserPodName returns the deterministic name for a session's per-session
 // browser pod for the given toolbox ref: "<session>-browser-<ref>". Mirrors
-// SidecarPodName's plain concatenation (sidecarpod.go:66) -- neither builder
-// truncates for a name that would exceed Kubernetes' 253-char object-name
-// limit; there is no separate name-truncation helper in this package today.
+// SidecarPodName's plain concatenation: the pod NAME is left whole (a pod may
+// be named with up to 253 bytes) and BuildBrowserPod gives a long-named pod a
+// hostname that fits a DNS label through podspec.ApplyHostname.
 func BrowserPodName(sess *spiceboxv1alpha1.AgentSession, ref string) string {
 	return sess.Name + "-browser-" + ref
 }
@@ -316,17 +315,18 @@ func (r *Reconciler) resolveBrowserCatalog(
 }
 
 // readDirectCredSecret reads a directCredentials backing Secret's data
-// verbatim. When the SecretReader guard is wired it adopts the Secret first
-// (metadata-only SSA, idempotent) and reads through the guard's LIVE reader --
-// the just-adopted label is not yet in the filtered cache -- mirroring
-// materializeSidecarSecret. A missing Secret surfaces as the read error, which
+// verbatim. When the SecretReader guard is wired it adopts the Secret first,
+// and only when it is not adopted already (adoptCredentialSecret: this runs on
+// every reconcile, and the identity's own controller normally adopted it), then
+// reads through the guard's LIVE reader -- a just-adopted label is not yet in
+// the filtered cache -- mirroring materializeSidecarSecret. A missing Secret surfaces as the read error, which
 // the caller fails closed on.
 func (r *Reconciler) readDirectCredSecret(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ns, name string) (map[string][]byte, error) {
 	var reader client.Reader = r.Client
 	if r.SecretReader != nil {
 		credRef := types.NamespacedName{Namespace: ns, Name: name}
 		ownerRef := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}
-		if aErr := adoptkit.AdoptSecret(ctx, r.SecretReader.Reader, r.Client, credRef, ownerRef, "AgentSession"); aErr != nil && !errors.IsNotFound(aErr) {
+		if aErr := r.adoptCredentialSecret(ctx, credRef, ownerRef); aErr != nil && !errors.IsNotFound(aErr) {
 			return nil, fmt.Errorf("adopt: %w", aErr)
 		}
 		reader = r.SecretReader.Reader
@@ -575,6 +575,9 @@ func BuildBrowserPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 			},
 		},
 	}
+	// "<session>-browser-<ref>" passes the 63-byte hostname limit with quite
+	// ordinary session and toolbox names, exactly like a separate-pod sidecar.
+	podspec.ApplyHostname(pod)
 	return pod, nil
 }
 
@@ -582,7 +585,8 @@ func BuildBrowserPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 // browser pod. Mirrors sidecarPodState, minus the token-rotation Replacing case:
 // the gate token is read-before-mint (mintBrowserToken), so it never rotates and
 // the pod is never torn down for a token change. PodIP is set once the pod is
-// Ready; Failure is non-nil only for a terminal (crashloop / unpullable) wedge.
+// Ready; Failure is non-nil for a terminal (crashloop / unpullable) wedge or a
+// pod that stayed not-Ready past sidecarReadyDeadline.
 type browserPodState struct {
 	PodIP   string
 	Failure *spiceboxv1alpha1.SidecarPodFailure
@@ -776,10 +780,20 @@ func (r *Reconciler) reconcileBrowserPod(ctx context.Context, sess *spiceboxv1al
 		return browserPodState{PodIP: live.Status.PodIP}, nil
 	}
 	// Not Ready. Distinguish "still starting" from "will never start" so the
-	// caller can tell the agent and the user WHY the browser is missing instead
-	// of waiting out a readiness deadline. sidecarPodFailure returns nil for a
-	// pod that is merely still starting.
-	return browserPodState{Failure: sidecarPodFailure(&live)}, nil
+	// caller can tell the agent and the user WHY the browser is missing. The
+	// classification is the separate-pod sidecar's, in the same order and for
+	// the same reasons (see reconcileSidecarPod): a terminal container state,
+	// then a crash loop caught between back-offs, then a pod that is evicted,
+	// unschedulable or never passes readiness and has outlived its deadline.
+	// Without the last a browser pod that never becomes Ready would hold the
+	// runner at the not-ready cadence forever with nothing said to anyone.
+	if f := sidecarPodFailure(&live); f != nil {
+		return browserPodState{Failure: f}, nil
+	}
+	if f := sidecarPodRestartingFailure(&live); f != nil {
+		return browserPodState{Failure: f}, nil
+	}
+	return browserPodState{Failure: sidecarPodReadyDeadlineFailure(&live, r.now(), r.sidecarReadyDeadlineFor(sess, &live))}, nil
 }
 
 // cleanupOrphanedBrowserPods lists this session's pods and deletes any browser

@@ -114,12 +114,14 @@ func decodeNotifiedFailures(raw string) map[string]string {
 	return out
 }
 
-// persistNotifiedFailures mirrors the reported set onto the session. Encoding
+// persistNotifiedFailures mirrors the reported set onto the session under
+// annotation (one per kind of toolbox pod, so each refresher owns its own
+// complete set). Encoding
 // the whole map (rather than one key per sidecar) keeps a healed sidecar's
 // entry from lingering: the annotation is always the complete current set.
 // json.Marshal sorts object keys, so an unchanged set re-encodes byte-identically
 // and the patch is a no-op.
-func persistNotifiedFailures(ctx context.Context, c client.Client, key client.ObjectKey, notified map[string]string) error {
+func persistNotifiedFailures(ctx context.Context, c client.Client, key client.ObjectKey, annotation string, notified map[string]string) error {
 	value := ""
 	if len(notified) > 0 {
 		encoded, err := json.Marshal(notified)
@@ -130,7 +132,7 @@ func persistNotifiedFailures(ctx context.Context, c client.Client, key client.Ob
 	}
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
-			"annotations": map[string]string{sidecarFailureReportedAnnotation: value},
+			"annotations": map[string]string{annotation: value},
 		},
 	})
 	if err != nil {
@@ -198,6 +200,8 @@ func mcpProbeFunc(ctx context.Context, url string) ([]mcpprobe.Tool, error) {
 //
 // `notify` delivers the user-visible half of a terminal-failure report. Nil for
 // callers with no channel surface, leaving only the agent-facing advisory.
+// The two halves dedup differently: the notice fires once per failure for the
+// life of the session, the advisory once per failure per runner process.
 func newSidecarToolRefresher(
 	c client.Client,
 	sessKey client.ObjectKey,
@@ -236,6 +240,13 @@ func newSidecarToolRefresher(
 		// start — so an in-memory-only record re-reports the same failure into
 		// the thread on every restart. Seeded here rather than at construction
 		// because this is where the session is read.
+		//
+		// The seeded set suppresses only the USER-facing notice. The agent-facing
+		// advisory is transient — never replayed from history — so a fresh
+		// process's model has not been told, even about a failure the thread
+		// already shows. alreadyNotified collects those sidecars so the first
+		// pass re-advises the agent without re-notifying the user.
+		var alreadyNotified []spiceboxv1alpha1.ResolvedSidecarToolbox
 		if !seeded {
 			for name, fp := range decodeNotifiedFailures(sess.Annotations[sidecarFailureReportedAnnotation]) {
 				if _, ok := notified[name]; !ok {
@@ -243,6 +254,14 @@ func newSidecarToolRefresher(
 				}
 			}
 			seeded = true
+			for _, rt := range resolved {
+				if rt.RunMode != "separate-pod" || rt.PodFailure == nil {
+					continue
+				}
+				if notified[rt.Name] == podFailureFingerprint(rt.PodFailure) {
+					alreadyNotified = append(alreadyNotified, rt)
+				}
+			}
 		}
 		before := len(notified)
 
@@ -259,6 +278,9 @@ func newSidecarToolRefresher(
 			}
 			res.Advisories = append(res.Advisories, sidecarFailureAdvisory(rt))
 		}
+		for _, rt := range alreadyNotified {
+			res.Advisories = append(res.Advisories, sidecarFailureAdvisory(rt))
+		}
 		// Drop the record for any sidecar that is no longer failing, so a LATER
 		// failure — even one with an identical cause — is reported again rather
 		// than being suppressed by the fingerprint of the healed one.
@@ -271,7 +293,7 @@ func newSidecarToolRefresher(
 			// Best-effort: the in-memory map already suppresses repeats for this
 			// process, so a patch failure costs one duplicate notice after the
 			// next restart — never a swallowed report. Logged, never silent.
-			if err := persistNotifiedFailures(ctx, c, sessKey, notified); err != nil {
+			if err := persistNotifiedFailures(ctx, c, sessKey, sidecarFailureReportedAnnotation, notified); err != nil {
 				log.FromContext(ctx).Info("sidecar refresh: persist reported-failure annotation",
 					"session", sessKey.String(), "err", err.Error())
 			}
@@ -309,12 +331,18 @@ func newSidecarToolRefresher(
 // pod/controller text, so it travels in the Excerpt where every surface
 // renders it inert.
 func sidecarFailureNotice(rt spiceboxv1alpha1.ResolvedSidecarToolbox) *notice.Notice {
+	return toolboxFailureNotice(rt.Name, rt.PodFailure)
+}
+
+// toolboxFailureNotice is the notice for any per-session toolbox pod (sidecar
+// or browser) the operator recorded as failed. name is the LLM-facing prefix.
+func toolboxFailureNotice(name string, failure *spiceboxv1alpha1.SidecarPodFailure) *notice.Notice {
 	return notice.New(categories.ToolboxUnavailable, notice.Args{
-		Lead: fmt.Sprintf("Tools from %q are unavailable", rt.Name),
+		Lead: fmt.Sprintf("Tools from %q are unavailable", name),
 		Body: "They failed to start and will not come back by retrying, so this session runs without them.",
 		NextStep: "Ask for something that doesn't need those tools, " +
 			"or ask an operator to check the toolbox.",
-		Excerpt:  &channelevents.InteractionExcerpt{Label: "Cause", Content: sidecarFailureDetail(rt)},
+		Excerpt:  &channelevents.InteractionExcerpt{Label: "Cause", Content: podFailureDetail(failure)},
 		Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceParticipants},
 	})
 }
@@ -335,23 +363,29 @@ func sidecarFailureNotice(rt spiceboxv1alpha1.ResolvedSidecarToolbox) *notice.No
 // bytes are already labelled untrusted on the human surface, in the notice's
 // Excerpt; this makes the two surfaces agree.
 func sidecarFailureAdvisory(rt spiceboxv1alpha1.ResolvedSidecarToolbox) string {
+	return toolboxFailureAdvisory(rt.Name, rt.PodFailure)
+}
+
+// toolboxFailureAdvisory is the advisory for any per-session toolbox pod the
+// operator recorded as failed; see sidecarFailureAdvisory for why the detail is
+// enveloped. A browser pod's detail is its own container's log tail too.
+func toolboxFailureAdvisory(name string, failure *spiceboxv1alpha1.SidecarPodFailure) string {
 	return fmt.Sprintf(
 		"[system] The tools from the %q toolbox are UNAVAILABLE for this session. "+
 			"They will not become available by retrying. Do not claim work that needs them succeeded; "+
 			"tell the user which capability is missing and why, then stop or continue only with the tools "+
 			"you do have. The cause reported by the toolbox itself follows:\n%s",
-		rt.Name, toolenvelope.Wrap(sidecarFailureDetail(rt), toolenvelope.NewNonce()))
+		name, toolenvelope.Wrap(podFailureDetail(failure), toolenvelope.NewNonce()))
 }
 
-// sidecarFailureDetail renders the operator's failure record as one line,
-// leading with the actionable message and keeping the kubelet reason as
-// context.
-func sidecarFailureDetail(rt spiceboxv1alpha1.ResolvedSidecarToolbox) string {
-	if rt.PodFailure == nil {
+// podFailureDetail renders the operator's failure record as one line, leading
+// with the actionable message and keeping the kubelet reason as context.
+func podFailureDetail(failure *spiceboxv1alpha1.SidecarPodFailure) string {
+	if failure == nil {
 		return "unavailable"
 	}
-	if msg := rt.PodFailure.Message; msg != "" {
-		return fmt.Sprintf("%s (%s)", msg, rt.PodFailure.Reason)
+	if msg := failure.Message; msg != "" {
+		return fmt.Sprintf("%s (%s)", msg, failure.Reason)
 	}
-	return rt.PodFailure.Reason
+	return failure.Reason
 }

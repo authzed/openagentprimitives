@@ -710,6 +710,115 @@ func TestReconcileRestart_InheritCopiesFullTranscriptAndDenied(t *testing.T) {
 	assert.Equal(t, "p-ic1", gotParent.Status.SupersededBy)
 }
 
+// channelsd shows a continuing session the replies people traded with each
+// other (asides) by appending them, as one inbox turn, to the END of the parent's
+// transcript just before it writes the fork trigger. That only works if the
+// fork treats that trailing turn as part of the transcript: copied with it, and
+// ahead of the message that caused the fork — so the agent's first turn in the
+// child already has the background. A child that inherits no history must get
+// none of it.
+func TestReconcileRestart_BackgroundAppendedBeforeTheForkPrecedesTheNewMessage(t *testing.T) {
+	const background = "[Messages in this thread that people addressed to each other, not to you.]\nAlice: <@U_BOB> can you take this one?"
+	cases := []struct {
+		name string
+		pr   *spiceboxv1alpha1.PendingRestart
+		// wantInbox is the child's inbox turns in index order: what its runner
+		// drains, in that order, before the agent's first reply.
+		wantInbox []string
+	}{
+		{
+			name: "inherit: the background is copied and the new message follows it",
+			pr: &spiceboxv1alpha1.PendingRestart{
+				Mode: spiceboxv1alpha1.PendingRestartModeInherit, TargetSessionName: "p-ic1",
+			},
+			wantInbox: []string{background, "who took it?"},
+		},
+		{
+			name: "takeover with history: the background is copied and the new message follows it",
+			pr: &spiceboxv1alpha1.PendingRestart{
+				Mode: spiceboxv1alpha1.PendingRestartModeTakeover, TargetSessionName: "p-tk1",
+				NewOwnerExternalID: "U_BOB", InheritHistory: true,
+			},
+			wantInbox: []string{background, "who took it?"},
+		},
+		{
+			name: "takeover with no history: the child gets the new message alone",
+			pr: &spiceboxv1alpha1.PendingRestart{
+				Mode: spiceboxv1alpha1.PendingRestartModeTakeover, TargetSessionName: "p-tk2",
+				NewOwnerExternalID: "U_BOB",
+			},
+			wantInbox: []string{"who took it?"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := memorypkg.WithSystemApproval(context.Background(), "test")
+			mem := memorypkg.NewLocal(inmem.NewBackend())
+			parentScope := memorypkg.Scope{Kind: "session", ID: "ns/p"}
+
+			// The parent's own transcript (turns 0..2), then the background.
+			appender := turn.NewAppender(mem, parentScope)
+			for i := 0; i <= 2; i++ {
+				require.NoError(t, appender.Append(ctx, memorypkg.Turn{
+					Index: i, Role: "user", CreatedAt: time.Unix(int64(i), 0),
+					Content: []memorypkg.ContentBlock{{Type: "text", Text: "t"}},
+				}))
+			}
+			require.NoError(t, turn.RecordInbox(ctx, mem, parentScope, 3, background, ""))
+
+			pr := tc.pr
+			pr.NewUserText = "who took it?"
+			pr.TriggeredBy = "user:alice"
+			pr.RequestedAt = metav1.NewTime(time.Unix(10, 0))
+			sess := &spiceboxv1alpha1.AgentSession{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "p", Namespace: "ns",
+					Annotations: map[string]string{spiceboxv1alpha1.AnnotationStartedByCanonicalID: "user:alice"},
+				},
+				Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo"},
+				Status: spiceboxv1alpha1.AgentSessionStatus{
+					Phase:          spiceboxv1alpha1.AgentSessionPhaseSucceeded,
+					PendingRestart: pr,
+				},
+			}
+			armSignedRestart(t, sess)
+			c := fake.NewClientBuilder().
+				WithScheme(restartScheme(t)).
+				WithObjects(sess, ungatedClass("ns", "demo")).
+				WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}).
+				Build()
+			r := &agentsession.Reconciler{
+				Client:            c,
+				RestartMemory:     mem,
+				AuthzGranter:      &fakeGranter{},
+				Snapshotter:       &fakeSnapshotter{},
+				ForkChecker:       fakeForkChecker{allow: true},
+				DeniedLister:      fakeDeniedLister{},
+				ForkNoticePublish: func(_ context.Context, _, _, _, _ string) error { return nil },
+				PublisherKeys:     testMarkerKeys,
+			}
+
+			_, _, err := r.ReconcileRestart(ctx, sess)
+			require.NoError(t, err)
+
+			childTurns, err := turn.ReadAll(ctx, mem, memorypkg.Scope{Kind: "session", ID: "ns/" + pr.TargetSessionName})
+			require.NoError(t, err)
+			var inbox []string
+			lastIdx := -1
+			for _, tn := range childTurns {
+				if tn.Role != "inbox" {
+					continue
+				}
+				require.Greater(t, tn.Index, lastIdx, "turns are read in index order, which is the order the runner drains them in")
+				lastIdx = tn.Index
+				require.Len(t, tn.Content, 1)
+				inbox = append(inbox, tn.Content[0].Text)
+			}
+			assert.Equal(t, tc.wantInbox, inbox)
+		})
+	}
+}
+
 // TestReconcileRestart_ReplayAfterChildExists_StillSupersedesAndClears pins the
 // resumability invariant: once the child CR exists, a retried ReconcileRestart
 // MUST still reach SupersedeParent + clearPendingRestart.
@@ -1802,4 +1911,26 @@ func withDigest(in []plangateaudit.Content, digest string) []plangateaudit.Conte
 		out[i] = c
 	}
 	return out
+}
+
+func TestGoalExecutionRefusesAutomaticContinuation(t *testing.T) {
+	ctx := context.Background()
+	parent := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "goal-run", Namespace: "ns"}, Spec: spiceboxv1alpha1.AgentSessionSpec{GoalExecution: &spiceboxv1alpha1.GoalExecutionReference{GoalID: "goal"}}, Status: spiceboxv1alpha1.AgentSessionStatus{PendingRestart: &spiceboxv1alpha1.PendingRestart{TargetSessionName: "continuation"}}}
+	c := fake.NewClientBuilder().WithScheme(restartScheme(t)).WithObjects(parent).WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}).Build()
+	// No restart dependencies are wired: the goal refusal must come first.
+	r := &agentsession.Reconciler{Client: c}
+	proceed, _, err := r.ReconcileRestart(ctx, parent)
+	require.NoError(t, err, "a goal restart is denied, not requeued as an error")
+	assert.False(t, proceed)
+
+	var got spiceboxv1alpha1.AgentSession
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "goal-run"}, &got))
+	assert.Nil(t, got.Status.PendingRestart, "the marker is cleared so it does not reconcile-loop")
+	denied := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRestartDenied)
+	require.NotNil(t, denied, "the denial is relayed to the requester through RestartDenied")
+	assert.Equal(t, metav1.ConditionTrue, denied.Status)
+	assert.Equal(t, spiceboxv1alpha1.ReasonGoalExecutionNoRestart, denied.Reason)
+
+	_, err = agentsession.EnsureChildSession(ctx, nil, parent, parent.Status.PendingRestart)
+	require.ErrorContains(t, err, "cannot create a continuation")
 }

@@ -23,27 +23,26 @@ import (
 // person's FREE-TEXT answer through on an approve — the emitted/SMS login code for
 // kind:code. The runner types that code into the page element the agent named; the
 // model never sees it (see pkg/agent/tool/browser's requestHumanStep). The confirm
-// half carries no ResponseText, so the same handler serves both.
+// half carries no response, so the same handler serves both.
 func BindLoginHumanStepHandler(_ *Pipeline) {
 	channelinteractions.Bind(categories.LoginHumanStep, loginHumanStepDecisionHandler)
 }
 
 // loginHumanStepDecisionHandler maps the clicked action onto an approve/deny
-// outcome (delegating to ApprovalDecisionHandler) and, on an approve, carries the
-// decider's typed code through to the runner on Outcome.ResponseText. On a deny
-// the code is dropped — a declined card types nothing.
+// outcome (delegating to ApprovalDecisionHandler) and, on an approve, passes the
+// decider's typed code on as Outcome.Response. On a deny the code is dropped — a
+// declined card types nothing.
 //
-// SECURITY: the code rides ResponseText (a free-text field), not OutcomeText (a
-// closed action id) and not any rendered field. The decision pipe copies it onto
-// the OUTBOUND applied envelope (the leg the runner resumes off), stripped from the
-// IN cleanup copy — no surface renders it, and it never reaches the model or a log.
+// The code is a secret, and this handler does not decide where it goes: the
+// category declares its response transient, so the decision pipe delivers it to
+// the runner on a live message and records only that one was supplied.
 func loginHumanStepDecisionHandler(ctx context.Context, d channelinteractions.Decision) (channelinteractions.Outcome, error) {
 	out, err := ApprovalDecisionHandler(ctx, d)
 	if err != nil {
 		return channelinteractions.Outcome{}, err
 	}
 	if out.Result == channelevents.OutcomeApproved {
-		out.ResponseText = d.Payload.ResponseText
+		out.Response = d.Response
 	}
 	return out, nil
 }

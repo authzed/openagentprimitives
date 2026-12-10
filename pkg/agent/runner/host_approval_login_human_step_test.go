@@ -136,13 +136,12 @@ func TestAwaitDecision_LoginHumanStep_Approve(t *testing.T) {
 	assert.Equal(t, "alice", by)
 }
 
-// TestAwaitDecision_LoginHumanStep_CapturesTypedCode is the C7 runner-host crux:
-// an approval that carries a free-text code (the human's login code) is captured on
-// the host so humanStepRequester.RequestCode can read it back — the carrier leg
-// that lets the runner type the code into the page. The code is NOT part of
-// AwaitDecision's return (approved/by/timedOut only), so it never flows through a
-// path a log or the model reads; it rides out-of-band on the host and is
-// take-cleared.
+// TestAwaitDecision_LoginHumanStep_CapturesTypedCode proves the carrier leg: the
+// person's code arrives on its own live message, the Orchestrator joins it to
+// the approval that says a code was supplied, and the host captures it for
+// humanStepRequester.RequestCode. The code is NOT part of AwaitDecision's return
+// (approved/by/timedOut only), so it never flows through a path a log or the
+// model reads; it rides out-of-band on the host and is take-cleared.
 func TestAwaitDecision_LoginHumanStep_CapturesTypedCode(t *testing.T) {
 	orch := approval.New()
 	l := loginHumanStepLoop(orch, nil)
@@ -153,7 +152,8 @@ func TestAwaitDecision_LoginHumanStep_CapturesTypedCode(t *testing.T) {
 
 	go func() {
 		time.Sleep(10 * time.Millisecond)
-		orch.DeliverDecision(reqID, approval.Decision{Approved: true, ApproverID: "alice", ResponseText: "123456"})
+		orch.DeliverResponse(reqID, "123456")
+		orch.DeliverDecision(reqID, approval.Decision{Approved: true, ApproverID: "alice", ResponseSupplied: true})
 	}()
 
 	approved, by, timedOut, err := h.AwaitDecision(context.Background(), reqID, 5*time.Second)
@@ -163,12 +163,47 @@ func TestAwaitDecision_LoginHumanStep_CapturesTypedCode(t *testing.T) {
 	assert.Equal(t, "alice", by)
 
 	// The code was captured on the host, take-and-clear.
-	assert.Equal(t, "123456", h.takeHumanStepCode(), "the typed code must be captured on the host for RequestCode to read")
-	assert.Empty(t, h.takeHumanStepCode(), "the code must be cleared after the first read (never lingers)")
+	code, lost := h.takeHumanStepCode()
+	assert.Equal(t, "123456", code, "the typed code must be captured on the host for RequestCode to read")
+	assert.False(t, lost)
+	code, lost = h.takeHumanStepCode()
+	assert.Empty(t, code, "the code must be cleared after the first read (never lingers)")
+	assert.False(t, lost)
+}
+
+// TestAwaitDecision_LoginHumanStep_ReplayedApprovalReportsTheCodeLost is the
+// restart case. A runner that restarted after the person answered resumes on a
+// replay of the retained resolution: it says a code was supplied, and the live
+// message that carried the code is long gone. The step must come back as an
+// approval whose code is LOST, so the tool fails it cleanly, and never as an
+// approval with no code required.
+func TestAwaitDecision_LoginHumanStep_ReplayedApprovalReportsTheCodeLost(t *testing.T) {
+	orch := approval.New()
+	orch.SetResponseGrace(20 * time.Millisecond)
+	l := loginHumanStepLoop(orch, nil)
+	h := newRunnerHost(l, hostSession{Namespace: "ns", Name: "s"})
+
+	reqID, err := h.PublishApproval(context.Background(), loginHumanStepAsk("enter the emailed code"))
+	require.NoError(t, err)
+
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		// The replayed applied envelope, with no response message behind it.
+		orch.DeliverDecision(reqID, approval.Decision{Approved: true, ApproverID: "alice", ResponseSupplied: true})
+	}()
+
+	approved, _, timedOut, err := h.AwaitDecision(context.Background(), reqID, 5*time.Second)
+	require.NoError(t, err)
+	assert.True(t, approved, "the person did approve")
+	assert.False(t, timedOut)
+
+	code, lost := h.takeHumanStepCode()
+	assert.Empty(t, code, "there is no code to type")
+	assert.True(t, lost, "and the host must say it was lost, not that none was given")
 }
 
 // TestAwaitDecision_LoginHumanStep_DenyCapturesNoCode proves a deny captures no
-// code — a declined card types nothing even if (malformed) text rode along.
+// code — a declined card types nothing even if a response message rode along.
 func TestAwaitDecision_LoginHumanStep_DenyCapturesNoCode(t *testing.T) {
 	orch := approval.New()
 	l := loginHumanStepLoop(orch, nil)
@@ -179,13 +214,16 @@ func TestAwaitDecision_LoginHumanStep_DenyCapturesNoCode(t *testing.T) {
 
 	go func() {
 		time.Sleep(10 * time.Millisecond)
-		orch.DeliverDecision(reqID, approval.Decision{Approved: false, ApproverID: "bob", ResponseText: "should-not-type"})
+		orch.DeliverResponse(reqID, "should-not-type")
+		orch.DeliverDecision(reqID, approval.Decision{Approved: false, ApproverID: "bob"})
 	}()
 
 	approved, _, _, err := h.AwaitDecision(context.Background(), reqID, 5*time.Second)
 	require.NoError(t, err)
 	assert.False(t, approved)
-	assert.Empty(t, h.takeHumanStepCode(), "a denied card must capture no code")
+	code, lost := h.takeHumanStepCode()
+	assert.Empty(t, code, "a denied card must capture no code")
+	assert.False(t, lost)
 }
 
 // TestAwaitDecision_LoginHumanStep_Deny proves an explicit decline resumes as

@@ -86,6 +86,13 @@ const (
 	// non-terminal: the approval may still land.
 	StartAwaitingApproval = "start_awaiting_approval"
 
+	// SessionQueued — the session is held waiting for cluster capacity: its
+	// sandbox could not be scheduled because the cluster is full right now,
+	// and it will start by itself once room frees up (or give up at the time
+	// the notice names). Waiting, and non-terminal: the system is queueing as
+	// designed, and the reader's move is patience.
+	SessionQueued = "session_queued"
+
 	// AgentFailed — the session hit an unrecoverable fault and stopped.
 	//
 	// It reaches the user as a notice rather than as agent speech: published as
@@ -154,6 +161,12 @@ const (
 	// will work. That is also why the thread is not terminal.
 	AgentUnavailable = "agent_unavailable"
 
+	// GoalApprovalExpiring — a group goal's approval runs out soon, and its
+	// managers have been asked to renew it. Routine: renewing is an ordinary
+	// approval, and nothing has failed yet; the notice carries the next step
+	// so a manager who missed the card knows how to renew.
+	GoalApprovalExpiring = "goal_approval_expiring"
+
 	// RevocationNotApplied — somebody withdrew access this session is using and
 	// the withdrawal could not be applied here, so the capability may still be
 	// live inside the running session.
@@ -214,6 +227,18 @@ const (
 	// is the shape of a notice a reader can do nothing with.
 	CompletionRequirementBypassed = "completion_requirement_bypassed"
 
+	// SlotBindRefused — a target named in the conversation (a thread value a
+	// trusted author put there, or an instance a verified webhook delivery
+	// carried) was NOT bound, because this session is committed to a single
+	// target for that slot and a different one is already pinned. The work
+	// continues on the committed target.
+	//
+	// Degraded rather than housekeeping: a reader who assumes the new target
+	// took effect will be wrong, and the reader has a real move (start a fresh
+	// conversation for the other target). A NOTICE, not a prompt — the bind was
+	// already refused at mint time and on a triggered session there is nobody to
+	// approve a change, so there is nothing here to click.
+	SlotBindRefused = "slot_bind_refused"
 	// LoginCaptcha — a browser toolbox's request_human_step reported a step the
 	// agent cannot complete on its own (a CAPTCHA, or any challenge with no
 	// actionable kind). Unlike login_human_step this is a NOTICE, not a prompt:
@@ -251,6 +276,7 @@ func registerNotices() {
 		// Waiting, not degraded: a parked start approval is the system
 		// working as configured, and the reader's move is patience.
 		{Name: StartAwaitingApproval, Tone: channelinteractions.ToneWaiting},
+		{Name: SessionQueued, Tone: channelinteractions.ToneWaiting},
 		{Name: ContinuationDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ForkDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ToolboxUnavailable, Tone: channelinteractions.ToneDegraded},
@@ -291,6 +317,7 @@ func registerNotices() {
 
 		// Lifecycle churn. The thread carries on either way; the reader is
 		// being kept informed, not asked for anything.
+		{Name: GoalApprovalExpiring, Tone: channelinteractions.ToneRoutine},
 		{Name: SessionContinuedInherited, Tone: channelinteractions.ToneHousekeeping},
 		{Name: ThreadTakeoverInherited, Tone: channelinteractions.ToneHousekeeping},
 		// …except this one, where history did NOT carry over. Degraded rather
@@ -312,6 +339,11 @@ func registerNotices() {
 		// got the whole result will be wrong.
 		{Name: CompletionRequirementBypassed, Tone: channelinteractions.ToneDegraded},
 
+		// A different target wasn't bound because the session is pinned to one
+		// already. Degraded for the same reason as the row above: a reader who
+		// assumes the new target took effect will be wrong, and they have a real
+		// next step.
+		{Name: SlotBindRefused, Tone: channelinteractions.ToneDegraded},
 		// The agent hit a sign-in step it cannot do (a CAPTCHA). Unavailable, not
 		// degraded: retrying the automation won't help; a person has to step in.
 		// Not terminal — a human completing it lets the session carry on.

@@ -89,3 +89,43 @@ func TestTimeoutPermissionRequestPublishesInteractionApplied(t *testing.T) {
 		assert.Equal(t, metav1.ConditionFalse, cond.Status, "condition flips False once no requesters remain")
 	}
 }
+
+// TestTimeoutPermissionRequest_JoinRequestStampedDuringExpirySurvives: expiring
+// one join request must not drop another stamped while the expiry was being
+// written. The expiry removes its entry from the queue it read; put back over
+// a queue that has since gained a requester, that entry would vanish and the
+// condition would say nothing is outstanding while an owner is being asked.
+func TestTimeoutPermissionRequest_JoinRequestStampedDuringExpirySurvives(t *testing.T) {
+	const cond = spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending
+	sess := existingSession(t, "c1-perm-timeout-race", "U_OWNER", spiceboxv1alpha1.AgentSessionPhaseRunning)
+	_, _, _, _, inner := newPipeline(t, sess)
+	key := client.ObjectKeyFromObject(sess)
+
+	// stamp adds a join request the way handlePermissionDeny records one: the
+	// entry and a True condition counting the queue, in one locked write.
+	stamp := func(c client.Client, externalID, requestRef string) {
+		var cur spiceboxv1alpha1.AgentSession
+		require.NoError(t, c.Get(context.Background(), key, &cur), "get session before stamping %s", requestRef)
+		cp := cur.DeepCopy()
+		cp.Status.PendingRequesters = append(cp.Status.PendingRequesters, spiceboxv1alpha1.PendingRequester{
+			Kind: "slack", ExternalID: externalID, Email: externalID + "@example.com",
+			RequestRef: requestRef, RequestedAt: metav1.Now(),
+		})
+		conditions.Set(cp, &cp.Status.Conditions, metav1.Condition{
+			Type: cond, Status: metav1.ConditionTrue, Reason: "RequesterPending",
+		})
+		require.NoError(t, applyApprovalStatus(context.Background(), c, cp, &cur), "stamp %s", requestRef)
+	}
+	stamp(inner, "UREQ1", "perm-1")
+
+	cli := collideOnFirstStatusPatch(t, inner, func(c client.Client) { stamp(c, "UREQ2", "perm-2") })
+	p, _, _, nats := newPipelineOn(t, cli)
+	require.NoError(t, p.TimeoutPermissionRequest(context.Background(), sess.Namespace, sess.Name, "perm-1"), "TimeoutPermissionRequest")
+
+	var got spiceboxv1alpha1.AgentSession
+	require.NoError(t, inner.Get(context.Background(), key, &got))
+	require.Len(t, got.Status.PendingRequesters, 1, "the expired request is removed and the one stamped meanwhile is kept")
+	assert.Equal(t, "perm-2", got.Status.PendingRequesters[0].RequestRef)
+	assert.True(t, conditions.IsTrue(got.Status.Conditions, cond), "the condition must stay True while a join request is outstanding")
+	assert.Len(t, nats.subjects, 1, "the lapse is announced once, however many times the write was redone")
+}

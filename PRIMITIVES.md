@@ -118,16 +118,26 @@ MCP servers, validated against a toolspec.
   `request_human_step` (the `login_human_step` interaction category,
   `pkg/channels/channelinteractions/categories/`) lets the agent ask a person to
   complete a step (a confirm, or an emailed/SMS code typed into a named page
-  element) — the code rides a free-text carrier to the runner and is typed into
-  the page but is never placed in the model's context, transcript, logs, or tool
-  result (`pkg/agent/tool/browser/humanstep.go`). An operator can mark an
-  allowlist+identity site `unattended` (`BrowserSite.Unattended`) so its
-  `web_host#act` grant is written at session start with no human card. A
-  credentialed browser (default `persistent` when an identity is bound) captures
-  cookies + localStorage after each acting call and on graceful stop into a
-  per-session Secret — the one Secret the runner is RBAC-allowed to write, never
-  model-visible — and re-injects it when the pod wakes after a reap, so a login
-  survives pod churn (`pkg/agent/tool/browser/capture.go`).
+  element). The category declares its typed response transient
+  (`channelinteractions.ResponseTransient`), so the decision pipe delivers the
+  code to the runner once, on a live `interaction_response` message, and records
+  only that one was supplied: the applied envelope, the retained resolution, the
+  interaction history and every channel surface never hold it, nor do the
+  model's context, the transcript, logs or the tool result
+  (`pkg/agent/tool/browser/humanstep.go`). A runner that restarts before it
+  reads the code fails the step and asks again. A class that lets a browser act
+  on more than one site declares its `web_host` slot `occupancy: multi`; each
+  site still needs its own grant. An operator can mark an allowlist+identity
+  site `unattended` (`BrowserSite.Unattended`), which skips asking a person and
+  nothing else: the grant is bound at session start through the same path an
+  approval uses, is limited to the sites declared, and is recorded as an
+  authorization decision naming the toolbox
+  (`pkg/agent/runner/browser_unattended.go`). A credentialed browser (default
+  `persistent` when an identity is bound) captures cookies + localStorage after
+  each acting call and on graceful stop into a per-session Secret — the one
+  Secret the runner is RBAC-allowed to write, never model-visible — and
+  re-injects it when the pod wakes after a reap, so a login survives pod churn
+  (`pkg/agent/tool/browser/capture.go`).
 - **Binaries:** `internal/cmd/streamclient/` (claims a streaming ToolCall via
   the gateway); tool execution is otherwise driven from `internal/cmd/runner/`
 
@@ -241,6 +251,34 @@ knowledge-graph layer and durable artifacts.
   `authzdecision/`, `scopeaudit/`, `relwritesaudit/`, `toolguardaudit/`,
   `toolchainaudit/`, `contentguardaudit/`, `metaagentaudit/`,
   `infoleakage{audit,decision,taint}/`
+- **Session schedules:** `pkg/agent/sessionschedule/` resolves bounded one-time,
+  interval, daily, and weekly schedules with timezone-aware quiet hours. It is
+  independent of goals and grants no execution authority. Goals currently supply
+  the approval, durable run ledger, and session activation adapter.
+- **Event sessions:** `pkg/agent/sessionevents/` and `pkg/memory/sessionevents/`
+  retain verified events and finite watches, with quiet hours, duplicate
+  suppression, and current source access. Registered consumers decide what a
+  watch can do; an event itself grants no authority.
+- **Private durable goals:** `pkg/agent/goals/` (lifecycle and ownership),
+  `pkg/memory/goals/` (transactional SQLite/PostgreSQL stores), `pkg/web/goals/`
+  (authenticated API and signed outbox),
+  `pkg/agent/tool/meta/capability/goals.go` (opt-in tools), and
+  `cmd/oap/internal/goalscmd/` (CLI). See `docs/operating/goals.md`.
+  `pkg/controllers/goals/` activates bounded private report sessions only after
+  signed human consent and an expiring execution grant. Active state alone
+  records intent; each session requires a fresh enforcing plan. Explicit finite
+  standing consent can authorize its private-delivery phase without another
+  human decision; the signed phase record names the original consent and run.
+  Scheduled collectors can publish explicitly approved private observations from
+  immutable run results. A registered source adapter retains source
+  dependencies; a durable outbox retries publication independently of runner
+  cleanup. These records authenticate the agent report, not independent external
+  facts. Separately approved discovery policies can suggest monitoring goals.
+  Each proposal needs exact human acceptance before a goal or watch exists;
+  finite question limits, expiry, and source access constrain those suggestions.
+  Group goals, owned by a multi-person conversation, are opt-in and kind-neutral
+  behind `channelkinds.GroupGoalHost`: per-goal managers approve a standing plan
+  of concrete resources, and a run that needs more asks a manager.
 - **Authorization of recall:** `pkg/memory/spicedbauthorizer/`
 - **Artifacts:** `pkg/platform/artifacts/` (versioning, labels, resolve),
   `pkg/platform/artifactstore/` (the `Store` interface + `blob/`, a gocloud.dev

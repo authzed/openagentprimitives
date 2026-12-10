@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,7 +16,6 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/provenance"
-	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/lifecycle"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/toolcatalog"
@@ -57,6 +57,10 @@ func (l *Loop) Run(ctx context.Context) error {
 		return l.fail(ctx, spiceboxv1alpha1.ReasonAgentSessionMemoryDown, fmt.Sprintf("read memory: %v", err))
 	}
 	messages, nextIndex, hadInitialPrompt := replay(prior, l.SessionKey.Namespace+"/"+l.SessionKey.Name)
+	// How much of the conversation came from the durable transcript, before
+	// anything this Run adds (a drained inbox turn, a bound slot). The resume
+	// park below compares against it: see resumedWithNothingToDo.
+	replayed := len(messages)
 	// Seed the emit-time memory index from the durable replay base so a resumed
 	// Run's first loop-side activity signal (start-of-turn active) sorts after
 	// prior turns rather than from 0. Advanced per turn below.
@@ -264,6 +268,13 @@ func (l *Loop) Run(ctx context.Context) error {
 			// eligible session on the Allow path); keep the verbatim prompt.
 		}
 		if place {
+			if l.StarterMention != "" {
+				// Every later message gets its sender's token from channelsd;
+				// turn 0 is placed here, so it gets the starter's.
+				content = append(slices.Clip(content), memory.ContentBlock{
+					Type: memory.BlockTypeSenderMention, Text: l.StarterMention,
+				})
+			}
 			t := memory.Turn{
 				Index: 0, Role: "user",
 				Content:   content,
@@ -273,6 +284,9 @@ func (l *Loop) Run(ctx context.Context) error {
 			if err := l.Memory.Append(ctx, t); err != nil {
 				return l.fail(ctx, spiceboxv1alpha1.ReasonAgentSessionMemoryDown, fmt.Sprintf("append initial prompt: %v", err))
 			}
+			// The opening prompt starts this turn; inbounds drained below
+			// (its own attachments, or anything that raced it) are mid-turn.
+			l.startInitialPromptTurn()
 			if !t.Author.Empty() {
 				// Turn 0 IS an inbound human message but never passes through
 				// drainInbox, which sets this same field. Without it,
@@ -315,6 +329,17 @@ func (l *Loop) Run(ctx context.Context) error {
 	// reply before the runner came back up). drainInbox places them as
 	// real "user" turns at runner-assigned indices; the runner is the
 	// sole writer of user/assistant turns.
+	//
+	// On a resumed session at rest these inbounds are what woke it, so the
+	// first one starts the turn. A session restarted mid-turn resumes that
+	// turn instead, and this drain is a mid-turn one. On a cold start turn 0
+	// already opened the turn.
+	restingAtStart := hadInitialPrompt && transcriptAtRest(prior)
+	if restingAtStart {
+		l.startTurnOnNextDrain()
+	} else if hadInitialPrompt {
+		l.resumeTurnState(prior)
+	}
 	if placed, drained, derr := l.drainInbox(ctx, nextIndex); derr != nil {
 		return l.fail(ctx, spiceboxv1alpha1.ReasonAgentSessionMemoryDown, fmt.Sprintf("drain inbox: %v", derr))
 	} else {
@@ -413,6 +438,18 @@ func (l *Loop) Run(ctx context.Context) error {
 		defer flushCancel()
 		go l.runDurationFlusher(flushCtx, runDurationFlushInterval)
 	}
+	// maxDuration as a deadline on in-flight work: Budget.Check only runs at turn
+	// boundaries, so without this an LLM call or tool call that straddles the cap
+	// runs on until it returns. When active run-time reaches the cap the watchdog
+	// cancels the LLM call and every stateless/readonly tool at once, lets
+	// stateful tools drain for BudgetStatefulDrain, then cancels what is left;
+	// the Send error path and the post-dispatch Check below then fail the session
+	// as MaxDurationExceeded.
+	budgetWatchCtx, budgetWatchCancel := context.WithCancel(ctx)
+	defer budgetWatchCancel()
+	go l.Budget.watchDuration(budgetWatchCtx, func() {
+		l.cutOffForBudget(budgetWatchCtx)
+	})
 
 	// Session-context the meta tools see. agent_work_complete writes here via
 	// SubmitResult; the runner reads it after the loop ends.
@@ -458,7 +495,9 @@ func (l *Loop) Run(ctx context.Context) error {
 	// assistant message, which providers reject outright ("This model does not
 	// support assistant message prefill. The conversation must end with a user
 	// message."), and the runner exits into AwaitingRetry where every retry
-	// reproduces it — for a turn with nothing to respond to.
+	// reproduces it — for a turn with nothing to respond to. A round closed by a
+	// successful agent_work_complete ends instead with that tool's result, which
+	// the live loop never showed the model; resuming onto it is just as empty.
 	//
 	// Reachable because a wake can arrive with no message attached: channelsd
 	// wakes a session only when it has something to deliver, but a wake requested
@@ -469,9 +508,16 @@ func (l *Loop) Run(ctx context.Context) error {
 	// wait, off the same InboundCh, under the same idle TTL, reusing the one
 	// mechanism that governs how long a runner lives. Once something DOES arrive,
 	// fall through and drain it into the turn below.
-	if resumedWithNothingToDo(hadInitialPrompt, messages) {
+	// Only a channel-attached, non-delegated session parks on a completed round:
+	// that is the one case where the live loop parks Idle after
+	// agent_work_complete. A kubectl session or a delegated child ends that
+	// round Succeeded instead, so a resume there takes its turn as before and
+	// reaches the terminal write through the loop.
+	completedAt, roundAtRest := completedRoundAtRest(prior)
+	completedRound := l.ChannelAttached && !l.DelegatedChild && roundAtRest
+	if shape := resumedWithNothingToDo(hadInitialPrompt, completedRound, replayed, messages); shape != resumeHasWork {
 		slog.Default().Info("resume with an empty inbox: parking without a turn (nothing to respond to)",
-			"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "messages", len(messages))
+			"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "messages", len(messages), "shape", string(shape))
 		if !l.parkUntilInbound(ctx, sess) {
 			// The wait ended without new input — the idle TTL elapsed, or the
 			// context was cancelled. Both mean this runner is done, and it must
@@ -482,7 +528,34 @@ func (l *Loop) Run(ctx context.Context) error {
 			// `return nil` instead leaves the session at Pending forever,
 			// reporting busy for a runner that had finished, and drops any message
 			// that raced the park.
-			if l.ChannelAttached {
+			if !l.ChannelAttached {
+				// Nothing can deliver a message here, so there is no
+				// idle-and-wakeable state to record — the run is simply over,
+				// with no terminal write to gate. parkUntilInbound already
+				// declines to wait at all for such a session; this is the belt to
+				// that braces.
+				return nil
+			}
+			// The two shapes leave through one idle exit and differ only in what
+			// it records, and in whether the completion gate gets a say first.
+			reason := spiceboxv1alpha1.ReasonAgentSessionAwaitingUserMsg
+			exitEvent := idleYieldEventFor(false)
+			settled := true
+			if shape == resumeCompletedRound {
+				// The round closed through agent_work_complete, whose own gate
+				// already allowed this settle — met, or bypassed with a reason
+				// the user was told. The live loop never re-checks after it (the
+				// terminal branch parks directly; the yield exit skips the gate
+				// when the terminal tool ran: gateAlreadyRan). Re-checking here
+				// would refuse a bypassed completion all over again, since the
+				// bypass is not carried across runs, and hand the model a stray
+				// turn demanding a second bypass. The resting reason is the one
+				// the round ended with, and the audit event is IdleYield unless
+				// the log has no record of how the round ended — see
+				// completedRoundExitEvent.
+				reason = spiceboxv1alpha1.ReasonAgentSessionAgentWorkComplete
+				exitEvent = l.completedRoundExitEvent(ctx, completedAt)
+			} else if refusal, blocked := l.completionSettleRefusal(ctx, sess); blocked {
 				// Completion gate, resume-park exit. A settle is a settle even
 				// when no turn ran: a round that ended earlier still owing
 				// something reaches its resting phase HERE, and the model is not
@@ -490,23 +563,22 @@ func (l *Loop) Run(ctx context.Context) error {
 				// exiting — waking the agent to finish or to say why is exactly
 				// what is owed — and costs a turn only when something is
 				// genuinely outstanding.
-				if refusal, blocked := l.completionSettleRefusal(ctx, sess); blocked {
-					l.noteCompletionSettleBlocked(ctx, "resume park expiry")
-					messages = append(messages, refusalTurn(refusal))
-				} else {
-					l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
-					l.emitLifecycleEvent(ctx, idleYieldEventFor(false))
-					l.fireSessionEnd(ctx, "idle")
-					return l.idleWithWakeRecheck(ctx, spiceboxv1alpha1.ReasonAgentSessionAwaitingUserMsg)
-				}
-			} else {
-				// Not channel-attached: nothing can deliver a message here, so
-				// there is no idle-and-wakeable state to record — the run is simply
-				// over, with no terminal write to gate. parkUntilInbound already
-				// declines to wait at all for such a session; this is the belt to
-				// that braces.
-				return nil
+				l.noteCompletionSettleBlocked(ctx, "resume park expiry")
+				messages = append(messages, refusalTurn(refusal))
+				settled = false
 			}
+			if settled {
+				l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
+				l.emitLifecycleEvent(ctx, exitEvent)
+				l.fireSessionEnd(ctx, "idle")
+				return l.idleWithWakeRecheck(ctx, reason)
+			}
+		}
+		// What the resume park drains starts a turn only if the session was at
+		// rest; after a mid-turn restart (an await that idled out) it is a
+		// reply within the turn.
+		if restingAtStart {
+			l.startTurnOnNextDrain()
 		}
 		if placed, drained, derr := l.drainInbox(ctx, nextIndex); derr != nil {
 			return l.fail(ctx, spiceboxv1alpha1.ReasonAgentSessionMemoryDown, fmt.Sprintf("drain inbox after park: %v", derr))
@@ -520,13 +592,11 @@ func (l *Loop) Run(ctx context.Context) error {
 	}
 
 	// hasOpening decides whether this session's status.pinnedMessage projection
-	// exists at all: only an input kind that posts a live opening line of its
-	// own (channelkinds.TriggerDescriber, same gate opening_summary's Offer
-	// uses) has one to keep current. Resolved once — the input channel kind is
-	// fixed for the session's lifetime — from l.ChannelKind, which
-	// internal/cmd/runner sets from spec.inputChannel.kind (empty, and so never
-	// a describer, for a kubectl-driven session).
-	_, hasOpening := chregistry.TriggerDescriberFor(l.ChannelKind)
+	// exists at all: only a session that was given an opening line of its own
+	// has one to keep current. Same gate opening_summary's Offer uses, read
+	// from the same place (outputbind.HasSessionOpening) and resolved once —
+	// the line is stamped at creation and never removed.
+	hasOpening := l.HasSessionOpening
 
 	for {
 		// Turn (re)active — clears any prior paused banner. Deduped, so this is
@@ -682,12 +752,32 @@ func (l *Loop) Run(ctx context.Context) error {
 		// registry is cleared unconditionally right after Send returns, on
 		// both the success and error paths, so a stale providerCancel can
 		// never be fired against a completed call.
-		sendCtx, sendCancel := context.WithCancelCause(ctx)
+		interruptCtx, sendCancel := context.WithCancelCause(ctx)
 		l.interrupts.setProvider(sendCancel)
+		// Bound the call by what is left of the session's wall-clock lifetime.
+		// The maxDuration watchdog (Budget.watchDuration) cancels through the
+		// interrupt registry above; sessionExpiration has no watcher, and
+		// Budget.Check runs only between turns, so a call that never returns
+		// would otherwise outlive it. An interrupt or maxDuration cause still
+		// propagates: a child ctx reports its parent's cancel cause.
+		sendCtx, stopExpiryDeadline := interruptCtx, context.CancelFunc(func() {})
+		if remaining, ok := l.Budget.UntilExpiration(); ok {
+			sendCtx, stopExpiryDeadline = context.WithTimeoutCause(interruptCtx, remaining, errSessionExpired)
+		}
 		resp, err := l.Provider.Send(sendCtx, req)
 		l.interrupts.clearProvider()
+		stopExpiryDeadline()
 		sendCancel(nil)
 		if err != nil {
+			if context.Cause(sendCtx) == errMaxDurationExceeded {
+				return l.fail(ctx, budgetFailReason(BudgetReasonDuration), BudgetReasonDuration)
+			}
+			if context.Cause(sendCtx) == errSessionExpired {
+				slog.Default().Info("turn: LLM call cut off at the session's sessionExpiration",
+					"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name,
+					"turn", turnCount+1, "err", err.Error())
+				return l.fail(ctx, budgetFailReason(BudgetReasonExpired), BudgetReasonExpired)
+			}
 			if context.Cause(sendCtx) == errInterruptedByUser {
 				// The user interrupted the LLM call to jump the queue. Not a
 				// provider failure — drain the held queue and continue.
@@ -1076,6 +1166,13 @@ func (l *Loop) Run(ctx context.Context) error {
 			return nil
 		}
 
+		// A group goal run whose approval expired undecided reports blocked
+		// and concludes now, ahead of any terminal tool in the same turn: the
+		// expiry is the run's outcome, and its tool results are recorded above.
+		if expired, ok := l.takeGroupRunApprovalExpired(); ok {
+			return l.concludeGroupRunBlocked(ctx, expired)
+		}
+
 		if terminal {
 			// Channel-attached IdleExit: an await_user_message / ask_parent TTL, context cancelled,
 			// or the PreResponse share-denied yield respond_to_user routes here as
@@ -1118,6 +1215,10 @@ func (l *Loop) Run(ctx context.Context) error {
 				// more to do: drain the held inbox and continue the loop instead
 				// of parking Idle (which would strand the message until an
 				// external wake). Empty queue → the normal Idle park below.
+				//
+				// The agent declared its work complete, so the queued inbounds
+				// open a new turn rather than continuing the finished one.
+				l.startTurnOnNextDrain()
 				placed, drained, derr := l.drainHeldAtYield(ctx, nextIndex)
 				if derr != nil {
 					// Don't drop the failure silently: the message stays held as an

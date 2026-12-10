@@ -106,7 +106,7 @@ func (s *humanStepRequester) Confirm(ctx context.Context, prompt string) (browse
 // implements it (takeHumanStepCode); a test fake implements it only when the
 // scenario drives a code. The confirm path never reads it.
 type humanStepCodeHost interface {
-	takeHumanStepCode() string
+	takeHumanStepCode() (code string, lost bool)
 }
 
 // RequestCode implements browser.HumanStepRequester: publish the login_human_step
@@ -150,9 +150,10 @@ func (s *humanStepRequester) RequestCode(ctx context.Context, prompt string) (br
 	// see hostBinder), captured by AwaitDecision's login_human_step case. Read it
 	// ONLY on an approval; take-and-clear so the secret does not linger.
 	var code string
+	var codeLost bool
 	if approved {
 		if cr, ok := host.(humanStepCodeHost); ok {
-			code = cr.takeHumanStepCode()
+			code, codeLost = cr.takeHumanStepCode()
 		}
 	}
 
@@ -162,6 +163,7 @@ func (s *humanStepRequester) RequestCode(ctx context.Context, prompt string) (br
 		TimedOut:  timedOut,
 		DecidedBy: by,
 		Code:      code,
+		CodeLost:  codeLost,
 	}, nil
 }
 

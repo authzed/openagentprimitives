@@ -60,6 +60,12 @@ type Decision struct {
 	// Message is the human-readable explanation, primarily the denial reason;
 	// usually empty on an allow.
 	Message string `json:"message,omitempty"`
+	// GrantedBy names the standing configuration that granted this permission
+	// without anyone being asked, as "<kind>:<namespace>/<name>#<setting>" (a
+	// BrowserToolbox site declared unattended, for one). Empty on every record
+	// of a Check, and on every grant a person approved: those are recorded with
+	// their approver. Its presence is how an audit finds what no person decided.
+	GrantedBy string `json:"grantedBy,omitempty"`
 
 	// Pin provenance, filled by the runner from the tool's ProvenanceRecord.
 

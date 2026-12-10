@@ -617,16 +617,12 @@ func webhookInboundNATSHandler(cli client.Client, pl *pipeline.Pipeline) func(*n
 		// the additional-owner write.
 		var preTurn map[string]string
 		if k, ok := chregistry.Get(ch.Spec.Kind); ok {
-			if op, ok := k.WebhookReceiver(channelkinds.Deps{}).(channelkinds.TriggerOwnerProvider); ok {
-				subject, has, oerr := op.TriggerOwnerSubject(&ch, p.DeliveryEvent, p.RawDelivery)
-				switch {
-				case oerr != nil:
-					fmt.Fprintf(os.Stderr, "e2e: webhook_inbound: trigger owner derivation failed for %s/%s key=%s: %v\n",
-						p.ChannelNamespace, p.ChannelName, p.ChannelKey, oerr)
-				case has:
-					preTurn = map[string]string{spiceboxv1alpha1.AnnotationTriggerOwnerSubject: subject}
-				}
+			owner, oerr := channelkinds.TriggerOwnerAnnotations(k.WebhookReceiver(channelkinds.Deps{}), &ch, p.DeliveryEvent, p.RawDelivery)
+			if oerr != nil {
+				fmt.Fprintf(os.Stderr, "e2e: webhook_inbound: trigger owner derivation failed for %s/%s key=%s: %v\n",
+					p.ChannelNamespace, p.ChannelName, p.ChannelKey, oerr)
 			}
+			preTurn = owner
 		}
 		dec, err := pl.Deliver(ctx, channelkinds.InboundEvent{
 			Channel:      &ch,
@@ -842,7 +838,10 @@ func (h *Harness) wireGitHubTransport(t *testing.T) {
 	}
 	if h.githubWebhookHandler == nil {
 		pub := &natsPublisher{nc: h.nc}
-		wh, err := channelwebhook.New(h.K8s, pub.Publish)
+		// The route itself calls GitHub when it reports a deferred delivery
+		// (a stacked PR's queued check run), so it is pointed at the fixture
+		// too: a deferral in a scenario must never reach api.github.com.
+		wh, err := channelwebhook.New(h.K8s, pub.Publish, channelwebhook.WithProviderAPIBaseURL(h.FakeGitHub.URL()))
 		if err != nil {
 			t.Fatalf("wireGitHubTransport: construct webhook handler: %v", err)
 		}

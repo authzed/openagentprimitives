@@ -24,7 +24,7 @@ func TestHumanVerb(t *testing.T) {
 		{"write maps to update", "write", "update"},
 		{"fetch maps to fetch", "fetch", "fetch"},
 		{"contact_access maps to contact", "contact_access", "contact"},
-		{"act maps to act on", "act", "act on"},
+		{"act maps to act on it", "act", "act on it"},
 		{"unmapped permission falls back to its own name", "list_widgets", "list_widgets"},
 	}
 	for _, tc := range cases {
@@ -211,52 +211,68 @@ func TestBuildCard_perSlotSentenceLeaksNoInternalVocabulary(t *testing.T) {
 	}
 }
 
-// TestBuildCard_WebHostActNamesTheSigningIdentity covers C8: the web_host
-// acting line names the host it is acting on and, when a login matches,
-// names who is signing in — "act on aa.com, signing in as <label>" — while
-// every other permission's sentence (slotSentence's generic form) is
-// unaffected.
-func TestBuildCard_WebHostActNamesTheSigningIdentity(t *testing.T) {
-	h := handle(t, "act", "web_host")
-
+// TestBuildCard_NamesTheIdentityASlotInstanceSignsInWith: a grant exercised
+// under a bound identity says who the session will be on that one instance.
+// The label is a property of the slot instance the caller supplies, so the
+// line appears for whichever resource type carries one, and an instance
+// without one gets the ordinary sentence and nothing more.
+func TestBuildCard_NamesTheIdentityASlotInstanceSignsInWith(t *testing.T) {
+	const sentence = "This session will be able to act on it for as long as it runs."
 	cases := []struct {
-		name          string
-		identityLabel map[string]string
-		want          string
-		wantNot       string
+		name       string
+		slotType   string
+		identities map[string]map[string]string
+		want       string
+		wantNot    string
 	}{
 		{
-			name:          "a matching login's label is named",
-			identityLabel: map[string]string{"aa.com": "Acme SSO"},
-			want:          "This session will be able to act on aa.com, signing in as Acme SSO for as long as it runs.",
+			name:       "an instance with a bound identity names it",
+			slotType:   "web_host",
+			identities: map[string]map[string]string{"web_host": {"aa.com": "Acme SSO"}},
+			want:       sentence + "\n    It signs in there as Acme SSO.",
 		},
 		{
-			name:          "no matching login: the clause is omitted, not guessed",
-			identityLabel: nil,
-			want:          "This session will be able to act on aa.com for as long as it runs.",
-			wantNot:       "signing in as",
+			name:     "no identity for the instance: the line is omitted, not guessed",
+			slotType: "web_host",
+			want:     sentence,
+			wantNot:  "signs in",
 		},
 		{
-			name:          "a label for a DIFFERENT host does not leak onto this one",
-			identityLabel: map[string]string{"bb.com": "Someone Else"},
-			want:          "This session will be able to act on aa.com for as long as it runs.",
-			wantNot:       "signing in as",
+			name:       "an identity for a DIFFERENT instance does not leak onto this one",
+			slotType:   "web_host",
+			identities: map[string]map[string]string{"web_host": {"bb.com": "Someone Else"}},
+			want:       sentence,
+			wantNot:    "signs in",
+		},
+		{
+			name:       "an identity for the same id under a DIFFERENT type does not leak either",
+			slotType:   "web_host",
+			identities: map[string]map[string]string{"demo_portal": {"aa.com": "Someone Else"}},
+			want:       sentence,
+			wantNot:    "signs in",
+		},
+		{
+			name:       "the line belongs to the instance, not to one resource type",
+			slotType:   "demo_portal",
+			identities: map[string]map[string]string{"demo_portal": {"aa.com": "Portal Login"}},
+			want:       sentence + "\n    It signs in there as Portal Login.",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			h := handle(t, "act", tc.slotType)
 			card := BuildCard(CardInput{
 				Plan: Plan{Phases: []Phase{{
 					Permissions: []permsurface.Handle{h},
-					Slots:       []Slot{{Type: "web_host", ID: "aa.com"}},
+					Slots:       []Slot{{Type: tc.slotType, ID: "aa.com"}},
 				}}},
 				Severity: Routine,
 				Surface: []permsurface.Descriptor{{
-					Handle: h, Permission: "act", ResourceType: "web_host",
+					Handle: h, Permission: "act", ResourceType: tc.slotType,
 				}},
-				SlotStanding:          map[string]string{"web_host": spiceboxv1alpha1.StandingSessionOnly},
-				SlotPermissions:       map[string]string{"web_host": "act"},
-				WebHostIdentityLabels: tc.identityLabel,
+				SlotStanding:         map[string]string{tc.slotType: spiceboxv1alpha1.StandingSessionOnly},
+				SlotPermissions:      map[string]string{tc.slotType: "act"},
+				SlotActingIdentities: tc.identities,
 			})
 			assert.Contains(t, card.What, tc.want)
 			if tc.wantNot != "" {
