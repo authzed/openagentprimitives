@@ -475,9 +475,19 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agent
 		}); ae != nil {
 			return ae
 		}
-		return runAction(c, func(ac context.Context) error {
+		if ae := runAction(c, func(ac context.Context) error {
 			return input.InsertText(code).Do(ac)
-		})
+		}); ae != nil {
+			return ae
+		}
+		// The code is a secret: blank the field so read/find/screenshot redact
+		// it until a real navigation clears the blanking (spec §3.6), exactly
+		// as a filled credential field is treated. Marked INSIDE this critical
+		// section, so a concurrent CaptureRedacted, which reads the blanked set
+		// under the same semaphore, can never capture the code between the
+		// keystroke landing and the field being marked.
+		t.sess.markBlanked(backendNodeID)
+		return nil
 	}); runErr != nil {
 		// runErr carries only the CDP transport error, never the code value.
 		return errResult("entering the code failed: %v", runErr)
@@ -485,10 +495,6 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agent
 	if handled != nil {
 		return *handled
 	}
-	// The code is a secret: blank the field so read/find/screenshot redact it until
-	// a real navigation clears the blanking (spec §3.6), exactly as a filled
-	// credential field is treated.
-	t.sess.markBlanked(backendNodeID)
 	return okResult(fmt.Sprintf("entered the code into ref %s", ref))
 }
 
@@ -987,17 +993,20 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 		}); ae != nil {
 			return ae
 		}
-		return runAction(c, func(ac context.Context) error {
+		if ae := runAction(c, func(ac context.Context) error {
 			return input.InsertText(filled).Do(ac)
-		})
+		}); ae != nil {
+			return ae
+		}
+		// Record the field for C5's blanking pass IFF a credential actually
+		// landed in it, INSIDE this critical section (see typeHumanCode). A
+		// plain-text type leaves nothing to blank.
+		if kinds.any() {
+			t.sess.markBlanked(backendNodeID)
+		}
+		return nil
 	}); runErr != nil {
 		return errResult("type failed: %v", runErr)
-	}
-
-	// Record the field for C5's blanking pass IFF a credential actually landed in
-	// it. A plain-text type (no placeholder) leaves nothing to blank.
-	if kinds.any() {
-		t.sess.markBlanked(backendNodeID)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))
 }

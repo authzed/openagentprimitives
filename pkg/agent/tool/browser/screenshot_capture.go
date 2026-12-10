@@ -40,10 +40,17 @@ type ScreenshotProvider interface {
 // resolved it returns an error and NO bytes, so the caller ships no screenshot
 // rather than one that might reveal a typed secret.
 func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
-	blanked := s.blankedNodes()
 	var shot []byte
 	var boxes []image.Rectangle
+	var blanked []int64
 	runErr := s.do(ctx, snapshotTimeout, func(c context.Context) error {
+		// Read the blanked set INSIDE the critical section. A type or code op
+		// marks its field blanked inside its own do() closure, serialized with
+		// this one by the session semaphore, so reading it here cannot miss a
+		// field a just-completed type put a credential in. Read before the
+		// semaphore, a concurrent type could land a credential whose field was
+		// not yet marked, and the image would show it unredacted.
+		blanked = s.blankedNodes()
 		// Device pixel ratio: CaptureScreenshot pixels are DPR * CSS pixels,
 		// while GetBoxModel returns CSS pixels, so boxes must be scaled.
 		var dpr float64 = 1

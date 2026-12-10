@@ -166,3 +166,45 @@ func samplePoints(r image.Rectangle) []image.Point {
 		{X: maxX, Y: maxY},
 	}
 }
+
+// TestCaptureRedacted_SeesAFieldMarkedWhileItWaited pins the ordering the
+// redaction depends on: a field marked blanked by an operation that held the
+// session lock while the capture was waiting for it must still be redacted.
+// The capture reads the blanked set only once it holds the lock; reading it
+// before, it would miss the field and ship the credential.
+func TestCaptureRedacted_SeesAFieldMarkedWhileItWaited(t *testing.T) {
+	tools, sess, siteBase := browserRedactFixture(t)
+	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": siteBase + "/"}).IsError)
+	secretRef := refByName(t, tools, "SecretField")
+	entry, ok := sess.lookupRef(secretRef)
+	require.True(t, ok)
+	rect := fieldScreenshotRect(t, sess, entry.backendNodeID)
+	require.Empty(t, sess.blankedNodes(), "nothing is blanked yet")
+
+	// Stand in for a type operation: hold the session lock, start a capture
+	// (which must wait), then mark the field and release.
+	sess.mu.Lock()
+	type result struct {
+		shot []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		shot, err := sess.CaptureRedacted(ctx)
+		done <- result{shot, err}
+	}()
+	time.Sleep(300 * time.Millisecond) // let the capture reach the lock
+	sess.markBlanked(entry.backendNodeID)
+	sess.mu.Unlock()
+
+	res := <-done
+	require.NoError(t, res.err)
+	img, err := png.Decode(bytes.NewReader(res.shot))
+	require.NoError(t, err)
+	for _, p := range samplePoints(rect) {
+		r, g, b, _ := img.At(p.X, p.Y).RGBA()
+		assert.True(t, r == 0 && g == 0 && b == 0, "field pixel (%d,%d) must be redacted, got r=%d g=%d b=%d", p.X, p.Y, r, g, b)
+	}
+}
