@@ -76,6 +76,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/authfail"
 	browsertoolboxsynth "github.com/authzed/openagentprimitives/pkg/agent/tool/browser"
+	"github.com/authzed/openagentprimitives/pkg/agent/tool/browser/actionreview"
 	mcpdispatch "github.com/authzed/openagentprimitives/pkg/agent/tool/mcp"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability"
@@ -1562,6 +1563,15 @@ func run(cfg *config) error {
 	// capturer by toolbox name; synthBrowser publishes it to browserCapturersRef.
 	browserCapturers := map[string]browsertoolboxsynth.StateCapturer{}
 	browserAcceptsImages := provider.NativeInputMIMEs(sess.Status.EffectiveSettings.Model.Name).Has("image/png")
+	// browserReview holds every acting browser tool and the model that reviews
+	// its actions (pkg/agent/tool/browser/actionreview), through the session's
+	// own provider. Tools from a pod recreated mid-session are added the same
+	// way, so none can act unreviewed.
+	browserReview := actionreview.NewTable(provider, sess.Status.EffectiveSettings.Model.Provider)
+	var browserReviewHook *actionreview.Hook
+	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
+		browserReviewHook = browserReview.Hook()
+	}
 	synthBrowser := func(ctx context.Context, rt spiceboxv1alpha1.ResolvedBrowserToolbox) ([]tool.Tool, error) {
 		var tokenSecret corev1.Secret
 		if gerr := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: agentsession.BrowserTokenSecretName(&sess, rt.Ref)}, &tokenSecret); gerr != nil {
@@ -1595,6 +1605,9 @@ func run(cfg *config) error {
 		if serr != nil {
 			return nil, serr
 		}
+		browserReview.Add(rt.Spec.ActionReview, built)
+		slog.Info("browser actions are reviewed before they run",
+			"browser", rt.Name, "reviewModel", browserReview.ModelFor(rt.Spec.ActionReview))
 		// Publish this toolbox's state capturer for the SIGTERM handler (one per
 		// toolbox; every tool of a toolbox shares one Session, so the first built
 		// tool is enough). Keyed by toolbox so a pod recreated mid-session
@@ -2451,9 +2464,11 @@ func run(cfg *config) error {
 		// The operator keeps a browser ask's screenshot for this session; the
 		// runner can only hand it over (see runner.ScreenshotStore).
 		ScreenshotStore: memHTTP,
-		Provider:        provider,
-		Memory:          turnAppender,
-		Mem:             memSigned,
+		// Reviews every acting browser call; nil without a browser.
+		BrowserActionReview: browserReviewHook,
+		Provider:            provider,
+		Memory:              turnAppender,
+		Mem:                 memSigned,
 		// LifecycleMemory is the session-signed facade the runner sequencer
 		// Puts typed lifecycle transition events through (publisher
 		// session:<ns/name>). Same signing memory as Mem; named separately for

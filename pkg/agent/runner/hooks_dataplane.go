@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
+
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/contentguard"
 	"github.com/authzed/openagentprimitives/pkg/authz/hooks"
@@ -35,6 +37,14 @@ func init() {
 			toolguard.NewGuard(l.toolGuardDeps()),
 			toolguard.NewGuardRecord(l.toolGuardRecordDeps()),
 		}
+	}})
+
+	RegisterHook(HookFactory{Name: "browser_action_review", Order: hooks.OrderBrowserActionReview, Build: func(l *Loop) []pipeline.Hook {
+		if l.BrowserActionReview == nil {
+			return nil
+		}
+		l.BrowserActionReview.OnTimeout = timeoutPolicyFor(categories.BrowserAction)
+		return []pipeline.Hook{l.BrowserActionReview}
 	}})
 
 	RegisterHook(HookFactory{Name: "content_guard", Order: hooks.OrderContentGuard, Build: func(l *Loop) []pipeline.Hook {

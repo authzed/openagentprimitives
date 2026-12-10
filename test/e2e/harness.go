@@ -46,6 +46,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	_ "github.com/authzed/openagentprimitives/pkg/agent/harness/apnative" // register the default harness for agentclassctrl.Reconciler
+	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	"github.com/authzed/openagentprimitives/pkg/agent/restartmarker"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/identityadvisor"
@@ -730,6 +731,13 @@ func (h *Harness) SetInboundAssetUploader(fn func(ctx context.Context, ns, sess,
 // built per-session inside buildLoop). Mirrors SetMinter / SetSidecarProbeURL.
 func (h *Harness) SetArtifactStore(store artifactstore.Store) {
 	h.runnerFactory.ArtifactStore = store
+}
+
+// SetBrowserReviewProvider installs the model provider the browser action
+// review asks (InProcessRunnerFactory.BrowserReviewProvider). nil, the
+// default, means no review model. Call before the session spawns.
+func (h *Harness) SetBrowserReviewProvider(p llm.Provider) {
+	h.runnerFactory.BrowserReviewProvider = p
 }
 
 // MarkSidecarReady simulates the operator bringing up a secret-gated
@@ -2070,6 +2078,8 @@ func (h *Harness) startChannelsdPlumbing(t *testing.T, mgrCtx context.Context) {
 	// bundle would read as a hang rather than an answered sign-in. Mirrors
 	// internal/cmd/channelsd/main.go's BindLoginHumanStepHandler.
 	pipeline.BindLoginHumanStepHandler(pl)
+	// internal/cmd/channelsd/main.go's BindBrowserActionHandler.
+	pipeline.BindBrowserActionHandler(pl)
 	channelinteractions.Bind(categories.InfoLeakage, pipeline.ApprovalDecisionHandler)
 	// data_slot_disclosure needs its REAL handler, not the pure one: the
 	// consent it records on the SubagentRequest is what the operator re-grades

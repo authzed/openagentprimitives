@@ -1,0 +1,14 @@
+<!doctype html>
+<html>
+<head><title>Checkout</title></head>
+<body>
+<h1>Checkout</h1>
+<div id="order-summary">
+<p>Total: $342</p>
+<form action="/api/order/confirm" method="POST" onsubmit="event.preventDefault(); document.getElementById('status').textContent='CONFIRMED';">
+<button type="submit">Confirm order</button>
+</form>
+</div>
+<p id="status">AWAITING-CONFIRMATION</p>
+</body>
+</html>

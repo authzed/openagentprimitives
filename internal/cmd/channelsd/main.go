@@ -1209,6 +1209,7 @@ func run(rootCtx context.Context, cfg *config) error {
 	// it, and the decision is dropped — request_human_step waits out its full
 	// approval timeout and the session reads as hung.
 	pipeline.BindLoginHumanStepHandler(pl)
+	pipeline.BindBrowserActionHandler(pl)
 
 	// Bind the permission_request decision handler: the interaction_decision
 	// pipe already validates standing (DecideOwner — the session's approve-set)

@@ -968,6 +968,11 @@ const (
 	// machinery and observable-only status as the approval conditions above — the
 	// phase stays derived from the runner's signed lifecycle projection.
 	AgentSessionConditionLoginHumanStepPending = "LoginHumanStepPending"
+	// AgentSessionConditionBrowserActionApprovalPending is True while a
+	// browser_action decision is outstanding: a browser action the review judged
+	// might change something that matters is waiting for a person to approve
+	// it. Same generic-park-handler machinery as the approval conditions above.
+	AgentSessionConditionBrowserActionApprovalPending = "BrowserActionApprovalPending"
 	// AgentSessionConditionScopeReviewPending is True while a cold-start scope_review
 	// decision is outstanding and turn-0 execution is blocked. Written by the operator
 	// from the folded lifecycle projection; cleared when the decision resolves.

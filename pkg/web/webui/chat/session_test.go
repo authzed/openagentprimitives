@@ -643,10 +643,10 @@ type fakeChannelListener struct {
 	gotInterruptExt              channelkinds.ExternalIdentity
 	interruptErr                 error
 
-	gotDecisionExt                                  channelkinds.ExternalIdentity
-	gotDecisionNS, gotDecisionName                  string
+	gotDecisionExt                                                   channelkinds.ExternalIdentity
+	gotDecisionNS, gotDecisionName                                   string
 	gotDecisionCategory, gotRequestRef, gotActionID, gotResponseText string
-	decisionErr                                     error
+	decisionErr                                                      error
 
 	gotResurfaceNS, gotResurfaceName string
 	resurfaceErr                     error

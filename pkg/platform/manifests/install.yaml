@@ -8256,6 +8256,22 @@ spec:
                           required:
                           - mode
                           type: object
+                        actionReview:
+                          description: |-
+                            ActionReview configures how the browser's acting calls are reviewed
+                            before they run. Every click, type, press, select and submit is judged:
+                            actions that plainly change nothing proceed, and everything else is put
+                            to a model that answers whether a person should approve it first. When
+                            the model says so, cannot be reached, or answers out of form, a person is
+                            asked.
+                          properties:
+                            model:
+                              description: |-
+                                Model is the model id that reviews actions, from the session's own model
+                                provider. Unset means that provider's fast model.
+                              minLength: 1
+                              type: string
+                          type: object
                         interaction:
                           default: act
                           description: |-
@@ -12375,6 +12391,22 @@ spec:
                     x-kubernetes-list-type: map
                 required:
                 - mode
+                type: object
+              actionReview:
+                description: |-
+                  ActionReview configures how the browser's acting calls are reviewed
+                  before they run. Every click, type, press, select and submit is judged:
+                  actions that plainly change nothing proceed, and everything else is put
+                  to a model that answers whether a person should approve it first. When
+                  the model says so, cannot be reached, or answers out of form, a person is
+                  asked.
+                properties:
+                  model:
+                    description: |-
+                      Model is the model id that reviews actions, from the session's own model
+                      provider. Unset means that provider's fast model.
+                    minLength: 1
+                    type: string
                 type: object
               interaction:
                 default: act

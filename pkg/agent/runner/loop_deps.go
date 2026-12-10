@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/tool/browser/actionreview"
+
 	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	"github.com/authzed/openagentprimitives/pkg/agent/modality"
@@ -905,6 +907,11 @@ type Loop struct {
 	// available, and the image is never carried any other way. Declared as the
 	// interface; assign only a real value (AGENTS.md, typed nils).
 	ScreenshotStore ScreenshotStore
+
+	// BrowserActionReview reviews each acting browser call before it runs and
+	// asks a person when the review says to (pkg/agent/tool/browser/
+	// actionreview). nil when the session has no browser that acts.
+	BrowserActionReview *actionreview.Hook
 
 	// ArtifactReader fetches stored attachment bytes for the hydration pass
 	// (hydrateAttachments, attachments.go). May be nil (kubectl-driven sessions

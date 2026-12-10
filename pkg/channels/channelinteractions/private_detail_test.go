@@ -44,7 +44,9 @@ func TestPrivateScreenshotLink_PlacedByCategoryProperties(t *testing.T) {
 		{name: "notice (no deciders): no link",
 			mutate: func(p *channelevents.InteractionRequestPayload) { p.Category = categories.LoginCaptcha }},
 		{name: "broadcast to every participant: no link",
-			mutate: func(p *channelevents.InteractionRequestPayload) { p.Audience.Scope = channelevents.AudienceParticipants }},
+			mutate: func(p *channelevents.InteractionRequestPayload) {
+				p.Audience.Scope = channelevents.AudienceParticipants
+			}},
 		{name: "unknown category: no link",
 			mutate: func(p *channelevents.InteractionRequestPayload) { p.Category = "no_such_category" }},
 		{name: "link naming another request: no link",
@@ -52,7 +54,9 @@ func TestPrivateScreenshotLink_PlacedByCategoryProperties(t *testing.T) {
 		{name: "link naming another session: no link",
 			mutate: func(p *channelevents.InteractionRequestPayload) { p.AgentSessionRef.Name = "other" }},
 		{name: "any other URL: no link",
-			mutate: func(p *channelevents.InteractionRequestPayload) { p.ScreenshotURL = "https://evil.example/x?request=req-1" }},
+			mutate: func(p *channelevents.InteractionRequestPayload) {
+				p.ScreenshotURL = "https://evil.example/x?request=req-1"
+			}},
 		{name: "none set: none",
 			mutate: func(p *channelevents.InteractionRequestPayload) { p.ScreenshotURL = "" }},
 	}

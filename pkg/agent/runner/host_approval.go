@@ -283,6 +283,15 @@ func (h *runnerHost) PublishApproval(ctx context.Context, ask pipeline.ApprovalA
 		h.recordDecisionAsked(ctx, reqID, ask.Kind)
 		return reqID, nil
 
+	case categories.BrowserAction:
+		pa, err := h.buildBrowserActionPending(ctx, reqID, ask)
+		if err != nil {
+			return "", fmt.Errorf("host: build browser_action approval: %w", err)
+		}
+		h.pending().store(reqID, pa)
+		h.recordDecisionAsked(ctx, reqID, ask.Kind)
+		return reqID, nil
+
 	default:
 		return "", fmt.Errorf("host: unknown approval kind %q", ask.Kind)
 	}
@@ -523,6 +532,11 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 		if d.Approved && d.ResponseSupplied {
 			h.setHumanStepCode(d.Response, d.Response == "")
 		}
+
+	case categories.BrowserAction:
+		// No grant write and nothing remembered: the approved bool lets the
+		// executor run this one reviewed call, and the next action is
+		// reviewed afresh.
 	}
 
 	return d.Approved, d.ApproverID, timedOut, nil
@@ -583,6 +597,10 @@ func (h *runnerHost) publishTimeoutApplied(ctx context.Context, reqID, kind stri
 		// lapsed deadline never completes a sign-in step — request_human_step
 		// returns fail-closed.
 		category = categories.LoginHumanStep
+	case categories.BrowserAction:
+		// A lapsed browser_action ask must clear channelsd's pending queue and
+		// condition too. Deny-only: a lapsed deadline never runs the action.
+		category = categories.BrowserAction
 	case categories.PlanPhase, categories.PlanAmendment:
 		// Both park (Category.Park) and carry an ExpiresAt, so a lapsed plan
 		// gate strands channelsd's pending queue + AwaitingDecision surface the

@@ -1,0 +1,12 @@
+# The BrowserToolbox this bundle exercises: act mode on the test site, which
+# the threadrun driver serves from site/. Named in bundle.json's extraManifests
+# so the driver boots the gate with this spec's egress policy.
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: BrowserToolbox
+metadata: {name: web, namespace: default}
+spec:
+  access:
+    mode: allowlist
+    sites:
+      - host: host.docker.internal
+  interaction: act

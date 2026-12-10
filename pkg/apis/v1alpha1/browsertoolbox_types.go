@@ -130,6 +130,24 @@ type BrowserToolboxSpec struct {
 	// enum-but-not-defaulted so an unset field stays distinguishably empty.
 	// +kubebuilder:validation:Enum=ephemeral;persistent
 	State string `json:"state,omitempty"`
+
+	// ActionReview configures how the browser's acting calls are reviewed
+	// before they run. Every click, type, press, select and submit is judged:
+	// actions that plainly change nothing proceed, and everything else is put
+	// to a model that answers whether a person should approve it first. When
+	// the model says so, cannot be reached, or answers out of form, a person is
+	// asked.
+	// +optional
+	ActionReview *BrowserActionReview `json:"actionReview,omitempty"`
+}
+
+// BrowserActionReview configures the model that reviews browser actions.
+type BrowserActionReview struct {
+	// Model is the model id that reviews actions, from the session's own model
+	// provider. Unset means that provider's fast model.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Model string `json:"model,omitempty"`
 }
 
 // BrowserAccess is the egress policy a BrowserToolbox's browser is evaluated
