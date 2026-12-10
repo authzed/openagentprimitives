@@ -12,9 +12,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
-	"unicode/utf8"
 
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap/install"
 	xbrowser "github.com/authzed/openagentprimitives/pkg/x/browser"
@@ -48,9 +47,10 @@ const (
 	dialogIconCaution = "caution"
 )
 
-// errClusterNotRunning is an install attempted before bring-up finished (or
-// after the cluster stopped). Its text is shown to the user as-is.
-var errClusterNotRunning = errors.New("the local cluster isn't running yet — try again once OAP Desktop finishes starting up")
+// errClusterNotRunning is an install attempted while the cluster is not
+// running: before bring-up finished, or after Stop or Uninstall (which can be
+// chosen while an approval dialog is open). Its text is shown as-is.
+var errClusterNotRunning = errors.New("the local cluster isn't running — start it from the OAP Desktop menu (or wait for start-up to finish), then try again")
 
 // Seams for the user-visible half of an install, swapped by tests so the
 // outcome routing is exercised without a webview, osascript or a browser.
@@ -92,24 +92,6 @@ func agentChatURL(base, namespace, agentClass string) string {
 	return strings.TrimRight(base, "/") + "/sessions?new=1&ns=" + url.QueryEscape(namespace) + "&agentClass=" + url.QueryEscape(agentClass)
 }
 
-// sanitizeDialogText flattens s to one readable line for a dialog: every
-// non-printable rune (newlines, control characters, and format runes such as
-// U+202E RIGHT-TO-LEFT OVERRIDE or U+200B ZERO WIDTH SPACE that could reorder
-// or hide text) becomes a space, runs of spaces collapse to one, and the
-// result is capped at maxRunes runes with a trailing ellipsis.
-func sanitizeDialogText(s string, maxRunes int) string {
-	s = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) {
-			return ' '
-		}
-		return r
-	}, s)), " ")
-	if utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	return string([]rune(s)[:maxRunes]) + "…"
-}
-
 // openAgentChat opens the New-chat picker with agentClass preselected, over
 // the same webd port-forward openSessions uses.
 func (s *desktopState) openAgentChat(namespace, agentClass string) error {
@@ -139,7 +121,7 @@ func (s *desktopState) showInstallingWindow(name string) (closeWindow func()) {
 		s.logf("install agent: progress window: %v", err)
 		return noop
 	}
-	title := "Installing " + sanitizeDialogText(name, maxDialogTitleRunes)
+	title := "Installing " + desktop.FlattenDialogText(name, maxDialogTitleRunes)
 	pageURL := s.setupSrv.URL() + "/installing?name=" + url.QueryEscape(name)
 	cmd := exec.Command(selfExe, "desktop-window",
 		"--url", pageURL, "--title", title,
@@ -221,15 +203,17 @@ func (s *desktopState) reportInstallSuccess(name string, result *install.Result)
 	for _, warn := range result.Warnings {
 		s.logf("install agent: %s: %s", result.Name, warn)
 	}
-	// Adoption overwrote objects this install did not create; the chat page
-	// says nothing about that, so a menu-bar user (who never sees a --adopt
-	// flag or a confirm prompt's object list scroll by) still learns it here.
-	if len(result.Adopted) > 0 {
-		msg := fmt.Sprintf("Installed %s — adopted %d pre-existing object(s), see logs", result.Name, len(result.Adopted))
-		if len(result.Warnings) > 0 {
-			msg = fmt.Sprintf("Installed %s — adopted %d pre-existing object(s) and %d other note(s), see logs", result.Name, len(result.Adopted), len(result.Warnings))
-		}
-		installNotify(msg)
+	// Adoption overwrote objects this install did not create, and a warning
+	// (a capacity clamp, say) changed what was installed; the chat page says
+	// nothing about either, so a menu-bar user (who never sees a --adopt flag
+	// or the install output scroll by) still learns it here.
+	switch {
+	case len(result.Adopted) > 0 && len(result.Warnings) > 0:
+		installNotify(fmt.Sprintf("Installed %s — adopted %d pre-existing object(s) and %d other note(s), see logs", result.Name, len(result.Adopted), len(result.Warnings)))
+	case len(result.Adopted) > 0:
+		installNotify(fmt.Sprintf("Installed %s — adopted %d pre-existing object(s), see logs", result.Name, len(result.Adopted)))
+	case len(result.Warnings) > 0:
+		installNotify(fmt.Sprintf("Installed %s with %d note(s) — see logs", result.Name, len(result.Warnings)))
 	}
 	if err := openAgentChat(s, demoChatNamespace, result.Name); err != nil {
 		s.logf("install agent: %s installed, but opening its chat failed: %v", result.Name, err)
@@ -243,8 +227,8 @@ func (s *desktopState) reportInstallSuccess(name string, result *install.Result)
 // failure to show it. Title and message are sanitized here, so the dialog
 // seam only ever sees text safe to embed in an AppleScript string literal.
 func (s *desktopState) showInstallDialog(title, message, icon, button string) {
-	title = sanitizeDialogText(title, maxDialogTitleRunes)
-	message = sanitizeDialogText(message, maxDialogMessageRunes)
+	title = desktop.FlattenDialogText(title, maxDialogTitleRunes)
+	message = desktop.FlattenDialogText(message, maxDialogMessageRunes)
 	if err := installResultDialog(title, message, icon, button); err != nil {
 		s.logf("install agent: %q dialog: %v", title, err)
 	}

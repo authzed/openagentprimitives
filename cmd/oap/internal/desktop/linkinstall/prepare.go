@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode"
 
 	"github.com/Masterminds/semver/v3"
 	"oras.land/oras-go/v2/registry"
@@ -32,7 +31,9 @@ var (
 	// digest, or a ref that names a digest resolved to a different one.
 	ErrDigestMismatch = errors.New("pulled digest differs from the verified digest")
 	// ErrInvalidSource means a configured install source is malformed, so
-	// the allowlist itself cannot be evaluated.
+	// the allowlist itself cannot be evaluated and no link is installed: a
+	// bad list is never read as "use the default". The error is an
+	// *InvalidSourceError naming the entry.
 	ErrInvalidSource = errors.New("invalid install source")
 	// ErrInvalidRef means the link's ref is not a usable OCI reference.
 	ErrInvalidRef = errors.New("invalid OCI reference")
@@ -52,6 +53,19 @@ var (
 	// for the approval dialog.
 	ErrUnreadableBundle = errors.New("summarize the agent bundle")
 )
+
+// InvalidSourceError is a malformed install-source entry, by prefix as
+// stored, so the refusal can say which entry to fix. It is ErrInvalidSource.
+type InvalidSourceError struct {
+	Prefix string
+	Err    error
+}
+
+func (e *InvalidSourceError) Error() string {
+	return fmt.Sprintf("%s %q: %v", ErrInvalidSource, e.Prefix, e.Err)
+}
+
+func (e *InvalidSourceError) Unwrap() []error { return []error{ErrInvalidSource, e.Err} }
 
 // Prompt is what the user is asked to approve.
 type Prompt struct {
@@ -98,7 +112,7 @@ func Prepare(ctx context.Context, ref string, d Deps) ([]byte, Prompt, error) {
 	// about the ref and each failure can be reported as what it is.
 	for _, src := range d.Sources {
 		if err := oci.ValidatePrefix(src.Prefix); err != nil {
-			return nil, Prompt{}, fmt.Errorf("install source check for %q: %w: %w", ref, ErrInvalidSource, err)
+			return nil, Prompt{}, fmt.Errorf("install source check for %q: %w", ref, &InvalidSourceError{Prefix: src.Prefix, Err: err})
 		}
 	}
 	_, ok, err := desktop.AllowedSource(d.Sources, ref)
@@ -212,7 +226,7 @@ func namedDigest(ref string) (string, bool) {
 // DialogText renders the confirmation dialog. Source, digest, signature
 // status and any installed version come first, then what the agent would be
 // granted, then the bundle's own name and description. Every bundle-supplied
-// string is flattened by sanitize, so none can forge a line.
+// string is flattened by desktop.FlattenDialogText, so none can forge a line.
 func DialogText(p Prompt) (title, message string) {
 	sig := "not verified"
 	if p.Verified {
@@ -225,7 +239,7 @@ func DialogText(p Prompt) (title, message string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Source: %s\nDigest: %s\nSignature: %s\n", p.Ref, short, sig)
 	if p.Installed != "" {
-		fmt.Fprintf(&b, "Replaces installed: v%s\n", sanitize(p.Installed, maxNameRunes))
+		fmt.Fprintf(&b, "Replaces installed: v%s\n", desktop.FlattenDialogText(p.Installed, maxNameRunes))
 	}
 	b.WriteString("\n")
 	writeCapabilities(&b, p.Capabilities)
@@ -236,8 +250,8 @@ func DialogText(p Prompt) (title, message string) {
 		if name == "" {
 			name = a.Name
 		}
-		fmt.Fprintf(&b, "Agent: %s v%s", sanitize(name, maxNameRunes), sanitize(a.Version, maxNameRunes))
-		if d := sanitize(a.Description, maxDescRunes); d != "" {
+		fmt.Fprintf(&b, "Agent: %s v%s", desktop.FlattenDialogText(name, maxNameRunes), desktop.FlattenDialogText(a.Version, maxNameRunes))
+		if d := desktop.FlattenDialogText(a.Description, maxDescRunes); d != "" {
 			fmt.Fprintf(&b, "\nDescription: %s", d)
 		}
 	}
@@ -248,27 +262,6 @@ const (
 	maxNameRunes = 80
 	maxDescRunes = 300
 )
-
-// sanitize flattens bundle-supplied text to one line (every non-printable
-// rune becomes a space, runs collapse) and caps it at max runes, so it can
-// never forge a header line in the dialog. Non-printable covers more than
-// control characters: format runes such as U+202E RIGHT-TO-LEFT OVERRIDE and
-// U+200B ZERO WIDTH SPACE could visually reorder or hide text, and Go's %q
-// escapes them as \uXXXX, which AppleScript rejects as a syntax error, so the
-// dialog would then fail to show at all. unicode.IsPrint is the same set %q
-// leaves unescaped.
-func sanitize(s string, max int) string {
-	s = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) {
-			return ' '
-		}
-		return r
-	}, s)), " ")
-	if r := []rune(s); len(r) > max {
-		return string(r[:max]) + "\u2026"
-	}
-	return s
-}
 
 const (
 	// maxCapabilityItems caps each capability line, so a bundle that bundles
@@ -318,7 +311,7 @@ func writeCapabilities(b *strings.Builder, c oap.Capabilities) {
 		}
 		parts := make([]string, len(shown))
 		for i, item := range shown {
-			parts[i] = sanitize(item, cmp.Or(line.max, maxCapabilityRunes))
+			parts[i] = desktop.FlattenDialogText(item, cmp.Or(line.max, maxCapabilityRunes))
 		}
 		fmt.Fprintf(b, "\u2022 %s: %s", line.label, strings.Join(parts, "; "))
 		if more := len(line.items) - len(shown); more > 0 {
@@ -361,7 +354,7 @@ func subagentRuleText(r oap.SubagentRule) string {
 	var b strings.Builder
 	used, shown := 0, 0
 	add := func(sep, clause string) bool {
-		clause = sanitize(clause, maxRuleRunes)
+		clause = desktop.FlattenDialogText(clause, maxRuleRunes)
 		n := len([]rune(sep)) + len([]rune(clause))
 		if used+n > budget {
 			return false

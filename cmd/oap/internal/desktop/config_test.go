@@ -382,7 +382,7 @@ func TestAllowedSource(t *testing.T) {
 	}
 }
 
-func TestConfig_Validate_InstallSources(t *testing.T) {
+func TestConfig_ValidateInstallSources(t *testing.T) {
 	cases := []struct {
 		name    string
 		sources []desktop.InstallSource
@@ -397,13 +397,46 @@ func TestConfig_Validate_InstallSources(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := validConfig()
 			c.InstallSources = &tc.sources
-			err := c.Validate()
+			assert.NoError(t, c.Validate(), "install sources never fail the whole config")
+			err := c.ValidateInstallSources()
 			if tc.wantErr == "" {
 				assert.NoError(t, err)
 				return
 			}
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+// A malformed install source must not make the whole config invalid (that
+// would send a running install back to first-run setup), and must never be
+// read as "use the default allowlist": links are refused instead, at the
+// point they are used.
+func TestConfig_MalformedInstallSource(t *testing.T) {
+	base := desktop.Config{Model: desktop.ModelConfig{Provider: "anthropic", APIKey: "sk-x"}}
+	cases := []struct {
+		name    string
+		sources []desktop.InstallSource
+		wantErr string
+	}{
+		{name: "missing trailing slash: config valid, entry refused by name", sources: []desktop.InstallSource{{Prefix: "ghcr.io/acme/agents"}}, wantErr: `"ghcr.io/acme/agents"`},
+		{name: "duplicate entry: config valid, entry refused by name", sources: []desktop.InstallSource{{Prefix: "ghcr.io/acme/"}, {Prefix: "ghcr.io/acme/"}}, wantErr: `duplicate install source "ghcr.io/acme/"`},
+		{name: "well-formed list: config valid, entries valid", sources: []desktop.InstallSource{{Prefix: "ghcr.io/acme/"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			c.InstallSources = &tc.sources
+			assert.NoError(t, c.Validate(), "an install-source problem never invalidates the rest of the config")
+			err := c.ValidateInstallSources()
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			}
+			assert.Equal(t, tc.sources, c.EffectiveInstallSources(), "the stored list is used as stored, never swapped for the default")
 		})
 	}
 }

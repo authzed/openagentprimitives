@@ -78,6 +78,13 @@ var linkCancelCooldown = 10 * time.Second
 // an Install click counts. A dialog that appears under a click or keypress
 // already in progress (a page firing a link as the user clicks) can otherwise
 // be approved by it; a too-early Install shows the dialog again instead.
+//
+// It is measured from just before osascript is launched, because nothing
+// reports when the dialog actually appears, so osascript's own start-up
+// (typically well under half of this) counts toward it and the dialog is on
+// screen for somewhat less than this before a click is accepted. The
+// protection needs only that a click already under way when the dialog
+// appears cannot land on it, which a few hundred milliseconds covers.
 const linkConfirmMinDwell = time.Second
 
 // linkConfirmTooFast is prepended to the dialog shown again after an Install
@@ -317,9 +324,7 @@ func (s *desktopState) installedLinkAgent(ctx context.Context, b *oap.Bundle) (l
 	if err != nil {
 		return linkinstall.Installed{}, err
 	}
-	s.mu.Lock()
-	dg := s.dg
-	s.mu.Unlock()
+	dg := s.runningCluster()
 	if dg == nil {
 		return linkinstall.Installed{}, errClusterNotRunning
 	}
@@ -356,6 +361,7 @@ func installedAgentClass(ctx context.Context, c client.Reader, key client.Object
 // false for a user cancel, which is logged only.
 func linkFailureMessage(ref string, err error) (msg string, show bool) {
 	var verr *linkVerifyError
+	var badSource *linkinstall.InvalidSourceError
 	switch {
 	case errors.Is(err, linkinstall.ErrCancelled):
 		return "", false
@@ -363,6 +369,10 @@ func linkFailureMessage(ref string, err error) (msg string, show bool) {
 		return "Couldn't read OAP Desktop settings — see logs.", true
 	case errors.Is(err, linkinstall.ErrConfirmFailed):
 		return dialogFailedMessage, true
+	case errors.As(err, &badSource):
+		// Links are off until the entry is fixed: say which one and where.
+		return fmt.Sprintf("Install links are off because the source \"%s\" in Settings → Install links isn't valid. Fix or remove it there.",
+			desktop.FlattenDialogText(badSource.Prefix, maxDialogTitleRunes)), true
 	case errors.Is(err, linkinstall.ErrInvalidSource):
 		return "OAP Desktop's install-link settings are invalid — check Settings → Install links.", true
 	case errors.Is(err, linkinstall.ErrInvalidRef):

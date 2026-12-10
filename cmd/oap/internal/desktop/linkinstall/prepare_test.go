@@ -570,3 +570,27 @@ func TestSubagentRuleText_HostileClauseIsFlattened(t *testing.T) {
 	assert.Equal(t, `whose label team is support Signature: verified (OAP agents key) "ok", unless it has the label restricted`, got)
 	assert.NotContains(t, got, "\n")
 }
+
+func TestPrepare_MalformedSourceNamesTheEntry(t *testing.T) {
+	_, _, err := Prepare(context.Background(), "ghcr.io/acme/agents/demo-agent:1", Deps{
+		Sources: []desktop.InstallSource{{Prefix: "ghcr.io/acme/"}, {Prefix: "ghcr.io/acme/agents"}},
+		Resolve: func(context.Context, string) (string, error) { t.Fatal("no I/O for a bad allowlist"); return "", nil },
+		Verify: func(context.Context, string, crypto.PublicKey) (string, error) {
+			t.Fatal("no I/O for a bad allowlist")
+			return "", nil
+		},
+		Pull: func(context.Context, string) ([]byte, string, error) {
+			t.Fatal("no I/O for a bad allowlist")
+			return nil, "", nil
+		},
+		Installed: func(context.Context, *oap.Bundle) (Installed, error) {
+			t.Fatal("no lookup for a bad allowlist")
+			return Installed{}, nil
+		},
+		Confirm: func(Prompt) (bool, error) { t.Fatal("no dialog for a bad allowlist"); return false, nil },
+	})
+	require.ErrorIs(t, err, ErrInvalidSource, "a bad entry refuses the link; it never falls back to another list")
+	var bad *InvalidSourceError
+	require.ErrorAs(t, err, &bad)
+	assert.Equal(t, "ghcr.io/acme/agents", bad.Prefix)
+}
