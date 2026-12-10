@@ -173,6 +173,23 @@ A request that sets `Audience.PublicNote` (`tool_approval`,
   reaches gets it in a private in-channel (ephemeral) message carrying one line
   of context and the button — not the card, not the decision. Who may interrupt
   is still checked when it is pressed (participant standing).
+- **A note states its request as a fact and is restated as the outcome.** A
+  publisher that sets `PublicNoteRequester` and `PublicNoteAction` (join and
+  start requests) gets "<@sam> asked to join this session." while pending and
+  "✅ <@sam>'s request to join this session was approved." (declined, expired
+  before anyone decided) once resolved; its `PublicNoteBody` is pending-only
+  detail. A publisher that sets neither (tool approval) has its `PublicNoteBody`
+  kept under the verdict, so it must read neutrally.
+- **Private replies to a click land in the clicked thread.** Every refusal or
+  failure answer to a click on a note, the review modal or a DM card is posted
+  with `chat.postEphemeral` to the clicker in the conversation and thread the
+  click came from (a modal decision uses the note's thread, carried in the
+  modal's metadata; a refusal rendered later by the sender finds it in the
+  shared delivery store). A `response_url` ephemeral would appear at channel
+  level for a threaded click. The `response_url` is only the fallback when the
+  conversation is unknown. Replies are small cards (`click_reply.go`); a clicker
+  without standing only ever gets the fixed "You can't review / decide this
+  request" text.
 - **On resolution the note shows only what the conversation may see.** The note
   is edited to the public form of the resolved card
   (`buildInteractionAppliedPublicBlocks`): the full card when the category

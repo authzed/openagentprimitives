@@ -147,6 +147,61 @@ func publicNoteFallbackBlocks(body string, actions ...slackapi.BlockElement) []s
 	return blocks
 }
 
+// noteRequester renders who a note's request came from: a live Slack mention
+// for a Slack identity, their address otherwise (inert), "Someone" when the
+// publisher named nobody.
+func noteRequester(e *channelevents.ExternalIdentity) string {
+	if e == nil {
+		return "Someone"
+	}
+	if e.Kind == identity.KindSlack && e.ExternalID != "" {
+		return "<@" + string(e.ExternalID) + ">"
+	}
+	if e.Email != "" {
+		return escapeSlackText(string(e.Email))
+	}
+	return "Someone"
+}
+
+// pendingNoteLine is a pending note's opening line, already inert, or ok=false
+// when the publisher described its request only as free text
+// (PublicNoteBody). The publisher's action is swept; the requester mention is
+// composed after the sweep so it stays live. Any PublicNoteBody follows as
+// pending-only detail.
+func pendingNoteLine(a channelevents.InteractionAudience) (string, bool) {
+	action := strings.TrimSpace(a.PublicNoteAction)
+	if action == "" {
+		return "", false
+	}
+	line := noteRequester(a.PublicNoteRequester) + inertProse(" asked to "+action+".")
+	if extra := strings.TrimSpace(a.PublicNoteBody); extra != "" {
+		line += "\n" + inertProse(extra)
+	}
+	return line, true
+}
+
+// resolvedNoteLine is a resolved note's opening line, already inert, saying
+// what became of the request, or ok=false when the publisher described its
+// request only as free text. Pending-only detail is dropped.
+func resolvedNoteLine(a channelevents.InteractionAudience, outcome string) (string, bool) {
+	action := strings.TrimSpace(a.PublicNoteAction)
+	if action == "" {
+		return "", false
+	}
+	var prefix, ending string
+	switch outcome {
+	case channelevents.OutcomeApproved:
+		prefix, ending = "✅ ", " was approved."
+	case channelevents.OutcomeDenied:
+		ending = " was declined."
+	case channelevents.OutcomeExpired:
+		ending = " expired before anyone decided."
+	default:
+		ending = " was resolved."
+	}
+	return prefix + noteRequester(a.PublicNoteRequester) + inertProse("'s request to "+action+ending), true
+}
+
 // supersededNoteText is what an earlier note for a request becomes when the
 // request is shown again further down the conversation. Fixed copy: it says
 // nothing of the request, carries no button and points at nothing clickable.

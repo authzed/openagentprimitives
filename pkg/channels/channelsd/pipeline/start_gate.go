@@ -303,6 +303,7 @@ func (p *Pipeline) finalizeStartApproval(
 				sess.Namespace, sess.Name)
 	}
 
+	guest := toEnvelopeIdentity(ev.ExternalIDs)
 	req := channelevents.InteractionRequestPayload{
 		AgentSessionRef: channelevents.SessionRef{Namespace: sess.Namespace, Name: sess.Name},
 		Category:        categories.StartApproval,
@@ -317,10 +318,14 @@ func (p *Pipeline) finalizeStartApproval(
 			{ID: "deny", Label: "Deny", Style: channelevents.ActionStyleDanger, Kind: channelevents.ActionKindDecision},
 		},
 		Audience: channelevents.InteractionAudience{
-			Scope:          channelevents.AudienceApprovers,
-			Approvers:      startAdminApprovers(adminSubjects),
-			PublicNote:     true,
-			PublicNoteBody: "⏳ Approval needed — starting a session here needs an admin's approval. They've been asked.",
+			Scope:     channelevents.AudienceApprovers,
+			Approvers: startAdminApprovers(adminSubjects),
+			// Who asked and what for, which the surface states while it is
+			// pending and restates as the outcome once an admin decides
+			// (InteractionAudience.PublicNoteAction).
+			PublicNote:          true,
+			PublicNoteRequester: &guest,
+			PublicNoteAction:    "start a session here",
 		},
 	}
 	if err := req.Validate(); err != nil {

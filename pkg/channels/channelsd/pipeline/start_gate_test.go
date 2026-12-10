@@ -122,6 +122,11 @@ func TestStartGate_GuestParkedForAdminApproval(t *testing.T) {
 	assert.Equal(t, categories.StartApproval, reqs[0].Category, "card category")
 	assert.Equal(t, pr.RequestRef, reqs[0].RequestRef, "card requestRef")
 	assert.Equal(t, channelevents.AudienceApprovers, reqs[0].Audience.Scope, "audience scope")
+	// The note states the request as a fact, which the surface restates as
+	// the outcome once an admin decides; it carries no pending status text.
+	assert.Equal(t, "start a session here", reqs[0].Audience.PublicNoteAction, "what was asked for")
+	require.NotNil(t, reqs[0].Audience.PublicNoteRequester, "who asked")
+	assert.Empty(t, reqs[0].Audience.PublicNoteBody, "no free-text status to contradict a later outcome")
 	require.Len(t, reqs[0].Audience.Approvers, 1, "approver fan-out")
 	assert.Equal(t, "user:YWRtaW5AZXhhbXBsZS5jb20", reqs[0].Audience.Approvers[0].Subject.String(),
 		"approver is the platform admin, addressed by canonical subject")

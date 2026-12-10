@@ -247,6 +247,24 @@ type InteractionAudience struct {
 	// adds to the note sits beside it. Empty ⇒ the surface posts a generic
 	// "approval pending" note.
 	PublicNoteBody string `json:"publicNoteBody,omitempty"`
+	// PublicNoteRequester and PublicNoteAction describe the request as a
+	// fact — who asked, and what they asked to do ("join this session") —
+	// rather than as a status. A surface derives every rendering of the note
+	// from them: "<requester> asked to <action>." while it is pending, and
+	// "<requester>'s request to <action> was approved." (declined, expired)
+	// once it is resolved, so a resolved note never still reads as pending.
+	//
+	// Optional, and both or neither. With them set, PublicNoteBody becomes
+	// pending-only extra detail, shown under the request line while the
+	// request is open and dropped once it resolves. Without them, the note is
+	// PublicNoteBody throughout, which must then read correctly beside an
+	// outcome as well as while pending (tool_approval's "<agent> wants to
+	// <what>"). PublicNoteAction is publisher copy and rendered inert; the
+	// requester is a structured identity the surface renders itself. Only
+	// who asked and what kind of request it is may appear here: the note is
+	// read by the whole conversation.
+	PublicNoteRequester *ExternalIdentity `json:"publicNoteRequester,omitempty"`
+	PublicNoteAction    string            `json:"publicNoteAction,omitempty"`
 }
 
 // InteractionRequestPayload is the body of a KindInteractionRequest envelope.

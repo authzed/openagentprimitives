@@ -176,14 +176,20 @@ func buildInteractionAppliedBlocks(
 // who was never shown the request's card: everybody in a conversation, on the
 // public note, or a person the card was not sent to.
 //
-// What such a reader may see is the category's CardIsPublic, the same
-// property that decided what the pending note could offer. When the card is
-// public this is the full resolved card. Otherwise — the zero value, and so
-// an unregistered category too — it is the verdict, who decided, and the
-// publisher's own PublicNoteBody: the one piece of the request that was
-// written to be read by the whole conversation. Nothing of the card's lead,
-// body, fields, excerpt or details is carried over, because resolving a
-// request must not publish what its review step existed to keep private.
+// It is the verdict and who decided, over one line about the request:
+//
+//   - When the publisher described the request as a fact (who asked, what
+//     for), that line restates it as the outcome — "<@sam>'s request to join
+//     this session was approved." — for every category.
+//   - Otherwise, when the category declares its card public, the full
+//     resolved card.
+//   - Otherwise — the zero value, and so an unregistered category too — the
+//     publisher's own PublicNoteBody, the one piece of the request written to
+//     be read by the whole conversation.
+//
+// Nothing of a private card's lead, body, fields, excerpt or details is
+// carried over, because resolving a request must not publish what its review
+// step existed to keep private.
 //
 // req is the cached request, or nil when the delivery store has lost it; with
 // nil both forms degrade to the verdict alone.
@@ -191,6 +197,18 @@ func buildInteractionAppliedPublicBlocks(
 	p channelevents.InteractionAppliedPayload,
 	req *channelevents.InteractionRequestPayload,
 ) []slackapi.Block {
+	// A request its publisher described as a fact (who asked, what for) is
+	// restated as what became of it — for every category, since a card's own
+	// text, public or not, is written for the request while it is open ("approve
+	// to run this session…") and would read wrongly beside the outcome. The line
+	// is composed inert with its mention live, so it bypasses the sweep that a
+	// free-text body goes through. It names only who asked and what kind of
+	// request it was, so it is fit for the conversation whatever the card holds.
+	if req != nil {
+		if line, ok := resolvedNoteLine(req.Audience, p.Outcome); ok {
+			return appliedBlocksWithInertBody(p, req.AgentSessionRef, line)
+		}
+	}
 	if cat, ok := channelinteractions.Get(p.Category); ok && cat.CardIsPublic {
 		return buildInteractionAppliedBlocks(p, req)
 	}
@@ -203,4 +221,16 @@ func buildInteractionAppliedPublicBlocks(
 		AgentSessionRef: req.AgentSessionRef,
 		Body:            req.Audience.PublicNoteBody,
 	})
+}
+
+// appliedBlocksWithInertBody is the resolved card in the same shape as
+// buildInteractionAppliedBlocks, under a body the caller has already made
+// inert: the verdict line, then body.
+func appliedBlocksWithInertBody(p channelevents.InteractionAppliedPayload, session channelevents.SessionRef, body string) []slackapi.Block {
+	pl := channelevents.InteractionRequestPayload{
+		AgentSessionRef: session,
+		Lead:            channelevents.OutcomeHeadline(p.Outcome),
+		Body:            appliedVerdictLine(p) + "\n\n" + body,
+	}
+	return buildInteractionBlocks(pl, channelinteractions.Category{Tone: outcomeTone(p.Outcome)}, "")
 }

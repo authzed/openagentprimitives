@@ -3256,9 +3256,16 @@ func (p *Pipeline) handlePermissionDeny(
 	// requester's files cannot survive the approve-replay. Naming that here, in
 	// the one public message this flow sends, tells them up front rather than
 	// letting the file vanish once they're approved.
-	publicNote := "⏳ Approval needed — your request to join this session is awaiting approval."
+	//
+	// The note states the request as a fact — who asked, to do what — and the
+	// surface restates it as an outcome once it is decided (see
+	// InteractionAudience.PublicNoteAction). PublicNoteBody is then only
+	// pending-time detail: the attachment caveat, which stops being useful
+	// once the request is settled.
+	requester := toEnvelopeIdentity(ev.ExternalIDs)
+	var publicNote string
 	if len(ev.Attachments) > 0 {
-		publicNote += " Note: " + pluralAttachedFiles(len(ev.Attachments)) + " on this message won't carry through once approved — please re-send after approval."
+		publicNote = "Note: " + pluralAttachedFiles(len(ev.Attachments)) + " on this message won't carry through once approved — please re-send after approval."
 	}
 	// The approver identity keeps the raw+email form from the started-by
 	// annotations rather than a precomputed canonical stuffed into ExternalID:
@@ -3284,10 +3291,12 @@ func (p *Pipeline) handlePermissionDeny(
 			{ID: "deny", Label: "Deny", Style: channelevents.ActionStyleDanger, Kind: channelevents.ActionKindDecision},
 		},
 		Audience: channelevents.InteractionAudience{
-			Scope:          channelevents.AudienceApprovers,
-			Approvers:      []channelevents.ExternalIdentity{approver},
-			PublicNote:     true,
-			PublicNoteBody: publicNote,
+			Scope:               channelevents.AudienceApprovers,
+			Approvers:           []channelevents.ExternalIdentity{approver},
+			PublicNote:          true,
+			PublicNoteBody:      publicNote,
+			PublicNoteRequester: &requester,
+			PublicNoteAction:    "join this session",
 		},
 	}
 	if err := req.Validate(); err != nil {
