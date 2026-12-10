@@ -37,6 +37,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap/channelplan"
+	"github.com/authzed/openagentprimitives/pkg/platform/oap/instance"
 )
 
 // The kinds these tests drive are the two REAL registered ones whose flows a
@@ -932,8 +933,8 @@ func TestAgentInstallDoesNotOfferTheChannelCreateFlags(t *testing.T) {
 // classification inside a helper.
 //
 // wireChannels' own tests prove the classification and cannot prove the join —
-// wireDeclaredChannels has to return that verdict unchanged, and nothing above
-// it in RunE may re-fail on the way out. "Each half is right, the join is
+// the install's channel pass has to return that verdict unchanged, and nothing
+// above it in RunE may re-fail on the way out. "Each half is right, the join is
 // unguarded" is the shape most of this branch's defects have taken, so this
 // asserts at cobra's Execute, on the error a shell turns into $?.
 //
@@ -1177,15 +1178,41 @@ func bundleDeclaring(kind, name string) *oap.Bundle {
 	}}
 }
 
-// planDeclared runs the legacy direct-install sequence — bring the address up,
-// then make the read-only channel plan — for one declared channel.
-func planDeclared(t *testing.T, w channelWiring, kind, name string) ([]channelplan.ChannelPlan, error) {
+// fixtureTunnelToken is the tunnel credential the runs below find in their
+// environment. It is never a real token: the fixture cluster has no provider to
+// present it to.
+const fixtureTunnelToken = "fixture-tunnel-token"
+
+// resolveDeclared runs the install's own sequence for one declared channel —
+// the read-only prepare, then the resolution that opens the address — and
+// returns the prepared pass so a test can read its plans or undo it.
+//
+// The run has a tunnel credential in its environment. Without one an unattended
+// run opens no tunnel at all (see
+// TestAgentInstallGraphUnattendedWithoutATunnelCredentialInstallsAndSkips), and
+// every decision below is about a run that could.
+func resolveDeclared(t *testing.T, w channelWiring, kind, name string) (preparedChannelPass, error) {
 	t.Helper()
-	bundle := bundleDeclaring(kind, name)
-	if err := w.ensureWebhookAddress(context.Background(), bundle.Manifest.Requires.Channels); err != nil {
-		return nil, err
+	t.Setenv("NGROK_AUTHTOKEN", fixtureTunnelToken)
+	names := instance.NameMap{"Channel/" + name: name, "Secret/" + name + "-creds": name + "-creds"}
+	pass, err := w.prepareDeclaredChannels(context.Background(), bundleDeclaring(kind, name),
+		fixtureAgentClass, "", names, "", nil, false)
+	require.NoError(t, err, "preparing the channel pass reads the cluster and must not fail here")
+	return pass, pass.resolve(context.Background())
+}
+
+// tunnelCredentialExists reports whether the pass left the tunnel credential's
+// Secret on the cluster.
+func tunnelCredentialExists(t *testing.T, w channelWiring) bool {
+	t.Helper()
+	err := w.kube.Controller.Get(context.Background(), types.NamespacedName{
+		Namespace: cloud.WebdServiceNamespace, Name: publicendpoint.NgrokAuthTokenSecret,
+	}, &corev1.Secret{})
+	if apierrors.IsNotFound(err) {
+		return false
 	}
-	return w.planDeclaredChannels(context.Background(), bundle, fixtureAgentClass, "")
+	require.NoError(t, err, "reading the tunnel credential Secret")
+	return true
 }
 
 // webdExternalURLConfigMap is the ConfigMap `oap install` seeds and the desktop
@@ -1312,25 +1339,31 @@ func registerFakeWebhookKind(t *testing.T, name string) {
 	})
 }
 
-// TestPlanDeclaredChannels_SeedsTheTunnelsURLNotTheAddressItReplaced is the
+// TestResolveDeclaredChannels_SeedsTheTunnelsURLNotTheAddressItReplaced is the
 // join this whole ordering exists for: the plan a declared webhook channel is
 // wired from must carry the address the tunnel just published, not the one the
 // cluster answered on before it existed.
 //
-// The plan is built by the REAL planner, so external-base-url is seeded the way
-// production seeds it — from webd's external-URL ConfigMap, with the provenance
-// note that says so. Asserting on a hand-built plan would prove nothing: a
-// fixture that seeds only the channel name and the AgentClass never carries the
-// key this is about.
+// Both plans are built by the REAL planner, so external-base-url is seeded the
+// way production seeds it — from webd's external-URL ConfigMap, with the
+// provenance note that says so. Asserting on a hand-built plan would prove
+// nothing: a fixture that seeds only the channel name and the AgentClass never
+// carries the key this is about.
 //
 // On the headline path this guards — a desktop, a bundle declaring github, an
-// ngrok token present — planning first meant the pass printed "PublicEndpoint
-// webd is Ready at https://…" and then handed the wizard http://127.0.0.1:17080,
-// which the github wizard refuses outright.
-func TestPlanDeclaredChannels_SeedsTheTunnelsURLNotTheAddressItReplaced(t *testing.T) {
+// ngrok token present — using the plan made before the tunnel meant the pass
+// printed "PublicEndpoint webd is Ready at https://…" and then handed the
+// wizard http://127.0.0.1:17080, which the github wizard refuses outright.
+func TestResolveDeclaredChannels_SeedsTheTunnelsURLNotTheAddressItReplaced(t *testing.T) {
 	w := endpointWiring(t, cloud.KeyDesktop, desktopLoopbackURL, tunnelComesUp)
 
-	plans, err := planDeclared(t, w, "github", "demo-agent-gh")
+	pass, err := resolveDeclared(t, w, "github", "demo-agent-gh")
+	require.NoError(t, err)
+	require.Len(t, pass.plans, 1)
+	assert.NotContains(t, pass.plans[0].Seeded, wizardkeys.KeyExternalBaseURL,
+		"the read-only plan must not keep the loopback address the tunnel is about to replace")
+
+	plans, err := w.refreshedAfterEndpoint(context.Background(), pass.plans, fixtureAgentClass, true)
 	require.NoError(t, err)
 	require.Len(t, plans, 1)
 
@@ -1340,77 +1373,87 @@ func TestPlanDeclaredChannels_SeedsTheTunnelsURLNotTheAddressItReplaced(t *testi
 		"a loopback address is one GitHub refuses outright")
 	assert.NotEmpty(t, plans[0].SeededFrom[wizardkeys.KeyExternalBaseURL],
 		"the value keeps the planner's own provenance: it is still read from the ConfigMap, just after the tunnel filled it in")
+	assert.NotContains(t, plans[0].NotSeeded, wizardkeys.KeyExternalBaseURL,
+		"an answered key carries no absence reason")
+	assert.NotContains(t, pass.plans[0].Seeded, wizardkeys.KeyExternalBaseURL,
+		"refreshing must not write through to the plan the install was approved on")
 }
 
-// TestPlanDeclaredChannels_CreatesAnEndpointForADeclaredWebhookChannel is the
-// bootstrapping requirement: the wizard needs a public URL BEFORE it registers
-// the App, so the trigger is the DECLARATION of a webhook channel, not the
-// Channel's existence — which is a thing that does not exist yet at this point
-// in the install.
-func TestPlanDeclaredChannels_CreatesAnEndpointForADeclaredWebhookChannel(t *testing.T) {
+// TestResolveDeclaredChannels_CreatesAnEndpointForADeclaredWebhookChannel is
+// the bootstrapping requirement: the wizard needs a public URL BEFORE it
+// registers the App, so the trigger is the DECLARATION of a webhook channel,
+// not the Channel's existence — which is a thing that does not exist yet at
+// this point in the install.
+func TestResolveDeclaredChannels_CreatesAnEndpointForADeclaredWebhookChannel(t *testing.T) {
 	w := endpointWiring(t, cloud.KeyDesktop, desktopLoopbackURL, tunnelComesUp)
 
-	_, err := planDeclared(t, w, "github", "demo-agent-gh")
+	_, err := resolveDeclared(t, w, "github", "demo-agent-gh")
 	require.NoError(t, err)
 
 	assert.True(t, endpointExists(t, w),
 		"github needs inbound webhooks, so the URL must exist before the App is registered")
 }
 
-// TestPlanDeclaredChannels_CreatesNoEndpointForAChannelThatNeedsNoWebhook: a
+// TestResolveDeclaredChannels_CreatesNoEndpointForAChannelThatNeedsNoWebhook: a
 // tunnel is an unannounced inbound path from the public Internet. Opening one
 // for a channel that dials OUT is a surprise, not a convenience.
-func TestPlanDeclaredChannels_CreatesNoEndpointForAChannelThatNeedsNoWebhook(t *testing.T) {
+func TestResolveDeclaredChannels_CreatesNoEndpointForAChannelThatNeedsNoWebhook(t *testing.T) {
 	w := endpointWiring(t, cloud.KeyDesktop, desktopLoopbackURL, tunnelComesUp)
 
-	_, err := planDeclared(t, w, "slack", "demo-agent-slack")
+	_, err := resolveDeclared(t, w, "slack", "demo-agent-slack")
 	require.NoError(t, err)
 
 	assert.False(t, endpointExists(t, w),
 		"a desktop with no webhook channel never opens a tunnel")
+	assert.False(t, tunnelCredentialExists(t, w),
+		"and the credential in the environment is not written to a cluster that opens none")
 }
 
-// TestPlanDeclaredChannels_AsksTheRegistryNotTheKindName is what makes the seam
-// observable. github is the only registered kind that receives webhooks, so
-// with it alone this decision is indistinguishable from `kind == "github"`; a
-// second webhook-needing kind, registered the way a real one would be, is the
+// TestResolveDeclaredChannels_AsksTheRegistryNotTheKindName is what makes the
+// seam observable. github is the only registered kind that receives webhooks,
+// so with it alone this decision is indistinguishable from `kind == "github"`;
+// a second webhook-needing kind, registered the way a real one would be, is the
 // difference.
-func TestPlanDeclaredChannels_AsksTheRegistryNotTheKindName(t *testing.T) {
+func TestResolveDeclaredChannels_AsksTheRegistryNotTheKindName(t *testing.T) {
 	registerFakeWebhookKind(t, "demo-hook")
 	w := endpointWiring(t, cloud.KeyDesktop, desktopLoopbackURL, tunnelComesUp)
 
-	_, err := planDeclared(t, w, "demo-hook", "demo-agent-hook")
+	_, err := resolveDeclared(t, w, "demo-hook", "demo-agent-hook")
 	require.NoError(t, err)
 
 	assert.True(t, endpointExists(t, w),
 		"a new webhook kind must get the tunnel for free, without this code naming it")
 }
 
-// TestPlanDeclaredChannels_TimesOutLoudlyWhenTheEndpointNeverGoesReady. A
-// cluster with no ngrok credential never reaches Ready — the endpoint sits at
-// Pending by design — so an unbounded wait would hang `oap agent install` with
-// nothing on screen, which is the silent-hang failure this repo has a standing
-// rule against.
-func TestPlanDeclaredChannels_TimesOutLoudlyWhenTheEndpointNeverGoesReady(t *testing.T) {
+// TestResolveDeclaredChannels_FailsLoudlyAndUndoesWhenTheEndpointNeverGoesReady.
+// A run that has a credential waits for the tunnel, and a tunnel that never
+// opens must end that wait at its bound rather than hang `oap agent install`
+// with nothing on screen — the silent-hang failure this repo has a standing
+// rule against. The pass then takes back exactly what it created, so a failed
+// install does not leave a half-opened endpoint and a credential behind.
+func TestResolveDeclaredChannels_FailsLoudlyAndUndoesWhenTheEndpointNeverGoesReady(t *testing.T) {
 	w := endpointWiring(t, cloud.KeyDesktop, desktopLoopbackURL, tunnelNeverReady)
 
-	_, err := planDeclared(t, w, "github", "demo-agent-gh")
+	pass, err := resolveDeclared(t, w, "github", "demo-agent-gh")
 
-	require.Error(t, err, "a desktop with no ngrok credential must not hang the install")
+	require.Error(t, err, "a tunnel that never opens must not hang the install")
 	assert.Contains(t, err.Error(), "public endpoint")
-	assert.Contains(t, err.Error(), publicendpoint.NgrokAuthTokenSecret,
-		"the refusal must say what to do, and the missing credential is the usual cause")
-	assert.True(t, endpointExists(t, w),
-		"the endpoint is left in place: the operator supplies the token and the controller finishes the job")
+	assert.Contains(t, err.Error(), "did not publish a URL within")
+	require.True(t, endpointExists(t, w), "the endpoint was created before the wait ran out")
+	require.True(t, tunnelCredentialExists(t, w), "and so was the credential it references")
+
+	require.NoError(t, pass.rollbackResolve(context.Background()))
+	assert.False(t, endpointExists(t, w), "the endpoint this pass created is removed when the pass fails")
+	assert.False(t, tunnelCredentialExists(t, w), "and so is the credential Secret it created")
 }
 
-// TestPlanDeclaredChannels_CreatesNoEndpointOnAKindWhosePolicyIsNotOnDemand.
+// TestResolveDeclaredChannels_CreatesNoEndpointOnAKindWhosePolicyIsNotOnDemand.
 // The policy is asked SEPARATELY from whether a webhook is declared, and both
 // halves are load-bearing: `local` already had an endpoint created at install
 // time, and every durable kind reaches the Internet through its own ingress,
 // where a tunnel would be an unannounced inbound path into production
 // infrastructure.
-func TestPlanDeclaredChannels_CreatesNoEndpointOnAKindWhosePolicyIsNotOnDemand(t *testing.T) {
+func TestResolveDeclaredChannels_CreatesNoEndpointOnAKindWhosePolicyIsNotOnDemand(t *testing.T) {
 	cases := []struct {
 		name string
 		kind string
@@ -1423,16 +1466,18 @@ func TestPlanDeclaredChannels_CreatesNoEndpointOnAKindWhosePolicyIsNotOnDemand(t
 		t.Run(tc.name, func(t *testing.T) {
 			w := endpointWiring(t, tc.kind, desktopLoopbackURL, tunnelComesUp)
 
-			_, err := planDeclared(t, w, "github", "demo-agent-gh")
+			_, err := resolveDeclared(t, w, "github", "demo-agent-gh")
 			require.NoError(t, err, "a kind that opens no tunnel is not a failed install")
 
 			assert.False(t, endpointExists(t, w),
 				"only a kind whose policy is OnDemand opens a tunnel here")
+			assert.False(t, tunnelCredentialExists(t, w),
+				"and no credential is written to a cluster that opens none")
 		})
 	}
 }
 
-// TestPlanDeclaredChannels_CreatesNoEndpointWhenWebdsExternalURLAlreadyHasAnOwner
+// TestResolveDeclaredChannels_CreatesNoEndpointWhenWebdsExternalURLAlreadyHasAnOwner
 // is webdExternalURLHasAnotherOwner's question, arriving by a different path. A
 // desktop installed with --trusted-hostname has a Gateway, a certificate and a
 // real https:// host in the two ConfigMap keys; an endpoint created here would
@@ -1441,7 +1486,7 @@ func TestPlanDeclaredChannels_CreatesNoEndpointOnAKindWhosePolicyIsNotOnDemand(t
 //
 // And the channel loses nothing by it: a cluster with a real external host
 // already has an address GitHub can deliver to.
-func TestPlanDeclaredChannels_CreatesNoEndpointWhenWebdsExternalURLAlreadyHasAnOwner(t *testing.T) {
+func TestResolveDeclaredChannels_CreatesNoEndpointWhenWebdsExternalURLAlreadyHasAnOwner(t *testing.T) {
 	cases := []struct {
 		name       string
 		trustedURL string
@@ -1453,11 +1498,13 @@ func TestPlanDeclaredChannels_CreatesNoEndpointWhenWebdsExternalURLAlreadyHasAnO
 		t.Run(tc.name, func(t *testing.T) {
 			w := endpointWiring(t, cloud.KeyDesktop, tc.trustedURL, tunnelComesUp)
 
-			_, err := planDeclared(t, w, "github", "demo-agent-gh")
+			_, err := resolveDeclared(t, w, "github", "demo-agent-gh")
 			require.NoError(t, err)
 
 			assert.False(t, endpointExists(t, w),
 				"webd's external URL has an owner already; a tunnel would take it over")
+			assert.False(t, tunnelCredentialExists(t, w),
+				"and no credential is written for a tunnel that is not opened")
 		})
 	}
 }
