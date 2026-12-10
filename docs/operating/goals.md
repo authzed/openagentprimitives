@@ -181,6 +181,29 @@ is deliberate. The manager who approved the plan approved posting about those
 resources into this group. The access ends when the run's access to the resource
 expires or is removed, and it never reaches anyone outside the group.
 
+### Delegating from a run
+
+A run can hand part of its work to another agent, as its agent can outside a
+goal. To do that, the standing plan names `tool:delegate` in the phase that
+delegates, so the manager approves the hand-off along with the rest of the run.
+
+- The other agent works inside the run's approved phase: when the standing
+  approval cleared the phase for the run, it is cleared for the other agent
+  too, and anything beyond it asks the goal's managers.
+- It must be gated as strictly as the goal's own agent: enforcing gates, fresh
+  plans, no auto-approval, and skills pinned to a commit. An agent that runs as
+  a person cannot be reached, because a run has no person behind it.
+- Its turns and tokens count against the limits the manager approved for the
+  run. It starts with what the run has left, and a run that has used its
+  limits cannot delegate.
+- It cannot be handed to a person (attended mode), and the goal's managers own
+  it, so any approval it asks for goes to them.
+
+A resource the standing plan grants to the run is not yet granted to the agent
+it delegates to. An agent that needs one asks the goal's managers on every run.
+Agents whose tools need no granted resource, such as web search and fetch, are
+not affected.
+
 ### Renewal
 
 Consent lasts at most 90 days. The agent offers renewal 72 hours before expiry.

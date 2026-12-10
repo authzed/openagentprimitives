@@ -70,6 +70,13 @@ of agents can't fan out without limit. A subagent is still just an [AgentSession
 budgeted, audited, and torn down when done — the parent doesn't get to escape those rules by going through a
 child.
 
+## Delegating from a scheduled goal
+
+A [group goal's](/docs/oap-goals) scheduled run can delegate too, without anyone watching. The managers'
+standing approval covers the hand-off when the plan names it. The delegated agent stays inside that approved
+plan, must be gated as strictly as the goal's own agent, and spends from the limits the managers approved for
+the run, not a budget of its own.
+
 ## Delegation can't launder a data boundary
 
 The subtle risk in delegation is *disclosure*: handing a child a piece of data the requester was allowed to see
