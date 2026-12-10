@@ -160,6 +160,14 @@ type PlanGateDeps struct {
 	// declared for that type.
 	ResourceDisplays map[string]plangate.ResourceDisplay
 
+	// SlotActingIdentities names, per slot instance (resource type → instance
+	// id → label), the identity the session signs in with when it uses that
+	// grant; the same map the runner holds (Loop.PlanGateSlotActingIdentities).
+	// Display only: threaded into every card so an approver sees who the
+	// session will be on the instance they are approving. Absent (nil, or an
+	// instance missing from it) renders no signing-in line.
+	SlotActingIdentities map[string]map[string]string
+
 	Resolve  HandleResolver
 	Recorder PlanGateRecorder
 	Logger   PlanGateLogger
@@ -473,6 +481,7 @@ func (h *PlanGate) Eval(ctx context.Context, in pipeline.Input) pipeline.Decisio
 			SlotValueTransforms:  h.deps.SlotValueTransforms,
 			PermissionTitles:     h.deps.PermissionTitles,
 			ResourceDisplays:     h.deps.ResourceDisplays,
+			SlotActingIdentities: h.deps.SlotActingIdentities,
 		})
 		if js, err := card.JSON(); err != nil {
 			h.logf("plan_gate: rendering the approval card failed",
@@ -753,6 +762,7 @@ func (h *PlanGate) raiseAmendment(
 		SlotValueTransforms:  h.deps.SlotValueTransforms,
 		PermissionTitles:     h.deps.PermissionTitles,
 		ResourceDisplays:     h.deps.ResourceDisplays,
+		SlotActingIdentities: h.deps.SlotActingIdentities,
 	})
 
 	rec.Event = plangateaudit.EventAmendmentRequested
@@ -1006,6 +1016,7 @@ func (h *PlanGate) requestPhaseApproval(
 		SlotValueTransforms:  h.deps.SlotValueTransforms,
 		PermissionTitles:     h.deps.PermissionTitles,
 		ResourceDisplays:     h.deps.ResourceDisplays,
+		SlotActingIdentities: h.deps.SlotActingIdentities,
 	}
 	if wholePlan {
 		// Severity is left for the card to derive, and that is the whole point of

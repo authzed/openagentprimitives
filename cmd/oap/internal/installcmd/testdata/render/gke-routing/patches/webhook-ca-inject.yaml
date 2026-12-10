@@ -11,3 +11,10 @@ metadata:
   name: spicebox-goal-execution
   annotations:
     cert-manager.io/inject-ca-from: agentprimitives-system/spicebox-webhook-tls
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: spicebox-browsertoolbox-unattended
+  annotations:
+    cert-manager.io/inject-ca-from: agentprimitives-system/spicebox-webhook-tls

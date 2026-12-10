@@ -57,6 +57,70 @@ func approvedToolCallApplied() channelevents.InteractionAppliedPayload {
 	}
 }
 
+// approvedLoginHumanStepCodeApplied is the applied envelope a login_human_step
+// code card produces on approve, as the Slack interaction sender receives it to
+// edit the card. It says a code was supplied and does not contain it: the code
+// never rides an applied envelope, so no surface is ever handed it.
+func approvedLoginHumanStepCodeApplied() channelevents.InteractionAppliedPayload {
+	return channelevents.InteractionAppliedPayload{
+		AgentSessionRef:  channelevents.SessionRef{Namespace: "agents", Name: "demo"},
+		Category:         "login_human_step",
+		RequestRef:       "req-login-1",
+		Outcome:          channelevents.OutcomeApproved,
+		ResponseSupplied: true,
+		DecidedBy: &channelevents.ExternalIdentity{
+			Kind: identity.KindSlack, ExternalID: identity.RawExternalID("U_APPROVER"),
+		},
+	}
+}
+
+// loginHumanStepRequest is the original code card, passed as the cached request so
+// the resolved render is realistic (lead + the model-authored prompt in Excerpt).
+func loginHumanStepRequest() channelevents.InteractionRequestPayload {
+	return channelevents.InteractionRequestPayload{
+		AgentSessionRef: channelevents.SessionRef{Namespace: "agents", Name: "demo"},
+		Category:        "login_human_step",
+		RequestRef:      "req-login-1",
+		Lead:            "A sign-in step needs you",
+		Excerpt: &channelevents.InteractionExcerpt{
+			Label:   "What the agent is asking you to do",
+			Content: "enter the 6-digit code we emailed you",
+		},
+		Actions: []channelevents.InteractionAction{
+			{ID: "approve", Label: "Approve", Style: channelevents.ActionStylePrimary, Kind: channelevents.ActionKindDecision},
+			{ID: "deny", Label: "Deny", Style: channelevents.ActionStyleDanger, Kind: channelevents.ActionKindDecision},
+		},
+	}
+}
+
+// A resolved login-code card names the outcome and who decided, and nothing
+// about the code: not the code (the renderer is never given it) and not the
+// wire field that records one was supplied, which is plumbing for the runner.
+// The whole marshaled block payload is checked, not only its visible text, so a
+// future renderer that serialized the payload into a block_id or a button value
+// fails here.
+func TestBuildInteractionAppliedBlocks_ResolvedCodeCardShowsNothingOfTheCode(t *testing.T) {
+	req := loginHumanStepRequest()
+	applied := approvedLoginHumanStepCodeApplied()
+
+	// The payload a surface receives has no field that could hold the code.
+	// Pinned by shape: marshal it and look for the one key that used to.
+	rawApplied, err := json.Marshal(applied)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawApplied), "responseText",
+		"an applied envelope must have no typed-response field for a surface to be handed")
+
+	blocks := buildInteractionAppliedBlocks(applied, &req)
+
+	wire, err := json.Marshal(blocks)
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), "responseSupplied", "the renderer must not serialize the payload into its blocks")
+	assert.NotContains(t, string(wire), "esponseSupplied", "in any casing")
+
+	text := concatBlockText(blocks)
+	assert.Contains(t, text, "<@U_APPROVER>", "the resolved card still names who approved")
+}
+
 // A resolved decision must render as the same house container every other
 // interaction uses. It was a bare section, so a resolved approval was the one
 // message in a thread that spoke no part of the shared vocabulary.

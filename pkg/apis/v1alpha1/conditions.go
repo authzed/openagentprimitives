@@ -337,6 +337,16 @@ const (
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and its pinned members keep working.
 	AgentClassConditionSubagentsPinned = "SubagentsPinned"
+	// AgentClassConditionSlotOccupancyFits is True when no slot in
+	// spec.authz.slots is narrower than its resource type says sessions
+	// normally need: every slot is `multi`, or its resource type declares no
+	// typicalOccupancy, or declares `single`. False when a slot is `single`
+	// (the default) on a type that declares `multi`: a session then reaches
+	// only one instance at a time, and a second is refused until an approved
+	// plan moves the pin. A browser toolbox's web host is such a type. Purely
+	// diagnostic, same as SubagentsCapabilityGranted: does NOT block readiness,
+	// because committing a session to one instance is a legitimate choice.
+	AgentClassConditionSlotOccupancyFits = "SlotOccupancyFits"
 )
 
 // AgentClass reasons.
@@ -510,6 +520,14 @@ const (
 	// ReasonSubagentsUnpinned is set when settings require digest-pinned
 	// delegation and spec.subagents names one or more classes without a pin.
 	ReasonSubagentsUnpinned = "SubagentsUnpinned"
+
+	// ReasonSlotOccupancyFits is the Reason on
+	// AgentClassConditionSlotOccupancyFits when status=True.
+	ReasonSlotOccupancyFits = "SlotOccupancyFits"
+	// ReasonSlotOccupancySingleOnMultiResource is set when a slot is
+	// single-occupancy on a resource type that declares typicalOccupancy
+	// multi.
+	ReasonSlotOccupancySingleOnMultiResource = "SlotOccupancySingleOnMultiResource"
 )
 
 // AgentSession condition types.
@@ -943,6 +961,13 @@ const (
 	// AgentSessionConditionPreferenceConfirmPending is True while a user_preference_confirm
 	// decision is outstanding: the addressee is being asked to confirm a preference update.
 	AgentSessionConditionPreferenceConfirmPending = "PreferenceConfirmPending"
+	// AgentSessionConditionLoginHumanStepPending is True while a login_human_step
+	// decision is outstanding: a browser toolbox's request_human_step is blocked
+	// asking a person to complete a sign-in step the agent cannot do itself (a push
+	// approval today; an emailed/SMS code in a later slice). Same generic-park-handler
+	// machinery and observable-only status as the approval conditions above — the
+	// phase stays derived from the runner's signed lifecycle projection.
+	AgentSessionConditionLoginHumanStepPending = "LoginHumanStepPending"
 	// AgentSessionConditionScopeReviewPending is True while a cold-start scope_review
 	// decision is outstanding and turn-0 execution is blocked. Written by the operator
 	// from the folded lifecycle projection; cleared when the decision resolves.

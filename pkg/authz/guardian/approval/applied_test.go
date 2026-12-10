@@ -20,6 +20,38 @@ func applied(category, outcome, outcomeText string) channelevents.InteractionApp
 	}
 }
 
+// A login_human_step approval for which the person also typed a code resumes
+// with the FACT that a code was supplied. The code is not on the applied
+// envelope at all (it is retained and shown to later readers), so nothing here
+// can carry it: the Orchestrator attaches it from its own live message.
+func TestFromApplied_LoginHumanStepCarriesOnlyThatAResponseWasSupplied(t *testing.T) {
+	pl := applied(categories.LoginHumanStep, channelevents.OutcomeApproved, "")
+	pl.ResponseSupplied = true
+
+	d, deliver, registered := approval.FromApplied(pl)
+
+	require.True(t, registered)
+	require.True(t, deliver)
+	assert.True(t, d.Approved, "the code path is an approval")
+	assert.True(t, d.ResponseSupplied, "the waiter must learn a code was supplied")
+	assert.Empty(t, d.Response, "the applied envelope has no code to carry")
+	assert.Empty(t, d.Action, "the code must NOT be smuggled through the closed Action field")
+}
+
+// A denial resumes as not approved whatever else the envelope says.
+func TestFromApplied_DeniedCodeIsNotAnApproval(t *testing.T) {
+	pl := applied(categories.LoginHumanStep, channelevents.OutcomeDenied, "")
+	pl.ResponseSupplied = true
+
+	d, deliver, registered := approval.FromApplied(pl)
+
+	require.True(t, registered)
+	require.True(t, deliver)
+	assert.False(t, d.Approved, "a denial is not an approval")
+	// The runner's RequestCode only reads a code on an approval, so a denial
+	// never types anything into the page.
+}
+
 // The guard that was missing. Every category the runner blocks on must resume
 // off an applied envelope; a category that does not is a session that publishes
 // its prompt, accepts the click, and then hangs until its approval timeout with
@@ -59,6 +91,15 @@ func TestFromApplied_EveryRunnerGateResumes(t *testing.T) {
 		},
 		{
 			name: "plan_amendment: approved → Approved=true", category: categories.PlanAmendment,
+			wantDeliver: true,
+			check:       func(t *testing.T, d approval.Decision) { assert.True(t, d.Approved) },
+		},
+		{
+			// login_human_step (confirm half): a pure approve/deny the runner's
+			// request_human_step block resumes off. Registered here proves the
+			// browser human-step card can never hang the runner the way plan_phase
+			// once did — the whole reason FromApplied is registry-driven.
+			name: "login_human_step: approved → Approved=true", category: categories.LoginHumanStep,
 			wantDeliver: true,
 			check:       func(t *testing.T, d approval.Decision) { assert.True(t, d.Approved) },
 		},

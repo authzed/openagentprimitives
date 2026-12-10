@@ -1221,6 +1221,10 @@ const AuthzSlotMembershipDefault = "frozen"
 // (slots is +listType=atomic) — see pkg/platform/oap/install/apply.go.
 const AuthzSlotOccupancyDefault = "single"
 
+// AuthzSlotOccupancyMulti is the other value of AuthzSlot.Occupancy: the slot
+// binds a set, each addition gated on its own.
+const AuthzSlotOccupancyMulti = "multi"
+
 // AuthzSlotRebindDefault mirrors AuthzSlot.Rebind's +kubebuilder:default.
 const AuthzSlotRebindDefault = "approval"
 

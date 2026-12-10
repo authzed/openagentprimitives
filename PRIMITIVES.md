@@ -93,13 +93,69 @@ MCP servers, validated against a toolspec.
   (authenticated DevTools + policy-enforced egress) the sandbox pod runs;
   `pkg/tools/browserpolicy/` is the shared site-matching decision both the gate
   and the tool's own pre-check consult. No dedicated controller yet (Phase A) —
-  identity-scoped sites and acting tools (click/type) arrive in later phases.
+  identity-scoped sites arrived in Phase B, acting tools in Phase C (below).
   Phase B adds identity-bound login catalogs: the `directCredentials` credential
   type (`pkg/platform/identity/directcred/`, sources `onepassword` and `secret`)
   lets a BrowserToolbox bind an AgentIdentity and list its logins as
   `{id, label, hosts}` onto `AgentSession.status` — the username/password/OTP
   itself never reaches the model, the broker (`Resolve` errors unconditionally
-  for this type), or status.
+  for this type), or status. Phase C adds credentialed, acting browsing. Acting
+  tools (`web_click`/`web_type`/`web_press`/`web_select`/`web_submit`) are
+  synthesized only for an `interaction: act` toolbox
+  (`pkg/agent/tool/browser/synthesize.go`), each gated External on a per-session
+  `web_host` SpiceDB slot's `act` permission (`pkg/tools/browserschema/`) — so
+  every acting call on a host that lacks a grant routes to a human plan-gate
+  approval card, and one approval covers the whole acting phase for that host.
+  The page host reaches the authz check as live page state via `NamedArgs`, not
+  as an LLM-supplied arg; `web_host` object ids are `spicedb_escape`-encoded
+  because a dotted hostname is not a legal SpiceDB object id. The no-secret
+  filler (`pkg/agent/tool/browser/filler.go`): the runner Fetches the bound
+  login's credential and types it directly into the page (a short-lived
+  in-memory hold keyed by host), so the username/password/OTP never reaches the
+  model — the transcript's `type` args carry a placeholder/login ref, not the
+  value — and observation (`pkg/agent/tool/browser/snapshot.go`) is blinded to
+  filled fields so a subsequent read cannot echo a typed secret back.
+  `request_human_step` (the `login_human_step` interaction category,
+  `pkg/channels/channelinteractions/categories/`) lets the agent ask a person to
+  complete a step (a confirm, or an emailed/SMS code typed into a named page
+  element). The category declares its typed response transient
+  (`channelinteractions.ResponseTransient`), so the decision pipe delivers the
+  code to the runner once, on a live `interaction_response` message, and records
+  only that one was supplied: the applied envelope, the retained resolution, the
+  interaction history and every channel surface never hold it, nor do the
+  model's context, the transcript, logs or the tool result
+  (`pkg/agent/tool/browser/humanstep.go`). A runner that restarts before it
+  reads the code fails the step and asks again. A class that lets a browser act
+  on more than one site declares its `web_host` slot `occupancy: multi`; each
+  site still needs its own grant. An operator can mark an allowlist+identity
+  site `unattended` (`BrowserSite.Unattended`), which skips asking a person and
+  nothing else: the grant is bound at session start through the same path an
+  approval uses, is limited to the sites declared, and is recorded as an
+  authorization decision naming the toolbox and who marked the site (captured at
+  admission by a mutating webhook, `pkg/controllers/webhooks/browsertoolbox`);
+  it covers site access only, so a class that requires an approved plan still
+  asks for the phase (`pkg/agent/runner/browser_unattended.go`). A credentialed
+  browser (default `persistent` when an identity is bound) captures cookies +
+  localStorage after each acting call and on graceful stop into a per-session
+  Secret — the one Secret the runner is RBAC-allowed to write, never
+  model-visible — and re-injects it when the pod wakes after a reap, so a login
+  survives pod churn (`pkg/agent/tool/browser/capture.go`). The session
+  controller restores the Secret's owner reference if an update drops it, so
+  that state is deleted with the session. Observation shows a text field's value
+  only when the agent typed it as plain text (or chose its option); any other
+  value — restored by the page from that state, remembered, or typed by a person
+  — is hidden. Trust model, by design:
+  - a compromised runner can read the bound identities' website logins: its Role
+    grants `get` on exactly those credential Secrets, by name, and nothing
+    wider;
+  - a code a person types for `request_human_step` is authorized by the
+    login-step card alone, by whoever can decide it, and typed into the page the
+    agent named;
+  - who marked a site `unattended` is the API server's authenticated username,
+    so it relies on the cluster's username prefixes (`system:` for system
+    components, `system:serviceaccount:` for service accounts), and a GitOps
+    controller applying the toolbox is recorded as its own service account, not
+    as the person who merged the change.
 - **Binaries:** `internal/cmd/streamclient/` (claims a streaming ToolCall via
   the gateway); tool execution is otherwise driven from `internal/cmd/runner/`
 

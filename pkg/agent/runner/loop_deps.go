@@ -785,6 +785,14 @@ type Loop struct {
 	// link — exactly the pre-existing behavior.
 	PlanGateResourceDisplays map[string]plangate.ResourceDisplay
 
+	// PlanGateSlotActingIdentities names, per slot instance (resource type →
+	// instance id → label), the identity this session signs in with when it
+	// uses that grant. A browser toolbox bound to an identity supplies it for
+	// the hosts its logins cover (BrowserSlotActingIdentities). Display only:
+	// the plan gate threads it into its cards and no authorization decision
+	// reads it.
+	PlanGateSlotActingIdentities map[string]map[string]string
+
 	// SpiceDBHasOnResource reports whether a subject holds `permission` on the
 	// ONE resource named — the plan gate's approver-standing question for a slot
 	// whose phase named its instance.

@@ -140,6 +140,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/controllers/toolcall"
 	"github.com/authzed/openagentprimitives/pkg/controllers/useridentity"
 	websession "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/agentsession"
+	webbrowsertoolbox "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/browsertoolbox"
 	webgoalexecution "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/goalexecution"
 	websettings "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/settings"
 	webskill "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/skill"
@@ -3132,6 +3133,9 @@ func run(cfg *config) {
 	ws.Register(websession.Path, &admission.Webhook{Handler: websession.New(dec)})
 	ws.Register(webgoalexecution.Path, &admission.Webhook{Handler: &webgoalexecution.Handler{Decoder: dec, OperatorSubject: "system:serviceaccount:" + systemNS + ":spicebox-operator", ChannelsdSubject: "system:serviceaccount:" + systemNS + ":spicebox-channelsd"}})
 	ws.Register(websubagentreq.Path, &admission.Webhook{Handler: websubagentreq.New(dec)})
+	// Records who marked a BrowserToolbox site unattended, from the requester the
+	// API server authenticated. Mutating, not validating: see the package doc.
+	ws.Register(webbrowsertoolbox.Path, &admission.Webhook{Handler: webbrowsertoolbox.New(dec)})
 	ws.Register(webworkspacejob.Path, &admission.Webhook{Handler: webworkspacejob.New(mgr.GetAPIReader(), dec)})
 	// spiceDBClient is a real, non-nil *spicedb.Client here (construction
 	// above is a hard startup requirement) and implements

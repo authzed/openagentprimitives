@@ -257,6 +257,18 @@ type CardInput struct {
 	// A type absent from this map is compared on its raw value, which is the
 	// pre-existing behavior: the dedup never merges on a guess.
 	SlotValueTransforms map[string][]string
+
+	// SlotActingIdentities names, for a slot instance, the identity the session
+	// signs in with when it exercises that grant: resource type → instance id
+	// (the value a Slot carries) → display label. A phase naming two instances
+	// of one type can have two different identities, or none, which is why this
+	// is per instance where every other map on this struct is per type.
+	//
+	// It is a property of the grant the caller supplies, for any resource type
+	// whose instances are used under a bound identity; this package attaches no
+	// meaning to a type name. Display only. An instance absent from it gets no
+	// signing-in line, never a guessed identity.
+	SlotActingIdentities map[string]map[string]string
 }
 
 // BuildCard renders an approval card.
@@ -315,7 +327,7 @@ func BuildCard(in CardInput) Card {
 	} else {
 		what = buildWhat(phase, impact, described, sev, in.MaxSingleCardHandles)
 		what += buildSlotSection(withConstantInstances(phase.Slots, phase.Permissions, constants),
-			in.SlotStanding, in.SlotPermissions, in.ResourceDisplays, nil)
+			in.SlotStanding, in.SlotPermissions, in.ResourceDisplays, nil, in.SlotActingIdentities)
 		why = buildWhySection(phase)
 	}
 	if len(in.AddedHandles) > 0 || len(in.AddedSlots) > 0 {
@@ -355,7 +367,7 @@ func BuildCard(in CardInput) Card {
 		what += buildSlotSection(
 			withConstantInstances(in.AddedSlots, parseHandles(in.AddedHandles), constants),
 			in.SlotStanding, in.SlotPermissions, in.ResourceDisplays,
-			grantingPermissions(in.AddedHandles))
+			grantingPermissions(in.AddedHandles), in.SlotActingIdentities)
 		why = in.AgentJustification
 	}
 
@@ -771,6 +783,7 @@ func buildSlotSection(
 	standing, permission map[string]string,
 	displays map[string]ResourceDisplay,
 	granting map[string]string,
+	actingIdentities map[string]map[string]string,
 ) string {
 	if len(slots) == 0 {
 		return ""
@@ -833,6 +846,14 @@ func buildSlotSection(
 		// it costs the current one.
 		if s.ID != "" && s.MovedFrom != "" {
 			b.WriteString("\n    Approving moves the pin and revokes this session's access to " + displacedLabel(displays, s.Type, s.MovedFrom) + ".")
+		}
+		// Some grants are exercised under an identity the session signs in with
+		// on that one instance. When the caller names it, say so: an approver
+		// deciding whether a session may act somewhere should know who it will be
+		// there. The label comes with the slot instance (SlotActingIdentities),
+		// not from anything this package knows about a resource type.
+		if label := actingIdentities[s.Type][s.ID]; s.ID != "" && label != "" {
+			b.WriteString("\n    It signs in there as " + label + ".")
 		}
 	}
 
@@ -922,6 +943,10 @@ func humanVerb(permission string) string {
 		return "fetch"
 	case "contact_access":
 		return "contact"
+	case "act":
+		// Acting on the instance the slot names (a click, a keypress, a form
+		// submit on a web page): something that leaves the session.
+		return "act on it"
 	default:
 		return permission
 	}

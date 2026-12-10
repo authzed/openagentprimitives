@@ -63,6 +63,13 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	if err := pl.Validate(); err != nil {
 		return fmt.Errorf("interaction decision: %w", err)
 	}
+	// Lift the decider's typed answer off the payload before anything below can
+	// see it. Every rejection, log line and record in this function is built
+	// from pl, and for a category that declares its response transient the
+	// answer is a secret; from here it exists only in this local, and it leaves
+	// through deliverTransientResponse or not at all.
+	response := pl.ResponseText
+	pl.ResponseText = ""
 	unlock := sync.OnceFunc(p.lockInteraction(env.Session.Namespace, env.Session.Name, pl.RequestRef))
 	defer unlock()
 	ns, name := env.Session.Namespace, env.Session.Name
@@ -84,6 +91,12 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	cat, ok := channelinteractions.Get(pl.Category)
 	if !ok {
 		return fmt.Errorf("interaction decision: unknown category %q (session %s)", pl.Category, ref)
+	}
+	if response != "" && cat.Response == channelinteractions.ResponseNone {
+		// The category takes no typed answer. Drop it and decide the click on
+		// its button alone, exactly as before typed answers existed.
+		logger.Info("interaction decision: discarding a typed response the category does not declare")
+		response = ""
 	}
 
 	// Idempotency, warm leg: first writer wins within this process; later clicks
@@ -281,7 +294,18 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 	if !bound {
 		return fmt.Errorf("interaction decision: category %q has no bound decision handler (session %s)", pl.Category, ref)
 	}
-	out, err := p.decideWithConsents(ctx, env.Session, pl, req, handler)
+	// The typed response reaches the request's own handler and nothing else:
+	// decideWithConsents also runs the handlers of any consents the request
+	// includes, each decided by a button and declaring no response, and those
+	// are handed the scrubbed payload as it is.
+	withResponse := handler
+	if response != "" {
+		withResponse = func(ctx context.Context, d channelinteractions.Decision) (channelinteractions.Outcome, error) {
+			d.Response = response
+			return handler(ctx, d)
+		}
+	}
+	out, err := p.decideWithConsents(ctx, env.Session, pl, req, withResponse)
 	if err != nil {
 		// A bound-handler runtime failure (e.g. a downstream grant-write error) is
 		// surfaced to the clicker AND propagated: publish a per-clicker rejection
@@ -334,6 +358,20 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 		MintedURL:       out.MintedURL,
 		DecidedBy:       &pl.Decider,
 		ResponseRef:     pl.ResponseRef,
+		// Records THAT a typed answer was supplied, never the answer: this
+		// payload is retained, replayed to later readers, written to the
+		// interaction history and handed to every surface.
+		ResponseSupplied: out.Response != "",
+	}
+	// The answer itself goes to the runner first, on its own live message, so it
+	// is waiting when the applied envelope below resumes the runner. A failure
+	// here stops the decision before anything is resolved: the request stays
+	// pending and the decider can answer again, rather than the runner resuming
+	// on an approval whose answer never left.
+	if out.Response != "" {
+		if err := p.deliverTransientResponse(cat, ns, name, pl.RequestRef, out.Response); err != nil {
+			return fmt.Errorf("interaction decision: %w (session %s)", err, ref)
+		}
 	}
 	if cat.Resurface == channelinteractions.ResurfaceCached && rec != nil && p.Mem != nil {
 		retained, err := p.retainResolution(ctx, applied)
