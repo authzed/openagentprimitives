@@ -1653,8 +1653,10 @@ func (r *Reconciler) reconcileChild(ctx context.Context, sr *v1.SubagentRequest)
 		// success recorded without the clock would be a delegation nothing ever
 		// reclaims. No FailureReason — this is the one terminal phase that is
 		// not a refusal.
+		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
 		return r.resolve(ctx, sr, v1.SubagentRequestPhaseSucceeded, "", determination)
 	case v1.AgentSessionPhaseFailed:
+		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
 		reason := child.Status.FailureReason
 		msg := fmt.Sprintf("child %s failed", child.Name)
 		if reason != "" {

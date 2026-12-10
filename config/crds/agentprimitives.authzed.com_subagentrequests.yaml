@@ -426,6 +426,42 @@ spec:
                 - name
                 - namespace
                 type: object
+              childUsage:
+                description: |-
+                  ChildUsage is what the child had used (turns and tokens) when the request
+                  resolved, copied from its status.progress. The delegating runner charges
+                  it to a goal run's own budget; for an ordinary session it is a record.
+                properties:
+                  cacheCreationTokens:
+                    description: CacheCreationTokens is cumulative cache-write tokens
+                      (priced ~1.25x input).
+                    format: int64
+                    type: integer
+                  cacheReadTokens:
+                    description: CacheReadTokens is cumulative cache-read tokens (priced
+                      ~0.1x input).
+                    format: int64
+                    type: integer
+                  inputTokens:
+                    description: InputTokens is cumulative prompt tokens sent to the
+                      provider.
+                    format: int64
+                    type: integer
+                  outputTokens:
+                    description: OutputTokens is cumulative completion tokens returned
+                      by the provider.
+                    format: int64
+                    type: integer
+                  toolCallCount:
+                    description: ToolCallCount is how many tool calls the agent has
+                      issued.
+                    format: int32
+                    type: integer
+                  turnCount:
+                    description: TurnCount is how many agent turns have completed.
+                    format: int32
+                    type: integer
+                type: object
               completionTime:
                 description: |-
                   CompletionTime is when this request reached a terminal phase — Succeeded,

@@ -233,6 +233,12 @@ type SubagentRequestStatus struct {
 	// +optional
 	AllottedBudget *BudgetConfig `json:"allottedBudget,omitempty"`
 
+	// ChildUsage is what the child had used (turns and tokens) when the request
+	// resolved, copied from its status.progress. The delegating runner charges
+	// it to a goal run's own budget; for an ordinary session it is a record.
+	// +optional
+	ChildUsage *AgentSessionProgress `json:"childUsage,omitempty"`
+
 	// BoundDataSlots are the slots actually bound onto the child — the subset
 	// of spec.dataSlots the parent had standing to delegate.
 	// +optional

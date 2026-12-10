@@ -312,6 +312,11 @@ type RunnerEnv struct {
 	// never a tool that would silently fail.
 	SubagentCreate func(ctx context.Context, sr *spiceboxv1alpha1.SubagentRequest) error
 
+	// ChargeDelegatedUsage counts a finished child's turns and tokens against
+	// this session's budget. Set only on a goal run (nil elsewhere), whose
+	// approved limits must cover what its children spend.
+	ChargeDelegatedUsage func(request string, usage spiceboxv1alpha1.AgentSessionProgress)
+
 	// SubagentPoll reads back a SubagentRequest CR by name; the delegate
 	// tool's read half. See SubagentCreate.
 	SubagentPoll func(ctx context.Context, name string) (*spiceboxv1alpha1.SubagentRequest, error)

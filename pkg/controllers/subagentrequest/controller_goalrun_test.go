@@ -180,3 +180,29 @@ func TestReconcile_GoalRunChildBudget(t *testing.T) {
 		assert.Nil(t, child.Spec.Budget)
 	})
 }
+
+func TestReconcile_FinishedChildUsageIsRecorded(t *testing.T) {
+	usage := &v1.AgentSessionProgress{TurnCount: 4, InputTokens: 3000, OutputTokens: 500}
+	cases := []struct {
+		name   string
+		status v1.AgentSessionStatus
+	}{
+		{"succeeded child: its usage is on the request", v1.AgentSessionStatus{
+			Phase: v1.AgentSessionPhaseSucceeded, Result: &v1.AgentResult{Summary: "done"}, Progress: usage}},
+		{"failed child: its usage is on the request too", v1.AgentSessionStatus{
+			Phase: v1.AgentSessionPhaseFailed, FailureReason: "provider timeout", Progress: usage}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sr := requestWithChild(t, "req-u", "demo-parent", "demo-coder", "req-u-child")
+			r, c := newReconciler(t, sr, childSession(t, "req-u-child", "demo-coder", tc.status))
+
+			reconcileOnce(t, r, "req-u")
+
+			var got v1.SubagentRequest
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-u"}, &got))
+			require.True(t, got.IsTerminal())
+			assert.Equal(t, usage, got.Status.ChildUsage)
+		})
+	}
+}

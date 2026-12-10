@@ -603,7 +603,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		// a no-op unless the previous emitted state was paused.
 		l.emitActivity(ctx, false, "")
 
-		if reason := l.Budget.Check(turnCount, inputTokens, outputTokens); reason != "" {
+		if reason := l.Budget.Check(l.delegated.withTotals(turnCount, inputTokens, outputTokens)); reason != "" {
 			return l.fail(ctx, budgetFailReason(reason), reason)
 		}
 
@@ -890,11 +890,11 @@ func (l *Loop) Run(ctx context.Context) error {
 
 		snap := l.usageSnapshot()
 		besteffort.Log(slog.Default().Info, "patch session progress",
-			l.Status.PatchProgress(ctx, Progress{
+			l.Status.PatchProgress(ctx, l.delegated.progress(Progress{
 				TurnCount: turnCount, InputTokens: inputTokens, OutputTokens: outputTokens,
 				CacheCreationTokens: snap.CacheCreationTokens, CacheReadTokens: snap.CacheReadTokens,
 				ToolCallCount: toolCallCount,
-			}),
+			})),
 			"turnCount", turnCount, "outputTokens", outputTokens)
 
 		// A content-policy refusal is terminal for THIS turn regardless of
@@ -1319,7 +1319,7 @@ func (l *Loop) Run(ctx context.Context) error {
 
 		// Post-dispatch budget check: catches budget exhaustion after tool
 		// results have been appended and before the next LLM call.
-		if reason := l.Budget.Check(turnCount, inputTokens, outputTokens); reason != "" {
+		if reason := l.Budget.Check(l.delegated.withTotals(turnCount, inputTokens, outputTokens)); reason != "" {
 			return l.fail(ctx, budgetFailReason(reason), reason)
 		}
 	}

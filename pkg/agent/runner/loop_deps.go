@@ -405,6 +405,10 @@ type Loop struct {
 	// own mutex (see interruptRegistry), so it needs no additional lock here.
 	interrupts interruptRegistry
 
+	// delegated is what this session's finished children spent, charged by
+	// ChargeDelegatedUsage. See delegated_usage.go.
+	delegated delegatedUsage
+
 	// budgetStatefulDrain overrides the package BudgetStatefulDrain when
 	// positive. Tests only (see SetBudgetStatefulDrainForTest).
 	budgetStatefulDrain time.Duration

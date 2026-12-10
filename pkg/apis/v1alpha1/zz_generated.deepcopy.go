@@ -8015,6 +8015,11 @@ func (in *SubagentRequestStatus) DeepCopyInto(out *SubagentRequestStatus) {
 		*out = new(BudgetConfig)
 		**out = **in
 	}
+	if in.ChildUsage != nil {
+		in, out := &in.ChildUsage, &out.ChildUsage
+		*out = new(AgentSessionProgress)
+		**out = **in
+	}
 	if in.BoundDataSlots != nil {
 		in, out := &in.BoundDataSlots, &out.BoundDataSlots
 		*out = make([]DataSlotRequest, len(*in))
