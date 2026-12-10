@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,4 +160,68 @@ func TestWithViewerScreenshots_HistoryCardsPerViewer(t *testing.T) {
 		})
 	}
 	assert.Empty(t, items[0].InteractionRequest.ScreenshotURL, "the shared history is never modified for one viewer")
+}
+
+// History cards are checked in parallel, up to a bound: a page of cards does
+// not wait on one standing check after another.
+func TestWithViewerScreenshots_ChecksCardsInParallelUpToABound(t *testing.T) {
+	const cards = 24
+	var inFlight, peak atomic.Int32
+	release := make(chan struct{})
+	d := &fakeDeps{screenshotStanding: func(ctx context.Context, _ channelevents.InteractionRequestPayload, _ string) (string, error) {
+		n := inFlight.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		inFlight.Add(-1)
+		return "", nil
+	}}
+	items := make([]timelineEntry, cards)
+	for i := range items {
+		req := shotRequest()
+		req.ScreenshotURL = ""
+		items[i] = timelineEntry{Kind: "interaction", InteractionRequest: &req, ScreenshotURL: shotLink()}
+	}
+	done := make(chan []timelineEntry, 1)
+	go func() { done <- withViewerScreenshots(context.Background(), d, items, shotApprover) }()
+
+	require.Eventually(t, func() bool { return peak.Load() >= 4 }, 5*time.Second, 5*time.Millisecond,
+		"several cards are checked at once")
+	close(release)
+	got := <-done
+	assert.LessOrEqual(t, int(peak.Load()), screenshotStandingParallelism, "never more than the bound at once")
+	for _, it := range got {
+		assert.Equal(t, shotLink(), it.InteractionRequest.ScreenshotURL)
+	}
+}
+
+// A viewer's live standing check stops when the chat session ends.
+func TestSessionEmit_StandingCheckEndsWithTheSession(t *testing.T) {
+	entry := newSessionEntry("ns", "s", "user:owner@example.com")
+	entry.logger = logr.Discard()
+	ctx, cancel := context.WithCancel(context.Background())
+	entry.ctx = ctx
+	entry.stop = cancel
+	ended := make(chan struct{})
+	entry.screenshotStanding = func(c context.Context, _ channelevents.InteractionRequestPayload, _ string) (string, error) {
+		<-c.Done()
+		close(ended)
+		return "", c.Err()
+	}
+	require.True(t, entry.attach(&viewerTestSink{subject: shotApprover}))
+	entry.Emit(browser.MsgInteractionRequest{Session: browser.SessionRef{Namespace: "ns", Name: "s"}, Payload: shotRequest()})
+
+	entry.stop()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the standing check outlived the session")
+	}
 }
