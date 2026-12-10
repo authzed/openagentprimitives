@@ -226,6 +226,13 @@ type SubagentRequestStatus struct {
 	// +optional
 	ChildRef *NamespacedRef `json:"childRef,omitempty"`
 
+	// AllottedBudget is the budget a goal run's child was started with: what
+	// the run had left of its approved limits when it delegated, less what its
+	// other children still running were holding. Recorded so a later sibling
+	// is not handed the same remainder. Empty for an ordinary session's child.
+	// +optional
+	AllottedBudget *BudgetConfig `json:"allottedBudget,omitempty"`
+
 	// BoundDataSlots are the slots actually bound onto the child — the subset
 	// of spec.dataSlots the parent had standing to delegate.
 	// +optional

@@ -1051,6 +1051,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	child := r.buildChild(&sr, parent, root)
 
+	// A goal run's child starts with what the run has left of its approved
+	// limits (goalrun_budget.go), so what it spends stays inside them.
+	var allotted *v1.BudgetConfig
+	if goalRun {
+		siblings, err := r.siblingRequests(ctx, &sr)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		b, err := childBudgetFromRun(parent, siblings, r.clock())
+		if err != nil {
+			if errors.Is(err, errRunBudgetExhausted) {
+				return r.deny(ctx, &sr, "GoalRunBudgetExhausted", err.Error())
+			}
+			return ctrl.Result{}, err
+		}
+		child.Spec.Budget = &b
+		allotted = &b
+	}
+
 	// The child inherits its PORTION of the parent's plan as its own plan-gate
 	// root (the phase the parent was in when it delegated), projected to the
 	// child's scope. Written BEFORE Create, deliberately: the child's runner
@@ -1171,6 +1190,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	sr.Status.ChildRef = &v1.NamespacedRef{Namespace: child.Namespace, Name: child.Name}
+	sr.Status.AllottedBudget = allotted
 	sr.Status.BoundDataSlots = bound
 	// APPENDED, never assigned: the pre-create gate records its own refusals
 	// (a slot whose grade could not be computed) on this same object, and
@@ -2052,6 +2072,24 @@ func childRefText(sr *v1.SubagentRequest) string {
 		return "none"
 	}
 	return sr.Status.ChildRef.Namespace + "/" + sr.Status.ChildRef.Name
+}
+
+// siblingRequests lists the other SubagentRequests of sr's parent, in sr's
+// namespace (where a delegation's requests live).
+func (r *Reconciler) siblingRequests(ctx context.Context, sr *v1.SubagentRequest) ([]v1.SubagentRequest, error) {
+	var list v1.SubagentRequestList
+	if err := r.List(ctx, &list, client.InNamespace(sr.Namespace)); err != nil {
+		return nil, fmt.Errorf("list subagent requests for the goal run's budget: %w", err)
+	}
+	var out []v1.SubagentRequest
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Name == sr.Name || o.Spec.Parent != sr.Spec.Parent {
+			continue
+		}
+		out = append(out, *o)
+	}
+	return out, nil
 }
 
 // clock is the reconciler's time source, injectable so the parent-reply bound

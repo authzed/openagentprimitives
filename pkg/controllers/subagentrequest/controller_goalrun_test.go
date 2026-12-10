@@ -133,3 +133,50 @@ func TestReconcile_GoalRunDelegation(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcile_GoalRunChildBudget(t *testing.T) {
+	t.Run("the child starts with what the run has left, and the request records it", func(t *testing.T) {
+		run := goalRunSession(t, "run-1", "demo-lead")
+		run.Status.Progress = &v1.AgentSessionProgress{TurnCount: 3, InputTokens: 2000, OutputTokens: 1000}
+		r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"),
+			run, request(t, "req-run", "run-1", "demo-researcher"))
+
+		reconcileOnce(t, r, "req-run")
+
+		var got v1.SubagentRequest
+		require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-run"}, &got))
+		require.Equal(t, v1.SubagentRequestPhaseRunning, got.Status.Phase, "determination: %s", got.Status.Determination)
+		var child v1.AgentSession
+		require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-run-child"}, &child))
+		require.NotNil(t, child.Spec.Budget)
+		assert.Equal(t, int32(7), child.Spec.Budget.MaxTurns)
+		assert.Equal(t, int64(7000), child.Spec.Budget.MaxTokens)
+		assert.LessOrEqual(t, child.Spec.Budget.MaxDuration.Duration, 180*time.Second)
+		assert.Greater(t, child.Spec.Budget.MaxDuration.Duration, 170*time.Second)
+		assert.Equal(t, child.Spec.Budget, got.Status.AllottedBudget, "the allotment is recorded for later siblings")
+	})
+	t.Run("a run that has used its limits: Denied/GoalRunBudgetExhausted, no child", func(t *testing.T) {
+		run := goalRunSession(t, "run-1", "demo-lead")
+		run.Status.Progress = &v1.AgentSessionProgress{TurnCount: 10}
+		r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"),
+			run, request(t, "req-run", "run-1", "demo-researcher"))
+
+		reconcileOnce(t, r, "req-run")
+
+		var got v1.SubagentRequest
+		require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-run"}, &got))
+		assert.Equal(t, v1.SubagentRequestPhaseDenied, got.Status.Phase)
+		assert.Equal(t, "GoalRunBudgetExhausted", got.Status.FailureReason)
+		assert.Nil(t, got.Status.ChildRef)
+	})
+	t.Run("control: an ordinary session's child gets no budget from its parent", func(t *testing.T) {
+		r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), childClass(t, "demo-researcher"),
+			parentSession(t, "run-1", "demo-lead"), request(t, "req-run", "run-1", "demo-researcher"))
+
+		reconcileOnce(t, r, "req-run")
+
+		var child v1.AgentSession
+		require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-run-child"}, &child))
+		assert.Nil(t, child.Spec.Budget)
+	})
+}

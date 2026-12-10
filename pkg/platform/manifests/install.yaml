@@ -23593,6 +23593,61 @@ spec:
             type: object
           status:
             properties:
+              allottedBudget:
+                description: |-
+                  AllottedBudget is the budget a goal run's child was started with: what
+                  the run had left of its approved limits when it delegated, less what its
+                  other children still running were holding. Recorded so a later sibling
+                  is not handed the same remainder. Empty for an ordinary session's child.
+                properties:
+                  maxDelegatedAgents:
+                    description: |-
+                      MaxDelegatedAgents bounds the TOTAL number of sessions in one delegation
+                      tree, counting the root. It is a property of the tree rather than of any
+                      one session: every other dimension here caps a single session's spend,
+                      and a tree of N sessions each individually within budget still spends
+                      N times it.
+
+                      Resolved from the ROOT session's effective settings and enforced by the
+                      SubagentRequest controller before a child is created.
+
+                      Zero means UNSET, not unlimited. A consumer must apply its own built-in
+                      bound rather than reading zero as "no cap" — that reading is right for a
+                      DURATION (as MaxDuration uses it) and wrong for a COUNT, where it would
+                      license exactly the runaway fan-out this field exists to prevent.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxDuration:
+                    description: |-
+                      MaxDuration is the cumulative ACTIVE RUN-TIME budget (e.g. "30m") — the
+                      wall time the agent actually spent working, excluding time parked waiting
+                      on a human (the next user message or a tool-call approval). It persists
+                      across sleep/resume via status.runDuration; it is NOT wall-clock since
+                      session start. For a wall-clock lifetime cap, use SessionExpiration.
+                      Zero = no run-time cap.
+                    type: string
+                  maxTokens:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxTurns:
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  sessionExpiration:
+                    description: |-
+                      SessionExpiration is a hard wall-clock lifetime cap measured from
+                      status.startedAt (e.g. "24h"), regardless of how much the agent ran.
+                      The operator fails the session once exceeded, even while it is idle or
+                      asleep. Zero = never expires (no default). Distinct from MaxDuration,
+                      which counts only active run-time.
+                    type: string
+                required:
+                - maxDuration
+                - maxTokens
+                - maxTurns
+                type: object
               approvedDataSlots:
                 description: |-
                   ApprovedDataSlots are the slots a human cleared for disclosure to THIS
