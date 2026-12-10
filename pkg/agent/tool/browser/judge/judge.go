@@ -81,11 +81,8 @@ type Action struct {
 
 // PageContext is the minimal page-wide signal a judge sees alongside an
 // Action. A judge classifies the ACTION primarily; page context is
-// supporting evidence only — e.g. a Haiku-backed judge (E7) may fold
-// VisibleTextSample into its prompt. Deliberately small: this is not
-// pkg/agent/tool/browser's full PageState, just enough to disambiguate an
-// action without dragging the page-fingerprint machinery into this package's
-// dependency surface.
+// supporting evidence only — the LLM judge shows VisibleTextSample to the
+// model as data. Deliberately small: just enough to disambiguate an action.
 type PageContext struct {
 	// URLPath is the current page's path (no scheme/host/query).
 	URLPath string
@@ -99,19 +96,16 @@ type Verdict struct {
 	// Tier is the judge's chosen consequence tier.
 	Tier Tier
 	// Probs is the judge's distribution over the four tiers (should sum to
-	// ~1.0). A deterministic judge reports a one-hot distribution; a
-	// probabilistic judge (E7) reports its real confidence spread, which lets
-	// E8 tune an allow/gate threshold instead of trusting a bare label.
+	// ~1.0). The deterministic judge reports a one-hot distribution.
 	Probs map[Tier]float64
 	// Rationale is a short, human-readable reason for the chosen tier —
 	// surfaced in logs/audit, never parsed by a caller.
 	Rationale string
 }
 
-// ConsequenceJudge classifies one acting call's consequence tier. Backends
-// self-register under a name (see registry.go); the built-in deterministic
-// judge in this package (deterministic.go) is one such backend, registered
-// under "deterministic".
+// ConsequenceJudge classifies one acting call's consequence tier. The
+// built-in deterministic judge (deterministic.go) is the one implementation;
+// the LLM judge (llm.go) answers a narrower question and is not one.
 type ConsequenceJudge interface {
 	// Classify returns a Verdict for one pending action, given supporting page
 	// context. An error means the judge itself failed (e.g. a backend call

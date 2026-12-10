@@ -90,11 +90,7 @@ func IsSelectionRole(role string) bool { return selectionRoles[role] }
 // deterministicJudge is the built-in, model-free ConsequenceJudge.
 type deterministicJudge struct{}
 
-// NewDeterministic returns the built-in deterministic ConsequenceJudge. It is
-// also registered under "deterministic" at package init time (see init()
-// below); callers that only need the deterministic tiers directly (as the
-// tests in this package do) can use NewDeterministic without touching the
-// registry.
+// NewDeterministic returns the built-in deterministic ConsequenceJudge.
 func NewDeterministic() ConsequenceJudge { return deterministicJudge{} }
 
 // Name implements ConsequenceJudge.
