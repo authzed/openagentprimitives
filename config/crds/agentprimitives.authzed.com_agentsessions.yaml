@@ -69,6 +69,12 @@ spec:
               a rule that only refuses REMOVING parent still lets it be repointed at a
               different session, which silently moves a running session's approval and
               transcript-read standing to a different set of humans.
+
+              forkedFrom is pinned harder than parent: it may be neither added, removed nor
+              repointed after create, because only the operator's fork path sets it, and
+              only at create (BuildChildSession). A field-level rule cannot express this —
+              it never runs when the field is absent on either side — hence the spec-level
+              transition rule comparing presence as well as value.
             properties:
               agentIdentity:
                 description: |-
@@ -141,11 +147,33 @@ spec:
               forkedFrom:
                 description: |-
                   ForkedFrom names the prior AgentSession (same namespace) this
-                  session was forked from via Restart-from-here. Immutable.
+                  session was forked from via Restart-from-here. Immutable after
+                  create (CEL rule on AgentSessionSpec). Whoever creates the CR picks
+                  the value and nothing verifies that the named session exists, so it
+                  must never gate anything security-relevant.
                   Distinct from ChannelBinding.InheritFrom (set on auto-inherit
                   after archive); ForkedFrom is set on explicit user-triggered
                   restart.
                 type: string
+              goalExecution:
+                description: GoalExecution binds an operator-created root session
+                  to a durable claim.
+                properties:
+                  consentDigest:
+                    type: string
+                  goalID:
+                    type: string
+                  goalRevision:
+                    format: int64
+                    type: integer
+                  occurrenceID:
+                    type: string
+                required:
+                - consentDigest
+                - goalID
+                - goalRevision
+                - occurrenceID
+                type: object
               inputChannel:
                 description: |-
                   InputChannel records the channel-driven origin — the Channel
@@ -216,6 +244,13 @@ spec:
                 - name
                 - natsSubjectPrefix
                 type: object
+              openingSummary:
+                description: |-
+                  OpeningSummary optionally replaces the initial instruction bubble with a
+                  readable summary and a control to inspect the exact inline instructions.
+                  Intended for asynchronously created sessions. Render as plain text.
+                maxLength: 2000
+                type: string
               outputChannel:
                 description: |-
                   OutputChannel records the Channel the session's outbound
@@ -338,6 +373,13 @@ spec:
             x-kubernetes-validations:
             - message: spec.parent is immutable once set
               rule: '!has(oldSelf.parent) || (has(self.parent) && self.parent == oldSelf.parent)'
+            - message: 'spec.forkedFrom is immutable: it cannot be added, removed
+                or changed after create'
+              rule: has(self.forkedFrom) == has(oldSelf.forkedFrom) && (!has(self.forkedFrom)
+                || self.forkedFrom == oldSelf.forkedFrom)
+            - message: openingSummary requires inline instructions
+              rule: '!has(self.openingSummary) || size(self.openingSummary) == 0 ||
+                (has(self.prompt.inline) && size(self.prompt.inline) > 0)'
           status:
             properties:
               activeWidgets:
@@ -2005,6 +2047,17 @@ spec:
                 - reportSessionCost
                 - requireSubagentDigestPins
                 type: object
+              enforcedMaxDuration:
+                description: |-
+                  EnforcedMaxDuration is the budget.maxDuration the CURRENT runner pod is
+                  enforcing, written alongside runDuration. The runner reads its budget
+                  from status.effectiveSettings once at pod start, while the operator
+                  re-resolves effectiveSettings every reconcile, so the two diverge after a
+                  class or session budget edit. The operator's run-duration backstop
+                  compares runDuration against THIS value, the cap the runner actually
+                  holds, so a lowered class cap cannot fail a healthy session mid-run.
+                  Absent when the runner enforces no maxDuration.
+                type: string
               estimatedCost:
                 description: |-
                   EstimatedCost is the best-effort end-of-session USD cost estimate.
@@ -2012,8 +2065,12 @@ spec:
                 properties:
                   amountMicroUSD:
                     description: |-
-                      AmountMicroUSD is the session total in micro-USD (1e-6 USD); 0 and
-                      meaningless when PricingKnown is false.
+                      AmountMicroUSD is the SESSION total in micro-USD (1e-6 USD), accumulated
+                      across every pod that served the session: the sum of PerPod amounts. When
+                      PricingKnown is false, at least one served MODEL (in some pod) had no rate,
+                      so this is a LOWER BOUND on spend (the components that could be priced),
+                      not the full session cost — it is no longer necessarily 0, because
+                      provider-reported tool cost is always priced.
                     format: int64
                     type: integer
                   asOf:
@@ -2022,10 +2079,11 @@ spec:
                     type: string
                   byModel:
                     description: |-
-                      ByModel breaks the total down per actually-served model, so a session
-                      that fell back or auto-routed across models shows where the spend went
-                      instead of one blended total under the configured model. Empty when the
-                      runner reported no per-model usage; AmountMicroUSD and PricingKnown are
+                      ByModel breaks the total down per actually-served model, MERGED across
+                      every pod (summed per model display id), so a session that fell back or
+                      auto-routed across models — or ran across a reap/wake — shows where the
+                      spend went instead of one blended total under the configured model. Empty
+                      when no pod reported per-model usage; AmountMicroUSD and PricingKnown are
                       then the sole source of truth.
                     items:
                       description: ModelCostBucket is one served model's slice of
@@ -2065,6 +2123,54 @@ spec:
                       type: object
                     type: array
                     x-kubernetes-list-type: atomic
+                  byTool:
+                    description: |-
+                      ByTool breaks out the cost of inner interactive toolkits (e.g. a `claude`
+                      Claude Code sub-run's own provider-reported spend) a session drove, MERGED
+                      across every pod (summed per tool). These are ADDED to AmountMicroUSD
+                      alongside ByModel — a session's total is model spend plus tool spend. Empty
+                      when no interactive toolkit reported a cost.
+                    items:
+                      description: ToolCostBucket is one interactive toolkit's slice
+                        of a session's cost.
+                      properties:
+                        amountMicroUSD:
+                          description: |-
+                            AmountMicroUSD is this tool's provider-reported cost, summed across its
+                            invocations, in micro-USD (1e-6 USD). Negative reports are excluded from
+                            the sum (see Anomalous).
+                          format: int64
+                          type: integer
+                        anomalous:
+                          description: |-
+                            Anomalous is true when a negative (nonsensical) provider cost was reported
+                            for this tool. The tool is still recorded as seen, but the negative value
+                            is excluded from AmountMicroUSD and the session total — it signals "a cost
+                            report here does not make sense" rather than silently dropping it.
+                          type: boolean
+                        pricingKnown:
+                          description: |-
+                            PricingKnown is true when AmountMicroUSD is a real cost — i.e. at least one
+                            non-negative cost tally was reported. False when none was reported (the
+                            amount is 0 and must not be shown as real spend) or every report was
+                            anomalous.
+                          type: boolean
+                        subscriptionEquivalent:
+                          description: |-
+                            SubscriptionEquivalent is true when this tool ran under a flat-rate
+                            subscription (toolkit CostTreatment=subscription-equivalent), so its
+                            AmountMicroUSD is an API-equivalent estimate, not money charged. The
+                            bucket is recorded and shown, but its amount is EXCLUDED from the session
+                            total / admind spend so it cannot inflate the figure or trip cost alerts.
+                          type: boolean
+                        tool:
+                          description: Tool is the outer tool name (e.g. "claude-oauth").
+                          type: string
+                      required:
+                      - tool
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
                   currency:
                     description: Currency is the ISO code the amount is denominated
                       in ("USD").
@@ -2072,10 +2178,139 @@ spec:
                   model:
                     description: Model is the configured model the session ran under.
                     type: string
+                  perPod:
+                    description: |-
+                      PerPod is the per-pod cost SOURCE OF TRUTH: one entry per pod that served
+                      the session (keyed by pod name), each carrying that pod's own total and
+                      breakdown. The aggregate fields above are DERIVED from this list — the
+                      total is the sum of PerPod amounts, ByModel/ByTool are merged by key, and
+                      PricingKnown is the AND. Each pod upserts only its own entry, so cost
+                      ACCUMULATES across a reap/wake instead of a later pod's single-pod total
+                      replacing an earlier one. Empty only for a session no pod has costed yet.
+                    items:
+                      description: |-
+                        PerPodCost is one serving pod's slice of a session's cost — the per-pod
+                        source of truth the EstimatedSessionCost aggregate is derived from. A pod
+                        rewrites only its OWN entry (keyed by Pod), so the session total accumulates
+                        across pods rather than a later pod clobbering an earlier one.
+                      properties:
+                        amountMicroUSD:
+                          description: AmountMicroUSD is this pod's own total in micro-USD
+                            (model + tool).
+                          format: int64
+                          type: integer
+                        asOf:
+                          description: AsOf is when this pod last computed its estimate.
+                          format: date-time
+                          type: string
+                        byModel:
+                          description: ByModel is this pod's per-served-model breakdown.
+                          items:
+                            description: ModelCostBucket is one served model's slice
+                              of a session's cost estimate.
+                            properties:
+                              amountMicroUSD:
+                                description: |-
+                                  AmountMicroUSD is this bucket's share of the session cost, in
+                                  micro-USD (1e-6 USD): the provider-reported cost when available,
+                                  else tokens × the resolved per-model pricing table rate.
+                                format: int64
+                                type: integer
+                              inputTokens:
+                                description: InputTokens is this model's share of
+                                  prompt tokens.
+                                format: int64
+                                type: integer
+                              model:
+                                description: |-
+                                  Model is the served-model display id verbatim (provider/model, or a
+                                  provider-prefixed served model under routing) — never re-parsed here.
+                                type: string
+                              outputTokens:
+                                description: OutputTokens is this model's share of
+                                  completion tokens.
+                                format: int64
+                                type: integer
+                              pricingKnown:
+                                description: |-
+                                  PricingKnown is true when AmountMicroUSD is a real cost — either the
+                                  provider reported it directly, or the pricing table had a rate for
+                                  this model. False means AmountMicroUSD is 0 and must not be shown as
+                                  real spend (same no-fabrication contract as EstimatedSessionCost).
+                                type: boolean
+                            required:
+                            - model
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        byTool:
+                          description: ByTool is this pod's per-interactive-toolkit
+                            breakdown.
+                          items:
+                            description: ToolCostBucket is one interactive toolkit's
+                              slice of a session's cost.
+                            properties:
+                              amountMicroUSD:
+                                description: |-
+                                  AmountMicroUSD is this tool's provider-reported cost, summed across its
+                                  invocations, in micro-USD (1e-6 USD). Negative reports are excluded from
+                                  the sum (see Anomalous).
+                                format: int64
+                                type: integer
+                              anomalous:
+                                description: |-
+                                  Anomalous is true when a negative (nonsensical) provider cost was reported
+                                  for this tool. The tool is still recorded as seen, but the negative value
+                                  is excluded from AmountMicroUSD and the session total — it signals "a cost
+                                  report here does not make sense" rather than silently dropping it.
+                                type: boolean
+                              pricingKnown:
+                                description: |-
+                                  PricingKnown is true when AmountMicroUSD is a real cost — i.e. at least one
+                                  non-negative cost tally was reported. False when none was reported (the
+                                  amount is 0 and must not be shown as real spend) or every report was
+                                  anomalous.
+                                type: boolean
+                              subscriptionEquivalent:
+                                description: |-
+                                  SubscriptionEquivalent is true when this tool ran under a flat-rate
+                                  subscription (toolkit CostTreatment=subscription-equivalent), so its
+                                  AmountMicroUSD is an API-equivalent estimate, not money charged. The
+                                  bucket is recorded and shown, but its amount is EXCLUDED from the session
+                                  total / admind spend so it cannot inflate the figure or trip cost alerts.
+                                type: boolean
+                              tool:
+                                description: Tool is the outer tool name (e.g. "claude-oauth").
+                                type: string
+                            required:
+                            - tool
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        currency:
+                          description: Currency is the ISO code this pod's amount
+                            is denominated in ("USD").
+                          type: string
+                        pod:
+                          description: Pod is the serving pod's name (its HOSTNAME);
+                            the upsert key.
+                          type: string
+                        pricingKnown:
+                          description: |-
+                            PricingKnown is false when a model this pod served had no rate (this pod's
+                            amount is then a lower bound).
+                          type: boolean
+                      required:
+                      - pod
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
                   pricingKnown:
                     description: |-
-                      PricingKnown is false when the model had no price; the amount is then 0
-                      and must not be shown as a real cost.
+                      PricingKnown is false when a served model had no price in ANY contributing
+                      pod (the AND across PerPod). The amount is then a lower bound (priced
+                      components only), not the full cost. Tool buckets are always priced, so
+                      this tracks model-pricing coverage specifically.
                     type: boolean
                 type: object
               failureReason:
@@ -2652,10 +2887,10 @@ spec:
                 type: object
               resolvedBrowserToolboxes:
                 description: |-
-                  ResolvedBrowserToolboxes snapshots each referenced BrowserToolbox at
-                  session start, frozen for the session lifetime exactly like
-                  ResolvedSidecarToolboxes. Empty when AgentClass.spec.browserToolboxes
-                  is empty.
+                  ResolvedBrowserToolboxes is the operator's resolution of each referenced
+                  BrowserToolbox, rebuilt on every reconcile of the session rather than
+                  frozen at session start. Empty when AgentClass.spec.browserToolboxes is
+                  empty.
                 items:
                   description: |-
                     ResolvedBrowserToolbox snapshots one BrowserToolbox CR for a running
@@ -2806,7 +3041,8 @@ spec:
                         reason:
                           description: |-
                             Reason is the kubelet's terminal container Waiting reason, e.g.
-                            "CrashLoopBackOff" or "ImagePullBackOff".
+                            "CrashLoopBackOff" or "ImagePullBackOff", or "NotReadyDeadlineExceeded"
+                            for a pod that stayed not-Ready past the operator's deadline without one.
                           type: string
                       required:
                       - reason
@@ -2817,8 +3053,10 @@ spec:
                         AgentClassBrowserToolboxRef).
                       type: string
                     spec:
-                      description: Spec is the BrowserToolbox spec snapshot at session-start
-                        time.
+                      description: |-
+                        Spec is the BrowserToolbox spec as of the operator's last reconcile of
+                        this session. It follows edits to the BrowserToolbox; see that type for
+                        what a running session picks up and when.
                       properties:
                         access:
                           description: |-
@@ -2882,15 +3120,25 @@ spec:
                                   unattended:
                                     default: false
                                     description: |-
-                                      Unattended marks this site's web_host#act grant as operator-approved: the
-                                      AgentSession reconciler's runner writes the slot_grant_act relationship
-                                      for this host at session cold start, unconditionally, with no human
-                                      plan-gate card -- the operator's declaration of Unattended IS the
-                                      authorization, exactly as an approved card would be. A Phase C addition;
-                                      the third field-scoped XValidation rule on BrowserToolbox.Spec requires
-                                      access.mode=allowlist and access.identity whenever any site sets this, so
-                                      an unattended grant is always for a specific, bound-identity session and
-                                      never for a general-access (blocklist) browser.
+                                      Unattended grants the session act on this site without asking a person.
+                                      It removes the question and nothing else: at session start the runner
+                                      binds the grant through the same path an approved request uses, so the
+                                      AgentClass slot's occupancy, preconditions and expiry all apply to it,
+                                      only the sites that set this field are covered, and the grant is recorded
+                                      as an authorization decision naming this BrowserToolbox as what granted
+                                      it, and the person who marked the site unattended. That person is
+                                      captured at admission by the operator's webhook, from the requester the
+                                      API server authenticated, and kept in the
+                                      agentprimitives.authzed.com/unattended-marked-by annotation, which a
+                                      client cannot set. A site that is not granted this way (the slot refused it, say) is
+                                      asked about like any other. It covers access to the site only: a class
+                                      that requires an approved plan still requires one, and its plan gate asks
+                                      a person for a phase even when every site in it is unattended. The third
+                                      field-scoped XValidation rule on
+                                      BrowserToolbox.Spec requires access.mode=allowlist and access.identity
+                                      whenever any site sets this, so an unattended grant is always for a
+                                      specific, bound-identity session and never for a general-access
+                                      (blocklist) browser.
 
                                       The default marker below lands a structural default on every site, even
                                       one that omits the field entirely -- without it, the third XValidation
@@ -2943,9 +3191,41 @@ spec:
                       type: object
                     tokenHash:
                       description: |-
-                        TokenHash is a hash of the resolved per-session gate token; a change
-                        triggers pod replacement.
+                        TokenHash is a hash of the per-session gate token. The token is minted
+                        once per session and reused across reconciles and wakes, so this value
+                        does not change for the life of the session.
                       type: string
+                    unattendedSites:
+                      description: |-
+                        UnattendedSites are the sites spec.access.sites declares unattended, each
+                        with who marked it so, as the operator's admission webhook recorded on
+                        the BrowserToolbox. The runner names that person on the audit record of
+                        the grant it makes for the site.
+                      items:
+                        description: |-
+                          BrowserUnattendedSiteMark is one unattended site on a resolved browser
+                          toolbox and who marked it, carried to the runner on the session's status so
+                          the grant's audit record can name them.
+                        properties:
+                          host:
+                            description: Host is the site, as spec.access.sites names
+                              it.
+                            type: string
+                          markedBy:
+                            description: |-
+                              MarkedBy is the requester who marked it unattended, or empty when not
+                              recorded.
+                            type: string
+                          markedByKind:
+                            description: |-
+                              MarkedByKind classifies MarkedBy: user, serviceaccount or system. Empty
+                              when not recorded.
+                            type: string
+                        required:
+                        - host
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
                   required:
                   - name
                   - ref
@@ -3069,7 +3349,8 @@ spec:
                         reason:
                           description: |-
                             Reason is the kubelet's terminal container Waiting reason, e.g.
-                            "CrashLoopBackOff" or "ImagePullBackOff".
+                            "CrashLoopBackOff" or "ImagePullBackOff", or "NotReadyDeadlineExceeded"
+                            for a pod that stayed not-Ready past the operator's deadline without one.
                           type: string
                       required:
                       - reason
@@ -3511,6 +3792,24 @@ spec:
                                     enum:
                                     - session-only
                                     - required
+                                    type: string
+                                  typicalOccupancy:
+                                    description: |-
+                                      TypicalOccupancy says how many instances of this resource type a session
+                                      normally works with at once, in the vocabulary of a class slot's own
+                                      `occupancy`: `single` or `multi`. A statement about the RESOURCE (a
+                                      browser visits several sites; a review is of one pull request), not a
+                                      setting: the slot an AgentClass declares decides what is enforced.
+
+                                      It is advisory. Nothing is refused on it. An AgentClass whose slot is
+                                      `single` on a type declared `multi` here stays valid and carries a
+                                      SlotOccupancyFits=False condition saying a session reaches only one
+                                      instance at a time and how to change that, so the narrower choice is
+                                      visible instead of surprising at the second instance. Absent means the
+                                      type makes no claim and no slot is ever flagged.
+                                    enum:
+                                    - single
+                                    - multi
                                     type: string
                                 required:
                                 - name
@@ -4642,6 +4941,63 @@ spec:
                   gone. Diagnostic + drives the reap decision's "already slept" guard.
                 format: date-time
                 type: string
+              slotPins:
+                description: |-
+                  SlotPins is a DISPLAY-ONLY observation, one entry per single-occupancy
+                  resource type, mirroring the instance SpiceDB's slot_pin relation
+                  currently pins this session to. SpiceDB is the enforcement source of
+                  truth for single-occupancy pinning; nothing that authorizes a bind or a
+                  tool call reads this field. See SlotPin's doc comment for what writes
+                  it and what MovedBy/MovedAt mean.
+                items:
+                  description: |-
+                    SlotPin is a DISPLAY-ONLY mirror of one single-occupancy slot's current
+                    commitment — the instance SpiceDB's slot_pin relation pins the session to
+                    for ResourceType, written by authz.GrantSlots (via SlotPinner.EnsurePin) on
+                    a first bind and repointed by authz.BindApproved's move path
+                    (SlotPinner.MovePin) when an approved plan moves it.
+
+                    SpiceDB is the enforcement source of truth: the slot_pin tuple is what a
+                    tool-call Check and GrantSlots' own single-occupancy gate actually consult.
+                    Nothing that authorizes a bind or a call reads this field — it exists so
+                    `oap session show` and operator logs can see the commitment without a live
+                    SpiceDB read, and it can lag or be absent (e.g. no status writer wired)
+                    without changing what is actually enforced.
+                  properties:
+                    movedAt:
+                      description: |-
+                        MovedAt is when MovedBy's move landed on this pin. Empty for a pin that
+                        has only ever been first-filled.
+                      format: date-time
+                      type: string
+                    movedBy:
+                      description: |-
+                        MovedBy is the approval-record reference that authorized the most
+                        recent MOVE off a prior instance — empty for a pin that has only ever
+                        been first-filled. Populated only by the plan-gate approval path
+                        (pkg/agent/runner's narrowToApproved), from the plan-gate audit record
+                        that carried the approval: its PhaseKey, or PlanDigest+PhaseIndex when
+                        PhaseKey is unset on an older record.
+                      type: string
+                    resourceID:
+                      description: ResourceID is the instance ResourceType is currently
+                        pinned to.
+                      type: string
+                    resourceType:
+                      description: |-
+                        ResourceType is the slot's declared resource type, and the key
+                        UpsertSlotPin replaces by — a single-occupancy slot holds at most one
+                        instance per type for the session's life, so one entry per type is
+                        always the complete picture.
+                      type: string
+                  required:
+                  - resourceID
+                  - resourceType
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - resourceType
+                x-kubernetes-list-type: map
               startApprovalParkedAt:
                 description: |-
                   StartApprovalParkedAt is when the session entered AwaitingStartApproval
@@ -4716,6 +5072,17 @@ spec:
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: 'metadata.name must be at most 63 characters: a session''s name
+            is stamped as a label on its pods, claims and network policies, and a
+            label value cannot be longer'
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || self.metadata.name.size() <= 63
+        - message: 'metadata.name must not contain a dot: a session''s name is one
+            token of its message subjects and part of its authorization object id,
+            and neither admits one'
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || !self.metadata.name.contains('.')
     served: true
     storage: true
     subresources:

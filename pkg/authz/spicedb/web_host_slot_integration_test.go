@@ -25,8 +25,9 @@ import (
 const webHostComposedFragment = `
 definition web_host {
     relation slot_grant_act: agentsession with expiration
+    relation slot_pin: agentsession
     relation owner: user
-    permission act = slot_grant_act->interact + owner
+    permission act = slot_grant_act + slot_grant_act->interact + owner
 }
 `
 

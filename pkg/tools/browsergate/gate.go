@@ -321,6 +321,7 @@ func (g *Gate) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
 		_ = upstream.Close()
 		_ = clientConn.Close()
+		g.logger.Info("browsergate: CONNECT established-reply write failed", "host", host, "err", err.Error())
 		return
 	}
 	tunnel(clientConn, upstream)

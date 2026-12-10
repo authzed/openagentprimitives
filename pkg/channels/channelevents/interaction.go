@@ -23,6 +23,11 @@ const (
 	// (or timeout) resolves an interaction; surfaces render it as an
 	// in-place edit of the original prompt.
 	KindInteractionApplied Kind = "interaction_applied"
+	// KindInteractionResponse carries a decider's typed answer from channelsd to
+	// the runner, for a category that declares its response transient. Inbound
+	// only, and deliberately not one of the kinds the outbound relay handles:
+	// see InteractionResponsePayload.
+	KindInteractionResponse Kind = "interaction_response"
 	// KindInteractionDecision is published by a surface (channel kind
 	// listener, webchat route, view interact, hosted decision page) when
 	// the user picks an action.
@@ -249,6 +254,8 @@ type InteractionAudience struct {
 // externally-derived content (tool output, inspected data, third-party strings)
 // MUST be routed through Excerpt, never through the trusted fields.
 type InteractionRequestPayload struct {
+	// Consents are exact requests reviewed and decided together with this plan.
+	Consents []InteractionRequestPayload `json:"consents,omitempty"`
 	// AgentSessionRef is a denormalized copy for renderer convenience, not
 	// validated here. It is NOT a routing input, and neither is the envelope's
 	// Session field: on the bus the NATS subject is the routing authority and
@@ -325,9 +332,22 @@ type InteractionRequestPayload struct {
 	Interruptible bool `json:"interruptible,omitempty"`
 }
 
+// ExpiredAt reports whether the request's deadline has passed at now. It is the
+// one definition every consumer shares — the relay deciding whether a card is
+// still worth delivering, re-surfacing, and the decision pipe refusing a late
+// click — so they never disagree about one prompt. Inclusive: the runner's own
+// wait is a context.WithTimeout that fires AT the deadline, so a request is
+// dead at ExpiresAt, not after it. A nil ExpiresAt never passes.
+func (p InteractionRequestPayload) ExpiredAt(now time.Time) bool {
+	return p.ExpiresAt != nil && !now.Before(*p.ExpiresAt)
+}
+
 // Validate enforces the wire contract. Nil Actions is legal: a read-only
 // notice card (info-leakage notice-only mode).
 func (p InteractionRequestPayload) Validate() error {
+	if err := p.ValidatePlanConsents(); err != nil {
+		return err
+	}
 	if p.Category == "" {
 		return fmt.Errorf("interaction request: category must not be empty")
 	}
@@ -432,22 +452,45 @@ type InteractionAppliedPayload struct {
 	// ResponseRef is the surface-opaque handle for editing the clicker's
 	// artifact (Slack: response_url). Round-tripped from the decision.
 	ResponseRef string `json:"responseRef,omitempty"`
-	// ResponseText is a FREE-TEXT answer the decider typed, distinct from the
-	// closed OutcomeText (which only ever carries a chosen action id). It is the
-	// carrier for a human-supplied login code (login_human_step kind:code): the
-	// person types the emailed/SMS code into the card, it rides here on the OUTBOUND
-	// applied envelope — the one the runner resumes off (interactionAppliedSubject →
-	// SubjectOut) — and the runner captures it and types it into the page element the
-	// agent named. The model never sees it.
-	//
-	// SECURITY: this is a SECRET on the code path. The decision pipe places it on the
-	// OUTBOUND applied ONLY (stripped from the IN channelsd-cleanup copy); no surface
-	// renderer reads it, and it is NEVER echoed to the model, written to the
-	// transcript, or logged. The runner captures it, types it into the page, and
-	// returns a status only — see pkg/agent/tool/browser's requestHumanStep and
-	// approval.FromApplied's ResumeApproval arm. Empty for every other outcome
-	// (every confirm/approve/deny resolves with no ResponseText).
-	ResponseText string `json:"responseText,omitempty"`
+	// ResponseSupplied reports that the decider typed a free-text answer along
+	// with their decision, for a category that declares the answer transient
+	// (channelinteractions.ResponseTransient: a login code, say). It records the
+	// FACT only. The answer itself is never a field of this payload: an applied
+	// envelope is retained for a re-interacting reader, written to the
+	// interaction history, and handed to every channel surface, and none of
+	// those may hold it. The answer travels once, on a KindInteractionResponse
+	// message to the runner, and a reader of this payload that needs it and
+	// did not receive that message must treat the answer as lost.
+	ResponseSupplied bool `json:"responseSupplied,omitempty"`
+}
+
+// InteractionResponsePayload is the body of a KindInteractionResponse envelope:
+// the free-text answer a decider typed for a category that declares its
+// response transient. It is the ONLY carrier of that answer past the decision
+// pipe. channelsd publishes it on the session's inbound subject, which only
+// the session's runner subscribes to, immediately before the applied envelope
+// that resolves the same request; nothing retains it, relays it to a surface,
+// or logs its Text.
+type InteractionResponsePayload struct {
+	AgentSessionRef SessionRef `json:"agentSessionRef"`
+	// Category and RequestRef identify the request this answers; both required.
+	Category   string `json:"category"`
+	RequestRef string `json:"requestRef"`
+	// Text is the answer. Required: an empty answer is simply not sent.
+	Text string `json:"text"`
+}
+
+func (p InteractionResponsePayload) Validate() error {
+	if p.Category == "" {
+		return fmt.Errorf("interaction response: category must not be empty")
+	}
+	if p.RequestRef == "" {
+		return fmt.Errorf("interaction response: requestRef must not be empty")
+	}
+	if p.Text == "" {
+		return fmt.Errorf("interaction response: text must not be empty")
+	}
+	return nil
 }
 
 func (p InteractionAppliedPayload) Validate() error {
@@ -483,16 +526,16 @@ type InteractionDecisionPayload struct {
 	// artifact (Slack: response_url); round-tripped onto the applied echo.
 	ResponseRef string `json:"responseRef,omitempty"`
 	// ResponseText is a FREE-TEXT answer the decider typed, distinct from the
-	// closed ActionID (which only ever names a declared button). It is the carrier
-	// for a human-supplied login code (login_human_step kind:code): the surface
-	// collects the emailed/SMS code the person typed and sends it here alongside
-	// the "approve" ActionID.
+	// closed ActionID (which only ever names a declared button): the surface
+	// collects it and sends it here alongside the chosen action.
 	//
-	// SECURITY: this is a SECRET on the code path. The decision pipe copies it onto
-	// the OUTBOUND applied envelope (the one the runner resumes off), stripped from
-	// the IN channelsd-cleanup copy; it is never logged, never echoed to the model,
-	// and never rendered by a surface. See the matching doc on
-	// InteractionAppliedPayload.ResponseText. Empty for every button-only decision.
+	// What becomes of it is the category's declaration
+	// (channelinteractions.Category.Response), not this payload's. The decision
+	// pipe lifts it off the payload before anything else sees the decision, so
+	// no rejection, log line or record built from a decision can carry it. A
+	// category that declares no response has it discarded; one that declares it
+	// transient has it delivered to the runner on a KindInteractionResponse
+	// message and nowhere else. Empty for every button-only decision.
 	ResponseText string `json:"responseText,omitempty"`
 }
 

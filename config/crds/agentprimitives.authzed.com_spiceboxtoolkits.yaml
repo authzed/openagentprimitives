@@ -58,6 +58,18 @@ spec:
               Conversion uses a JSON round-trip (ToToolkit), so this field set must stay
               byte-compatible with toolkit.Toolkit's JSON shape.
             properties:
+              costTreatment:
+                description: |-
+                  CostTreatment declares how this toolkit's provider-reported cost counts
+                  toward session spend. "metered" (default) is real billed money and counts;
+                  "subscription-equivalent" is a flat-rate estimate (e.g. a Claude Max OAuth
+                  run) that is recorded and shown but EXCLUDED from the session total, so it
+                  cannot inflate spend or trip cost alerts. Mirrors
+                  pkg/tools/toolspec/toolkit.Toolkit.CostTreatment.
+                enum:
+                - metered
+                - subscription-equivalent
+                type: string
               docs:
                 description: Docs is prose about the CLI, surfaced to authors.
                 type: string
@@ -572,6 +584,24 @@ spec:
                           enum:
                           - session-only
                           - required
+                          type: string
+                        typicalOccupancy:
+                          description: |-
+                            TypicalOccupancy says how many instances of this resource type a session
+                            normally works with at once, in the vocabulary of a class slot's own
+                            `occupancy`: `single` or `multi`. A statement about the RESOURCE (a
+                            browser visits several sites; a review is of one pull request), not a
+                            setting: the slot an AgentClass declares decides what is enforced.
+
+                            It is advisory. Nothing is refused on it. An AgentClass whose slot is
+                            `single` on a type declared `multi` here stays valid and carries a
+                            SlotOccupancyFits=False condition saying a session reaches only one
+                            instance at a time and how to change that, so the narrower choice is
+                            visible instead of surprising at the second instance. Absent means the
+                            type makes no claim and no slot is ever flagged.
+                          enum:
+                          - single
+                          - multi
                           type: string
                       required:
                       - name

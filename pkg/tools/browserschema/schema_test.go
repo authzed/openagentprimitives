@@ -30,7 +30,7 @@ func TestResource_IsSessionOnlyActingSlotShape(t *testing.T) {
 		"the declared standing must be self-consistent, or every resolveStandingFor errors")
 
 	// The inert owner leg, exactly like git_repo, so the composed permission is
-	// `slot_grant_act->interact + owner`.
+	// `slot_grant_act + slot_grant_act->interact + owner`.
 	require.Len(t, r.Relations, 1)
 	assert.Equal(t, "owner", r.Relations[0].Name)
 	assert.Equal(t, "user", r.Relations[0].SubjectType)

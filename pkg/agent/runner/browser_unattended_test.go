@@ -10,20 +10,36 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/tools/browserschema"
 )
 
-// webHostTransforms is the per-type chain the AgentClass publishes for web_host
-// (SlotTransformsOf), passed into UnattendedBrowserSlotBindings exactly as the
-// runner cold start passes runner.SlotTransformsOf(&class). It escapes a dotted
-// host into a legal SpiceDB object id.
-var webHostTransforms = map[string][]string{browserschema.WebHostType: browserschema.WebHostValueTransforms()}
+// browserActingClass is an AgentClass that declares the web_host slot with the
+// given occupancy and publishes the slot's value-transform chain on status, as
+// the AgentClass controller does. The chain escapes a dotted host into a legal
+// SpiceDB object id.
+func browserActingClass(occupancy string) *spiceboxv1alpha1.AgentClass {
+	return &spiceboxv1alpha1.AgentClass{
+		Spec: spiceboxv1alpha1.AgentClassSpec{Authz: &spiceboxv1alpha1.AuthzBlock{
+			Slots: []spiceboxv1alpha1.AuthzSlot{{
+				ResourceType: browserschema.WebHostType,
+				Permission:   browserschema.ActPermission,
+				Occupancy:    occupancy,
+			}},
+		}},
+		Status: spiceboxv1alpha1.AgentClassStatus{
+			ResolvedSlots: []spiceboxv1alpha1.ResolvedSlot{{
+				ResourceType:    browserschema.WebHostType,
+				ValueTransforms: browserschema.WebHostValueTransforms(),
+			}},
+		},
+	}
+}
 
-// TestUnattendedBrowserSlotBindings covers C8's required cases: an unattended
+// TestUnattendedBrowserSiteGrants covers C8's required cases: an unattended
 // allowlist site (with a bound identity) binds, an attended (Unattended=false)
 // site does not, a blocklist toolbox refuses an unattended site even if one
 // somehow sets the flag, and -- symmetric with the blocklist backstop -- an
 // allowlist toolbox with NO bound identity refuses it too. The CRD's own
 // XValidation rule should already prevent both bad combinations from existing;
 // these are the defensive fail-closed backstops.
-func TestUnattendedBrowserSlotBindings(t *testing.T) {
+func TestUnattendedBrowserSiteGrants(t *testing.T) {
 	cases := []struct {
 		name      string
 		toolboxes []spiceboxv1alpha1.ResolvedBrowserToolbox
@@ -107,29 +123,30 @@ func TestUnattendedBrowserSlotBindings(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := UnattendedBrowserSlotBindings(tc.toolboxes, webHostTransforms)
+			got := UnattendedBrowserSiteGrants(tc.toolboxes, browserActingClass("multi"))
 			if tc.wantEmpty {
 				assert.Empty(t, got)
 				return
 			}
 			require.Len(t, got, len(tc.wantHosts))
 			for i, h := range tc.wantHosts {
-				assert.Equal(t, "web_host", got[i].ResourceType)
-				assert.Equal(t, "act", got[i].Permission)
-				assert.Equal(t, h, got[i].ResourceID.String())
+				assert.Equal(t, "web_host", got[i].Binding.ResourceType)
+				assert.Equal(t, "act", got[i].Binding.Permission)
+				assert.Equal(t, h, got[i].Binding.ResourceID.String())
+				assert.Equal(t, "browser", got[i].Toolbox, "the grant names the toolbox that declared it")
 			}
 		})
 	}
 }
 
-// TestUnattendedBrowserSlotBindings_IgnoresEffectiveSites proves Unattended is
+// TestUnattendedBrowserSiteGrants_IgnoresEffectiveSites proves Unattended is
 // read only from the EXPLICIT spec sites, never from identity-derived
 // EffectiveSites entries -- an identity-catalog host is never unattended, so
 // even an EffectiveSites entry that happens to carry the same host as an
 // unattended explicit site must not cause a double count, and an
 // EffectiveSites-only host (Source "identity", no matching explicit site)
 // must never bind.
-func TestUnattendedBrowserSlotBindings_IgnoresEffectiveSites(t *testing.T) {
+func TestUnattendedBrowserSiteGrants_IgnoresEffectiveSites(t *testing.T) {
 	toolboxes := []spiceboxv1alpha1.ResolvedBrowserToolbox{{
 		Name: "browser",
 		Spec: spiceboxv1alpha1.BrowserToolboxSpec{
@@ -144,16 +161,60 @@ func TestUnattendedBrowserSlotBindings_IgnoresEffectiveSites(t *testing.T) {
 			{Host: "identity-only.com", Source: "identity"},
 		},
 	}}
-	got := UnattendedBrowserSlotBindings(toolboxes, webHostTransforms)
-	require.Len(t, got, 1)
-	assert.Equal(t, "aa=2Ecom", got[0].ResourceID.String(), "the grant is written on the escaped host")
+	got := UnattendedBrowserSiteGrants(toolboxes, browserActingClass("multi"))
+	require.Len(t, got, 1, "an identity-derived host is outside what the toolbox declares unattended")
+	assert.Equal(t, "aa=2Ecom", got[0].Binding.ResourceID.String(), "the grant is written on the escaped host")
+	assert.Equal(t, "aa.com", got[0].Host)
 }
 
-// TestBrowserHostIdentityLabels covers the card-display matching: an
+// An unattended grant is shaped by the class's own slot declaration, exactly as
+// an approved one is: it carries the slot's occupancy and rebind, so GrantSlots
+// applies the same pinning to it. A class that does not declare the slot has no
+// grant relation to write, and derives nothing rather than something unpinned.
+func TestUnattendedBrowserSiteGrants_FollowTheClassSlotDeclaration(t *testing.T) {
+	toolboxes := []spiceboxv1alpha1.ResolvedBrowserToolbox{{
+		Name: "browser", Ref: "web",
+		Spec: spiceboxv1alpha1.BrowserToolboxSpec{
+			Access: spiceboxv1alpha1.BrowserAccess{
+				Mode:     "allowlist",
+				Identity: "web-creds",
+				Sites: []spiceboxv1alpha1.BrowserSite{
+					{Host: "aa.com", Unattended: true},
+					{Host: "bb.com", Unattended: true},
+				},
+			},
+		},
+	}}
+
+	t.Run("a multi-occupancy slot: every declared site, each its own grant", func(t *testing.T) {
+		got := UnattendedBrowserSiteGrants(toolboxes, browserActingClass("multi"))
+		require.Len(t, got, 2, "several sites may be granted at once and they add up")
+		for _, g := range got {
+			assert.Equal(t, "multi", g.Binding.Occupancy)
+			assert.Equal(t, "web", g.ToolboxRef)
+		}
+		assert.NotEqual(t, got[0].Binding.ResourceID, got[1].Binding.ResourceID, "each site is its own instance")
+	})
+
+	t.Run("a single-occupancy slot: the declaration is carried, not overridden", func(t *testing.T) {
+		got := UnattendedBrowserSiteGrants(toolboxes, browserActingClass(""))
+		require.Len(t, got, 2)
+		for _, g := range got {
+			assert.Empty(t, g.Binding.Occupancy, "an unset occupancy is single to GrantSlots, which then refuses a second site")
+		}
+	})
+
+	t.Run("a class that declares no web_host slot derives nothing", func(t *testing.T) {
+		assert.Empty(t, UnattendedBrowserSiteGrants(toolboxes, &spiceboxv1alpha1.AgentClass{}))
+		assert.Empty(t, UnattendedBrowserSiteGrants(toolboxes, nil))
+	})
+}
+
+// TestBrowserSlotActingIdentities covers the card-display matching: an
 // EffectiveSite host whose host matches a catalog login's Hosts pattern
 // (suffix-by-label or exact) resolves to that login's Label; a host with no
 // match is simply absent.
-func TestBrowserHostIdentityLabels(t *testing.T) {
+func TestBrowserSlotActingIdentities(t *testing.T) {
 	toolboxes := []spiceboxv1alpha1.ResolvedBrowserToolbox{{
 		Name: "browser",
 		EffectiveSites: []spiceboxv1alpha1.BrowserEffectiveSite{
@@ -166,9 +227,10 @@ func TestBrowserHostIdentityLabels(t *testing.T) {
 			{ID: "l2", Label: "Beta Portal", Hosts: []spiceboxv1alpha1.BrowserLoginHost{{Host: "bb.com"}}},
 		},
 	}}
-	got := BrowserHostIdentityLabels(toolboxes)
+	got := BrowserSlotActingIdentities(toolboxes)[browserschema.WebHostType]
 	assert.Equal(t, "Acme SSO", got["aa.com"])
 	assert.Equal(t, "Beta Portal", got["sub.bb.com"], "non-exact login host matches a subdomain, mirroring browserpolicy.Match")
 	_, ok := got["cc.com"]
 	assert.False(t, ok, "a host with no matching login must be absent, not a guessed label")
+	assert.Nil(t, BrowserSlotActingIdentities(nil), "no toolbox, no entry for the type at all")
 }

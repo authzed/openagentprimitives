@@ -4,12 +4,13 @@ The author checks the API server cannot express. Each package registers a
 `ValidatingWebhook` handler at a path that must match the
 `ValidatingWebhookConfiguration` in `config/`.
 
-| Package                          | Guards                                                                                                     |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| [`agentsession/`](agentsession/) | Refuses a session **runner** rewriting AgentSession fields the operator and channelsd treat as authority   |
-| [`toolcall/`](toolcall/)         | Pins the runner's already-made authz decision so it cannot be tampered with between creation and execution |
-| [`settings/`](settings/)         | Denies specs that contradict the effective tiered settings, or that are not self-consistent                |
-| [`skill/`](skill/)               | Name / frontmatter validation and the provenance check, for `Skill` and `ClusterSkill`                     |
+| Package                              | Guards                                                                                                     |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| [`agentsession/`](agentsession/)     | Refuses a session **runner** rewriting AgentSession fields the operator and channelsd treat as authority   |
+| [`toolcall/`](toolcall/)             | Pins the runner's already-made authz decision so it cannot be tampered with between creation and execution |
+| [`settings/`](settings/)             | Denies specs that contradict the effective tiered settings, or that are not self-consistent                |
+| [`skill/`](skill/)                   | Name / frontmatter validation and the provenance check, for `Skill` and `ClusterSkill`                     |
+| [`browsertoolbox/`](browsertoolbox/) | **Mutating.** Records who marked each `BrowserToolbox` site unattended, from the authenticated requester   |
 
 ## Why a webhook and not CEL
 

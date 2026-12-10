@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -19,6 +20,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 )
 
 func TestParseNATSPort(t *testing.T) {
@@ -210,6 +212,43 @@ func TestBuildRunnerNetworkPolicy_SpiceDBPeerUsesOperatorLabel(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "runner egress must target SpiceDB by authzed.com/cluster-component=spicedb")
+}
+
+// The sandbox NetworkPolicy selects its pod by the session label, and the pod
+// is labelled by podspec.Build. A bundle session's name can pass the 63 bytes
+// a label value allows, where the pod carries a shortened value: the selector
+// must be that same value, or the pod runs under no policy at all.
+func TestBuildSandboxNetworkPolicy_SelectsTheLabelTheSandboxPodCarries(t *testing.T) {
+	cases := []struct {
+		name          string
+		bundleSession string
+	}{
+		{name: "short name: the name itself", bundleSession: "s1-code"},
+		{name: "63 bytes, the label limit: the name itself", bundleSession: strings.Repeat("a", 63)},
+		{name: "64 bytes: the shortened value", bundleSession: strings.Repeat("a", 64)},
+		{name: "longest reachable, 96 bytes: the shortened value", bundleSession: strings.Repeat("a", 63) + "-" + strings.Repeat("b", 32)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sbs := &spiceboxv1alpha1.SpiceboxSession{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.bundleSession, Namespace: "ns", UID: "u"},
+				Spec:       spiceboxv1alpha1.SpiceboxSessionSpec{Class: "demo-class"},
+			}
+			pod, err := podspec.Build(sbs, spiceboxv1alpha1.SpiceboxClassSpec{Image: "demo.invalid/sandbox:test"})
+			require.NoError(t, err)
+
+			np := agentsession.BuildSandboxNetworkPolicy(netpolSession("s1"), tc.bundleSession, spiceboxv1alpha1.NetworkModeNone)
+
+			require.Len(t, np.Spec.PodSelector.MatchLabels, 1)
+			for k, v := range np.Spec.PodSelector.MatchLabels {
+				assert.Empty(t, validation.IsValidLabelValue(v), "selector %s=%q must be a valid label value", k, v)
+				assert.Equal(t, pod.Labels[k], v, "the policy must select the value the pod is actually labelled with")
+			}
+			if len(tc.bundleSession) <= validation.LabelValueMaxLength {
+				assert.Equal(t, tc.bundleSession, np.Spec.PodSelector.MatchLabels[podspec.LabelSession])
+			}
+		})
+	}
 }
 
 func TestBuildSandboxNetworkPolicy(t *testing.T) {
@@ -504,4 +543,39 @@ func TestEnsureDetectorPod_PolicyIsStampedBeforeThePod(t *testing.T) {
 	assert.Equal(t, "create pod", order[1])
 	assert.Equal(t, "apply networkpolicy", order[0],
 		"server-side apply, like every ensure*NetworkPolicy sibling — Create-and-ignore-AlreadyExists never corrects a drifted policy")
+}
+
+// The browser pod's L3/L4 egress follows what the toolbox declares it may
+// reach. An allowlist with no site declares "nothing", and the policy must not
+// leave 80/443 open to the internet underneath a gate that refuses every host.
+func TestBuildBrowserNetworkPolicy_EgressFollowsDeclaredReach(t *testing.T) {
+	site := []spiceboxv1alpha1.BrowserEffectiveSite{{Host: "example.com", Source: "explicit"}}
+	cases := []struct {
+		name      string
+		mode      string
+		sites     []spiceboxv1alpha1.BrowserEffectiveSite
+		wantRules int
+	}{
+		{name: "allowlist with no site: no egress rule, so everything is denied", mode: "allowlist", wantRules: 0},
+		{name: "allowlist naming a site: DNS plus the coarse 80/443 rule", mode: "allowlist", sites: site, wantRules: 2},
+		{name: "blocklist with no site: everything is reachable, coarse rule kept", mode: "blocklist", wantRules: 2},
+		{name: "blocklist naming a site: coarse rule kept", mode: "blocklist", sites: site, wantRules: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := spiceboxv1alpha1.ResolvedBrowserToolbox{
+				Ref:            "web",
+				GatePort:       9223,
+				Spec:           spiceboxv1alpha1.BrowserToolboxSpec{Access: spiceboxv1alpha1.BrowserAccess{Mode: tc.mode}},
+				EffectiveSites: tc.sites,
+			}
+			np := agentsession.BuildBrowserNetworkPolicy(netpolSession("s1"), rt, testNetpolConfig())
+			require.NotNil(t, np)
+
+			assert.Len(t, np.Spec.Egress, tc.wantRules)
+			assert.Contains(t, np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress,
+				"the Egress policy type must stay set, or an empty rule list would mean unrestricted")
+			require.Len(t, np.Spec.Ingress, 1, "the runner can still reach the gate whatever the browser may reach")
+		})
+	}
 }

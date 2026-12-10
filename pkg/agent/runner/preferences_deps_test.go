@@ -49,17 +49,18 @@ type fakeApprovalHost struct {
 	// so a test can prove RequestCode take-and-clears exactly once (and only on an
 	// approval).
 	code         string
+	codeLost     bool
 	takeCodeCall int
 }
 
 // takeHumanStepCode satisfies the runner-local humanStepCodeHost capability so
 // RequestCode can read the typed code off the bound host, as it does from the real
 // *runnerHost. Take-and-clear, like the real one.
-func (f *fakeApprovalHost) takeHumanStepCode() string {
+func (f *fakeApprovalHost) takeHumanStepCode() (string, bool) {
 	f.takeCodeCall++
-	c := f.code
-	f.code = ""
-	return c
+	c, lost := f.code, f.codeLost
+	f.code, f.codeLost = "", false
+	return c, lost
 }
 
 func (f *fakeApprovalHost) PublishApproval(_ context.Context, ask pipeline.ApprovalAsk) (string, error) {

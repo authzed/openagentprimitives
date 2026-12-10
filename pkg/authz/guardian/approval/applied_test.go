@@ -20,37 +20,36 @@ func applied(category, outcome, outcomeText string) channelevents.InteractionApp
 	}
 }
 
-// TestFromApplied_LoginHumanStepCarriesResponseText is the C7 carrier crux: a
-// login_human_step approval that carries a free-text code (the human's typed
-// login code) delivers it on Decision.ResponseText — a GENUINE text field, not
-// smuggled through the closed OutcomeText/Action. This is the one thing the
-// confirm half never needed and the code half cannot work without.
-func TestFromApplied_LoginHumanStepCarriesResponseText(t *testing.T) {
+// A login_human_step approval for which the person also typed a code resumes
+// with the FACT that a code was supplied. The code is not on the applied
+// envelope at all (it is retained and shown to later readers), so nothing here
+// can carry it: the Orchestrator attaches it from its own live message.
+func TestFromApplied_LoginHumanStepCarriesOnlyThatAResponseWasSupplied(t *testing.T) {
 	pl := applied(categories.LoginHumanStep, channelevents.OutcomeApproved, "")
-	pl.ResponseText = "123456"
+	pl.ResponseSupplied = true
 
 	d, deliver, registered := approval.FromApplied(pl)
 
 	require.True(t, registered)
 	require.True(t, deliver)
 	assert.True(t, d.Approved, "the code path is an approval")
-	assert.Equal(t, "123456", d.ResponseText, "the typed code must ride back as free text")
+	assert.True(t, d.ResponseSupplied, "the waiter must learn a code was supplied")
+	assert.Empty(t, d.Response, "the applied envelope has no code to carry")
 	assert.Empty(t, d.Action, "the code must NOT be smuggled through the closed Action field")
 }
 
-// TestFromApplied_DeniedCodeCarriesNoText proves a denial drops the free text —
-// a declined code must not resume as approved and must carry nothing to type.
-func TestFromApplied_DeniedCodeCarriesNoText(t *testing.T) {
+// A denial resumes as not approved whatever else the envelope says.
+func TestFromApplied_DeniedCodeIsNotAnApproval(t *testing.T) {
 	pl := applied(categories.LoginHumanStep, channelevents.OutcomeDenied, "")
-	pl.ResponseText = "should-not-matter"
+	pl.ResponseSupplied = true
 
 	d, deliver, registered := approval.FromApplied(pl)
 
 	require.True(t, registered)
 	require.True(t, deliver)
 	assert.False(t, d.Approved, "a denial is not an approval")
-	// The runner's RequestCode only reads the code on an approval, so even a
-	// (malformed) denial that carried text never reaches the page.
+	// The runner's RequestCode only reads a code on an approval, so a denial
+	// never types anything into the page.
 }
 
 // The guard that was missing. Every category the runner blocks on must resume

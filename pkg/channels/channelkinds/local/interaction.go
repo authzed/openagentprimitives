@@ -102,7 +102,7 @@ func (s *interactionSender) screenshotURL(ctx context.Context, sess channelkinds
 			return ""
 		}
 		sessionRef := sess.Namespace + "/" + sess.Name
-		url, err := s.minter.MintArtifactViewLink(ref.ArtifactID, sessionRef, s.principal, "")
+		url, err := s.minter.MintArtifactViewLink(ref.ArtifactID, sessionRef, s.principal)
 		if err != nil {
 			log.FromContext(ctx).Info("local interaction sender: mint screenshot view link failed (best-effort, card still delivered)",
 				"session", sessionRef, "artifactID", ref.ArtifactID, "err", err.Error())

@@ -429,6 +429,13 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref stri
 	case outcome.Denied:
 		return errResult("request_human_step: the person declined to provide the code")
 	case outcome.Approved:
+		if outcome.CodeLost {
+			// The person answered, but the code was delivered once and this
+			// runner was not there to receive it. Nothing is typed. A login code
+			// is single-use and short-lived, so replaying it would not be valid
+			// even if it had been kept; the only way forward is a fresh one.
+			return errResult("request_human_step: the person provided a code, but it did not reach the browser (the session restarted while it was being delivered) and it was not kept; nothing was entered. Call request_human_step again to ask for a new code")
+		}
 		if outcome.Code == "" {
 			// Approved but no code supplied — fail closed rather than type nothing
 			// and report success.
@@ -520,6 +527,14 @@ func (t *browserTool) navigateTo(ctx context.Context, rawURL string) agenttool.R
 			return e
 		}
 		if navErrText != "" {
+			if isProxyUnreachable(navErrText) {
+				// Chrome never reached its egress gate, so no host was judged at
+				// all. Calling this a policy refusal would send the agent and the
+				// user looking for a rule that does not exist.
+				out = errResult("navigation failed: browser toolbox %s could not reach its egress gate (%s); this is a browser fault, not a policy decision about %s",
+					t.rtName, navErrText, host)
+				return nil
+			}
 			if isProxyDenial(navErrText) {
 				// A host in the (possibly redirected) chain was denied by the
 				// gate's egress proxy. Name the real blocked host when the
@@ -1335,9 +1350,21 @@ func paginate(s string, limit int) []string {
 
 // isProxyDenial reports whether a Chrome navigation errorText is a gate/proxy
 // refusal (a CONNECT the gate denied, or a proxy error), as opposed to an
-// ordinary load failure.
+// ordinary load failure. A gate Chrome could not connect to at all refused
+// nothing, so it is not one (see isProxyUnreachable).
 func isProxyDenial(errText string) bool {
+	if isProxyUnreachable(errText) {
+		return false
+	}
 	return strings.Contains(errText, "ERR_TUNNEL_CONNECTION_FAILED") || strings.Contains(errText, "ERR_PROXY")
+}
+
+// isProxyUnreachable reports whether a Chrome navigation errorText says the
+// connection to the egress gate itself failed: the gate is down or not
+// listening where Chrome was told to find it. That is an infrastructure fault,
+// and reporting it as a policy refusal names a rule that never fired.
+func isProxyUnreachable(errText string) bool {
+	return strings.Contains(errText, "ERR_PROXY_CONNECTION_FAILED")
 }
 
 // resolveHref resolves a possibly-relative href against the current page URL.

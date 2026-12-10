@@ -58,28 +58,31 @@ func TestLoginHumanStepDecisionHandler_CarriesCodeOnApproveDropsOnDeny(t *testin
 	h, ok := channelinteractions.HandlerFor(categories.LoginHumanStep)
 	require.True(t, ok)
 
-	t.Run("approve carries the typed code as free text", func(t *testing.T) {
+	t.Run("approve passes the typed code on as the response", func(t *testing.T) {
 		out, err := h(context.Background(), channelinteractions.Decision{
 			Payload: channelevents.InteractionDecisionPayload{
 				Category: categories.LoginHumanStep, RequestRef: "req-1",
-				ActionID: "approve", ResponseText: "123456",
+				ActionID: "approve",
 			},
+			Response: "123456",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, channelevents.OutcomeApproved, out.Result)
-		assert.Equal(t, "123456", out.ResponseText, "the typed code must ride ResponseText to the runner")
+		assert.Equal(t, "123456", out.Response, "the typed code is handed to the pipe to deliver to the runner")
 		assert.Empty(t, out.OutcomeText, "the code must NOT be smuggled through the closed OutcomeText")
+		assert.Empty(t, out.Reason, "nor through the reason, which every surface renders")
 	})
 
 	t.Run("deny drops the code", func(t *testing.T) {
 		out, err := h(context.Background(), channelinteractions.Decision{
 			Payload: channelevents.InteractionDecisionPayload{
 				Category: categories.LoginHumanStep, RequestRef: "req-1",
-				ActionID: "deny", ResponseText: "123456",
+				ActionID: "deny",
 			},
+			Response: "123456",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, channelevents.OutcomeDenied, out.Result)
-		assert.Empty(t, out.ResponseText, "a declined card must carry no code to type")
+		assert.Empty(t, out.Response, "a declined card must carry no code to type")
 	})
 }

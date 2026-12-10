@@ -17,6 +17,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/directcred"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 )
 
 // browserToolboxSpec builds a minimal BrowserToolboxSpec for tests.
@@ -332,4 +333,32 @@ func TestBuildBrowserPod_EmptyImageRef_Errors(t *testing.T) {
 	rt := resolvedBrowserToolbox("web", browserToolboxSpec("allowlist"))
 	_, err := agentsession.BuildBrowserPod(sess, rt, "", cloud.BrowserChromeSandbox{})
 	require.Error(t, err)
+}
+
+// A delegated child's session name embeds its parent's, so "<session>-browser-
+// <ref>" passes 63 bytes with ordinary names. The kubelet would truncate the
+// hostname it derives from that; the pod must carry one that is its own.
+func TestBuildBrowserPod_LongNameGetsADNSLabelHostname(t *testing.T) {
+	sess := sessForPod("subreq-chat-fixture-agent-0123abcd-x7k2p-child")
+	rt := resolvedBrowserToolbox("fixture-web", browserToolboxSpec("allowlist"))
+
+	pod, err := agentsession.BuildBrowserPod(sess, rt, "ghcr.io/x/browser:v1", cloud.BrowserChromeSandbox{})
+	require.NoError(t, err)
+
+	require.Greater(t, len(pod.Name), 63, "fixture pod name must be over the hostname limit")
+	assert.Equal(t, podspec.HostnameFor(pod.Name), pod.Spec.Hostname)
+	assert.LessOrEqual(t, len(pod.Spec.Hostname), 63)
+	assert.Equal(t, pod.Spec.Hostname, pod.Labels[spiceboxv1alpha1.LabelPodHostname],
+		"the pod must be selectable by the hostname it boots under")
+	assert.Equal(t, pod.Name, pod.Annotations[spiceboxv1alpha1.AnnotationPodHostnameSource])
+}
+
+func TestBuildBrowserPod_ShortNameLeavesHostnameToTheKubelet(t *testing.T) {
+	pod, err := agentsession.BuildBrowserPod(sessForPod("s1"),
+		resolvedBrowserToolbox("web", browserToolboxSpec("allowlist")), "ghcr.io/x/browser:v1", cloud.BrowserChromeSandbox{})
+	require.NoError(t, err)
+
+	assert.Empty(t, pod.Spec.Hostname)
+	assert.NotContains(t, pod.Labels, spiceboxv1alpha1.LabelPodHostname)
+	assert.NotContains(t, pod.Annotations, spiceboxv1alpha1.AnnotationPodHostnameSource)
 }

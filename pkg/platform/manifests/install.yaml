@@ -42,6 +42,196 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
+  name: accesstokens.agentprimitives.authzed.com
+spec:
+  group: agentprimitives.authzed.com
+  names:
+    categories:
+    - authzed
+    - spicebox
+    kind: AccessToken
+    listKind: AccessTokenList
+    plural: accesstokens
+    shortNames:
+    - atok
+    singular: accesstoken
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.owner
+      name: Owner
+      type: string
+    - jsonPath: .spec.clientName
+      name: Client
+      type: string
+    - jsonPath: .spec.expiresAt
+      name: Expires
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AccessToken is the AUTHENTICATION record for one inbound delegated
+          credential minted at OAuth consent: hash → token identity, plus display
+          metadata and expiry. It deliberately carries NO role and NO scope — the
+          authorization truth lives entirely in SpiceDB on accesstoken:<name>
+          (see pkg/authz/spicedb/schema/schema.zed). Deleting this object is
+          revocation: the finalizer removes the SpiceDB tuples.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AccessTokenSpec is written once, by the mint path, and never changes:
+              every field is immutable. tokenHash and owner are the credential's
+              identity. expiresAt is mirrored by the SpiceDB tuples' expiration trait at
+              mint, so an edit would only make the two disagree — extending it keeps the
+              bearer authenticating after its grant is gone, shortening it has the
+              controller delete the token early. clientName and clientID are the record
+              of who the token was issued to, shown to the admin deciding whether to
+              revoke it. To change any of them, revoke the token and mint another.
+            properties:
+              clientID:
+                description: ClientID is the OAuth client the token was issued to.
+                type: string
+              clientName:
+                description: ClientName is the DCR-supplied display name, sanitized
+                  at mint.
+                type: string
+              expiresAt:
+                description: |-
+                  ExpiresAt is when the token stops authenticating. The SpiceDB tuples
+                  carry the same instant via the expiration trait; this copy gates the
+                  authentication (hash-lookup) step without a SpiceDB round trip.
+                format: date-time
+                type: string
+              owner:
+                description: Owner is the canonical user id the token acts as.
+                minLength: 1
+                type: string
+              tokenHash:
+                description: |-
+                  TokenHash is hex(sha256(bearer value)). The value itself is never
+                  stored server-side.
+                pattern: ^[0-9a-f]{64}$
+                type: string
+            required:
+            - expiresAt
+            - owner
+            - tokenHash
+            type: object
+            x-kubernetes-validations:
+            - message: tokenHash is immutable
+              rule: self.tokenHash == oldSelf.tokenHash
+            - message: owner is immutable
+              rule: self.owner == oldSelf.owner
+            - message: expiresAt is immutable
+              rule: self.expiresAt == oldSelf.expiresAt
+            - message: 'clientName is immutable: it cannot be added, removed or changed
+                after create'
+              rule: has(self.clientName) == has(oldSelf.clientName) && (!has(self.clientName)
+                || self.clientName == oldSelf.clientName)
+            - message: 'clientID is immutable: it cannot be added, removed or changed
+                after create'
+              rule: has(self.clientID) == has(oldSelf.clientID) && (!has(self.clientID)
+                || self.clientID == oldSelf.clientID)
+          status:
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              lastUsedAt:
+                description: |-
+                  LastUsedAt is observation, controller-owned, updated on meaningful
+                  change only (not every request).
+                format: date-time
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
   name: agentclasses.agentprimitives.authzed.com
 spec:
   group: agentprimitives.authzed.com
@@ -732,6 +922,30 @@ spec:
                           - dynamic
                           - frozen
                           type: string
+                        occupancy:
+                          default: single
+                          description: |-
+                            Occupancy decides how many instances may occupy this slot at once.
+
+                            single (default): at most one instance occupies the slot for the
+                            session's life, recorded as a non-expiring slot_pin relationship. A
+                            bind to a DIFFERENT instance is refused rather than silently added.
+                            A second permission on the SAME instance, and a re-grant of the same
+                            instance after its grants expired, are not drift and still bind.
+
+                            multi: the slot binds a set; each addition is gated as it is today.
+                            No pin is written.
+
+                            UPGRADE NOTE. Before this field existed every slot behaved as multi, and a
+                            class written then has no occupancy set, so the apiserver now defaults it
+                            to single. A slot listing two or more defaults is then refused
+                            (SlotDeclarationInvalid), and a thread seed or trigger binding several
+                            instances of one type is refused rather than binding them all. Set
+                            occupancy: multi on such slots before upgrading.
+                          enum:
+                          - single
+                          - multi
+                          type: string
                         permission:
                           minLength: 1
                           pattern: ^[a-z][a-z0-9_]*$
@@ -758,6 +972,21 @@ spec:
                             type: string
                           type: array
                           x-kubernetes-list-type: atomic
+                        rebind:
+                          default: approval
+                          description: |-
+                            Rebind decides what a bind to a DIFFERENT instance does on a filled
+                            single-occupancy slot. Meaningful only when occupancy is single
+                            (as triggerInstance is meaningful only with fillFrom "trigger").
+
+                            approval (default): refused, and the refusal names the route — an
+                            approved plan amendment naming the new instance moves the pin and
+                            revokes the old instance's grants.
+                            never: refused unconditionally; retargeting requires a new session.
+                          enum:
+                          - approval
+                          - never
+                          type: string
                         requires:
                           description: |-
                             Requires are predicates over the facts a candidate arrived with, all of
@@ -1055,6 +1284,30 @@ spec:
                       - dynamic
                       - frozen
                       type: string
+                    occupancy:
+                      default: single
+                      description: |-
+                        Occupancy decides how many instances may occupy this slot at once.
+
+                        single (default): at most one instance occupies the slot for the
+                        session's life, recorded as a non-expiring slot_pin relationship. A
+                        bind to a DIFFERENT instance is refused rather than silently added.
+                        A second permission on the SAME instance, and a re-grant of the same
+                        instance after its grants expired, are not drift and still bind.
+
+                        multi: the slot binds a set; each addition is gated as it is today.
+                        No pin is written.
+
+                        UPGRADE NOTE. Before this field existed every slot behaved as multi, and a
+                        class written then has no occupancy set, so the apiserver now defaults it
+                        to single. A slot listing two or more defaults is then refused
+                        (SlotDeclarationInvalid), and a thread seed or trigger binding several
+                        instances of one type is refused rather than binding them all. Set
+                        occupancy: multi on such slots before upgrading.
+                      enum:
+                      - single
+                      - multi
+                      type: string
                     permission:
                       minLength: 1
                       pattern: ^[a-z][a-z0-9_]*$
@@ -1081,6 +1334,21 @@ spec:
                         type: string
                       type: array
                       x-kubernetes-list-type: atomic
+                    rebind:
+                      default: approval
+                      description: |-
+                        Rebind decides what a bind to a DIFFERENT instance does on a filled
+                        single-occupancy slot. Meaningful only when occupancy is single
+                        (as triggerInstance is meaningful only with fillFrom "trigger").
+
+                        approval (default): refused, and the refusal names the route — an
+                        approved plan amendment naming the new instance moves the pin and
+                        revokes the old instance's grants.
+                        never: refused unconditionally; retargeting requires a new session.
+                      enum:
+                      - approval
+                      - never
+                      type: string
                     requires:
                       description: |-
                         Requires are predicates over the facts a candidate arrived with, all of
@@ -1754,6 +2022,103 @@ spec:
                   kubebuilder:validation:items:Enum to an array value, found object"), so
                   the AgentClass controller is the one authority on what a valid value is.
                 type: object
+              subagentSelector:
+                description: |-
+                  SubagentSelector adds to the roster every AgentClass in this namespace
+                  whose labels match, alongside the names in subagents. It is how a "front
+                  door" agent reaches specialists that were added after it was written:
+                  labelling a class (by convention
+                  agentprimitives.authzed.com/delegable: "true") is the specialist's half
+                  of the opt-in, and the selector is the front door's half.
+
+                  The effective roster is subagents plus the matches, minus this class
+                  itself, so a front door carrying the label it selects on is not a
+                  self-cycle. Every check that reads a roster reads the effective one:
+                  the admission DAG check, and at delegation time membership, the mode
+                  ceiling and the graph, which the SubagentRequest controller re-resolves
+                  live rather than trusting status.
+
+                  An empty selector would match every class in the namespace and is
+                  refused (Valid=False/RosterInvalid): delegation to everything is not a
+                  roster. So is a selector with no positive requirement. It must carry at
+                  least one matchLabels entry or one In or Exists expression, because
+                  NotIn and DoesNotExist alone match classes that were never labelled,
+                  and a class joins a roster only by carrying a label.
+
+                  Whoever may label an AgentClass in this namespace can add to this
+                  class's roster, and each match's displayName and description (both
+                  truncated) reach this class's agent as part of its instructions. Select
+                  only on a label that only people you trust can set on an AgentClass in
+                  this namespace.
+
+                  A matched class carries no digest pin. When settings require pinned
+                  delegation, delegation to a selector-only member is refused, the member
+                  is left off status.resolvedSubagents, and the class reports
+                  SubagentSelectorEffective=False.
+                properties:
+                  modes:
+                    description: |-
+                      Modes widens the delegation-mode ceiling for every matched class,
+                      exactly as a subagentModes entry does for one named class: single_turn
+                      is always permitted and needs no entry; every other mode must be listed.
+                      A class that is both named in subagents and matched here is permitted
+                      the union of the two.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  selector:
+                    description: |-
+                      Selector matches AgentClass labels in this class's namespace. Must not
+                      be empty, and must include at least one matchLabels entry or one In or
+                      Exists expression.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - selector
+                type: object
               subagents:
                 description: |-
                   Subagents is the closed set of AgentClass names this class may delegate
@@ -1775,6 +2140,10 @@ spec:
                   the SubagentRequest controller verifies the pin matches at delegation time.
                   Only a properly formed @sha256:<64 hex> suffix is recognized as a pin;
                   anything else stays part of the literal name (and the pattern below refuses it).
+
+                  When settings require pinned delegation, delegation to an entry without
+                  a pin is refused. The entry stays on status.resolvedSubagents, and the
+                  class reports SubagentsPinned=False naming the unpinned entries.
                 items:
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$
                   type: string
@@ -3966,6 +4335,49 @@ spec:
                   type: object
                 type: array
                 x-kubernetes-list-type: atomic
+              resolvedSubagents:
+                description: |-
+                  ResolvedSubagents publishes this class's effective delegation roster
+                  (spec.subagents plus spec.subagentSelector matches), with each member's
+                  description and permitted modes, sorted by name. An OBSERVATION the
+                  runner renders into the delegating agent's prompt so it knows whom it
+                  may delegate to. Members that can never be delegated to are omitted:
+                  identityMode ask or dynamic, and, when settings require digest-pinned
+                  delegation, any member reached only through the selector. Delegation
+                  itself never trusts this list:
+                  the SubagentRequest controller re-resolves the roster live.
+                items:
+                  description: |-
+                    ResolvedSubagent is one member of a class's effective roster, as the
+                    AgentClass controller last resolved it. An OBSERVATION: the controller owns
+                    it, and the delegating agent's prompt is built from it.
+                  properties:
+                    description:
+                      description: Description is the member's spec.description, when
+                        set.
+                      type: string
+                    displayName:
+                      description: DisplayName is the member's spec.displayName, when
+                        set.
+                      type: string
+                    modes:
+                      description: |-
+                        Modes are the delegation modes this class may use with the member,
+                        single_turn first.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name is the member AgentClass's name, the value
+                        the delegate tool takes.
+                      type: string
+                  required:
+                  - modes
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               userlessInput:
                 description: |-
                   UserlessInput reports whether a session of this class can be BORN with no
@@ -4749,6 +5161,12 @@ spec:
               a rule that only refuses REMOVING parent still lets it be repointed at a
               different session, which silently moves a running session's approval and
               transcript-read standing to a different set of humans.
+
+              forkedFrom is pinned harder than parent: it may be neither added, removed nor
+              repointed after create, because only the operator's fork path sets it, and
+              only at create (BuildChildSession). A field-level rule cannot express this —
+              it never runs when the field is absent on either side — hence the spec-level
+              transition rule comparing presence as well as value.
             properties:
               agentIdentity:
                 description: |-
@@ -4821,11 +5239,33 @@ spec:
               forkedFrom:
                 description: |-
                   ForkedFrom names the prior AgentSession (same namespace) this
-                  session was forked from via Restart-from-here. Immutable.
+                  session was forked from via Restart-from-here. Immutable after
+                  create (CEL rule on AgentSessionSpec). Whoever creates the CR picks
+                  the value and nothing verifies that the named session exists, so it
+                  must never gate anything security-relevant.
                   Distinct from ChannelBinding.InheritFrom (set on auto-inherit
                   after archive); ForkedFrom is set on explicit user-triggered
                   restart.
                 type: string
+              goalExecution:
+                description: GoalExecution binds an operator-created root session
+                  to a durable claim.
+                properties:
+                  consentDigest:
+                    type: string
+                  goalID:
+                    type: string
+                  goalRevision:
+                    format: int64
+                    type: integer
+                  occurrenceID:
+                    type: string
+                required:
+                - consentDigest
+                - goalID
+                - goalRevision
+                - occurrenceID
+                type: object
               inputChannel:
                 description: |-
                   InputChannel records the channel-driven origin — the Channel
@@ -4896,6 +5336,13 @@ spec:
                 - name
                 - natsSubjectPrefix
                 type: object
+              openingSummary:
+                description: |-
+                  OpeningSummary optionally replaces the initial instruction bubble with a
+                  readable summary and a control to inspect the exact inline instructions.
+                  Intended for asynchronously created sessions. Render as plain text.
+                maxLength: 2000
+                type: string
               outputChannel:
                 description: |-
                   OutputChannel records the Channel the session's outbound
@@ -5018,6 +5465,13 @@ spec:
             x-kubernetes-validations:
             - message: spec.parent is immutable once set
               rule: '!has(oldSelf.parent) || (has(self.parent) && self.parent == oldSelf.parent)'
+            - message: 'spec.forkedFrom is immutable: it cannot be added, removed
+                or changed after create'
+              rule: has(self.forkedFrom) == has(oldSelf.forkedFrom) && (!has(self.forkedFrom)
+                || self.forkedFrom == oldSelf.forkedFrom)
+            - message: openingSummary requires inline instructions
+              rule: '!has(self.openingSummary) || size(self.openingSummary) == 0 ||
+                (has(self.prompt.inline) && size(self.prompt.inline) > 0)'
           status:
             properties:
               activeWidgets:
@@ -6685,6 +7139,17 @@ spec:
                 - reportSessionCost
                 - requireSubagentDigestPins
                 type: object
+              enforcedMaxDuration:
+                description: |-
+                  EnforcedMaxDuration is the budget.maxDuration the CURRENT runner pod is
+                  enforcing, written alongside runDuration. The runner reads its budget
+                  from status.effectiveSettings once at pod start, while the operator
+                  re-resolves effectiveSettings every reconcile, so the two diverge after a
+                  class or session budget edit. The operator's run-duration backstop
+                  compares runDuration against THIS value, the cap the runner actually
+                  holds, so a lowered class cap cannot fail a healthy session mid-run.
+                  Absent when the runner enforces no maxDuration.
+                type: string
               estimatedCost:
                 description: |-
                   EstimatedCost is the best-effort end-of-session USD cost estimate.
@@ -6692,8 +7157,12 @@ spec:
                 properties:
                   amountMicroUSD:
                     description: |-
-                      AmountMicroUSD is the session total in micro-USD (1e-6 USD); 0 and
-                      meaningless when PricingKnown is false.
+                      AmountMicroUSD is the SESSION total in micro-USD (1e-6 USD), accumulated
+                      across every pod that served the session: the sum of PerPod amounts. When
+                      PricingKnown is false, at least one served MODEL (in some pod) had no rate,
+                      so this is a LOWER BOUND on spend (the components that could be priced),
+                      not the full session cost — it is no longer necessarily 0, because
+                      provider-reported tool cost is always priced.
                     format: int64
                     type: integer
                   asOf:
@@ -6702,10 +7171,11 @@ spec:
                     type: string
                   byModel:
                     description: |-
-                      ByModel breaks the total down per actually-served model, so a session
-                      that fell back or auto-routed across models shows where the spend went
-                      instead of one blended total under the configured model. Empty when the
-                      runner reported no per-model usage; AmountMicroUSD and PricingKnown are
+                      ByModel breaks the total down per actually-served model, MERGED across
+                      every pod (summed per model display id), so a session that fell back or
+                      auto-routed across models — or ran across a reap/wake — shows where the
+                      spend went instead of one blended total under the configured model. Empty
+                      when no pod reported per-model usage; AmountMicroUSD and PricingKnown are
                       then the sole source of truth.
                     items:
                       description: ModelCostBucket is one served model's slice of
@@ -6745,6 +7215,54 @@ spec:
                       type: object
                     type: array
                     x-kubernetes-list-type: atomic
+                  byTool:
+                    description: |-
+                      ByTool breaks out the cost of inner interactive toolkits (e.g. a `claude`
+                      Claude Code sub-run's own provider-reported spend) a session drove, MERGED
+                      across every pod (summed per tool). These are ADDED to AmountMicroUSD
+                      alongside ByModel — a session's total is model spend plus tool spend. Empty
+                      when no interactive toolkit reported a cost.
+                    items:
+                      description: ToolCostBucket is one interactive toolkit's slice
+                        of a session's cost.
+                      properties:
+                        amountMicroUSD:
+                          description: |-
+                            AmountMicroUSD is this tool's provider-reported cost, summed across its
+                            invocations, in micro-USD (1e-6 USD). Negative reports are excluded from
+                            the sum (see Anomalous).
+                          format: int64
+                          type: integer
+                        anomalous:
+                          description: |-
+                            Anomalous is true when a negative (nonsensical) provider cost was reported
+                            for this tool. The tool is still recorded as seen, but the negative value
+                            is excluded from AmountMicroUSD and the session total — it signals "a cost
+                            report here does not make sense" rather than silently dropping it.
+                          type: boolean
+                        pricingKnown:
+                          description: |-
+                            PricingKnown is true when AmountMicroUSD is a real cost — i.e. at least one
+                            non-negative cost tally was reported. False when none was reported (the
+                            amount is 0 and must not be shown as real spend) or every report was
+                            anomalous.
+                          type: boolean
+                        subscriptionEquivalent:
+                          description: |-
+                            SubscriptionEquivalent is true when this tool ran under a flat-rate
+                            subscription (toolkit CostTreatment=subscription-equivalent), so its
+                            AmountMicroUSD is an API-equivalent estimate, not money charged. The
+                            bucket is recorded and shown, but its amount is EXCLUDED from the session
+                            total / admind spend so it cannot inflate the figure or trip cost alerts.
+                          type: boolean
+                        tool:
+                          description: Tool is the outer tool name (e.g. "claude-oauth").
+                          type: string
+                      required:
+                      - tool
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
                   currency:
                     description: Currency is the ISO code the amount is denominated
                       in ("USD").
@@ -6752,10 +7270,139 @@ spec:
                   model:
                     description: Model is the configured model the session ran under.
                     type: string
+                  perPod:
+                    description: |-
+                      PerPod is the per-pod cost SOURCE OF TRUTH: one entry per pod that served
+                      the session (keyed by pod name), each carrying that pod's own total and
+                      breakdown. The aggregate fields above are DERIVED from this list — the
+                      total is the sum of PerPod amounts, ByModel/ByTool are merged by key, and
+                      PricingKnown is the AND. Each pod upserts only its own entry, so cost
+                      ACCUMULATES across a reap/wake instead of a later pod's single-pod total
+                      replacing an earlier one. Empty only for a session no pod has costed yet.
+                    items:
+                      description: |-
+                        PerPodCost is one serving pod's slice of a session's cost — the per-pod
+                        source of truth the EstimatedSessionCost aggregate is derived from. A pod
+                        rewrites only its OWN entry (keyed by Pod), so the session total accumulates
+                        across pods rather than a later pod clobbering an earlier one.
+                      properties:
+                        amountMicroUSD:
+                          description: AmountMicroUSD is this pod's own total in micro-USD
+                            (model + tool).
+                          format: int64
+                          type: integer
+                        asOf:
+                          description: AsOf is when this pod last computed its estimate.
+                          format: date-time
+                          type: string
+                        byModel:
+                          description: ByModel is this pod's per-served-model breakdown.
+                          items:
+                            description: ModelCostBucket is one served model's slice
+                              of a session's cost estimate.
+                            properties:
+                              amountMicroUSD:
+                                description: |-
+                                  AmountMicroUSD is this bucket's share of the session cost, in
+                                  micro-USD (1e-6 USD): the provider-reported cost when available,
+                                  else tokens × the resolved per-model pricing table rate.
+                                format: int64
+                                type: integer
+                              inputTokens:
+                                description: InputTokens is this model's share of
+                                  prompt tokens.
+                                format: int64
+                                type: integer
+                              model:
+                                description: |-
+                                  Model is the served-model display id verbatim (provider/model, or a
+                                  provider-prefixed served model under routing) — never re-parsed here.
+                                type: string
+                              outputTokens:
+                                description: OutputTokens is this model's share of
+                                  completion tokens.
+                                format: int64
+                                type: integer
+                              pricingKnown:
+                                description: |-
+                                  PricingKnown is true when AmountMicroUSD is a real cost — either the
+                                  provider reported it directly, or the pricing table had a rate for
+                                  this model. False means AmountMicroUSD is 0 and must not be shown as
+                                  real spend (same no-fabrication contract as EstimatedSessionCost).
+                                type: boolean
+                            required:
+                            - model
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        byTool:
+                          description: ByTool is this pod's per-interactive-toolkit
+                            breakdown.
+                          items:
+                            description: ToolCostBucket is one interactive toolkit's
+                              slice of a session's cost.
+                            properties:
+                              amountMicroUSD:
+                                description: |-
+                                  AmountMicroUSD is this tool's provider-reported cost, summed across its
+                                  invocations, in micro-USD (1e-6 USD). Negative reports are excluded from
+                                  the sum (see Anomalous).
+                                format: int64
+                                type: integer
+                              anomalous:
+                                description: |-
+                                  Anomalous is true when a negative (nonsensical) provider cost was reported
+                                  for this tool. The tool is still recorded as seen, but the negative value
+                                  is excluded from AmountMicroUSD and the session total — it signals "a cost
+                                  report here does not make sense" rather than silently dropping it.
+                                type: boolean
+                              pricingKnown:
+                                description: |-
+                                  PricingKnown is true when AmountMicroUSD is a real cost — i.e. at least one
+                                  non-negative cost tally was reported. False when none was reported (the
+                                  amount is 0 and must not be shown as real spend) or every report was
+                                  anomalous.
+                                type: boolean
+                              subscriptionEquivalent:
+                                description: |-
+                                  SubscriptionEquivalent is true when this tool ran under a flat-rate
+                                  subscription (toolkit CostTreatment=subscription-equivalent), so its
+                                  AmountMicroUSD is an API-equivalent estimate, not money charged. The
+                                  bucket is recorded and shown, but its amount is EXCLUDED from the session
+                                  total / admind spend so it cannot inflate the figure or trip cost alerts.
+                                type: boolean
+                              tool:
+                                description: Tool is the outer tool name (e.g. "claude-oauth").
+                                type: string
+                            required:
+                            - tool
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        currency:
+                          description: Currency is the ISO code this pod's amount
+                            is denominated in ("USD").
+                          type: string
+                        pod:
+                          description: Pod is the serving pod's name (its HOSTNAME);
+                            the upsert key.
+                          type: string
+                        pricingKnown:
+                          description: |-
+                            PricingKnown is false when a model this pod served had no rate (this pod's
+                            amount is then a lower bound).
+                          type: boolean
+                      required:
+                      - pod
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
                   pricingKnown:
                     description: |-
-                      PricingKnown is false when the model had no price; the amount is then 0
-                      and must not be shown as a real cost.
+                      PricingKnown is false when a served model had no price in ANY contributing
+                      pod (the AND across PerPod). The amount is then a lower bound (priced
+                      components only), not the full cost. Tool buckets are always priced, so
+                      this tracks model-pricing coverage specifically.
                     type: boolean
                 type: object
               failureReason:
@@ -7332,10 +7979,10 @@ spec:
                 type: object
               resolvedBrowserToolboxes:
                 description: |-
-                  ResolvedBrowserToolboxes snapshots each referenced BrowserToolbox at
-                  session start, frozen for the session lifetime exactly like
-                  ResolvedSidecarToolboxes. Empty when AgentClass.spec.browserToolboxes
-                  is empty.
+                  ResolvedBrowserToolboxes is the operator's resolution of each referenced
+                  BrowserToolbox, rebuilt on every reconcile of the session rather than
+                  frozen at session start. Empty when AgentClass.spec.browserToolboxes is
+                  empty.
                 items:
                   description: |-
                     ResolvedBrowserToolbox snapshots one BrowserToolbox CR for a running
@@ -7486,7 +8133,8 @@ spec:
                         reason:
                           description: |-
                             Reason is the kubelet's terminal container Waiting reason, e.g.
-                            "CrashLoopBackOff" or "ImagePullBackOff".
+                            "CrashLoopBackOff" or "ImagePullBackOff", or "NotReadyDeadlineExceeded"
+                            for a pod that stayed not-Ready past the operator's deadline without one.
                           type: string
                       required:
                       - reason
@@ -7497,8 +8145,10 @@ spec:
                         AgentClassBrowserToolboxRef).
                       type: string
                     spec:
-                      description: Spec is the BrowserToolbox spec snapshot at session-start
-                        time.
+                      description: |-
+                        Spec is the BrowserToolbox spec as of the operator's last reconcile of
+                        this session. It follows edits to the BrowserToolbox; see that type for
+                        what a running session picks up and when.
                       properties:
                         access:
                           description: |-
@@ -7562,15 +8212,25 @@ spec:
                                   unattended:
                                     default: false
                                     description: |-
-                                      Unattended marks this site's web_host#act grant as operator-approved: the
-                                      AgentSession reconciler's runner writes the slot_grant_act relationship
-                                      for this host at session cold start, unconditionally, with no human
-                                      plan-gate card -- the operator's declaration of Unattended IS the
-                                      authorization, exactly as an approved card would be. A Phase C addition;
-                                      the third field-scoped XValidation rule on BrowserToolbox.Spec requires
-                                      access.mode=allowlist and access.identity whenever any site sets this, so
-                                      an unattended grant is always for a specific, bound-identity session and
-                                      never for a general-access (blocklist) browser.
+                                      Unattended grants the session act on this site without asking a person.
+                                      It removes the question and nothing else: at session start the runner
+                                      binds the grant through the same path an approved request uses, so the
+                                      AgentClass slot's occupancy, preconditions and expiry all apply to it,
+                                      only the sites that set this field are covered, and the grant is recorded
+                                      as an authorization decision naming this BrowserToolbox as what granted
+                                      it, and the person who marked the site unattended. That person is
+                                      captured at admission by the operator's webhook, from the requester the
+                                      API server authenticated, and kept in the
+                                      agentprimitives.authzed.com/unattended-marked-by annotation, which a
+                                      client cannot set. A site that is not granted this way (the slot refused it, say) is
+                                      asked about like any other. It covers access to the site only: a class
+                                      that requires an approved plan still requires one, and its plan gate asks
+                                      a person for a phase even when every site in it is unattended. The third
+                                      field-scoped XValidation rule on
+                                      BrowserToolbox.Spec requires access.mode=allowlist and access.identity
+                                      whenever any site sets this, so an unattended grant is always for a
+                                      specific, bound-identity session and never for a general-access
+                                      (blocklist) browser.
 
                                       The default marker below lands a structural default on every site, even
                                       one that omits the field entirely -- without it, the third XValidation
@@ -7623,9 +8283,41 @@ spec:
                       type: object
                     tokenHash:
                       description: |-
-                        TokenHash is a hash of the resolved per-session gate token; a change
-                        triggers pod replacement.
+                        TokenHash is a hash of the per-session gate token. The token is minted
+                        once per session and reused across reconciles and wakes, so this value
+                        does not change for the life of the session.
                       type: string
+                    unattendedSites:
+                      description: |-
+                        UnattendedSites are the sites spec.access.sites declares unattended, each
+                        with who marked it so, as the operator's admission webhook recorded on
+                        the BrowserToolbox. The runner names that person on the audit record of
+                        the grant it makes for the site.
+                      items:
+                        description: |-
+                          BrowserUnattendedSiteMark is one unattended site on a resolved browser
+                          toolbox and who marked it, carried to the runner on the session's status so
+                          the grant's audit record can name them.
+                        properties:
+                          host:
+                            description: Host is the site, as spec.access.sites names
+                              it.
+                            type: string
+                          markedBy:
+                            description: |-
+                              MarkedBy is the requester who marked it unattended, or empty when not
+                              recorded.
+                            type: string
+                          markedByKind:
+                            description: |-
+                              MarkedByKind classifies MarkedBy: user, serviceaccount or system. Empty
+                              when not recorded.
+                            type: string
+                        required:
+                        - host
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
                   required:
                   - name
                   - ref
@@ -7749,7 +8441,8 @@ spec:
                         reason:
                           description: |-
                             Reason is the kubelet's terminal container Waiting reason, e.g.
-                            "CrashLoopBackOff" or "ImagePullBackOff".
+                            "CrashLoopBackOff" or "ImagePullBackOff", or "NotReadyDeadlineExceeded"
+                            for a pod that stayed not-Ready past the operator's deadline without one.
                           type: string
                       required:
                       - reason
@@ -8191,6 +8884,24 @@ spec:
                                     enum:
                                     - session-only
                                     - required
+                                    type: string
+                                  typicalOccupancy:
+                                    description: |-
+                                      TypicalOccupancy says how many instances of this resource type a session
+                                      normally works with at once, in the vocabulary of a class slot's own
+                                      `occupancy`: `single` or `multi`. A statement about the RESOURCE (a
+                                      browser visits several sites; a review is of one pull request), not a
+                                      setting: the slot an AgentClass declares decides what is enforced.
+
+                                      It is advisory. Nothing is refused on it. An AgentClass whose slot is
+                                      `single` on a type declared `multi` here stays valid and carries a
+                                      SlotOccupancyFits=False condition saying a session reaches only one
+                                      instance at a time and how to change that, so the narrower choice is
+                                      visible instead of surprising at the second instance. Absent means the
+                                      type makes no claim and no slot is ever flagged.
+                                    enum:
+                                    - single
+                                    - multi
                                     type: string
                                 required:
                                 - name
@@ -9322,6 +10033,63 @@ spec:
                   gone. Diagnostic + drives the reap decision's "already slept" guard.
                 format: date-time
                 type: string
+              slotPins:
+                description: |-
+                  SlotPins is a DISPLAY-ONLY observation, one entry per single-occupancy
+                  resource type, mirroring the instance SpiceDB's slot_pin relation
+                  currently pins this session to. SpiceDB is the enforcement source of
+                  truth for single-occupancy pinning; nothing that authorizes a bind or a
+                  tool call reads this field. See SlotPin's doc comment for what writes
+                  it and what MovedBy/MovedAt mean.
+                items:
+                  description: |-
+                    SlotPin is a DISPLAY-ONLY mirror of one single-occupancy slot's current
+                    commitment — the instance SpiceDB's slot_pin relation pins the session to
+                    for ResourceType, written by authz.GrantSlots (via SlotPinner.EnsurePin) on
+                    a first bind and repointed by authz.BindApproved's move path
+                    (SlotPinner.MovePin) when an approved plan moves it.
+
+                    SpiceDB is the enforcement source of truth: the slot_pin tuple is what a
+                    tool-call Check and GrantSlots' own single-occupancy gate actually consult.
+                    Nothing that authorizes a bind or a call reads this field — it exists so
+                    `oap session show` and operator logs can see the commitment without a live
+                    SpiceDB read, and it can lag or be absent (e.g. no status writer wired)
+                    without changing what is actually enforced.
+                  properties:
+                    movedAt:
+                      description: |-
+                        MovedAt is when MovedBy's move landed on this pin. Empty for a pin that
+                        has only ever been first-filled.
+                      format: date-time
+                      type: string
+                    movedBy:
+                      description: |-
+                        MovedBy is the approval-record reference that authorized the most
+                        recent MOVE off a prior instance — empty for a pin that has only ever
+                        been first-filled. Populated only by the plan-gate approval path
+                        (pkg/agent/runner's narrowToApproved), from the plan-gate audit record
+                        that carried the approval: its PhaseKey, or PlanDigest+PhaseIndex when
+                        PhaseKey is unset on an older record.
+                      type: string
+                    resourceID:
+                      description: ResourceID is the instance ResourceType is currently
+                        pinned to.
+                      type: string
+                    resourceType:
+                      description: |-
+                        ResourceType is the slot's declared resource type, and the key
+                        UpsertSlotPin replaces by — a single-occupancy slot holds at most one
+                        instance per type for the session's life, so one entry per type is
+                        always the complete picture.
+                      type: string
+                  required:
+                  - resourceID
+                  - resourceType
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - resourceType
+                x-kubernetes-list-type: map
               startApprovalParkedAt:
                 description: |-
                   StartApprovalParkedAt is when the session entered AwaitingStartApproval
@@ -9396,6 +10164,17 @@ spec:
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: 'metadata.name must be at most 63 characters: a session''s name
+            is stamped as a label on its pods, claims and network policies, and a
+            label value cannot be longer'
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || self.metadata.name.size() <= 63
+        - message: 'metadata.name must not contain a dot: a session''s name is one
+            token of its message subjects and part of its authorization object id,
+            and neither admits one'
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || !self.metadata.name.contains('.')
     served: true
     storage: true
     subresources:
@@ -10390,7 +11169,8 @@ spec:
                       refused — every delegation target must be pinned name@sha256:<digest>
                       and match its installed bundle digest. Requirement semantics fold
                       downward: any tier may add the requirement; no lower tier can remove
-                      one set above it. nil/false ⇒ not required.
+                      one set above it. nil/false ⇒ not required. An AgentClass that names
+                      an unpinned entry while this is in force reports SubagentsPinned=False.
                     type: boolean
                   toolGuard:
                     description: |-
@@ -11421,10 +12201,14 @@ spec:
           sites it may reach and whether the LLM may act on the page or only read it.
 
           Namespaced. An AgentClass references it via AgentClassBrowserToolboxRef,
-          and the AgentSession reconciler snapshots the referenced spec into
-          status.resolvedBrowserToolboxes at session start (see
-          ResolvedBrowserToolbox), frozen for the session's lifetime exactly like a
-          SidecarToolbox.
+          and the AgentSession reconciler resolves the referenced spec into
+          status.resolvedBrowserToolboxes on every reconcile (see
+          ResolvedBrowserToolbox). The entry is not frozen at session start: an edit
+          to spec.access reaches a running session's browser, because the gate that
+          enforces the site policy reloads it. What a running session keeps is what
+          its runner built when the browser pod came up, namely which tools are
+          offered (spec.interaction) and the site list a tool checks before it asks
+          the gate. Those follow an edit the next time the pod is created.
 
           Phase A deliberately ships a narrow field subset: Access covers only an
           explicit allowlist/blocklist of sites (Task 1's pkg/tools/browserpolicy
@@ -11462,12 +12246,14 @@ spec:
               workshop_types.go:44-66 attaches its XValidation rules the same way, on
               the field, not the type.
               A Phase C rule, same reasoning as the two above: an `unattended` site's
-              web_host#act grant is written unconditionally at session start (C8, no
-              human card) for a bound identity's browsing session, so it needs both an
-              allowlist (a blocklist's "every site but these" shape has no per-site
-              standing to grant against) and a bound identity (there is no session
-              approver to ask if the binding is missing, and the grant is meant to
-              stand in for that identity's own sign-in).
+              web_host#act grant is bound at session start without asking a person,
+              for a bound identity's browsing session, so it needs both an allowlist (a
+              blocklist's "every site but these" shape names no site to grant) and a
+              bound identity (the grant stands in for that identity's own sign-in).
+              `has(self.access.sites)` comes first because sites is optional: a toolbox
+              with none (an allowlist fed only by its identity's sites, or one whose
+              last site was removed) has no such key, and without the guard the rule
+              errors instead of passing, which CEL treats as a refusal of the object.
               A Phase C (Task C9) rule, same field-scoped reasoning as the four above: an
               explicit state=persistent captures cookies + localStorage into a per-session
               Secret that survives reap, which is only legitimate for a credentialed
@@ -11539,15 +12325,25 @@ spec:
                         unattended:
                           default: false
                           description: |-
-                            Unattended marks this site's web_host#act grant as operator-approved: the
-                            AgentSession reconciler's runner writes the slot_grant_act relationship
-                            for this host at session cold start, unconditionally, with no human
-                            plan-gate card -- the operator's declaration of Unattended IS the
-                            authorization, exactly as an approved card would be. A Phase C addition;
-                            the third field-scoped XValidation rule on BrowserToolbox.Spec requires
-                            access.mode=allowlist and access.identity whenever any site sets this, so
-                            an unattended grant is always for a specific, bound-identity session and
-                            never for a general-access (blocklist) browser.
+                            Unattended grants the session act on this site without asking a person.
+                            It removes the question and nothing else: at session start the runner
+                            binds the grant through the same path an approved request uses, so the
+                            AgentClass slot's occupancy, preconditions and expiry all apply to it,
+                            only the sites that set this field are covered, and the grant is recorded
+                            as an authorization decision naming this BrowserToolbox as what granted
+                            it, and the person who marked the site unattended. That person is
+                            captured at admission by the operator's webhook, from the requester the
+                            API server authenticated, and kept in the
+                            agentprimitives.authzed.com/unattended-marked-by annotation, which a
+                            client cannot set. A site that is not granted this way (the slot refused it, say) is
+                            asked about like any other. It covers access to the site only: a class
+                            that requires an approved plan still requires one, and its plan gate asks
+                            a person for a phase even when every site in it is unattended. The third
+                            field-scoped XValidation rule on
+                            BrowserToolbox.Spec requires access.mode=allowlist and access.identity
+                            whenever any site sets this, so an unattended grant is always for a
+                            specific, bound-identity session and never for a general-access
+                            (blocklist) browser.
 
                             The default marker below lands a structural default on every site, even
                             one that omits the field entirely -- without it, the third XValidation
@@ -11606,8 +12402,8 @@ spec:
             - message: identitySites requires identity
               rule: '!self.access.identitySites || has(self.access.identity)'
             - message: an unattended site requires access.mode=allowlist and access.identity
-              rule: '!self.access.sites.exists(s, s.unattended) || (self.access.mode
-                == ''allowlist'' && has(self.access.identity))'
+              rule: '!has(self.access.sites) || !self.access.sites.exists(s, s.unattended)
+                || (self.access.mode == ''allowlist'' && has(self.access.identity))'
             - message: a persistent browser requires access.identity
               rule: '!has(self.state) || self.state != ''persistent'' || has(self.access.identity)'
           status:
@@ -11969,6 +12765,42 @@ spec:
                       true - so the one value a user reaches for when they DO want draft PRs
                       reviewed is the one value the field cannot hold. Same shape as
                       ChannelMetaagentSpec.Enabled in this file.
+                    type: boolean
+                  skipStacked:
+                    description: |-
+                      SkipStacked defers pull requests that are STACKED on another branch —
+                      whose base is not the repository's default branch, which is how a PR
+                      that depends on an earlier, still-open PR is opened. Nil means false,
+                      so a Channel written before this field existed keeps reviewing into
+                      every base branch; `oap channel create` writes `true` for a new one.
+
+                      When true, such a PR is not reviewed while it is stacked (opening it,
+                      pushing to it, or marking it ready all wait), and each deferred delivery
+                      leaves a queued check run on the PR saying what it is waiting for. It is
+                      reviewed when its base is changed to the default branch — an "edited"
+                      delivery, admitted without being listed in Events whenever Events lists
+                      any review action (opened, reopened, ready_for_review, synchronize). A
+                      retarget that arrives while the PR is a draft is dropped like any draft,
+                      so ready_for_review is admitted the same way when drafts are skipped. A
+                      renamed default branch moves every open PR and is indistinguishable from
+                      a retarget, so it re-reviews each, most finding their head commit
+                      already concluded.
+
+                      GitHub changes the base itself only when the PR it was stacked on
+                      merges AND that PR's branch is deleted, so pair this with the
+                      repository's "Automatically delete head branches" setting (or a
+                      stacking tool that retargets); otherwise, and when the lower PR is
+                      closed without merging, change the PR's base to the default branch by
+                      hand to start its review. Reviewing every PR of a ten-deep stack at
+                      once re-reviews each change in every PR above it, and starts a burst of
+                      sessions the cluster may not have room for.
+
+                      Leave it off for repositories that genuinely review into a non-default
+                      branch (release branches, long-lived integration branches): the check
+                      cannot tell those from a stack, and with it on they would never be
+                      reviewed. The same goes for the old default branch after the default is
+                      switched to a different branch: PRs still open against it are deferred
+                      until their base is changed.
                     type: boolean
                 required:
                 - appSlug
@@ -13260,7 +14092,8 @@ spec:
                       refused — every delegation target must be pinned name@sha256:<digest>
                       and match its installed bundle digest. Requirement semantics fold
                       downward: any tier may add the requirement; no lower tier can remove
-                      one set above it. nil/false ⇒ not required.
+                      one set above it. nil/false ⇒ not required. An AgentClass that names
+                      an unpinned entry while this is in force reports SubagentsPinned=False.
                     type: boolean
                   toolGuard:
                     description: |-
@@ -13966,6 +14799,51 @@ spec:
                 required:
                 - name
                 type: object
+              plugin:
+                description: |-
+                  Plugin is the Claude Code plugin this skill was published inside, when
+                  it was discovered at <plugin>/skills/<name>/SKILL.md next to a
+                  <plugin>/.claude-plugin/plugin.json. It carries the plugin's name and
+                  its agents/*.md, which the skill's instructions may dispatch by name and
+                  which a skill staged on its own would otherwise lack. A disk-based
+                  consumer that understands plugins (claudeshim) loads the skill as part
+                  of a plugin rebuilt from this; every other consumer ignores it. nil for a
+                  standalone skill, and for every skill of a source that set
+                  disablePluginAgents. See pkg/tools/skills/pluginlayout.
+                properties:
+                  agents:
+                    description: Agents are the plugin's agents/*.md definitions,
+                      verbatim.
+                    items:
+                      description: SkillPluginAgent is one agent definition file of
+                        a plugin.
+                      properties:
+                        content:
+                          description: Content is the file's full text, frontmatter
+                            included.
+                          type: string
+                        name:
+                          description: Name is the file stem (agents/<name>.md).
+                          maxLength: 64
+                          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]*$
+                          type: string
+                      required:
+                      - content
+                      - name
+                      type: object
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  name:
+                    description: Name is the plugin manifest's name.
+                    maxLength: 64
+                    pattern: ^[a-z0-9]+(-[a-z0-9]+)*$
+                    type: string
+                required:
+                - name
+                type: object
               repoInstructions:
                 description: |-
                   RepoInstructions is the repo-root agent-instructions file (AGENTS.md or
@@ -14233,6 +15111,13 @@ spec:
                 - namespace
                 - secretRef
                 type: object
+              disablePluginAgents:
+                description: |-
+                  DisablePluginAgents, when true, materializes every skill this source
+                  discovers as standalone, even one published inside a Claude Code plugin:
+                  no spec.plugin, so the plugin's agents are never captured from outside
+                  spec.subpath and never staged. Default (false) = enabled.
+                type: boolean
               disableRepoInstructions:
                 description: |-
                   DisableRepoInstructions, when true, stops this source from discovering and
@@ -15121,6 +16006,24 @@ spec:
                           enum:
                           - session-only
                           - required
+                          type: string
+                        typicalOccupancy:
+                          description: |-
+                            TypicalOccupancy says how many instances of this resource type a session
+                            normally works with at once, in the vocabulary of a class slot's own
+                            `occupancy`: `single` or `multi`. A statement about the RESOURCE (a
+                            browser visits several sites; a review is of one pull request), not a
+                            setting: the slot an AgentClass declares decides what is enforced.
+
+                            It is advisory. Nothing is refused on it. An AgentClass whose slot is
+                            `single` on a type declared `multi` here stays valid and carries a
+                            SlotOccupancyFits=False condition saying a session reaches only one
+                            instance at a time and how to change that, so the narrower choice is
+                            visible instead of surprising at the second instance. Absent means the
+                            type makes no claim and no slot is ever flagged.
+                          enum:
+                          - single
+                          - multi
                           type: string
                       required:
                       - name
@@ -17631,6 +18534,24 @@ spec:
                           - session-only
                           - required
                           type: string
+                        typicalOccupancy:
+                          description: |-
+                            TypicalOccupancy says how many instances of this resource type a session
+                            normally works with at once, in the vocabulary of a class slot's own
+                            `occupancy`: `single` or `multi`. A statement about the RESOURCE (a
+                            browser visits several sites; a review is of one pull request), not a
+                            setting: the slot an AgentClass declares decides what is enforced.
+
+                            It is advisory. Nothing is refused on it. An AgentClass whose slot is
+                            `single` on a type declared `multi` here stays valid and carries a
+                            SlotOccupancyFits=False condition saying a session reaches only one
+                            instance at a time and how to change that, so the narrower choice is
+                            visible instead of surprising at the second instance. Absent means the
+                            type makes no claim and no slot is ever flagged.
+                          enum:
+                          - single
+                          - multi
+                          type: string
                       required:
                       - name
                       - standing
@@ -18720,6 +19641,51 @@ spec:
                 required:
                 - name
                 type: object
+              plugin:
+                description: |-
+                  Plugin is the Claude Code plugin this skill was published inside, when
+                  it was discovered at <plugin>/skills/<name>/SKILL.md next to a
+                  <plugin>/.claude-plugin/plugin.json. It carries the plugin's name and
+                  its agents/*.md, which the skill's instructions may dispatch by name and
+                  which a skill staged on its own would otherwise lack. A disk-based
+                  consumer that understands plugins (claudeshim) loads the skill as part
+                  of a plugin rebuilt from this; every other consumer ignores it. nil for a
+                  standalone skill, and for every skill of a source that set
+                  disablePluginAgents. See pkg/tools/skills/pluginlayout.
+                properties:
+                  agents:
+                    description: Agents are the plugin's agents/*.md definitions,
+                      verbatim.
+                    items:
+                      description: SkillPluginAgent is one agent definition file of
+                        a plugin.
+                      properties:
+                        content:
+                          description: Content is the file's full text, frontmatter
+                            included.
+                          type: string
+                        name:
+                          description: Name is the file stem (agents/<name>.md).
+                          maxLength: 64
+                          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]*$
+                          type: string
+                      required:
+                      - content
+                      - name
+                      type: object
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  name:
+                    description: Name is the plugin manifest's name.
+                    maxLength: 64
+                    pattern: ^[a-z0-9]+(-[a-z0-9]+)*$
+                    type: string
+                required:
+                - name
+                type: object
               repoInstructions:
                 description: |-
                   RepoInstructions is the repo-root agent-instructions file (AGENTS.md or
@@ -18981,6 +19947,13 @@ spec:
                 - agentIdentity
                 - credential
                 type: object
+              disablePluginAgents:
+                description: |-
+                  DisablePluginAgents, when true, materializes every skill this source
+                  discovers as standalone, even one published inside a Claude Code plugin:
+                  no spec.plugin, so the plugin's agents are never captured from outside
+                  spec.subpath and never staged. Default (false) = enabled.
+                type: boolean
               disableRepoInstructions:
                 description: |-
                   DisableRepoInstructions, when true, stops this source from discovering and
@@ -20750,6 +21723,18 @@ spec:
               Conversion uses a JSON round-trip (ToToolkit), so this field set must stay
               byte-compatible with toolkit.Toolkit's JSON shape.
             properties:
+              costTreatment:
+                description: |-
+                  CostTreatment declares how this toolkit's provider-reported cost counts
+                  toward session spend. "metered" (default) is real billed money and counts;
+                  "subscription-equivalent" is a flat-rate estimate (e.g. a Claude Max OAuth
+                  run) that is recorded and shown but EXCLUDED from the session total, so it
+                  cannot inflate spend or trip cost alerts. Mirrors
+                  pkg/tools/toolspec/toolkit.Toolkit.CostTreatment.
+                enum:
+                - metered
+                - subscription-equivalent
+                type: string
               docs:
                 description: Docs is prose about the CLI, surfaced to authors.
                 type: string
@@ -21264,6 +22249,24 @@ spec:
                           enum:
                           - session-only
                           - required
+                          type: string
+                        typicalOccupancy:
+                          description: |-
+                            TypicalOccupancy says how many instances of this resource type a session
+                            normally works with at once, in the vocabulary of a class slot's own
+                            `occupancy`: `single` or `multi`. A statement about the RESOURCE (a
+                            browser visits several sites; a review is of one pull request), not a
+                            setting: the slot an AgentClass declares decides what is enforced.
+
+                            It is advisory. Nothing is refused on it. An AgentClass whose slot is
+                            `single` on a type declared `multi` here stays valid and carries a
+                            SlotOccupancyFits=False condition saying a session reaches only one
+                            instance at a time and how to change that, so the narrower choice is
+                            visible instead of surprising at the second instance. Absent means the
+                            type makes no claim and no slot is ever flagged.
+                          enum:
+                          - single
+                          - multi
                           type: string
                       required:
                       - name
@@ -22815,6 +23818,24 @@ spec:
                           enum:
                           - session-only
                           - required
+                          type: string
+                        typicalOccupancy:
+                          description: |-
+                            TypicalOccupancy says how many instances of this resource type a session
+                            normally works with at once, in the vocabulary of a class slot's own
+                            `occupancy`: `single` or `multi`. A statement about the RESOURCE (a
+                            browser visits several sites; a review is of one pull request), not a
+                            setting: the slot an AgentClass declares decides what is enforced.
+
+                            It is advisory. Nothing is refused on it. An AgentClass whose slot is
+                            `single` on a type declared `multi` here stays valid and carries a
+                            SlotOccupancyFits=False condition saying a session reaches only one
+                            instance at a time and how to change that, so the narrower choice is
+                            visible instead of surprising at the second instance. Absent means the
+                            type makes no claim and no slot is ever flagged.
+                          enum:
+                          - single
+                          - multi
                           type: string
                       required:
                       - name
@@ -24723,6 +25744,11 @@ spec:
                   deterministic hash of this value (see pkg/platform/identity/useridentity).
                 minLength: 1
                 type: string
+              suspended:
+                description: |-
+                  Suspended prevents future goal execution and stops active goal sessions.
+                  This field is controlled by the cluster administrator.
+                type: boolean
             required:
             - subject
             type: object
@@ -24768,6 +25794,12 @@ spec:
                       type: string
                     kind:
                       description: Kind is the channel kind, e.g. "slack".
+                      type: string
+                    realName:
+                      description: |-
+                        RealName is the user's full name as the channel records it (Slack's
+                        profile.real_name), when known. DisplayName is often a handle
+                        ("jdoe"); this is what a "name:" user reference matches against.
                       type: string
                   required:
                   - domain
@@ -26307,32 +27339,35 @@ rules:
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
-  - agentclasses
-  - agentidentities
-  - agentsessions
-  - agentuis
-  - channels
-  - clusterskills
-  - mcpservers
-  - sidecartoolboxes
-  - skills
-  - spiceboxsessions
-  - spiceboxtoolkits
-  - spiceboxtoolspecs
-  - subagentrequests
-  - toolcalls
-  - workshops
+  - accesstokens
   verbs:
-  - create
   - delete
   - get
   - list
-  - patch
   - update
   - watch
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
+  - accesstokens/finalizers
+  - agentsessions/finalizers
+  - artifactrenders/finalizers
+  - browsertoolboxes/finalizers
+  - credentialupdaterequests/finalizers
+  - publicendpoints/finalizers
+  - sidecartoolboxes/finalizers
+  - spiceboxsessions/finalizers
+  - spicedbbootstraps/finalizers
+  - toolcalls/finalizers
+  - useridentities/finalizers
+  - workshops/finalizers
+  - workspacesources/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - accesstokens/status
   - agentclasses/status
   - agentidentities/status
   - agentsessiongrants/status
@@ -26374,6 +27409,32 @@ rules:
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
+  - agentclasses
+  - agentidentities
+  - agentsessions
+  - agentuis
+  - channels
+  - clusterskills
+  - mcpservers
+  - sidecartoolboxes
+  - skills
+  - spiceboxsessions
+  - spiceboxtoolkits
+  - spiceboxtoolspecs
+  - subagentrequests
+  - toolcalls
+  - workshops
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
   - agentsessiongrants
   verbs:
   - create
@@ -26381,23 +27442,6 @@ rules:
   - list
   - update
   - watch
-- apiGroups:
-  - agentprimitives.authzed.com
-  resources:
-  - agentsessions/finalizers
-  - artifactrenders/finalizers
-  - browsertoolboxes/finalizers
-  - credentialupdaterequests/finalizers
-  - publicendpoints/finalizers
-  - sidecartoolboxes/finalizers
-  - spiceboxsessions/finalizers
-  - spicedbbootstraps/finalizers
-  - toolcalls/finalizers
-  - useridentities/finalizers
-  - workshops/finalizers
-  - workspacesources/finalizers
-  verbs:
-  - update
 - apiGroups:
   - agentprimitives.authzed.com
   resources:
@@ -26705,6 +27749,21 @@ rules:
   - agentidentities
   verbs:
   - get
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - accesstokens
+  verbs:
+  - create
+  - get
+  - list
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - accesstokens/status
+  verbs:
+  - update
+  - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -31482,6 +32541,46 @@ spec:
           name: update-graph
         name: config
 ---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentsession-finalizer.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConditions:
+  - expression: has(object.metadata.finalizers) && 'agentsession.agentprimitives.authzed.com/finalizer'
+      in object.metadata.finalizers && (request.operation == 'CREATE' || !has(oldObject.metadata.finalizers)
+      || !('agentsession.agentprimitives.authzed.com/finalizer' in oldObject.metadata.finalizers))
+    name: adds-agentsession-finalizer
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - agentprimitives.authzed.com
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - agentsessions
+  validations:
+  - expression: request.userInfo.username in [ 'system:serviceaccount:agentprimitives-system:spicebox-operator',
+      'system:serviceaccount:agentprimitives-system:spicebox-channelsd']
+    messageExpression: '''only the agentprimitives operator and channelsd may add
+      the agentsession.agentprimitives.authzed.com/finalizer finalizer; '' + request.userInfo.username
+      + '' may not. Create the AgentSession without it and the operator adds it after
+      sweeping stale slot grants.'''
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-finalizer.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-finalizer.agentprimitives.authzed.com
+  validationActions:
+  - Deny
+---
 apiVersion: agentprimitives.authzed.com/v1alpha1
 kind: SpiceboxToolchain
 metadata:
@@ -31631,6 +32730,27 @@ spec:
       app.kubernetes.io/name: spicebox-webd
   policyTypes:
   - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bootstrap
+  namespace: agentprimitives-system
+spec:
+  egress:
+  - ports:
+    - port: 443
+      protocol: TCP
+    - port: 6443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spicebox-bootstrap
+  policyTypes:
+  - Egress
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -32014,6 +33134,77 @@ spec:
       app.kubernetes.io/name: spicebox-webd
   policyTypes:
   - Ingress
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: spicebox-browsertoolbox-unattended
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    caBundle: ""
+    service:
+      name: spicebox-webhook
+      namespace: agentprimitives-system
+      path: /mutate-browsertoolbox-unattended
+      port: 443
+  failurePolicy: Fail
+  matchConditions:
+  - expression: (has(object.spec) && has(object.spec.access) && has(object.spec.access.sites)
+      && object.spec.access.sites.exists(s, has(s.unattended) && s.unattended)) ||
+      (has(object.metadata.annotations) && 'agentprimitives.authzed.com/unattended-marked-by'
+      in object.metadata.annotations)
+    name: touches-unattended
+  name: unattended.browsertoolbox.agentprimitives.authzed.com
+  reinvocationPolicy: IfNeeded
+  rules:
+  - apiGroups:
+    - agentprimitives.authzed.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - browsertoolboxes
+    scope: Namespaced
+  sideEffects: None
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: spicebox-goal-execution
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    caBundle: ""
+    service:
+      name: spicebox-webhook
+      namespace: agentprimitives-system
+      path: /validate-goal-execution
+      port: 443
+  failurePolicy: Fail
+  matchConditions:
+  - expression: (object != null && has(object.spec.goalExecution)) || (oldObject !=
+      null && has(oldObject.spec.goalExecution)) || (request.operation == 'CREATE'
+      && object != null && object.metadata.name.matches('^goal-[0-9a-f]{32}$'))
+    name: goal-session
+  name: goalexecution.agentprimitives.authzed.com
+  rules:
+  - apiGroups:
+    - agentprimitives.authzed.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - agentsessions
+    - agentsessions/status
+    scope: Namespaced
+  sideEffects: None
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration

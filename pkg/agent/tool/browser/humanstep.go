@@ -66,6 +66,12 @@ type HumanStepCodeOutcome struct {
 	// the caller types it into the page and returns a status; it is never placed in
 	// a tool result, a log, the transcript, or any model-visible message.
 	Code string
+	// CodeLost is true when the person supplied a code that never reached this
+	// runner. A typed code is delivered once and kept nowhere, so a runner that
+	// restarted between the person answering and the step resuming finds the
+	// approval on record and the code gone. Set only with Approved and an empty
+	// Code; the caller fails the step so the agent can ask again.
+	CodeLost bool
 }
 
 // HumanStepOutcome is the result of a Confirm round-trip. Exactly one of

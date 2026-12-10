@@ -37,10 +37,14 @@ spec:
           sites it may reach and whether the LLM may act on the page or only read it.
 
           Namespaced. An AgentClass references it via AgentClassBrowserToolboxRef,
-          and the AgentSession reconciler snapshots the referenced spec into
-          status.resolvedBrowserToolboxes at session start (see
-          ResolvedBrowserToolbox), frozen for the session's lifetime exactly like a
-          SidecarToolbox.
+          and the AgentSession reconciler resolves the referenced spec into
+          status.resolvedBrowserToolboxes on every reconcile (see
+          ResolvedBrowserToolbox). The entry is not frozen at session start: an edit
+          to spec.access reaches a running session's browser, because the gate that
+          enforces the site policy reloads it. What a running session keeps is what
+          its runner built when the browser pod came up, namely which tools are
+          offered (spec.interaction) and the site list a tool checks before it asks
+          the gate. Those follow an edit the next time the pod is created.
 
           Phase A deliberately ships a narrow field subset: Access covers only an
           explicit allowlist/blocklist of sites (Task 1's pkg/tools/browserpolicy
@@ -78,12 +82,14 @@ spec:
               workshop_types.go:44-66 attaches its XValidation rules the same way, on
               the field, not the type.
               A Phase C rule, same reasoning as the two above: an `unattended` site's
-              web_host#act grant is written unconditionally at session start (C8, no
-              human card) for a bound identity's browsing session, so it needs both an
-              allowlist (a blocklist's "every site but these" shape has no per-site
-              standing to grant against) and a bound identity (there is no session
-              approver to ask if the binding is missing, and the grant is meant to
-              stand in for that identity's own sign-in).
+              web_host#act grant is bound at session start without asking a person,
+              for a bound identity's browsing session, so it needs both an allowlist (a
+              blocklist's "every site but these" shape names no site to grant) and a
+              bound identity (the grant stands in for that identity's own sign-in).
+              `has(self.access.sites)` comes first because sites is optional: a toolbox
+              with none (an allowlist fed only by its identity's sites, or one whose
+              last site was removed) has no such key, and without the guard the rule
+              errors instead of passing, which CEL treats as a refusal of the object.
               A Phase C (Task C9) rule, same field-scoped reasoning as the four above: an
               explicit state=persistent captures cookies + localStorage into a per-session
               Secret that survives reap, which is only legitimate for a credentialed
@@ -155,15 +161,25 @@ spec:
                         unattended:
                           default: false
                           description: |-
-                            Unattended marks this site's web_host#act grant as operator-approved: the
-                            AgentSession reconciler's runner writes the slot_grant_act relationship
-                            for this host at session cold start, unconditionally, with no human
-                            plan-gate card -- the operator's declaration of Unattended IS the
-                            authorization, exactly as an approved card would be. A Phase C addition;
-                            the third field-scoped XValidation rule on BrowserToolbox.Spec requires
-                            access.mode=allowlist and access.identity whenever any site sets this, so
-                            an unattended grant is always for a specific, bound-identity session and
-                            never for a general-access (blocklist) browser.
+                            Unattended grants the session act on this site without asking a person.
+                            It removes the question and nothing else: at session start the runner
+                            binds the grant through the same path an approved request uses, so the
+                            AgentClass slot's occupancy, preconditions and expiry all apply to it,
+                            only the sites that set this field are covered, and the grant is recorded
+                            as an authorization decision naming this BrowserToolbox as what granted
+                            it, and the person who marked the site unattended. That person is
+                            captured at admission by the operator's webhook, from the requester the
+                            API server authenticated, and kept in the
+                            agentprimitives.authzed.com/unattended-marked-by annotation, which a
+                            client cannot set. A site that is not granted this way (the slot refused it, say) is
+                            asked about like any other. It covers access to the site only: a class
+                            that requires an approved plan still requires one, and its plan gate asks
+                            a person for a phase even when every site in it is unattended. The third
+                            field-scoped XValidation rule on
+                            BrowserToolbox.Spec requires access.mode=allowlist and access.identity
+                            whenever any site sets this, so an unattended grant is always for a
+                            specific, bound-identity session and never for a general-access
+                            (blocklist) browser.
 
                             The default marker below lands a structural default on every site, even
                             one that omits the field entirely -- without it, the third XValidation
@@ -222,8 +238,8 @@ spec:
             - message: identitySites requires identity
               rule: '!self.access.identitySites || has(self.access.identity)'
             - message: an unattended site requires access.mode=allowlist and access.identity
-              rule: '!self.access.sites.exists(s, s.unattended) || (self.access.mode
-                == ''allowlist'' && has(self.access.identity))'
+              rule: '!has(self.access.sites) || !self.access.sites.exists(s, s.unattended)
+                || (self.access.mode == ''allowlist'' && has(self.access.identity))'
             - message: a persistent browser requires access.identity
               rule: '!has(self.state) || self.state != ''persistent'' || has(self.access.identity)'
           status:
