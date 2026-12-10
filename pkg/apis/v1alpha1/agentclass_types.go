@@ -175,6 +175,21 @@ type AgentClassSpec struct {
 	// +optional
 	Budget *BudgetConfig `json:"budget,omitempty"`
 
+	// MaxConcurrentSessions: at most this many of this agent's sessions hold
+	// capacity at once. Unset means no limit.
+	//
+	// The cap limits sessions started directly: from a channel, a trigger, a
+	// goal or the CLI. A delegated child session rides on its parent's
+	// admission, so it is not counted and is never blocked by it; a class can
+	// therefore run more sessions than its cap when other agents delegate to
+	// it. Any class a parent's subagents roster or subagentSelector can reach
+	// can be entered that way, so a cap here is not a limit on how many
+	// sessions of this class exist. The whole delegation tree is bounded
+	// separately, by the parent's delegation budget.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	MaxConcurrentSessions *int32 `json:"maxConcurrentSessions,omitempty"`
+
 	// BoundEntities is the PRE-RENAME spelling of spec.authz.slots.
 	//
 	// Still deserialized on purpose. This is an AUTHZ field: dropping it from

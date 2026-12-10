@@ -673,6 +673,14 @@ type Reconciler struct {
 	// --capacity-hold-timeout. See capacity_hold.go.
 	CapacityHoldTimeout time.Duration
 
+	// AdmissionEnabled gates a booting session's pods on admission: while true,
+	// a Pending session creates none of its pods (bundle SpiceboxSessions,
+	// separate-pod sidecars, detectors, runner) until the admitter sets
+	// Admitted=True, and it gives up once it has waited unadmitted past
+	// CapacityHoldTimeout. The zero value (false) is ungated — today's
+	// behaviour. See admission_gate.go.
+	AdmissionEnabled bool
+
 	// SpiceDBDeleter, when non-nil, wipes all agentsession relationships in
 	// SpiceDB during finalization, before the finalizer is removed. Nil skips
 	// SpiceDB cleanup, logged rather than silent.
@@ -1493,6 +1501,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{RequeueAfter: remaining}, nil
 		case reapActionReap:
 			res, err := r.reapSessionPods(ctx, &sess)
+			// The reaped pods' capacity is free, so the session's admission
+			// goes back to its line. Written after the reap succeeds, never
+			// before: released while its pods still stood, the admitter would
+			// count their capacity twice. A session not Admitted=True is
+			// untouched, so this writes nothing on later passes.
+			if err == nil && r.releaseAdmissionOnReclaim(&sess) {
+				if serr := r.applyStatus(ctx, &sess); serr != nil {
+					log.FromContext(ctx).Info("reap: recording admission release failed; will retry",
+						"session", sess.Namespace+"/"+sess.Name, "err", serr.Error())
+					return ctrl.Result{}, fmt.Errorf("record admission release after reap: %w", serr)
+				}
+			}
 			if err == nil && reclaimAfter > 0 && (res.RequeueAfter == 0 || reclaimAfter < res.RequeueAfter) {
 				res.RequeueAfter = reclaimAfter
 			}
@@ -1781,6 +1801,36 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
 	}
 
+	// 2-pre. Admission. With admission on, a booting session that is not yet
+	// admitted creates NONE of its pods — bundles, separate-pod sidecars,
+	// detectors and runner all sit below this line — and waits in line here
+	// until the admitter sets Admitted=True. Everything above (settings, the
+	// start/identity/credential gates, owner resolution) has already run: the
+	// admitter needs status.effectiveSettings to size the session's demand.
+	//
+	// A SessionHold is settled first. The gate ends the pass, and the hold
+	// step proper sits far below it, so a hold on a waiting session would
+	// otherwise go unseen until the session was admitted. reconcileHold parks
+	// it (Held, out of its line) or, once the hold is released, puts it back
+	// to Pending so it meets the gate again on the next pass.
+	if r.holdDecidedAtGate(&sess) {
+		if res, proceed, err := r.reconcileHold(ctx, &sess); err != nil || !proceed {
+			return res, err
+		}
+	}
+	if r.awaitingAdmission(&sess) {
+		return r.waitForAdmission(ctx, &sess)
+	}
+	// Admitted (or admission off): a wait-in-line hold ends here, persisted now
+	// for the same reason the bundle stage persists its own release — so a
+	// bundle-capacity hold set later this pass is a NEW episode with its own
+	// give-up time rather than diffed away against the stored True.
+	if r.releaseCapacityHoldFor(&sess, spiceboxv1alpha1.ReasonCapacityHoldWaitingAdmission) {
+		if err := r.applyStatus(ctx, &sess); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	// 2. Bundle SpiceboxSessions, or the vacuous NoBundles path. Only an
 	// active/pending turn provisions; every parked phase (Idle, AwaitingRetry,
 	// AwaitingDecision, AwaitingCredentials) and every terminal phase skips this
@@ -1821,27 +1871,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			var earliestBundleStart time.Time
 			bundleSessionStatuses := make([]spiceboxv1alpha1.ResolvedBundle, 0, len(ac.Spec.ToolBundles))
 			for _, b := range ac.Spec.ToolBundles {
-				identity := b.AgentIdentity
-				if identity == "" {
-					identity = sess.Spec.AgentIdentity
-				}
-				if identity == "" {
-					identity = ac.Spec.AgentIdentity
-				}
-
 				if err := r.ensureSandboxNetworkPolicy(ctx, &sess, b); err != nil {
 					return ctrl.Result{}, err
 				}
-				// The tier-resolved sandbox backend for this bundle, or nil when no
-				// tier expressed a preference — BuildBundleSession then leaves
-				// spec.sandbox unset, so the SpiceboxClass's own setting stands.
-				var resolvedSandbox *spiceboxv1alpha1.SandboxBackend
-				if eff := sess.Status.EffectiveSettings; eff != nil {
-					if backend, ok := eff.Sandbox[b.Name]; ok {
-						resolvedSandbox = &backend
-					}
-				}
-				desired := BuildBundleSession(&sess, b, identity, claimName, sess.Status.ResolvedSkillBundles, resolvedSandbox, ac.Spec.Config)
+				desired := desiredBundleSession(&sess, &ac, b, claimName)
+				identity := desired.Spec.Agent
 				// Server-side apply (idempotent re-create).
 				if err := r.Client.Patch(ctx, desired,
 					client.Apply, client.ForceOwnership, client.FieldOwner("agentsession-bundle"),
@@ -2019,6 +2053,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				bundlesWereReady := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionBundlesReady)
 				midSession := bundlesWereReady != nil && bundlesWereReady.Status == metav1.ConditionTrue
 				stall, stalled := r.firstSchedulingStall(ctx, sess.Namespace, notReadyPods)
+				// Admission's safety net: an admitted set the scheduler still
+				// cannot place goes back to its line instead of holding the
+				// placed half (admission_gate.go). Ahead of the deadline, which
+				// a re-queued session must not be failed by.
+				if r.placementMisfit(&sess, stall, stalled && !midSession) {
+					sess.Status.BundleSessions = bundleSessionStatuses
+					return r.releaseMisfit(ctx, &sess, stall)
+				}
 				bundleDeadline, held := r.capacityHoldDeadline(&sess, stall, stalled && !midSession, r.effectiveBundleReadyDeadline(ctx))
 				if bundleProvisioningTimedOut(capacityHoldAdjustedStart(&sess, earliestBundleStart, held, r.now()), r.now(), bundleDeadline) {
 					sess.Status.BundleSessions = bundleSessionStatuses
@@ -2383,6 +2425,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// period sleep again instead of idleSleepDue reading it as already-slept.
 		sess.Status.SleptAt = nil
 	}
+	// The same catch-all for the admitter's reclaim request: one a session left
+	// Idle before honoring is stale, and must not sleep it on its next Idle.
+	if err := r.clearStaleReclaimRequest(ctx, &sess); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Forensic hold: an unreleased SessionHold naming this session forces
 	// phase=Held and reaps the session's pods (containment). Must run before
@@ -2505,6 +2552,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := r.reconcileCredentialGrants(ctx, &sess, &ac, argsHashKeyBytes); err != nil {
 			return r.markBootFailed(ctx, &sess, spiceboxv1alpha1.ReasonAgentSessionTokenGrantFailed, err.Error())
 		}
+	}
+
+	// A wake that resumes a session holding no admission — slept, archived, or
+	// otherwise released — is consumed HERE, ahead of the sidecar and detector
+	// stages. Those stages run on the wake's own pass while the phase is still
+	// Idle, above the wake handler and out of the admission gate's reach (it
+	// gates a booting phase), so left to run they would create the session's
+	// separate-pod sidecars and detector pods, and wait for them to be Ready,
+	// before the session had even rejoined its line. Consumed now, the session
+	// goes Pending with nothing created and meets the gate on its next pass. A
+	// warm wake (still Admitted=True) is untouched and takes the usual route.
+	if r.wakeAwaitsAdmission(&sess) {
+		return r.consumeWake(ctx, req, &sess)
 	}
 
 	// 4d. Sidecar toolboxes: resolve each referenced SidecarToolbox CR, allocate
@@ -2931,57 +2991,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// clear AwaitingDetector reason set meanwhile so the wait is never silent.
 	// The loop is generic — it never branches on inspector id.
 	{
-		var resolvedDetectors []spiceboxv1alpha1.ResolvedContentGuardDetector
-		var detKeys []string
 		// Collect the detector-requiring inspectors and their specs.
-		if eff := sess.Status.EffectiveSettings; eff != nil {
-			for _, ci := range eff.ContentInspectors {
-				insp, ok := contentguardregistry.Get(ci.ID)
-				if !ok {
-					// Webhook already rejected unknown IDs; defensive skip.
-					continue
-				}
-				dp, ok := insp.(contentguard.DetectorProvider)
-				if !ok {
-					// Inspector does not need a detector sidecar (e.g. url-allowlist).
-					continue
-				}
-				raw := ci.Config.Raw
-				ds, derr := dp.Detector(raw)
-				if derr != nil || ds == nil {
-					// Fail-closed: a detector-requiring inspector that can't resolve
-					// its image must not silently run unscanned.
-					return r.markBootFailed(ctx, &sess,
-						spiceboxv1alpha1.ReasonAgentSessionContentGuardHalt,
-						fmt.Sprintf("content-guard detector %q: %v", ci.ID, derr))
-				}
-				// Use the image exactly as declared in the inspector config: pinned
-				// by digest it launches the exact bytes, by tag it launches by tag.
-				// There is no probe path here as there is for SidecarToolbox.
-				img := ds.Image
-				resolvedDetectors = append(resolvedDetectors, spiceboxv1alpha1.ResolvedContentGuardDetector{
-					Inspector:  ci.ID,
-					Image:      img,
-					HealthPath: ds.HealthPath,
-				})
-				detKeys = append(detKeys, "det-"+ci.ID)
-			}
+		resolvedDetectors, derr := resolveContentGuardDetectors(sess.Status.EffectiveSettings)
+		if derr != nil {
+			// Fail-closed: a detector-requiring inspector that can't resolve
+			// its image must not silently run unscanned.
+			return r.markBootFailed(ctx, &sess,
+				spiceboxv1alpha1.ReasonAgentSessionContentGuardHalt, derr.Error())
 		}
 
 		if len(resolvedDetectors) > 0 {
-			// Allocate ports in the SAME key space as sidecar ports so they never
-			// collide. Derive the sidecar key slice from the resolved snapshot.
-			sidecarKeySlice := make([]string, 0, len(resolvedSidecars))
+			sidecarRefs := make([]string, 0, len(resolvedSidecars))
 			for _, rt := range resolvedSidecars {
-				sidecarKeySlice = append(sidecarKeySlice, rt.Ref)
+				sidecarRefs = append(sidecarRefs, rt.Ref)
 			}
-			allKeys := append(append([]string{}, sidecarKeySlice...), detKeys...)
-			ports := AllocatePorts(allKeys)
-			for i := range resolvedDetectors {
-				det := &resolvedDetectors[i]
-				det.Port = ports["det-"+det.Inspector]
-				det.PodName = "sidecar-" + sess.Name + "-" + det.Inspector
-			}
+			placeContentGuardDetectors(&sess, resolvedDetectors, sidecarRefs)
 
 			// Create each detector pod + its deny-all-egress NetworkPolicy, and
 			// reflect the pod IP. Hold runner-pod creation until every PodIP is known.
@@ -3003,22 +3027,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			var terminalDetectorFailures []string
 			for i := range resolvedDetectors {
 				det := &resolvedDetectors[i]
-				spec := cosidecar.Spec{
-					Ref: det.Inspector,
-					// Pin the NetworkPolicy name to the one
-					// cleanupOrphanedSidecarPods reaps by. On cosidecar's default
-					// name, removing an inspector mid-session reaps the detector pod
-					// by label but orphans its NetworkPolicy until session GC.
-					// BuildPod names the pod by Ref, so only the NP name is affected.
-					Name:            SidecarNetworkPolicyName(&sess, det.Inspector),
-					Image:           det.Image,
-					Port:            det.Port,
-					Health:          cosidecar.Healthcheck{Path: det.HealthPath},
-					ImagePullSecret: r.ImagePullSecret,
-					// Zero egress: the detector ingests potentially hostile tool text
-					// and must not be able to exfiltrate it to external endpoints.
-					Egress: cosidecar.EgressPolicy{Denied: true},
-				}
+				spec := detectorPodSpec(&sess, *det, r.ImagePullSecret)
 				pod, _, perr := cosidecar.BuildPod(&sess, spec)
 				if perr != nil {
 					return r.markBootFailed(ctx, &sess,
@@ -3159,81 +3168,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// isTerminalForPodLifecycle guard, or a session with a fresh wake annotation
 	// is parked prematurely.
 	if shouldWake(&sess) {
-		// Captured before anything below mutates the Idle condition:
-		// ArchivedBySweep reads its current reason, which the SetFalse further
-		// down overwrites with WakeRequested.
-		wasArchivedBySweep := spiceboxv1alpha1.ArchivedBySweep(&sess)
-		// Idle/AwaitingRetry → Pending: record WakeRequested and let the
-		// projection put phase back to Pending.
-		//
-		// On a provider-error RETRY the same turn is replayed, and WakeRequested
-		// cannot be finely ordered against that turn's events, so a completed
-		// retry raw-folds to Pending — see the same-turn retry note on
-		// operatorOrderKey. The steady-state reconcilePhase corrects it, refusing
-		// to demote a runner-written Idle, so the CR-visible phase stays Idle. An
-		// Idle wake is a new user turn: it bumps memTurnIndex and folds to Running.
-		if err := r.applyEvent(ctx, &sess, lifecyclecore.WakeRequested{}); err != nil {
-			return ctrl.Result{}, err
-		}
-		// Don't bump RunnerRestarts: wake-from-Idle is a normal user-driven
-		// event, not a crash. The pod's RestartCount, synced by reflectRunnerPod,
-		// is the source of truth for real container crashes, and the
-		// maxRunnerRestarts kill-switch must fire only on those.
-		sess.Status.LastIdleAt = nil
-		// Clear SleptAt explicitly, not just via the LastIdleAt catch-all: this
-		// path nils LastIdleAt in the same pass that applies WakeRequested, and
-		// that catch-all ran earlier in this call while phase was still Idle, so
-		// it never observes phase != Idle && LastIdleAt != nil. Without this, a
-		// session that slept once would have SleptAt stuck non-nil forever —
-		// idleSleepDue reads a non-nil SleptAt as "already slept, not due" — and
-		// could never sleep again on a later Idle period.
-		sess.Status.SleptAt = nil
-		idleWakeMessage := ""
-		if wasArchivedBySweep {
-			// Un-archive: the sweep stamped a terminal outcome on a session that is
-			// resuming. Leaving FinishedAt set would make a live session look
-			// completed to the CLI, the admin UI, and session GC.
-			sess.Status.FinishedAt = nil
-			idleWakeMessage = "resumed from archive by a new inbound"
-		}
-		conditions.SetFalse(&sess, &sess.Status.Conditions,
-			spiceboxv1alpha1.AgentSessionConditionIdle,
-			spiceboxv1alpha1.ReasonAgentSessionWakeRequested, idleWakeMessage)
-		conditions.SetFalse(&sess, &sess.Status.Conditions,
-			spiceboxv1alpha1.AgentSessionConditionAwaitingRetry,
-			spiceboxv1alpha1.ReasonAgentSessionWakeRequested, "")
-		now := metav1.Now()
-		sess.Status.LastWakeAt = &now
-		if err := r.applyStatus(ctx, &sess); err != nil {
-			return ctrl.Result{}, err
-		}
-		// Clear the TTL annotation on successful retry wake so the next
-		// ProviderError starts a fresh 30-minute window.
-		r.clearRetrySinceAnnotation(ctx, &sess)
-		// Tear down the prior runner — a Completed pod or stale goroutine —
-		// before spawning the wake's replacement. The pod-create path below uses
-		// the fixed name `<sess>-runner`, so without this Start returns
-		// AlreadyExists for the Completed pod and the session sits in Pending
-		// forever.
-		if err := r.RunnerFactory.Stop(ctx, &sess); err != nil {
-			return ctrl.Result{}, fmt.Errorf("stop prior runner for wake: %w", err)
-		}
-		// Re-read so the requeued reconcile (below) observes the persisted
-		// Pending phase rather than the stale in-memory Idle copy.
-		if cont, err := apreconcile.LoadInto(ctx, r.Client, req.NamespacedName, &sess); !cont {
-			return ctrl.Result{}, err
-		}
-		// Stop here rather than falling through to the runner start. The sleep
-		// reaper deleted a slept session's bundle SpiceboxSessions while
-		// status.BundleSessions still names them, and bundle provisioning runs
-		// only when sandboxProvisioningDesired(phase), so it was gated off this
-		// pass while phase was still Idle. Starting the runner now would spawn it
-		// against bundles that do not exist: it Gets each name at startup and
-		// crash-loops. Returning lets the now-Pending phase reach bundle
-		// provisioning on the NEXT reconcile, and wait for Ready, before the
-		// runner ever starts. It cannot loop — shouldWake requires
-		// Idle/AwaitingRetry, and WakeRequested just folded phase to Pending.
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		return r.consumeWake(ctx, req, &sess)
 	}
 
 	// 5a'. AwaitingRetry TTL and lifecycle reconcile, reached only when shouldWake
@@ -3429,6 +3364,95 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// sidecar sits terminally failed. Neither holds the runner — the sidecar step
 	// does not return early for them — so this only schedules the next look.
 	return ctrl.Result{RequeueAfter: sidecarRequeue}, r.applyStatus(ctx, &sess)
+}
+
+// consumeWake applies a pending wake: Idle/AwaitingRetry (or an archive-swept
+// Succeeded) back to Pending, the prior runner stopped, and the pass ended so
+// the now-Pending phase reaches the admission gate and bundle provisioning on
+// the NEXT reconcile. The caller has checked shouldWake(sess).
+func (r *Reconciler) consumeWake(ctx context.Context, req ctrl.Request, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {
+	// Captured before anything below mutates the Idle condition:
+	// ArchivedBySweep reads its current reason, which the SetFalse further
+	// down overwrites with WakeRequested.
+	wasArchivedBySweep := spiceboxv1alpha1.ArchivedBySweep(sess)
+	// Idle/AwaitingRetry → Pending: record WakeRequested and let the
+	// projection put phase back to Pending.
+	//
+	// On a provider-error RETRY the same turn is replayed, and WakeRequested
+	// cannot be finely ordered against that turn's events, so a completed
+	// retry raw-folds to Pending — see the same-turn retry note on
+	// operatorOrderKey. The steady-state reconcilePhase corrects it, refusing
+	// to demote a runner-written Idle, so the CR-visible phase stays Idle. An
+	// Idle wake is a new user turn: it bumps memTurnIndex and folds to Running.
+	if err := r.applyEvent(ctx, sess, lifecyclecore.WakeRequested{}); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Don't bump RunnerRestarts: wake-from-Idle is a normal user-driven
+	// event, not a crash. The pod's RestartCount, synced by reflectRunnerPod,
+	// is the source of truth for real container crashes, and the
+	// maxRunnerRestarts kill-switch must fire only on those.
+	sess.Status.LastIdleAt = nil
+	// A slept or archived session's pods are gone. One reaped before
+	// admission knew of it has no Admitted condition, and with SleptAt
+	// cleared its stale pod names would read as pre-admission: record the
+	// release here, in the wake's own status write, so it queues instead.
+	if sess.Status.SleptAt != nil || wasArchivedBySweep {
+		r.releaseUnrecordedAdmission(sess)
+	}
+	// Clear SleptAt explicitly, not just via the LastIdleAt catch-all: this
+	// path nils LastIdleAt in the same pass that applies WakeRequested, and
+	// that catch-all ran earlier in this call while phase was still Idle, so
+	// it never observes phase != Idle && LastIdleAt != nil. Without this, a
+	// session that slept once would have SleptAt stuck non-nil forever —
+	// idleSleepDue reads a non-nil SleptAt as "already slept, not due" — and
+	// could never sleep again on a later Idle period.
+	sess.Status.SleptAt = nil
+	idleWakeMessage := ""
+	if wasArchivedBySweep {
+		// Un-archive: the sweep stamped a terminal outcome on a session that is
+		// resuming. Leaving FinishedAt set would make a live session look
+		// completed to the CLI, the admin UI, and session GC.
+		sess.Status.FinishedAt = nil
+		idleWakeMessage = "resumed from archive by a new inbound"
+	}
+	conditions.SetFalse(sess, &sess.Status.Conditions,
+		spiceboxv1alpha1.AgentSessionConditionIdle,
+		spiceboxv1alpha1.ReasonAgentSessionWakeRequested, idleWakeMessage)
+	conditions.SetFalse(sess, &sess.Status.Conditions,
+		spiceboxv1alpha1.AgentSessionConditionAwaitingRetry,
+		spiceboxv1alpha1.ReasonAgentSessionWakeRequested, "")
+	now := metav1.Now()
+	sess.Status.LastWakeAt = &now
+	if err := r.applyStatus(ctx, sess); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Clear the TTL annotation on successful retry wake so the next
+	// ProviderError starts a fresh 30-minute window.
+	r.clearRetrySinceAnnotation(ctx, sess)
+	// Tear down the prior runner — a Completed pod or stale goroutine —
+	// before spawning the wake's replacement. The pod-create path below uses
+	// the fixed name `<sess>-runner`, so without this Start returns
+	// AlreadyExists for the Completed pod and the session sits in Pending
+	// forever.
+	if err := r.RunnerFactory.Stop(ctx, sess); err != nil {
+		return ctrl.Result{}, fmt.Errorf("stop prior runner for wake: %w", err)
+	}
+	// Re-read so the requeued reconcile (below) observes the persisted
+	// Pending phase rather than the stale in-memory Idle copy.
+	if cont, err := apreconcile.LoadInto(ctx, r.Client, req.NamespacedName, sess); !cont {
+		return ctrl.Result{}, err
+	}
+	// Stop here rather than falling through to the runner start. The sleep
+	// reaper deleted a slept session's bundle SpiceboxSessions while
+	// status.BundleSessions still names them, and bundle provisioning runs
+	// only when sandboxProvisioningDesired(phase), so it was gated off this
+	// pass while phase was still Idle. Starting the runner now would spawn it
+	// against bundles that do not exist: it Gets each name at startup and
+	// crash-loops. Returning lets the now-Pending phase reach bundle
+	// provisioning on the NEXT reconcile, and wait for Ready, before the
+	// runner ever starts. It cannot loop — shouldWake requires
+	// Idle/AwaitingRetry, and WakeRequested just folded phase to Pending.
+	return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 }
 
 func (r *Reconciler) finalize(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {

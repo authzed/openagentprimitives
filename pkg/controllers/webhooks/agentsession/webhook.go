@@ -448,6 +448,23 @@ var pinnedStatusFields = []pinnedStatusField{
 			"tie-breaker for which session owns a thread (newestActiveSession)",
 	},
 	{
+		name: "admission",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.Admission },
+		why: "it is the admitter's record of this session's place in its AgentClass's admission line — position, line length " +
+			"and join time — and only the leader-only admitter writes it (pkg/controllers/admission/admitter). The admitter " +
+			"compares against the stored value to decide whether to write at all, so a forged value is not corrected until the " +
+			"real position next changes, and it is the source the 'Nth in line' notice to the waiting human is built from. " +
+			"A runner has no business in the queue it is waiting in",
+	},
+	{
+		name: "admissionHandover",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.AdmissionHandover },
+		why: "it is the admitter's set-once record that this session's predecessor's admission was settled for it, and its " +
+			"presence is the only thing that stops the same admission being taken over a second time. A runner that cleared " +
+			"it could have its session skip the line again the next time it rejoined, inside the handover window, and one " +
+			"that forged it on a session still waiting would only forfeit that session's own handover",
+	},
+	{
 		name: "effectiveSettings",
 		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.EffectiveSettings },
 		why: "the operator recomputes it early in each reconcile, but the revocation sweep reads the PERSISTED value BEFORE " +

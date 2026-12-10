@@ -203,7 +203,19 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 	// snapshot has landed, or the freeze destroys the thing it exists to keep.
 	// hold.Status.SnapshotHandle is set only on success, so it also doubles as
 	// the guard against launching a second snapshot Job on a later reconcile.
-	if hold.Status.SnapshotHandle == "" {
+	//
+	// A session that was never provisioned — held while it waited to be
+	// admitted — has no workspace to keep: the claim is created with its first
+	// bundle. Launching the snapshot Job against a claim that does not exist
+	// would leave the Job's pod Pending for good and this park requeuing
+	// behind it, never reaching Held. There is nothing to snapshot and nothing
+	// to reap, so the park goes straight to the projection.
+	if r.neverProvisioned(sess) {
+		if sess.Status.Phase != spiceboxv1alpha1.AgentSessionPhaseHeld {
+			logger.Info("holding a session that was never provisioned; no workspace snapshot to take",
+				"session", sess.Namespace+"/"+sess.Name, "hold", hold.Name)
+		}
+	} else if hold.Status.SnapshotHandle == "" {
 		done, serr := r.ensureHoldSnapshot(ctx, sess, hold)
 		switch {
 		case serr != nil:
@@ -219,6 +231,20 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, false, nil
 		}
 	}
+
+	// The reap below gives the session's admission back
+	// (Admitted=False/Reclaimed), recorded in the status write that persists
+	// the Held projection — a held session reserves nothing for its line, and
+	// on release it rejoins the line through the gate, in the place it had (a
+	// hold moves neither its creation nor its last wake, which order the
+	// line) and with its wait measured afresh from that arrival. Decided
+	// before the projection: a pre-admission session is recognised only while
+	// its phase is not yet Held. A session admission never knew of is left
+	// without a condition. A session held while it was only waiting in line
+	// leaves the line the same way, so it is not admitted while held.
+	// Idempotent on later passes: a released session is neither Admitted=True
+	// nor queued.
+	r.releaseAdmissionOnHold(sess)
 
 	// Project the Held phase through the lifecycle machine, exactly as the
 	// other early-return paths do, so phase stays a projection of the log
@@ -259,12 +285,15 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 // session off PhaseHeld instead of re-reading a log whose last phase-changing
 // event is still Held.
 //
-// proceed is always true here — either a Released event was just appended and
-// the rest of Reconcile should run so normal provisioning resumes, or there
-// is no released hold to attribute the release to (a session manually forced
-// into PhaseHeld with no SessionHold ever naming it), in which case there is
-// nothing this method can do and the session is left exactly as it already
-// was, same as if no hold had ever been observed.
+// proceed is true here unless the released session must wait for admission —
+// either a Released event was just appended and the rest of Reconcile should
+// run so normal provisioning resumes, or there is no released hold to
+// attribute the release to (a session manually forced into PhaseHeld with no
+// SessionHold ever naming it), in which case there is nothing this method can
+// do and the session is left exactly as it already was, same as if no hold
+// had ever been observed. With admission on, a released session that is not
+// admitted persists its release and requeues (proceed=false) so it reaches
+// the admission gate before any pod is created.
 func (r *Reconciler) reconcileHoldRelease(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, bool, error) {
 	released, err := r.releasedHoldFor(ctx, sess)
 	if err != nil {
@@ -282,6 +311,21 @@ func (r *Reconciler) reconcileHoldRelease(ctx context.Context, sess *spiceboxv1a
 		At:         time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		return ctrl.Result{}, false, fmt.Errorf("apply Released for %s/%s: %w", sess.Namespace, sess.Name, err)
+	}
+	// A session held before admission knew of it was reaped with no Admitted
+	// condition, and back at Pending its stale pod names would read as
+	// pre-admission. Record the release so it queues like any cold wake.
+	r.releaseUnrecordedAdmission(sess)
+
+	// This runs below the admission gate in Reconcile, so a released session
+	// that must wait in line cannot continue this pass: it would fall through
+	// to pod creation unadmitted. Persist the Pending projection (and the
+	// release above) and requeue; the next pass meets the gate first.
+	if r.awaitingAdmission(sess) {
+		if err := r.applyStatus(ctx, sess); err != nil {
+			return ctrl.Result{}, false, fmt.Errorf("record hold release for %s/%s: %w", sess.Namespace, sess.Name, err)
+		}
+		return ctrl.Result{RequeueAfter: time.Second}, false, nil
 	}
 	return ctrl.Result{}, true, nil
 }

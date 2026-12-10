@@ -1770,6 +1770,22 @@ spec:
                 required:
                 - prompt
                 type: object
+              maxConcurrentSessions:
+                description: |-
+                  MaxConcurrentSessions: at most this many of this agent's sessions hold
+                  capacity at once. Unset means no limit.
+
+                  The cap limits sessions started directly: from a channel, a trigger, a
+                  goal or the CLI. A delegated child session rides on its parent's
+                  admission, so it is not counted and is never blocked by it; a class can
+                  therefore run more sessions than its cap when other agents delegate to
+                  it. Any class a parent's subagents roster or subagentSelector can reach
+                  can be entered that way, so a cap here is not a limit on how many
+                  sessions of this class exist. The whole delegation tree is bounded
+                  separately, by the parent's delegation budget.
+                format: int32
+                minimum: 1
+                type: integer
               mcpServers:
                 description: |-
                   MCPServers references MCPServer CRs in the same namespace whose
@@ -5404,6 +5420,65 @@ spec:
                   - artifactID
                   type: object
                 type: array
+              admission:
+                description: |-
+                  Admission is where this session stands in its AgentClass's admission
+                  line while it waits for its pod set to be admitted. Written by the
+                  operator's admitter only when the position changes, and cleared when the
+                  session is admitted. Nil when the session is not waiting.
+                properties:
+                  joinedAt:
+                    description: |-
+                      JoinedAt is when the session took its place in line: its creation, or
+                      the wake that re-queued it.
+                    format: date-time
+                    type: string
+                  lineLength:
+                    description: LineLength is how many sessions are waiting in the
+                      line.
+                    format: int32
+                    type: integer
+                  position:
+                    description: Position is the session's 1-based place in its line.
+                    format: int32
+                    type: integer
+                required:
+                - joinedAt
+                - lineLength
+                - position
+                type: object
+              admissionHandover:
+                description: |-
+                  AdmissionHandover records how the admission of the session this one
+                  replaced (spec.forkedFrom) was settled for it. Written once by the
+                  operator's admitter, in the same write that admits the session when it
+                  inherits, and never changed afterwards: its presence is what stops a
+                  predecessor's admission from being taken over a second time. Nil on a
+                  session that replaced nothing, or whose predecessor held no admission
+                  when it was replaced.
+                properties:
+                  from:
+                    description: |-
+                      From is the replaced session whose admission was on offer: this
+                      session's spec.forkedFrom.
+                    type: string
+                  outcome:
+                    description: |-
+                      Outcome is Inherited when this session took the admission over without
+                      waiting in line, and NotInherited when it did not and was admitted, or
+                      waits, like any other session.
+                    enum:
+                    - Inherited
+                    - NotInherited
+                    type: string
+                  reason:
+                    description: Reason says why a handover was not inherited. Empty
+                      when it was.
+                    type: string
+                required:
+                - from
+                - outcome
+                type: object
               agentWakeCredit:
                 description: |-
                   AgentWakeCredit is how many further AGENT-DRIVEN wakes this session will

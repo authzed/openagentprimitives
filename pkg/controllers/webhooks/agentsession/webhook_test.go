@@ -626,6 +626,20 @@ func TestRunnerCannotForgeSessionIdentity(t *testing.T) {
 			},
 		},
 		{
+			name: "runner rewrites status.admission to the head of its line: denied (the admitter alone owns the queue position a waiting human is shown)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.Admission = &spiceboxv1alpha1.AdmissionStatus{Position: 1, LineLength: 1}
+			},
+		},
+		{
+			name: "runner rewrites status.admissionHandover: denied (the admitter's set-once record is what stops a predecessor's admission being taken over twice)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.AdmissionHandover = &spiceboxv1alpha1.AdmissionHandover{From: "predecessor", Outcome: spiceboxv1alpha1.AdmissionHandoverNotInherited}
+			},
+		},
+		{
 			// The operator turns spiceboxSessionName into BOTH a Role
 			// resourceName and a memory-API token scope, on every reconcile,
 			// without re-deriving the list in any parked phase.

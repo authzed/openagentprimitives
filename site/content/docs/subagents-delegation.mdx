@@ -70,6 +70,11 @@ of agents can't fan out without limit. A subagent is still just an [AgentSession
 budgeted, audited, and torn down when done — the parent doesn't get to escape those rules by going through a
 child.
 
+A class's session cap (`spec.maxConcurrentSessions`) is not one of those bounds. It limits sessions started
+directly; a delegated child rides on its parent's place and is neither counted against the specialist's cap nor
+held back by it. With label selection, that applies to every class a selector can reach, so a capped specialist
+can run more sessions than its cap when other agents delegate to it.
+
 ## Delegation can't launder a data boundary
 
 The subtle risk in delegation is *disclosure*: handing a child a piece of data the requester was allowed to see
