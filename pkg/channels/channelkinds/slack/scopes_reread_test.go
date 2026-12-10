@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	slackapi "github.com/slack-go/slack"
@@ -88,43 +89,38 @@ func newRereadListener(t *testing.T, ch *spiceboxv1alpha1.Channel, header string
 
 // tickFor runs the reconcile tick every 5s of the listener's clock for the
 // given span, exactly as channelsd does: advance, list the Channel afresh,
-// hand it to RefreshScopes.
+// hand it to RefreshScopes. Any re-read a tick schedules is over before the
+// next tick runs, as it is in production where 5s separate them; without
+// that, how many ticks found a re-read still in flight — and so how many
+// attempts a span of ticks makes — would be up to the scheduler. Only call it
+// inside inRereadBubble.
 func tickFor(t *testing.T, l *slackListener, clock *testClock, span time.Duration) {
 	t.Helper()
 	for elapsed := time.Duration(0); elapsed < span; elapsed += 5 * time.Second {
 		clock.advance(5 * time.Second)
 		l.RefreshScopes(context.Background(), refreshedChannel(t, l))
+		settleReread(t)
 	}
 }
 
-// awaitAuthTestCalls waits for the out-of-band re-read to have reached Slack.
-// The tick only SCHEDULES that call (it must not block channelsd's single
-// reconcile goroutine on a Slack round-trip), so a test observes it by polling
-// rather than by sleeping a fixed amount.
-func awaitAuthTestCalls(t *testing.T, api *scopeHeaderClient, want int) {
+// inRereadBubble runs a re-read test inside a synctest bubble, which is what
+// lets settleReread below be exact.
+func inRereadBubble(t *testing.T, test func(t *testing.T)) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if api.callCount() >= want {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("auth.test was called %d times, want at least %d", api.callCount(), want)
+	synctest.Test(t, test)
 }
 
-// awaitGrantedHeader waits for the cached granted-scope header to satisfy want.
-func awaitGrantedHeader(t *testing.T, l *slackListener, want func(string) bool) {
+// settleReread returns once every out-of-band re-read the ticks so far have
+// scheduled has run to COMPLETION — auth.test answered, the answer cached or
+// discarded, and the in-flight claim released — or once it is certain none was
+// scheduled. The tick only schedules that work (it must not block channelsd's
+// single reconcile goroutine on a Slack round-trip), so a test has to wait for
+// it, and it has to wait for the end of it: seeing auth.test called says the
+// re-read began, not that it is over, and a tick that falls due while one is
+// still in flight is skipped by design. Only call it inside inRereadBubble.
+func settleReread(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if h, known := l.grantedScopes(); known && want(h) {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	h, _ := l.grantedScopes()
-	t.Fatalf("the cached granted-scope header never satisfied the condition; last value %q", h)
+	synctest.Wait()
 }
 
 // TestScopesValidClearsAfterTheScopeIsGrantedOnTheSlackSide is the test that
@@ -137,27 +133,31 @@ func awaitGrantedHeader(t *testing.T, l *slackListener, want func(string) bool) 
 // asking Slack again. Every existing test in this package seeds the granted
 // header directly and therefore passes while this is broken.
 func TestScopesValidClearsAfterTheScopeIsGrantedOnTheSlackSide(t *testing.T) {
-	class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
-	ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
-	l, clock, api := newRereadListener(t, ch, everythingButFilesWrite, class)
+	inRereadBubble(t, func(t *testing.T) {
+		class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
+		ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
+		l, clock, api := newRereadListener(t, ch, everythingButFilesWrite, class)
 
-	l.RefreshScopes(context.Background(), ch)
-	require.Equal(t, metav1.ConditionFalse, scopesValidStatus(t, l),
-		"precondition: the app is missing files:write and the condition says so")
-	require.Contains(t, scopesValidMessage(t, l), "files:write")
+		l.RefreshScopes(context.Background(), ch)
+		require.Equal(t, metav1.ConditionFalse, scopesValidStatus(t, l),
+			"precondition: the app is missing files:write and the condition says so")
+		require.Contains(t, scopesValidMessage(t, l), "files:write")
 
-	// The operator does exactly what the message told them to: add the scope
-	// under 'OAuth & Permissions', then 'Reinstall to Workspace'. Same token,
-	// so no Secret, Channel or AgentClass in the cluster is touched.
-	api.grant(everyRequiredScope)
+		// The operator does exactly what the message told them to: add the scope
+		// under 'OAuth & Permissions', then 'Reinstall to Workspace'. Same token,
+		// so no Secret, Channel or AgentClass in the cluster is touched.
+		api.grant(everyRequiredScope)
 
-	// Ticks pass. No restart of channelsd, no edit to anything in-cluster.
-	tickFor(t, l, clock, scopeHeaderRecheckMissing)
-	awaitGrantedHeader(t, l, func(h string) bool { return strings.Contains(h, "files:write") })
-	l.RefreshScopes(context.Background(), refreshedChannel(t, l))
+		// Ticks pass. No restart of channelsd, no edit to anything in-cluster.
+		tickFor(t, l, clock, scopeHeaderRecheckMissing)
+		settleReread(t)
+		header, _ := l.grantedScopes()
+		require.Contains(t, header, "files:write", "the re-read must have cached what Slack now grants")
+		l.RefreshScopes(context.Background(), refreshedChannel(t, l))
 
-	assert.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l),
-		"granting the scope Slack-side must clear ScopesValid on its own; needing a channelsd restart is the defect")
+		assert.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l),
+			"granting the scope Slack-side must clear ScopesValid on its own; needing a channelsd restart is the defect")
+	})
 }
 
 // TestGrantedScopeRereadOnAHealthyChannelIsThrottledButStillHappens pins both
@@ -167,28 +167,32 @@ func TestScopesValidClearsAfterTheScopeIsGrantedOnTheSlackSide(t *testing.T) {
 // therefore re-reads on the slow interval — which is also the only thing that
 // notices a scope REMOVED by a later re-install.
 func TestGrantedScopeRereadOnAHealthyChannelIsThrottledButStillHappens(t *testing.T) {
-	class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
-	ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
-	l, clock, api := newRereadListener(t, ch, everyRequiredScope, class)
+	inRereadBubble(t, func(t *testing.T) {
+		class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
+		ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
+		l, clock, api := newRereadListener(t, ch, everyRequiredScope, class)
 
-	l.RefreshScopes(context.Background(), ch)
-	require.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l), "precondition: every required scope is granted")
+		l.RefreshScopes(context.Background(), ch)
+		require.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l), "precondition: every required scope is granted")
 
-	tickFor(t, l, clock, scopeHeaderRecheckMissing)
-	assert.Equal(t, 0, api.callCount(),
-		"a Channel whose scopes are fine must not re-read auth.test on the fast interval, let alone every tick")
+		tickFor(t, l, clock, scopeHeaderRecheckMissing)
+		settleReread(t)
+		assert.Equal(t, 0, api.callCount(),
+			"a Channel whose scopes are fine must not re-read auth.test on the fast interval, let alone every tick")
 
-	// A later re-install trims files:write back out of the app.
-	api.grant(everythingButFilesWrite)
+		// A later re-install trims files:write back out of the app.
+		api.grant(everythingButFilesWrite)
 
-	clock.advance(scopeHeaderRecheckGranted)
-	l.RefreshScopes(context.Background(), refreshedChannel(t, l))
-	awaitAuthTestCalls(t, api, 1)
-	l.RefreshScopes(context.Background(), refreshedChannel(t, l))
+		clock.advance(scopeHeaderRecheckGranted)
+		l.RefreshScopes(context.Background(), refreshedChannel(t, l))
+		settleReread(t)
+		require.Equal(t, 1, api.callCount(), "past the slow interval exactly one re-read is due")
+		l.RefreshScopes(context.Background(), refreshedChannel(t, l))
 
-	assert.Equal(t, metav1.ConditionFalse, scopesValidStatus(t, l),
-		"past the slow interval the re-read must happen, or a revoked scope stays invisible until a restart")
-	assert.Contains(t, scopesValidMessage(t, l), "files:write")
+		assert.Equal(t, metav1.ConditionFalse, scopesValidStatus(t, l),
+			"past the slow interval the re-read must happen, or a revoked scope stays invisible until a restart")
+		assert.Contains(t, scopesValidMessage(t, l), "files:write")
+	})
 }
 
 // TestGrantedScopeRereadFailureKeepsTheLastKnownHeader covers the transient
@@ -197,25 +201,28 @@ func TestGrantedScopeRereadOnAHealthyChannelIsThrottledButStillHappens(t *testin
 // full-outage condition on one rate-limited call — the same flap activeFeatures
 // already refuses to make on a failed AgentClass read.
 func TestGrantedScopeRereadFailureKeepsTheLastKnownHeader(t *testing.T) {
-	class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
-	ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
-	l, clock, api := newRereadListener(t, ch, everyRequiredScope, class)
+	inRereadBubble(t, func(t *testing.T) {
+		class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
+		ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
+		l, clock, api := newRereadListener(t, ch, everyRequiredScope, class)
 
-	l.RefreshScopes(context.Background(), ch)
-	require.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l), "precondition: the token is fine")
+		l.RefreshScopes(context.Background(), ch)
+		require.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l), "precondition: the token is fine")
 
-	api.failWith(errors.New("slack: ratelimited"))
+		api.failWith(errors.New("slack: ratelimited"))
 
-	clock.advance(scopeHeaderRecheckGranted)
-	l.RefreshScopes(context.Background(), refreshedChannel(t, l))
-	awaitAuthTestCalls(t, api, 1)
-	l.RefreshScopes(context.Background(), refreshedChannel(t, l))
+		clock.advance(scopeHeaderRecheckGranted)
+		l.RefreshScopes(context.Background(), refreshedChannel(t, l))
+		settleReread(t)
+		require.Equal(t, 1, api.callCount(), "precondition: the re-read was attempted, and failed")
+		l.RefreshScopes(context.Background(), refreshedChannel(t, l))
 
-	header, known := l.grantedScopes()
-	assert.True(t, known, "a failed re-read must not un-answer the granted scopes")
-	assert.Equal(t, everyRequiredScope, header, "a failed re-read must leave the last known header standing")
-	assert.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l),
-		"one failed auth.test must not report every scope as missing on a healthy Channel")
+		header, known := l.grantedScopes()
+		assert.True(t, known, "a failed re-read must not un-answer the granted scopes")
+		assert.Equal(t, everyRequiredScope, header, "a failed re-read must leave the last known header standing")
+		assert.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l),
+			"one failed auth.test must not report every scope as missing on a healthy Channel")
+	})
 }
 
 // TestGrantedScopeRereadBacksOffWhileSlackIsFailing pins the attempt-stamping.
@@ -223,23 +230,29 @@ func TestGrantedScopeRereadFailureKeepsTheLastKnownHeader(t *testing.T) {
 // one of the 5s ticks — hammering the very rate limit that is the most likely
 // reason it is failing.
 func TestGrantedScopeRereadBacksOffWhileSlackIsFailing(t *testing.T) {
-	class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
-	ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
-	l, clock, api := newRereadListener(t, ch, everythingButFilesWrite, class)
-	api.failWith(errors.New("slack: ratelimited"))
+	inRereadBubble(t, func(t *testing.T) {
+		class := newAgentClassWithCaps("demo-agent", "demo-ns", map[string]string{"attachments": `{}`})
+		ch := newSlackChannel("demo-channel", "demo-ns", "demo-agent")
+		l, clock, api := newRereadListener(t, ch, everythingButFilesWrite, class)
+		api.failWith(errors.New("slack: ratelimited"))
 
-	l.RefreshScopes(context.Background(), ch)
-	require.Equal(t, metav1.ConditionFalse, scopesValidStatus(t, l), "precondition: files:write is missing")
+		l.RefreshScopes(context.Background(), ch)
+		require.Equal(t, metav1.ConditionFalse, scopesValidStatus(t, l), "precondition: files:write is missing")
 
-	// Two full fast intervals of ticks: one attempt is due per interval, no
-	// more, however many ticks fall inside it.
-	tickFor(t, l, clock, scopeHeaderRecheckMissing)
-	awaitAuthTestCalls(t, api, 1)
-	tickFor(t, l, clock, scopeHeaderRecheckMissing)
-	awaitAuthTestCalls(t, api, 2)
+		// Two full fast intervals of ticks: one attempt is due per interval, no
+		// more, however many ticks fall inside it. The first attempt has to be
+		// over before the second interval's ticks run — the tick on which the
+		// second falls due is the last one, and it would be skipped, correctly,
+		// if the first were still in flight.
+		tickFor(t, l, clock, scopeHeaderRecheckMissing)
+		settleReread(t)
+		require.Equal(t, 1, api.callCount(), "one attempt is due in the first interval")
+		tickFor(t, l, clock, scopeHeaderRecheckMissing)
+		settleReread(t)
 
-	assert.Equal(t, 2, api.callCount(),
-		"a failed re-read must count as a check, or a rate-limited Slack is retried on every 5s tick")
+		assert.Equal(t, 2, api.callCount(),
+			"a failed re-read must count as a check, or a rate-limited Slack is retried on every 5s tick")
+	})
 }
 
 // TestScopesValidMessageDoesNotSendTheOperatorToRestartAnything is the prose
