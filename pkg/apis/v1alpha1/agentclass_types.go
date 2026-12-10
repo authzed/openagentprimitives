@@ -461,6 +461,44 @@ type ToolBundle struct {
 	StageSkills []string `json:"stageSkills,omitempty"`
 }
 
+// BundleAgentIdentity returns the name of the AgentIdentity bundle b draws its
+// credentials from when the session runs as the agent: the bundle's own
+// agentIdentity when it names one, the class's otherwise. Empty means the
+// bundle has no identity at all.
+//
+// This is the one statement of the override rule. The runner resolves each
+// bundle's credential descriptors from the identity this names, and the
+// per-session Role grants the runner `get` on the names
+// BundleAgentIdentityOverrides returns, so the read and the grant cannot name
+// different identities.
+func (s *AgentClassSpec) BundleAgentIdentity(b ToolBundle) string {
+	if b.AgentIdentity != "" || s == nil {
+		return b.AgentIdentity
+	}
+	return s.AgentIdentity
+}
+
+// BundleAgentIdentityOverrides returns every AgentIdentity a ToolBundle of
+// this class names for itself, each once, sorted. Bundles that inherit the
+// class's identity contribute nothing; spec.agentIdentity is the caller's to
+// account for.
+//
+// Sorted and deduplicated so the per-session Role built from it is identical
+// across reconciles whatever order the bundles are listed in.
+func (s *AgentClassSpec) BundleAgentIdentityOverrides() []string {
+	if s == nil {
+		return nil
+	}
+	var names []string
+	for _, b := range s.ToolBundles {
+		if b.AgentIdentity != "" {
+			names = append(names, b.AgentIdentity)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // AgentSkill is one skill this class opts into: a local handle plus a
 // reference to the shared skill, the same shape as ToolBundle{Name, Class}.
 type AgentSkill struct {

@@ -19,6 +19,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/runner"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
 )
@@ -153,5 +154,130 @@ func TestRunnerSAReadsPinnedAgentIdentityViaRBAC(t *testing.T) {
 		perr := saClient.Patch(ctx, other, client.MergeFrom(otherBase))
 		assert.True(t, apierrors.IsForbidden(perr),
 			"runner SA must be FORBIDDEN to patch another session; got: %v", perr)
+	})
+}
+
+// TestRunnerSAReadsBundleAgentIdentityViaRBAC covers a ToolBundle that names
+// its own AgentIdentity. The runner resolves that bundle's credential
+// descriptors from the bundle's identity, not the class's, so the per-session
+// Role has to grant `get` on it too — pinning only the class-level name left
+// such a session failing at start with "agentidentities ... is forbidden".
+//
+// The read under test is the production one: runner.BundleRuntimeIdentity,
+// called through a client impersonating the session's runner ServiceAccount.
+// The class deliberately names NO identity of its own, which is the shape with
+// no other grant to hide behind.
+func TestRunnerSAReadsBundleAgentIdentityViaRBAC(t *testing.T) {
+	env := testenv.Shared(t)
+	ctx := context.Background()
+	r := newReconciler(t, env)
+
+	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.SpiceboxClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "bundle-id-rbac-class"},
+		Spec: spiceboxv1alpha1.SpiceboxClassSpec{
+			Image:     "spicebox-sandbox:dev",
+			Resources: spiceboxv1alpha1.SpiceboxResources{CPU: resource.MustParse("100m"), Memory: resource.MustParse("64Mi"), EphemeralStorage: resource.MustParse("16Mi")},
+			Tools:     []spiceboxv1alpha1.SpiceboxTool{{Name: "gh", Command: []string{"/usr/bin/gh"}}},
+		},
+	}), "create SpiceboxClass")
+
+	identity := func(name, secret string) *spiceboxv1alpha1.AgentIdentity {
+		return &spiceboxv1alpha1.AgentIdentity{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: spiceboxv1alpha1.AgentIdentitySpec{
+				Credentials: []spiceboxv1alpha1.AgentCredential{{
+					Name: "github-token", Type: "static",
+					Static: &spiceboxv1alpha1.StaticCredentialSource{
+						SecretRef: spiceboxv1alpha1.SecretKeyRef{Name: secret, Key: "token"},
+					},
+				}},
+			},
+		}
+	}
+	require.NoError(t, env.Client.Create(ctx, identity("bundle-own-id", "bundle-own-secret")), "create the bundle's AgentIdentity")
+	require.NoError(t, env.Client.Create(ctx, identity("bundle-next-id", "bundle-next-secret")), "create the AgentIdentity the bundle moves to")
+	require.NoError(t, env.Client.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "bundle-own-secret", Namespace: "default"},
+		StringData: map[string]string{"token": "not-a-real-token"},
+	}), "create the bundle identity's credential Secret")
+
+	ac := validClass("ac-bundle-id-rbac")
+	ac.Spec.ToolBundles = []spiceboxv1alpha1.ToolBundle{
+		{Name: "github", Class: "bundle-id-rbac-class", Toolspecs: []string{}, AgentIdentity: "bundle-own-id"},
+	}
+	require.Empty(t, ac.Spec.AgentIdentity, "the class must name no identity of its own for this case")
+	require.NoError(t, env.Client.Create(ctx, ac), "create AgentClass")
+	markValid(t, env, ac)
+
+	sess := validSession("bundleidrbac", "ac-bundle-id-rbac")
+	require.NoError(t, env.Client.Create(ctx, sess), "create AgentSession")
+	reconcile := func(n int) {
+		for i := 0; i < n; i++ {
+			_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sess)})
+		}
+	}
+	reconcile(5)
+	var bs spiceboxv1alpha1.SpiceboxSession
+	require.NoError(t,
+		env.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "bundleidrbac-github"}, &bs),
+		"bundle SpiceboxSession should be created")
+	bs.Status.Conditions = []metav1.Condition{{
+		Type: spiceboxv1alpha1.SpiceboxSessionConditionReady, Status: metav1.ConditionTrue,
+		Reason: spiceboxv1alpha1.ReasonPodReady, LastTransitionTime: metav1.Now(),
+	}}
+	require.NoError(t, env.Client.Status().Update(ctx, &bs), "stamp bundle Ready=True")
+	reconcile(3)
+	require.NoError(t,
+		env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "bundleidrbac-runner-sa"}, &corev1.ServiceAccount{}),
+		"runner ServiceAccount should exist")
+
+	saCfg := rest.CopyConfig(env.Cfg)
+	saCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:default:bundleidrbac-runner-sa",
+	}
+	saClient, err := client.New(saCfg, client.Options{Scheme: env.Scheme})
+	require.NoError(t, err, "build runner-SA-impersonating client")
+
+	// readAsRunner performs the runner's own per-bundle identity read against
+	// the class as it currently stands.
+	readAsRunner := func(t *testing.T) (runner.RuntimeIdentity, error) {
+		t.Helper()
+		var class spiceboxv1alpha1.AgentClass
+		require.NoError(t, saClient.Get(ctx, client.ObjectKeyFromObject(ac), &class), "runner SA gets its AgentClass")
+		require.Len(t, class.Spec.ToolBundles, 1)
+		return runner.BundleRuntimeIdentity(ctx, saClient, "default", runner.RuntimeIdentity{},
+			&class, class.Spec.ToolBundles[0], spiceboxv1alpha1.IdentityModeAgent)
+	}
+
+	id, err := readAsRunner(t)
+	require.NoError(t, err, "the runner must be allowed to read the AgentIdentity its bundle names")
+	require.Len(t, id.Credentials, 1, "the bundle identity's credentials must reach the runner")
+	assert.Equal(t, "github-token", id.Credentials[0].Name)
+
+	// The grant is the identity object only. Its credential VALUE is resolved
+	// by the operator when the ToolCall is dispatched, never by the runner, so
+	// the Secret stays out of the runner's reach.
+	err = saClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "bundle-own-secret"}, &corev1.Secret{})
+	assert.True(t, apierrors.IsForbidden(err),
+		"runner SA must be FORBIDDEN to get a bundle identity's credential Secret; got: %v", err)
+
+	// Negative control: an identity no bundle names stays unreadable.
+	err = saClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "bundle-next-id"}, &spiceboxv1alpha1.AgentIdentity{})
+	assert.True(t, apierrors.IsForbidden(err),
+		"runner SA must be FORBIDDEN to get an AgentIdentity no bundle names; got: %v", err)
+
+	t.Run("the bundle moves to another identity: the grant follows it, and the old one is withdrawn", func(t *testing.T) {
+		var live spiceboxv1alpha1.AgentClass
+		require.NoError(t, env.Client.Get(ctx, client.ObjectKeyFromObject(ac), &live), "get AgentClass")
+		live.Spec.ToolBundles[0].AgentIdentity = "bundle-next-id"
+		require.NoError(t, env.Client.Update(ctx, &live), "repoint the bundle's identity")
+		markValid(t, env, &live)
+		reconcile(3)
+
+		_, err := readAsRunner(t)
+		require.NoError(t, err, "the runner must be allowed to read the identity the bundle now names")
+		err = saClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "bundle-own-id"}, &spiceboxv1alpha1.AgentIdentity{})
+		assert.True(t, apierrors.IsForbidden(err),
+			"the identity the bundle no longer names must be FORBIDDEN again; got: %v", err)
 	})
 }
