@@ -20,11 +20,11 @@ One file per capability otherwise. Registered names:
 
 `agent_builder` · `agent_ui_handoff` · `artifacts` · `attachments` ·
 `channel_history` · `channel_interaction` · `core` · `credential_update` ·
-`external_data` · `fine_grained_info_leakage` · `introspection` · `knowledge` ·
-`memory` · `mention_lookup` · `planning` · `read_view` · `session_views` ·
-`set_view_params` · `skills` · `subagent_conversation` · `subagents` ·
-`thread_history` · `trigger_status` · `update_view` · `user_profile` ·
-`workspace`
+`documents` · `external_data` · `fine_grained_info_leakage` · `introspection` ·
+`knowledge` · `memory` · `mention_lookup` · `planning` · `read_view` ·
+`session_views` · `set_view_params` · `skills` · `subagent_conversation` ·
+`subagents` · `thread_history` · `trigger_status` · `update_view` ·
+`user_profile` · `workspace`
 
 [`modality_tools.go`](./modality_tools.go) is not a capability but a shared
 helper: it collects what every registered [modality](../../../modality/) offers

@@ -114,12 +114,19 @@ func buildQuery(q memory.Query) (string, []any, []string) {
 	sql := selectEntryColumns + " FROM memory_entry WHERE " +
 		strings.Join(where, " AND ")
 
-	if q.OrderBy.Field == "createdAt" {
-		if q.OrderBy.Desc {
-			sql += " ORDER BY created_at DESC"
-		} else {
-			sql += " ORDER BY created_at ASC"
-		}
+	switch {
+	case q.OrderBy.Field == "createdAt" && q.OrderBy.Desc:
+		sql += " ORDER BY created_at DESC"
+	case q.OrderBy.Field == "createdAt":
+		sql += " ORDER BY created_at ASC"
+	case q.Limit > 0:
+		// A LIMIT with no ORDER BY lets SQLite hand back any N of the
+		// matching rows, in whatever order the chosen index happens to yield.
+		// Default to newest-first with the entry ID breaking ties, matching
+		// the postgres and inmem backends so search_memory agrees on a local
+		// install. Unlimited queries stay unordered: nothing is discarded, so
+		// nothing needs sorting.
+		sql += " ORDER BY created_at DESC, entry_id ASC"
 	}
 	if q.Limit > 0 {
 		sql += " LIMIT ?"

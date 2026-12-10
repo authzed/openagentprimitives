@@ -2,6 +2,7 @@ package inmem
 
 import (
 	"context"
+	"slices"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
 )
@@ -36,11 +37,15 @@ func (*InmemSearchProvider) SearchCapabilities() memory.SearchCapabilities {
 }
 
 func (p *InmemSearchProvider) Search(ctx context.Context, req memory.SearchRequest) (memory.SearchResult, error) {
+	kinds, ok := searchableKinds(req.Kinds, req.ExcludeKinds)
+	if !ok {
+		return memory.SearchResult{}, nil
+	}
 	var allEntries []memory.ScoredEntry
 	for _, scope := range req.Scopes {
 		q := memory.Query{
 			Scope: scope,
-			Kinds: req.Kinds,
+			Kinds: kinds,
 			Tags:  req.Tags,
 			Since: req.Since,
 			Until: req.Until,
@@ -51,6 +56,11 @@ func (p *InmemSearchProvider) Search(ctx context.Context, req memory.SearchReque
 			return memory.SearchResult{}, err
 		}
 		for _, e := range res.Entries {
+			// The Kinds filter already keeps excluded kinds out; this is the
+			// backstop for a backend that dropped it.
+			if slices.Contains(req.ExcludeKinds, e.Kind) {
+				continue
+			}
 			allEntries = append(allEntries, memory.ScoredEntry{
 				Entry:  e,
 				Score:  1.0,
@@ -62,6 +72,28 @@ func (p *InmemSearchProvider) Search(ctx context.Context, req memory.SearchReque
 		allEntries = allEntries[:req.Limit]
 	}
 	return memory.SearchResult{Entries: allEntries}, nil
+}
+
+// searchableKinds turns an exclusion into the Kinds allowlist Backend.Query
+// can filter on, so excluded entries are never read and never count against
+// the limit. Backend.Query has no exclusion predicate; an allowlist of every
+// registered Kind but the excluded ones serves instead, and loses nothing,
+// because Put refuses a Kind that is not registered. ok is false when nothing
+// is left to search.
+func searchableKinds(kinds, exclude []string) (_ []string, ok bool) {
+	if len(exclude) == 0 {
+		return kinds, true
+	}
+	candidates := slices.Clone(kinds)
+	if len(candidates) == 0 {
+		for _, k := range memory.RegisteredKinds() {
+			candidates = append(candidates, k.Name())
+		}
+	}
+	allowed := slices.DeleteFunc(candidates, func(k string) bool {
+		return slices.Contains(exclude, k)
+	})
+	return allowed, len(allowed) > 0
 }
 
 // Index, DeleteIndex and DeleteScopeIndex are no-ops: this provider reads the

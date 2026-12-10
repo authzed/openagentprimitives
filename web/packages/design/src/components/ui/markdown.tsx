@@ -18,12 +18,19 @@ import { cn } from "../../lib/utils";
 // typography plugin, no inline styles) so it works under the artifact view's
 // strict style-src CSP. Wide tables and code blocks scroll inside their own
 // overflow-x container rather than widening the bubble.
+//
+// noImages renders an image as its markdown source in plain text instead of
+// an <img>. An image loads its URL as soon as it renders, with the viewer's
+// cookies, so a page showing untrusted text to a signed-in admin sets it.
+// Off by default: every other surface renders images as before.
 export function Markdown({
   children,
   className,
+  noImages = false,
 }: {
   children: string;
   className?: string;
+  noImages?: boolean;
 }) {
   return (
     <div
@@ -67,6 +74,13 @@ export function Markdown({
               <table {...props} />
             </div>
           ),
+          ...(noImages
+            ? {
+                img: ({ alt, src }) => (
+                  <span>{`![${alt ?? ""}](${typeof src === "string" ? src : ""})`}</span>
+                ),
+              }
+            : {}),
         }}
       >
         {children}

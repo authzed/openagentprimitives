@@ -219,6 +219,30 @@ func TestAdminAPI_EndToEnd(t *testing.T) {
 	getJSON("/admin/v1/kg/communities", &kgResp)
 	require.Contains(t, kgResp, "available", "kg communities must degrade to available:false (200, not 500)")
 
+	// Documents (view_audit): no document has been written in this scenario,
+	// so the list is an empty 200; an admin gets a 404 for a document that does
+	// not exist and a 400 for a malformed resource; a non-admin is denied both.
+	var docsResp struct {
+		Documents []map[string]any `json:"documents"`
+		Truncated bool             `json:"truncated"`
+	}
+	getJSON("/admin/v1/documents", &docsResp)
+	assert.Empty(t, docsResp.Documents, "no document was written in this scenario")
+	assert.False(t, docsResp.Truncated)
+	for path, want := range map[string]int{
+		"/admin/v1/documents/dossier:acme/lore": http.StatusNotFound,
+		"/admin/v1/documents/dossier/lore":      http.StatusBadRequest,
+	} {
+		resp := call(http.MethodGet, path, adminSubject, "")
+		assert.Equal(t, want, resp.StatusCode, "admin GET %s", path)
+		require.NoError(t, resp.Body.Close())
+	}
+	for _, path := range []string{"/admin/v1/documents", "/admin/v1/documents/dossier:acme/lore"} {
+		resp := call(http.MethodGet, path, "user:Ym9iQGV4YW1wbGUuY29t", "")
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, "non-admin GET %s must be denied", path)
+		require.NoError(t, resp.Body.Close())
+	}
+
 	// Per-area denial on a NEW area: the non-admin is denied on view_overview,
 	// proving per-permission gating rather than just view_sessions. require (not
 	// assert) so an authz regression fails fast.

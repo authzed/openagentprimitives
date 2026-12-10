@@ -1011,8 +1011,10 @@ func (l *Loop) scopeDeps() hooks.ScopeDeps {
 // audience of its own results.
 //
 // Goal reads declare their durable domain and retained source dependencies.
-// record_observation opts out because it returns the caller's own content.
-// Other tools retain the single-resource path.
+// Document reads and listings declare the resource's view_document audience.
+// record_observation and write_document opt out because neither returns data
+// the session did not already have. Other tools retain the single-resource
+// path.
 func (l *Loop) memoryPoolReadsDecl(toolName string) *hooks.ToolReadsDecl {
 	if meta.IsGoalTool(toolName) {
 		return &hooks.ToolReadsDecl{ResultResources: func(result string) ([]hooks.ToolReadResource, error) {
@@ -1039,6 +1041,25 @@ func (l *Loop) memoryPoolReadsDecl(toolName string) *hooks.ToolReadsDecl {
 		}}
 	}
 
+	switch toolName {
+	case meta.ReadDocumentToolName, meta.ListDocumentsToolName:
+		return &hooks.ToolReadsDecl{ResultResources: documentResultResources}
+	case meta.WriteDocumentToolName:
+		// The same declared opt-out as record_observation's below, for the same
+		// reason: write_document is PipelineRouted, so an undeclared result
+		// would floor an agentsession#unknown_provenance taint onto the
+		// session, and the PreToolCall gate would then refuse the session's
+		// next write against that taint. A write brings nothing in.
+		//
+		// That holds ONLY because write_document returns no document text. On a
+		// conflict it reads the latest revision internally (GetDocument) and
+		// returns that revision's NUMBER alone, dropping the text; its success
+		// result is the caller's own resource and name and a number. If it ever
+		// returned text it read, this would have to declare view_document on
+		// the resource as read_document does, or that text would enter the
+		// session untainted.
+		return &hooks.ToolReadsDecl{BypassRequesterCheck: true}
+	}
 	if toolName == meta.RecordObservationToolName {
 		// The declared OPT-OUT, in the same shape the CRD's NoTaint takes
 		// (infoleakread.go's "NoTaint equivalent"): a decl carrying only
@@ -1092,15 +1113,51 @@ func (l *Loop) memoryPoolReadsDecl(toolName string) *hooks.ToolReadsDecl {
 	}
 }
 
-// memoryPoolWritesDecl declares the destination resource for observation and
-// goal mutations. Keeping this built-in prevents tool authors from changing the
-// audience gate by declaring their own destination argument. Other tools return
-// nil and retain their existing write-gate behavior.
+// memoryPoolWritesDecl declares the destination resource for observation,
+// goal and document mutations. Keeping this built-in prevents tool authors from
+// changing the audience gate by declaring their own destination argument. Other
+// tools return nil and retain their existing write-gate behavior.
+//
+// A document write lands in the resource's documents, whose audience is
+// view_document, not in its pool, whose audience is view_memory; the two are
+// separate permissions and may expand to different subjects.
 func (l *Loop) memoryPoolWritesDecl(toolName string) *hooks.ToolWritesDecl {
+	if toolName == meta.WriteDocumentToolName {
+		return &hooks.ToolWritesDecl{DestinationArg: "resource", AudiencePermission: memory.PermissionViewDocument}
+	}
 	if toolName != meta.RecordObservationToolName && !meta.IsGoalWrite(toolName) {
 		return nil
 	}
 	return &hooks.ToolWritesDecl{DestinationArg: "resource"}
+}
+
+// documentResultResources attributes a read_document or list_documents result
+// to the resource it names in its top-level "resource" field, under that
+// resource's view_document audience.
+//
+// Every successful result of either tool names its resource, and every one
+// taints: a missing document ("exists": false) and an empty listing still tell
+// the session something about the resource's documents that only their
+// audience may know. A result that names no parseable resource is refused as
+// unattributable; a result that is not JSON at all is returned as a plain
+// error, which the read hook treats as nothing to gate only when the call
+// failed (a tool refusal is plain text) and as unattributable otherwise.
+func documentResultResources(result string) ([]hooks.ToolReadResource, error) {
+	var r struct {
+		Resource string `json:"resource"`
+	}
+	if err := json.Unmarshal([]byte(result), &r); err != nil {
+		return nil, err
+	}
+	scope, err := memory.ParseResourceRef(r.Resource)
+	if err != nil {
+		return nil, fmt.Errorf("document result names no resource (%v): %w", err, hooks.ErrUnattributableResource)
+	}
+	typ, id, ok := memory.ResourceRef(scope)
+	if !ok {
+		return nil, fmt.Errorf("document result resource %q does not split: %w", r.Resource, hooks.ErrUnattributableResource)
+	}
+	return []hooks.ToolReadResource{{Type: typ, ID: id, Permission: memory.PermissionViewDocument, Content: result}}, nil
 }
 
 // unattributableScope explains a scope the pool declaration cannot turn into a

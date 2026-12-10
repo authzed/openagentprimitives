@@ -42,8 +42,13 @@ import (
 // grant-none drops only the opt-in families) still has to hold with it
 // included, or a future silent change to the memory capability's Offer would
 // slip past this guard the same way the ones it was written for would have.
+//
+// read_document, write_document and list_documents are post-refactor too, from
+// the opt-in documents capability (the resource-documents plan's Task 6), and
+// are folded in the same way and for the same reason.
 var optInFamilies = map[string]bool{
 	"query_memory": true, "search_memory": true, "query_knowledge": true, "record_observation": true,
+	"read_document": true, "write_document": true, "list_documents": true,
 	"artifact_prepare": true, "artifact_await": true, "artifact_history": true, "artifact_offer_view": true,
 	"update_view": true, "read_view": true,
 }
@@ -51,6 +56,7 @@ var optInFamilies = map[string]bool{
 func grantAllOptIns() map[string]apiextensionsv1.JSON {
 	return map[string]apiextensionsv1.JSON{
 		"memory":      {Raw: []byte(`{}`)},
+		"documents":   {Raw: []byte(`{}`)},
 		"knowledge":   {Raw: []byte(`{}`)},
 		"artifacts":   {Raw: []byte(`{}`)},
 		"update_view": {Raw: []byte(`{}`)},
@@ -151,6 +157,7 @@ func TestToolSetEquivalenceAndDelta(t *testing.T) {
 			legacy: []string{
 				"agent_work_complete", "introspect_tool", "new_operation",
 				"query_knowledge", "query_memory", "record_observation", "search_memory", "update_plan",
+				"read_document", "write_document", "list_documents",
 			},
 			deps: func(caps map[string]apiextensionsv1.JSON) AssembleDeps {
 				return AssembleDeps{
@@ -182,6 +189,7 @@ func TestToolSetEquivalenceAndDelta(t *testing.T) {
 			legacy: []string{
 				"agent_work_complete", "introspect_tool", "new_operation",
 				"query_knowledge", "query_memory", "record_observation", "search_memory", "update_plan",
+				"read_document", "write_document", "list_documents",
 				"respond_to_user", "await_user_message", "update_status", "set_thread_title",
 			},
 			deps: func(caps map[string]apiextensionsv1.JSON) AssembleDeps {
@@ -215,6 +223,7 @@ func TestToolSetEquivalenceAndDelta(t *testing.T) {
 			legacy: []string{
 				"agent_work_complete", "introspect_tool", "new_operation",
 				"query_knowledge", "query_memory", "record_observation", "search_memory", "update_plan",
+				"read_document", "write_document", "list_documents",
 				"respond_to_user", "await_user_message", "update_status", "set_thread_title",
 				"read_thread_history", "lookup_user_for_mention", "read_channel_history",
 			},
@@ -251,6 +260,7 @@ func TestToolSetEquivalenceAndDelta(t *testing.T) {
 			legacy: []string{
 				"agent_work_complete", "introspect_tool", "new_operation",
 				"query_knowledge", "query_memory", "record_observation", "search_memory", "update_plan",
+				"read_document", "write_document", "list_documents",
 				"respond_to_user", "await_user_message", "update_status", "set_thread_title",
 				"artifact_prepare", "artifact_await", "artifact_history", "artifact_offer_view",
 			},
@@ -277,6 +287,7 @@ func TestToolSetEquivalenceAndDelta(t *testing.T) {
 			legacy: []string{
 				"agent_work_complete", "introspect_tool", "new_operation",
 				"query_knowledge", "query_memory", "record_observation", "search_memory", "update_plan",
+				"read_document", "write_document", "list_documents",
 				"respond_to_user", "await_user_message", "update_status", "set_thread_title",
 				"load_skill",
 			},

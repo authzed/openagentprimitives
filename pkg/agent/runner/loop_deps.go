@@ -1143,8 +1143,12 @@ type Loop struct {
 	turnStartPending bool
 	// turnOpener is the author of the inbound that opened the current turn;
 	// a mid-turn drain advances turnRef only when every human in it is this
-	// person. Empty when unknown. Loop goroutine only.
+	// person. Empty when unknown. Written on the loop goroutine only;
+	// ActingSubject also reads it from a meta tool's Execute, which Run joins.
 	turnOpener identity.Subject
+	// runAsSubject is the subject the session runs as when no person asked for
+	// the turn (runAsSubjectFor). Set once by ResolveAuthSubjects.
+	runAsSubject identity.CanonicalUserID
 
 	// speakerProfileMu guards the four speakerProfile* fields below together —
 	// one cohesive piece of per-turn memoization state, read and written as a unit
