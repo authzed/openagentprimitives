@@ -119,6 +119,14 @@ func TestSessionLanes_IdleLaneIsRetired(t *testing.T) {
 // A wedged delivery must not hold its concurrency slot forever: channel-kind
 // API clients are not guaranteed a timeout of their own, and enough wedged
 // sessions at once would put every other session back in line.
+//
+// The claim needs foo to be HOLDING the only slot when bar arrives. Each
+// session drains on its own goroutine and they race for the slot, so
+// publishing the two back to back does not decide which one wins: when bar
+// won, it was delivered at once, and the check below ran before foo had even
+// started its send. So bar is published only once foo's send has begun —
+// from then on bar can only be delivered after foo's deadline has cancelled
+// that send and released the slot.
 func TestRelay_WedgedDeliveryReleasesItsSlotAtTheDeadline(t *testing.T) {
 	nc := connectNATS(t)
 	bar := defaultSession()
@@ -126,7 +134,7 @@ func TestRelay_WedgedDeliveryReleasesItsSlotAtTheDeadline(t *testing.T) {
 	bar.Spec.InputChannel.NATSSubjectPrefix = "ap.session.default.bar"
 	cli := fakeClientWith(t, defaultSession(), bar)
 
-	sndr := &wedgingSender{wedge: "foo", abandoned: make(chan struct{}, 1)}
+	sndr := &wedgingSender{wedge: "foo", wedging: make(chan struct{}), abandoned: make(chan struct{}, 1)}
 	startRelay(t, nc, cli, &fixedResolver{s: sndr}, func(r *Relay) {
 		r.MaxConcurrentSessions = 1 // one slot: foo's wedged send holds it
 		r.HandleTimeout = 200 * time.Millisecond
@@ -134,6 +142,11 @@ func TestRelay_WedgedDeliveryReleasesItsSlotAtTheDeadline(t *testing.T) {
 
 	msg := channelevents.OutboundUserMessagePayload{Text: "hi"}
 	publishOut(t, nc, "default", "foo", string(channelevents.KindUserMessage), buildEnv(t, "foo", channelevents.KindUserMessage, msg))
+	select {
+	case <-sndr.wedging:
+	case <-time.After(5 * time.Second):
+		t.Fatal("foo's send never started, so there is no wedged delivery to release")
+	}
 	publishOut(t, nc, "default", "bar", string(channelevents.KindUserMessage), buildEnv(t, "bar", channelevents.KindUserMessage, msg))
 
 	require.True(t, waitUntil(t, 5*time.Second, func() bool { return sndr.delivered("bar") }),
@@ -146,9 +159,11 @@ func TestRelay_WedgedDeliveryReleasesItsSlotAtTheDeadline(t *testing.T) {
 }
 
 // wedgingSender does not return from one session's first send until its
-// context ends, and records every other delivery.
+// context ends, and records every other delivery. It closes wedging when that
+// send begins, and signals abandoned when its context ends.
 type wedgingSender struct {
 	wedge     string
+	wedging   chan struct{}
 	abandoned chan struct{}
 	mu        sync.Mutex
 	wedged    bool
@@ -169,6 +184,7 @@ func (s *wedgingSender) Send(ctx context.Context, sess channelkinds.SessionInfo,
 	if !wedge {
 		return channelkinds.SubChannelSendResult{}, nil
 	}
+	close(s.wedging)
 	<-ctx.Done()
 	s.abandoned <- struct{}{}
 	return channelkinds.SubChannelSendResult{}, ctx.Err()
