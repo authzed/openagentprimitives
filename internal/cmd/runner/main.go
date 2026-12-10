@@ -2332,7 +2332,7 @@ func run(cfg *config) error {
 		// one-phase plan over the live surface, replaced once the agent freezes
 		// phases of its own.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(mergedTools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),

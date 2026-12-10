@@ -1959,7 +1959,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// from every e2e scenario — including the delegation ones that exist to
 		// prove the ceiling is enforced.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(tools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),

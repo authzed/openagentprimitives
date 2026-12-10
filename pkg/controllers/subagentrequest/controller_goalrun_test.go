@@ -56,6 +56,7 @@ func TestReconcile_GoalRunDelegation(t *testing.T) {
 		name       string
 		parent     func(t *testing.T) *v1.AgentSession
 		child      func(t *testing.T) *v1.AgentClass
+		extra      func(t *testing.T) []client.Object
 		mode       string
 		wantPhase  string
 		wantReason string
@@ -88,11 +89,36 @@ func TestReconcile_GoalRunDelegation(t *testing.T) {
 			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunChildNotGated", wantDeterm: "pin a commit",
 		},
 		{
-			name:      "goal run, attended mode: Denied/GoalRunAttendedRefused",
+			name:      "goal run, attended mode: Denied/GoalRunModeRefused (a run waits for its child to finish)",
 			parent:    func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
 			child:     func(t *testing.T) *v1.AgentClass { return gatedChildClass(t, "demo-researcher") },
 			mode:      v1.SubagentModeAttended,
-			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunAttendedRefused",
+			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunModeRefused",
+		},
+		{
+			name:      "goal run, chat mode: Denied/GoalRunModeRefused (a run waits for its child to finish)",
+			parent:    func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
+			child:     func(t *testing.T) *v1.AgentClass { return gatedChildClass(t, "demo-researcher") },
+			mode:      v1.SubagentModeChat,
+			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunModeRefused",
+		},
+		{
+			name:      "goal run, task mode: Denied/GoalRunModeRefused (a run waits for its child to finish)",
+			parent:    func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
+			child:     func(t *testing.T) *v1.AgentClass { return gatedChildClass(t, "demo-researcher") },
+			mode:      v1.SubagentModeTask,
+			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunModeRefused",
+		},
+		{
+			name: "a goal run's child delegating again: Denied/GoalRunNestedDelegationRefused",
+			parent: func(t *testing.T) *v1.AgentSession {
+				s := parentSession(t, "run-1", "demo-lead")
+				s.Spec.Parent = &v1.NamespacedRef{Namespace: "ns", Name: "the-run"}
+				return s
+			},
+			extra:     func(t *testing.T) []client.Object { return []client.Object{goalRunSession(t, "the-run", "demo-lead")} },
+			child:     func(t *testing.T) *v1.AgentClass { return gatedChildClass(t, "demo-researcher") },
+			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunNestedDelegationRefused",
 		},
 		{
 			name:   "goal run, child that acts as a person: Denied/IdentityWidens",
@@ -114,8 +140,11 @@ func TestReconcile_GoalRunDelegation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pc := parentClass(t, "demo-lead", "demo-researcher")
-			pc.Spec.SubagentModes = map[string][]string{"demo-researcher": {v1.SubagentModeAttended}}
+			pc.Spec.SubagentModes = map[string][]string{"demo-researcher": {v1.SubagentModeAttended, v1.SubagentModeChat, v1.SubagentModeTask}}
 			objs := []client.Object{pc, tc.child(t), tc.parent(t), requestWithMode(t, "req-run", "run-1", "demo-researcher", tc.mode)}
+			if tc.extra != nil {
+				objs = append(objs, tc.extra(t)...)
+			}
 			r, c := newReconciler(t, objs...)
 
 			reconcileOnce(t, r, "req-run")
@@ -205,4 +234,32 @@ func TestReconcile_FinishedChildUsageIsRecorded(t *testing.T) {
 			assert.Equal(t, usage, got.Status.ChildUsage)
 		})
 	}
+}
+
+// A sibling's allotment is read past the cache: right after one delegation
+// starts, the cache may not yet show what it was allotted, and a second
+// delegation read from it would be handed the same remainder.
+func TestReconcile_GoalRunSiblingAllotmentReadUncached(t *testing.T) {
+	run := goalRunSession(t, "run-1", "demo-lead")
+	sibling := request(t, "req-first", "run-1", "demo-researcher")
+	sibling.Status.Phase = v1.SubagentRequestPhaseRunning
+	sibling.Status.AllottedBudget = &v1.BudgetConfig{MaxTurns: 6, MaxTokens: 6000}
+	staleSibling := sibling.DeepCopy()
+	staleSibling.Status.AllottedBudget = nil // the cache has not caught up
+
+	objs := func(sib *v1.SubagentRequest) []client.Object {
+		return []client.Object{parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"),
+			run.DeepCopy(), sib, request(t, "req-second", "run-1", "demo-researcher")}
+	}
+	r, c := newReconciler(t, objs(staleSibling)...)
+	_, live := newReconciler(t, objs(sibling)...)
+	r.APIReader = live
+
+	reconcileOnce(t, r, "req-second")
+
+	var child v1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-second-child"}, &child))
+	require.NotNil(t, child.Spec.Budget)
+	assert.Equal(t, int32(4), child.Spec.Budget.MaxTurns, "the first delegation's 6 turns are held back")
+	assert.Equal(t, int64(4000), child.Spec.Budget.MaxTokens)
 }

@@ -141,6 +141,23 @@ func Candidates(tools []Tool) []permsurface.Candidate {
 	return out
 }
 
+// DispatchCandidates is Candidates without the plan-gate-governed additions:
+// exactly the permissions the dispatcher checks. The seed plan, the ceiling a
+// session that declares no plan runs under, is built from these, so handing
+// work to another agent is never part of a default; it stays something a plan
+// names or a person approves.
+func DispatchCandidates(tools []Tool) []permsurface.Candidate {
+	out := make([]permsurface.Candidate, 0, len(tools))
+	for _, t := range tools {
+		out = append(out, permsurface.Candidate{
+			ToolName:   t.Name(),
+			Permission: t.Permission(),
+			Variants:   t.PermissionVariants(),
+		})
+	}
+	return out
+}
+
 // plannablePermission is the permission a tool contributes to the plan-gate
 // surface. For almost every tool that is its dispatch permission. A tool that
 // opts into plan-gate governance while staying stateless at dispatch

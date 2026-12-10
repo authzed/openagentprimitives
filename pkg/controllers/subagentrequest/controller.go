@@ -474,9 +474,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// to a person, and a scheduled run has nobody there. The child's gates are
 	// checked once its class is loaded (below).
 	goalRun := parent.Spec.GoalExecution != nil
-	if goalRun && sr.EffectiveMode() == v1.SubagentModeAttended {
-		return r.deny(ctx, &sr, "GoalRunAttendedRefused",
-			"a goal run cannot delegate in attended mode: it hands the agent to a person, and a scheduled run has nobody to hand it to")
+	if goalRun && sr.EffectiveMode() != v1.SubagentModeSingleTurn {
+		return r.deny(ctx, &sr, "GoalRunModeRefused",
+			fmt.Sprintf("a goal run delegates in %s mode only: the run waits for its child to finish, so everything the child spends is charged to the run's approved limits before the run goes on",
+				v1.SubagentModeSingleTurn))
 	}
 	if parentClass == nil {
 		return r.deny(ctx, &sr, "ParentClassMissing",
@@ -815,6 +816,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				fmt.Sprintf("could not resolve the delegation tree's root to check its agent ceiling: %s", err))
 		}
 		return ctrl.Result{}, fmt.Errorf("resolve delegation root: %w", err)
+	}
+	// A goal run's child does not delegate again. The goal rules (the child's
+	// gates, its allotment from the run's limits, charging its usage back)
+	// hold one level below the run; a grandchild would escape all of them
+	// while its approvals still went to the goal's managers.
+	if !goalRun && root.Spec.GoalExecution != nil {
+		return r.deny(ctx, &sr, "GoalRunNestedDelegationRefused",
+			fmt.Sprintf("%q works for a goal run, and an agent a goal run delegated to cannot delegate again", parent.Name))
 	}
 	var rootClass v1.AgentClass
 	if err := r.Get(ctx, types.NamespacedName{Namespace: root.Namespace, Name: root.Spec.Class}, &rootClass); err != nil {
@@ -2077,10 +2086,12 @@ func childRefText(sr *v1.SubagentRequest) string {
 }
 
 // siblingRequests lists the other SubagentRequests of sr's parent, in sr's
-// namespace (where a delegation's requests live).
+// namespace (where a delegation's requests live). Read past the cache: a
+// sibling's allotment is written as it starts, and a cache that has not seen
+// that write yet would hand this delegation the same remainder.
 func (r *Reconciler) siblingRequests(ctx context.Context, sr *v1.SubagentRequest) ([]v1.SubagentRequest, error) {
 	var list v1.SubagentRequestList
-	if err := r.List(ctx, &list, client.InNamespace(sr.Namespace)); err != nil {
+	if err := r.reader().List(ctx, &list, client.InNamespace(sr.Namespace)); err != nil {
 		return nil, fmt.Errorf("list subagent requests for the goal run's budget: %w", err)
 	}
 	var out []v1.SubagentRequest
