@@ -106,7 +106,11 @@ const maxSubagentsNamedPerPinProblem = 5
 // subagentPinProblems says, for each way the digest pin check refuses a class
 // named in spec.subagents, how the SubagentsPinned condition reports it, in the
 // order the message lists them. reason is the condition Reason when it is the
-// only kind present; label is how the message introduces its members.
+// only kind present; label is how the message introduces its members; remedy
+// is what fixes them, worded as the SubagentRequest controller's denial for the
+// same refusal. Each kind gets its own remedy because the fixes differ: an
+// unrecorded class has no install digest to copy into a pin, and a mismatch
+// can be fixed from either end.
 //
 // One row per spiceboxv1alpha1.SubagentPinRefusal, which a test holds this to.
 // A missing class has a row for that reason only: ValidateRoster has already
@@ -115,12 +119,18 @@ var subagentPinProblems = []struct {
 	refusal spiceboxv1alpha1.SubagentPinRefusal
 	reason  string
 	label   string
+	remedy  string
 }{
-	{spiceboxv1alpha1.SubagentPinRefusalRequired, spiceboxv1alpha1.ReasonSubagentsUnpinned, "no pin, which settings require"},
-	{spiceboxv1alpha1.SubagentPinRefusalConflict, spiceboxv1alpha1.ReasonSubagentPinsConflicting, "conflicting pins"},
-	{spiceboxv1alpha1.SubagentPinRefusalClassMissing, spiceboxv1alpha1.ReasonSubagentPinsRefused, "pinned class does not exist"},
-	{spiceboxv1alpha1.SubagentPinRefusalUnrecorded, spiceboxv1alpha1.ReasonSubagentDigestsUnrecorded, "pinned, but no install digest is recorded to check it against"},
-	{spiceboxv1alpha1.SubagentPinRefusalMismatch, spiceboxv1alpha1.ReasonSubagentDigestsMismatched, "installed digest does not match the pin"},
+	{spiceboxv1alpha1.SubagentPinRefusalRequired, spiceboxv1alpha1.ReasonSubagentsUnpinned,
+		"no pin, which settings require", "pin each as name@sha256:<digest>"},
+	{spiceboxv1alpha1.SubagentPinRefusalConflict, spiceboxv1alpha1.ReasonSubagentPinsConflicting,
+		"conflicting pins", "keep a single pin for each"},
+	{spiceboxv1alpha1.SubagentPinRefusalClassMissing, spiceboxv1alpha1.ReasonSubagentPinsRefused,
+		"pinned class does not exist", "create the class, or drop the entry"},
+	{spiceboxv1alpha1.SubagentPinRefusalUnrecorded, spiceboxv1alpha1.ReasonSubagentDigestsUnrecorded,
+		"pinned, but no install digest is recorded to check it against", "install each from a bundle with oap agent install, or drop the pin"},
+	{spiceboxv1alpha1.SubagentPinRefusalMismatch, spiceboxv1alpha1.ReasonSubagentDigestsMismatched,
+		"installed digest does not match the pin", "reinstall each from the pinned bundle, or change the pin to the installed digest"},
 }
 
 // namedSubagentPinVerdicts asks the digest pin check about every class named
@@ -156,7 +166,7 @@ func namedSubagentPinVerdicts(ac *spiceboxv1alpha1.AgentClass, classes []spicebo
 // The reason is the single kind of problem present, or
 // ReasonSubagentPinsRefused when there are several. The message groups the
 // members by kind, each group sorted so the text is the same on every
-// reconcile, and names at most maxSubagentsNamedPerPinProblem per group. names
+// reconcile and followed by the fix for that kind, and names at most maxSubagentsNamedPerPinProblem per group. names
 // is every refused member, sorted, for the log line. Pure — safe to call from
 // Reconcile.
 func subagentsPinnedProblem(verdicts map[string]spiceboxv1alpha1.SubagentPinVerdict) (reason, message string, names []string) {
@@ -183,15 +193,13 @@ func subagentsPinnedProblem(verdicts map[string]spiceboxv1alpha1.SubagentPinVerd
 			more = fmt.Sprintf(" and %d more", len(members)-maxSubagentsNamedPerPinProblem)
 			members = members[:maxSubagentsNamedPerPinProblem]
 		}
-		groups = append(groups, fmt.Sprintf("%s: %s%s", p.label, strings.Join(members, ", "), more))
+		groups = append(groups, fmt.Sprintf("%s: %s%s (%s)", p.label, strings.Join(members, ", "), more, p.remedy))
 		reason = p.reason
 	}
 	if len(groups) > 1 {
 		reason = spiceboxv1alpha1.ReasonSubagentPinsRefused
 	}
-	return reason, fmt.Sprintf(
-		"the digest pin check refuses every delegation to %d of the classes spec.subagents names — %s — "+
-			"write each entry once as name@sha256:<digest>, with the digest the class was installed with",
+	return reason, fmt.Sprintf("the digest pin check refuses every delegation to %d of the classes spec.subagents names — %s",
 		len(names), strings.Join(groups, "; ")), names
 }
 

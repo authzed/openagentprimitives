@@ -420,6 +420,15 @@ func TestValidateRoster_SelectorEdges(t *testing.T) {
 	assert.NoError(t, ValidateRoster("a", rosters, 3))
 }
 
+// The remedy each group of the SubagentsPinned message ends with, worded as the
+// SubagentRequest controller's denial for the same refusal.
+const (
+	remRequired   = "(pin each as name@sha256:<digest>)"
+	remConflict   = "(keep a single pin for each)"
+	remUnrecorded = "(install each from a bundle with oap agent install, or drop the pin)"
+	remMismatch   = "(reinstall each from the pinned bundle, or change the pin to the installed digest)"
+)
+
 func TestSubagentsPinnedProblem(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("ab", 32)
 	otherDigest := "sha256:" + strings.Repeat("cd", 32)
@@ -444,38 +453,38 @@ func TestSubagentsPinnedProblem(t *testing.T) {
 			subagents: []string{"demo-writer" + pin, "demo-coder"}, requirePins: true,
 			installed:  map[string]string{"demo-writer": digest},
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "to 1 of the classes spec.subagents names — no pin, which settings require: demo-coder — ", wantNotMsg: "demo-writer"},
+			wantMsg:    "to 1 of the classes spec.subagents names — no pin, which settings require: demo-coder " + remRequired, wantNotMsg: "demo-writer"},
 		{name: "pins required, several unpinned: SubagentsUnpinned naming them sorted",
 			subagents: []string{"demo-writer", "demo-coder", "demo-analyst"}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "to 3 of the classes spec.subagents names — no pin, which settings require: demo-analyst, demo-coder, demo-writer — "},
+			wantMsg:    "to 3 of the classes spec.subagents names — no pin, which settings require: demo-analyst, demo-coder, demo-writer " + remRequired},
 		{name: "pins required, more unpinned than the message names: SubagentsUnpinned with the rest counted, all returned for the log",
 			subagents: []string{"demo-g", "demo-f", "demo-e", "demo-d", "demo-c", "demo-b", "demo-a"}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "to 7 of the classes spec.subagents names — no pin, which settings require: demo-a, demo-b, demo-c, demo-d, demo-e and 2 more — ", wantNotMsg: "demo-f",
+			wantMsg:    "to 7 of the classes spec.subagents names — no pin, which settings require: demo-a, demo-b, demo-c, demo-d, demo-e and 2 more " + remRequired, wantNotMsg: "demo-f",
 			wantNames: []string{"demo-a", "demo-b", "demo-c", "demo-d", "demo-e", "demo-f", "demo-g"}},
 		{name: "pins required, one class named with two different pins: SubagentPinsConflicting naming it",
 			subagents: []string{"demo-coder" + pin, "demo-coder" + otherPin, "demo-writer" + pin}, requirePins: true,
 			installed:  map[string]string{"demo-coder": digest, "demo-writer": digest},
 			wantReason: spiceboxv1alpha1.ReasonSubagentPinsConflicting,
-			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder — ", wantNotMsg: "demo-writer"},
+			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder " + remConflict, wantNotMsg: "demo-writer"},
 		{name: "pins not required, one class named with two different pins: SubagentPinsConflicting all the same",
 			subagents:  []string{"demo-coder" + pin, "demo-coder" + otherPin, "demo-writer"},
 			installed:  map[string]string{"demo-coder": digest},
 			wantReason: spiceboxv1alpha1.ReasonSubagentPinsConflicting,
-			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder — ", wantNotMsg: "demo-writer"},
+			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder " + remConflict, wantNotMsg: "demo-writer"},
 		{name: "pins required, one class named twice with the same pin: nothing to warn about",
 			subagents: []string{"demo-coder" + pin, "demo-coder" + pin}, requirePins: true,
 			installed: map[string]string{"demo-coder": digest}},
 		{name: "pins not required, pinned class with no install digest recorded: SubagentDigestsUnrecorded naming it",
 			subagents:  []string{"demo-coder" + pin, "demo-writer"},
 			wantReason: spiceboxv1alpha1.ReasonSubagentDigestsUnrecorded,
-			wantMsg:    "to 1 of the classes spec.subagents names — pinned, but no install digest is recorded to check it against: demo-coder — ", wantNotMsg: "demo-writer"},
+			wantMsg:    "to 1 of the classes spec.subagents names — pinned, but no install digest is recorded to check it against: demo-coder " + remUnrecorded, wantNotMsg: "demo-writer"},
 		{name: "pins required, pinned class installed at another digest: SubagentDigestsMismatched naming it",
 			subagents: []string{"demo-coder" + pin, "demo-writer" + pin}, requirePins: true,
 			installed:  map[string]string{"demo-coder": otherDigest, "demo-writer": digest},
 			wantReason: spiceboxv1alpha1.ReasonSubagentDigestsMismatched,
-			wantMsg:    "to 1 of the classes spec.subagents names — installed digest does not match the pin: demo-coder — ", wantNotMsg: "demo-writer"},
+			wantMsg:    "to 1 of the classes spec.subagents names — installed digest does not match the pin: demo-coder " + remMismatch, wantNotMsg: "demo-writer"},
 		{name: "pins required, one member of each kind: SubagentPinsRefused grouping them by problem in a fixed order",
 			subagents: []string{
 				"demo-mismatch" + pin, "demo-unrecorded" + pin, "demo-conflict" + pin, "demo-conflict" + otherPin, "demo-unpinned", "demo-fine" + pin,
@@ -483,8 +492,10 @@ func TestSubagentsPinnedProblem(t *testing.T) {
 			requirePins: true,
 			installed:   map[string]string{"demo-mismatch": otherDigest, "demo-conflict": digest, "demo-fine": digest},
 			wantReason:  spiceboxv1alpha1.ReasonSubagentPinsRefused,
-			wantMsg: "to 4 of the classes spec.subagents names — no pin, which settings require: demo-unpinned; conflicting pins: demo-conflict; " +
-				"pinned, but no install digest is recorded to check it against: demo-unrecorded; installed digest does not match the pin: demo-mismatch — ",
+			wantMsg: "to 4 of the classes spec.subagents names — no pin, which settings require: demo-unpinned " + remRequired +
+				"; conflicting pins: demo-conflict " + remConflict +
+				"; pinned, but no install digest is recorded to check it against: demo-unrecorded " + remUnrecorded +
+				"; installed digest does not match the pin: demo-mismatch " + remMismatch,
 			wantNotMsg: "demo-fine",
 			wantNames:  []string{"demo-conflict", "demo-mismatch", "demo-unpinned", "demo-unrecorded"}},
 	}
@@ -513,7 +524,8 @@ func TestSubagentsPinnedProblem(t *testing.T) {
 				return
 			}
 			assert.Contains(t, msg, tc.wantMsg)
-			assert.Contains(t, msg, "name@sha256:<digest>", "the message must say how to fix the entry")
+			assert.True(t, strings.HasSuffix(msg, ")"), "each group ends with its own remedy, and nothing generic follows: %q", msg)
+			assert.NotContains(t, msg, "installed with", "no group is told to copy an install digest, which an unrecorded class does not have")
 			if tc.wantNotMsg != "" {
 				assert.NotContains(t, msg, tc.wantNotMsg)
 			}
@@ -531,7 +543,7 @@ func TestSubagentPinProblems_CoverEveryRefusal(t *testing.T) {
 			})
 			assert.NotEmpty(t, reason)
 			assert.Equal(t, []string{"demo-coder"}, names)
-			assert.Regexp(t, `names — [a-z].*: demo-coder — `, msg, "the member must appear under a labelled group")
+			assert.Regexp(t, `names — [a-z][^:]*: demo-coder \([a-z][^()]+\)$`, msg, "the member must appear under a labelled group, followed by its remedy")
 		})
 	}
 }

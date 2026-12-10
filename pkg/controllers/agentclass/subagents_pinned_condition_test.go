@@ -177,6 +177,10 @@ func TestReconcile_SubagentPinRefusalsArePublishedAndCleared(t *testing.T) {
 		assert.Contains(t, pinned.Message, name)
 	}
 	assert.NotContains(t, pinned.Message, "demo-fine")
+	assert.Contains(t, pinned.Message, "demo-unrecorded (install each from a bundle with oap agent install, or drop the pin)",
+		"an unrecorded class is told to install it or drop the pin, as its denial says")
+	assert.NotContains(t, pinned.Message, "installed with",
+		"no class is told to copy an install digest: an unrecorded one has none")
 
 	// Put it right: pin the unpinned entry, drop the contradictory pin, record
 	// the missing install digest, and reinstall the mismatched class.
