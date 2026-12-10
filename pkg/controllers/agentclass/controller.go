@@ -1476,6 +1476,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			"agentclass", ac.Namespace+"/"+ac.Name, "subagents", ac.Spec.Subagents)
 	}
 
+	// A slot narrower than its resource type says sessions normally need:
+	// single-occupancy (usually by default) on a type that declares itself
+	// multi-instance, as a browser toolbox's web host does. The class works,
+	// with each session committed to one instance at a time; this says so
+	// before the second instance is refused. Purely diagnostic, same posture as
+	// the three above.
+	if reason, msg := slotOccupancyProblem(&ac, standingSources(resolvedServers, keyingToolkits, sidecarToolboxes)); reason == "" {
+		conditions.SetTrue(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSlotOccupancyFits, spiceboxv1alpha1.ReasonSlotOccupancyFits)
+	} else {
+		conditions.SetFalse(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSlotOccupancyFits, reason, msg)
+		log.FromContext(ctx).Info("agentclass declares a single-occupancy slot on a resource type that is normally multi-instance; each session reaches one instance at a time (graceful, not blocking readiness)",
+			"agentclass", ac.Namespace+"/"+ac.Name, "detail", msg)
+	}
+
 	// All references resolve.
 	ac.Status.ObservedGeneration = ac.Generation
 	conditions.SetTrue(&ac, &ac.Status.Conditions,

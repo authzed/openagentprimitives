@@ -120,6 +120,11 @@ func Resource() spiceboxv1alpha1.SpiceDBResource {
 					"rather than prompting per call.",
 			},
 		},
+		// A browser is normally used across several sites in one session, each
+		// under its own grant. Declared here so a class that leaves its
+		// web_host slot at the default (single) is told it has pinned its
+		// browser to one site, by the same check any resource type gets.
+		TypicalOccupancy: spiceboxv1alpha1.AuthzSlotOccupancyMulti,
 		Display: &spiceboxv1alpha1.SpiceDBResourceDisplay{
 			// Name is the fallback when the deriver yields nothing; for a bare
 			// host last_segment always yields the host, so this shows only for a

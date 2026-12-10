@@ -168,7 +168,10 @@ spec:
                             only the sites that set this field are covered, and the grant is recorded
                             as an authorization decision naming this BrowserToolbox as what granted
                             it. A site that is not granted this way (the slot refused it, say) is
-                            asked about like any other. The third field-scoped XValidation rule on
+                            asked about like any other. It covers access to the site only: a class
+                            that requires an approved plan still requires one, and its plan gate asks
+                            a person for a phase even when every site in it is unattended. The third
+                            field-scoped XValidation rule on
                             BrowserToolbox.Spec requires access.mode=allowlist and access.identity
                             whenever any site sets this, so an unattended grant is always for a
                             specific, bound-identity session and never for a general-access
