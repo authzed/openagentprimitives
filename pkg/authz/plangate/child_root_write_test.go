@@ -149,3 +149,47 @@ func TestWriteChildRoot_BackfillsAMissingClearance(t *testing.T) {
 	assert.Equal(t, 1, countEvents(recs, plangateaudit.EventPlanApproved), "no duplicate root")
 	assert.Equal(t, 1, countEvents(recs, plangateaudit.EventPhaseApproved), "exactly one clearance")
 }
+
+// TestWriteChildRoot_GoalStandingClearsForChild: a goal run's phase cleared by
+// the managers' standing approval passes to the run's child as cleared, like a
+// tier-0 phase, while a phase a person approved in an ordinary session still
+// makes the child ask.
+func TestWriteChildRoot_GoalStandingClearsForChild(t *testing.T) {
+	writeH := handle(t, "push", "repo")
+	plan := Plan{Phases: []Phase{{Permissions: []permsurface.Handle{writeH}}}}
+	standing := func(kind string, digest string, phase int) func(t *testing.T, mem memory.Memory) {
+		return func(t *testing.T, mem memory.Memory) {
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			rec := PhaseAuthorityRecord(plan, phase, nil)
+			rec.Event = plangateaudit.EventPhaseApproved
+			rec.PlanDigest = digest
+			rec.ApprovalAuthority = &plangateaudit.ApprovalAuthority{Kind: kind, Reference: "c", DecisionRef: "d", OccurrenceID: "o", SessionUID: "u"}
+			require.NoError(t, plangateaudit.Record(ctx, mem, memory.Scope{Kind: "session", ID: "demo/run"}, rec))
+		}
+	}
+	cases := []struct {
+		name        string
+		approve     func(t *testing.T, mem memory.Memory)
+		wantCleared bool
+	}{
+		{"cleared by the goal's standing approval: the child inherits it cleared",
+			standing(plangateaudit.AuthorityGoalGroupStanding, plan.Digest(), 0), true},
+		{"a standing record for another plan: not inherited",
+			standing(plangateaudit.AuthorityGoalGroupStanding, "sha256:other", 0), false},
+		{"a different authority kind: not inherited",
+			standing(plangateaudit.AuthorityGoalPrivateDelivery, plan.Digest(), 0), false},
+		{"no standing record (a person must approve): the child asks",
+			func(*testing.T, memory.Memory) {}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewLocal(memoryinmem.NewBackend())
+			seedParentPlan(t, mem, "demo/run", plan, "2")
+			tc.approve(t, mem)
+
+			require.NoError(t, WriteChildRoot(context.Background(), mem, "demo/run", "demo/child"))
+
+			assert.Equal(t, tc.wantCleared, childState(t, mem, "demo/child").PhaseApproved(0))
+		})
+	}
+}

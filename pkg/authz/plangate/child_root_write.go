@@ -108,14 +108,14 @@ func WriteChildRoot(ctx context.Context, mem memory.Memory, parent, child string
 		}
 	}
 
-	// Tier-0 parity: if the parent AUTO-CLEARED the inherited phase (a read-only
-	// phase that would clear itself if the child had declared it), carry that
-	// clearance into the child's log too. Without it the child's own gate folds
-	// the inherited phase UNAPPROVED and raises a plan_phase the delegated child
-	// can neither answer nor self-clear, leaving its inherited read ceiling
-	// unusable. Scoped to tier 0 on purpose: a phase the parent needed a HUMAN to
-	// clear is NOT laundered into an automatic child clearance — that child
-	// re-asks, routed to the parent's approvers, exactly as before.
+	// Clearance parity: if the parent's inherited phase cleared without a person
+	// at the time — tier 0 (read-only, within budget), or a goal run's phase
+	// cleared by the goal's standing approval — carry that clearance into the
+	// child's log too. Without it the child's own gate folds the inherited phase
+	// UNAPPROVED and raises a plan_phase the delegated child can neither answer
+	// nor self-clear. Not for a phase a person approved in the session itself:
+	// that approval was given for the parent's work, so the child re-asks,
+	// routed to the parent's approvers, exactly as before.
 	if !haveClearance && parentAutoClearedPhase(records, st.ActivePhase) {
 		if clearance, ok := DeriveChildPhaseClearance(root); ok {
 			if err := plangateaudit.Record(ctx, mem, cscope, clearance); err != nil {
@@ -126,13 +126,18 @@ func WriteChildRoot(ctx context.Context, mem memory.Memory, parent, child string
 	return nil
 }
 
-// parentAutoClearedPhase reports whether the parent auto-approved this phase at
-// tier 0 — read straight off the parent's own EventPlanApproved record, which
-// FreezeAndRecordPhases stamped with the tier it priced the phase at. Tier "0"
-// is the all-readonly, within-budget disposition that clears without a human, and
-// it is exactly the disposition a delegated child should inherit as already
-// cleared. Any other tier (or a phase with no such record) means "a human was
-// involved, or would be" — the child does not auto-clear.
+// parentAutoClearedPhase reports whether the parent's phase cleared without a
+// person at the time, so a delegated child may inherit it as cleared. Two
+// records say so, both for the in-force plan and this phase:
+//
+//   - the parent's EventPlanApproved priced at tier "0", the all-readonly,
+//     within-budget disposition that clears itself; or
+//   - an EventPhaseApproved carrying the goal_group_standing authority: a goal
+//     run's phase covered by the plan the goal's managers approved for every
+//     run.
+//
+// Anything else (another tier, a person's approval, no record) means the child
+// does not auto-clear.
 //
 // The in-force plan's digest is read from the records themselves (the latest
 // EventPlanApproved), NOT recomputed from a rebuilt plan: PlanForDigest
@@ -152,11 +157,21 @@ func parentAutoClearedPhase(records []plangateaudit.Content, phase int) bool {
 		return false
 	}
 	for _, r := range records {
-		if r.Event != plangateaudit.EventPlanApproved || r.PlanDigest != inForce || r.PhaseIndex == nil {
+		if r.PlanDigest != inForce || r.PhaseIndex == nil || int(*r.PhaseIndex) != phase {
 			continue
 		}
-		if int(*r.PhaseIndex) == phase {
-			return r.Tier == "0"
+		switch r.Event {
+		case plangateaudit.EventPlanApproved:
+			if r.Tier == "0" {
+				return true
+			}
+		case plangateaudit.EventPhaseApproved:
+			// A goal run's phase cleared by the goal's standing approval: the
+			// managers approved what each run does, and the child does part of
+			// that run's work inside the same phase.
+			if r.ApprovalAuthority != nil && r.ApprovalAuthority.Kind == plangateaudit.AuthorityGoalGroupStanding {
+				return true
+			}
 		}
 	}
 	return false

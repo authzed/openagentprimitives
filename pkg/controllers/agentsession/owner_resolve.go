@@ -42,8 +42,12 @@ func (r *Reconciler) ResolveAndWriteOwners(ctx context.Context, sess *spiceboxv1
 	// that goal, not by its Channel: none of the channel-policy sources below
 	// is consulted for it. Asked before them so a Channel policy can never
 	// hand a group run's approvals to anyone but the goal's managers.
-	if sess.Spec.GoalExecution != nil && r.GoalValidator != nil {
-		owners, err := r.GoalValidator.GoalSessionOwners(ctx, sess)
+	run, err := r.goalRunFor(ctx, sess)
+	if err != nil {
+		return err
+	}
+	if run != nil && r.GoalValidator != nil {
+		owners, err := r.GoalValidator.GoalSessionOwners(ctx, run)
 		if err != nil {
 			return fmt.Errorf("goal run owners: %w", err)
 		}
@@ -87,6 +91,29 @@ func (r *Reconciler) ResolveAndWriteOwners(ctx context.Context, sess *spiceboxv1
 	}
 	r.writeInteractorTuples(ctx, sess, ac)
 	return nil
+}
+
+// goalRunFor returns the goal run whose owners own sess: sess itself when it is
+// a goal run, or the root of its delegation tree when sess is a child with no
+// starter of its own and that root is a goal run. A run's child works inside
+// the run's approved plan, so the approvals it asks for go to the same people
+// as the run's own. A child that has a starter keeps the ordinary precedence
+// (its starter owns it), and nil means sess is no goal run's.
+func (r *Reconciler) goalRunFor(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (*spiceboxv1alpha1.AgentSession, error) {
+	if sess.Spec.GoalExecution != nil {
+		return sess, nil
+	}
+	if sess.Spec.Parent == nil || !spiceboxv1alpha1.StartedBySubject(sess).Empty() || r.Client == nil {
+		return nil, nil
+	}
+	root, err := spiceboxv1alpha1.ResolveRoot(ctx, r.Client, sess)
+	if err != nil {
+		return nil, fmt.Errorf("resolve the delegation root for the session's owner: %w", err)
+	}
+	if root.Spec.GoalExecution == nil {
+		return nil, nil
+	}
+	return root, nil
 }
 
 // writeGoalRunOwners writes a goal run's owner (resolved against the class's

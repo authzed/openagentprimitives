@@ -134,11 +134,28 @@ func Candidates(tools []Tool) []permsurface.Candidate {
 	for _, t := range tools {
 		out = append(out, permsurface.Candidate{
 			ToolName:   t.Name(),
-			Permission: t.Permission(),
+			Permission: plannablePermission(t),
 			Variants:   t.PermissionVariants(),
 		})
 	}
 	return out
+}
+
+// plannablePermission is the permission a tool contributes to the plan-gate
+// surface. For almost every tool that is its dispatch permission. A tool that
+// opts into plan-gate governance while staying stateless at dispatch
+// (delegate) would otherwise contribute nothing, so its `tool:<name>` handle,
+// the one PlanGateHandle hands the gate at call time, could never be declared
+// in a plan: the only way through would be an amendment a person approves at
+// call time, which an unattended goal run cannot get. It is surfaced at
+// read-write impact: a phase that hands work to another agent never clears on
+// its own as read-only.
+func plannablePermission(t Tool) authz.Permission {
+	p := t.Permission()
+	if g, ok := t.(PlanGateGoverned); ok && g.PlanGateGoverned() && p.StateImpact == authz.Stateless {
+		return authz.Permission{StateImpact: authz.Readwrite}
+	}
+	return p
 }
 
 // BaseHandle returns the handle a tool's BASE permission mints, and ok=false
