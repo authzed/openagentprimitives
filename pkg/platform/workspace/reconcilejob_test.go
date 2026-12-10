@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -60,20 +61,34 @@ func TestReconcileJobNames_PlainConcatenationAtEveryAllowedSessionNameLength(t *
 	}
 }
 
-func TestReconcileJobNames_SessionNamedPastTheLimitHasNone(t *testing.T) {
+func TestReconcileJobNames_EachPrefixHasItsOwnCutoff(t *testing.T) {
 	// A session created while the limit was 63 (or before any limit) keeps its
-	// name. It gets an error that names the limit, never a made-up Job name
-	// the Role and webhook might give some other session.
-	for _, jn := range reconcileJobNames {
-		t.Run(jn.name, func(t *testing.T) {
-			for _, n := range []int{spiceboxv1alpha1.AgentSessionNameMaxLength + 1, 60, 63, 253} {
-				session := sessionNameOf("a", n)
+	// name. Each Job is named only while the plain concatenation fits 63 —
+	// sync up to a 55-byte session, apply up to 54 — and past that gets an
+	// error that states that Job's own limit, never a made-up name the Role
+	// and webhook might give some other session.
+	cases := []struct {
+		name     string
+		fn       func(string) (string, error)
+		prefix   string
+		lastFits int
+	}{
+		{name: "sync: a 55-byte session still has its Job, 56 does not", fn: SyncJobName, prefix: "ws-sync-", lastFits: 55},
+		{name: "apply: a 54-byte session still has its Job, 55 does not", fn: ApplyJobName, prefix: "ws-apply-", lastFits: 54},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fits := sessionNameOf("a", tc.lastFits)
+			got, err := tc.fn(fits)
+			require.NoError(t, err)
+			assert.Equal(t, tc.prefix+fits, got)
+			assert.Len(t, got, validation.LabelValueMaxLength, "the last length that fits is exactly 63")
 
-				got, err := jn.fn(session)
-
+			for _, n := range []int{tc.lastFits + 1, 60, 63, 253} {
+				got, err := tc.fn(sessionNameOf("a", n))
 				require.ErrorIs(t, err, ErrSessionNameTooLongForWorkspaceJobs, "%d-byte session name", n)
 				assert.Empty(t, got)
-				assert.Contains(t, err.Error(), "at most 54", "the error must state the limit")
+				assert.Contains(t, err.Error(), fmt.Sprintf("at most %d", tc.lastFits), "the error must state this Job's limit")
 			}
 		})
 	}
@@ -83,41 +98,44 @@ func TestReconcileJobNames_SessionNamedPastTheLimitHasNone(t *testing.T) {
 // was the plain Job name of a second, shorter session, so the Role and the
 // webhook let that second session's runner delete and replace the first's Job.
 // With no shortening the long session has no Job name at all, and the short
-// one's is its own.
+// one's (where it has one: the 55-byte sync sibling still does) is its own.
 func TestReconcileJobNames_NoSessionGetsAnotherSessionsJob(t *testing.T) {
 	cases := []struct {
 		name      string
 		fn        func(string) (string, error)
+		prefix    string
 		long      string
 		colliding string
 	}{
 		{name: "sync: the 56-byte session that used to shorten onto a sibling's name is refused",
-			fn: SyncJobName, long: strings.Repeat("a", 56), colliding: strings.Repeat("a", 46) + "-b5ee638b"},
+			fn: SyncJobName, prefix: "ws-sync-", long: strings.Repeat("a", 56), colliding: strings.Repeat("a", 46) + "-b5ee638b"},
 		{name: "apply: the 55-byte session that used to shorten onto a sibling's name is refused",
-			fn: ApplyJobName, long: strings.Repeat("a", 55), colliding: strings.Repeat("a", 45) + "-18ba463b"},
+			fn: ApplyJobName, prefix: "ws-apply-", long: strings.Repeat("a", 55), colliding: strings.Repeat("a", 45) + "-18ba463b"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := tc.fn(tc.long)
 			require.ErrorIs(t, err, ErrSessionNameTooLongForWorkspaceJobs)
 
-			if len(tc.colliding) <= spiceboxv1alpha1.AgentSessionNameMaxLength {
-				got, err := tc.fn(tc.colliding)
-				require.NoError(t, err)
-				assert.NotContains(t, got, tc.long, "the shorter session's Job is its own")
-			}
+			got, err := tc.fn(tc.colliding)
+			require.NoError(t, err, "the shorter sibling still has this Job")
+			assert.Equal(t, tc.prefix+tc.colliding, got, "the shorter session's Job is its own, and no other session's")
 		})
 	}
 
 	// Distinct session names give distinct Job names, and a session's sync Job
 	// is never another session's apply Job ("ws-s" and "ws-a" differ at the
-	// fourth byte whatever follows).
+	// fourth byte whatever follows). Swept to the old 63-byte limit, so the
+	// legacy names that still have one Job are included.
 	seen := map[string]string{}
 	for _, unit := range sessionNameShapes {
-		for n := 1; n <= spiceboxv1alpha1.AgentSessionNameMaxLength; n++ {
+		for n := 1; n <= validation.LabelValueMaxLength; n++ {
 			session := sessionNameOf(unit, n)
 			for _, jn := range reconcileJobNames {
 				got, err := jn.fn(session)
+				if n > spiceboxv1alpha1.AgentSessionNameMaxLength && err != nil {
+					continue // a legacy name with no Job of this kind
+				}
 				require.NoError(t, err)
 				owner := jn.name + " of " + session
 				if prev, dup := seen[got]; dup && prev != owner {

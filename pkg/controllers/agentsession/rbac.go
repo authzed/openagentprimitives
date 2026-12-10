@@ -393,13 +393,17 @@ func BuildRunnerRBAC(
 		// CREATE remains unpinned because Kubernetes cannot authorize it with
 		// resourceNames. The workspacejob webhook validates the name, owner,
 		// image, ServiceAccount, volumes and commands at admission instead.
-		syncJob, syncErr := workspace.SyncJobName(s.Name)
-		applyJob, applyErr := workspace.ApplyJobName(s.Name)
-		if syncErr == nil && applyErr == nil {
+		var jobNames []string
+		for _, name := range []func(string) (string, error){workspace.SyncJobName, workspace.ApplyJobName} {
+			if job, err := name(s.Name); err == nil {
+				jobNames = append(jobNames, job)
+			}
+		}
+		if len(jobNames) > 0 {
 			role.Rules = append(role.Rules, rbacv1.PolicyRule{
 				APIGroups:     []string{"batch"},
 				Resources:     []string{"jobs"},
-				ResourceNames: []string{syncJob, applyJob},
+				ResourceNames: jobNames,
 				Verbs:         []string{"get", "delete"},
 			})
 		}

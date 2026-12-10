@@ -4,6 +4,7 @@ package agentsession_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -689,4 +690,89 @@ func TestEnvtest_Inherit_CarriesSlotGrantsToTheChild(t *testing.T) {
 	for _, rel := range copier.copied {
 		assert.Equal(t, childScope.String(), rel.SubjectID, "a copied grant must be re-pointed at the child")
 	}
+}
+
+// TestEnvtest_RestartMarkerFromAnOlderChannelsdGetsAFittingChild covers
+// upgrade skew. A channelsd on an older release carried a parent of up to 54
+// bytes whole into its restart child's name, so a marker it wrote for a
+// 50-byte parent names a 59-byte child, which the API server now refuses to
+// create; the marker would be retried forever and the parent could never be
+// continued. The operator instead creates the child under the name the
+// current composer gives the same marker, and everything that links parent
+// and child (spec.forkedFrom, status.supersededBy, the lineage edges, the
+// child's memory scope) uses that name.
+func TestEnvtest_RestartMarkerFromAnOlderChannelsdGetsAFittingChild(t *testing.T) {
+	ctx, cancel := context.WithTimeout(memory.WithSystemApproval(context.Background(), "test"), 60*time.Second)
+	defer cancel()
+
+	env := testenv.Shared(t)
+	ns := "default"
+	parentName := "skew-parent-" + strings.Repeat("p", 38) // 50 bytes
+	require.Len(t, parentName, 50)
+	const suffix = "-fkabc123"
+	oldTarget := parentName + suffix // what the older channelsd wrote: 59 bytes
+	wantChild := spiceboxv1alpha1.RestartChildName(parentName, suffix)
+	require.Greater(t, len(oldTarget), spiceboxv1alpha1.AgentSessionNameMaxLength, "fixture must be past the limit")
+
+	parent := &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: parentName, Namespace: ns,
+			Annotations: map[string]string{spiceboxv1alpha1.AnnotationStartedByCanonicalID: "user:alice"},
+		},
+		Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo-skew", Prompt: spiceboxv1alpha1.PromptSource{Inline: "hi"}},
+	}
+	require.NoError(t, env.Client.Create(ctx, parent))
+	require.NoError(t, env.Client.Create(ctx, ungatedClass(ns, "demo-skew")))
+	parent.Status = spiceboxv1alpha1.AgentSessionStatus{
+		Phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded,
+		PendingRestart: &spiceboxv1alpha1.PendingRestart{
+			CutTurnIndex: 1, NewUserText: "edited!", TriggeredBy: "user:alice",
+			RequestedAt: metav1.NewTime(time.Unix(1, 0)), TargetSessionName: oldTarget,
+		},
+	}
+	armSignedRestart(t, parent)
+	require.NoError(t, env.Client.Status().Update(ctx, parent))
+
+	mem := memory.NewLocal(inmem.NewBackend())
+	parentScope := memory.Scope{Kind: "session", ID: ns + "/" + parentName}
+	appender := turn.NewAppender(mem, parentScope)
+	for i := 0; i <= 2; i++ {
+		require.NoError(t, appender.Append(ctx, memory.Turn{
+			Index: i, Role: "user", CreatedAt: time.Unix(int64(i), 0),
+			Content: []memory.ContentBlock{{Type: "text", Text: "u"}},
+		}))
+	}
+
+	r := &agentsession.Reconciler{
+		Client:            env.Client,
+		RestartMemory:     mem,
+		Snapshotter:       &recordingSnap{},
+		AuthzGranter:      &fakeGranter{},
+		ForkChecker:       fakeForkChecker{allow: true},
+		DeniedLister:      fakeDeniedLister{},
+		ForkNoticePublish: func(_ context.Context, _, _, _, _ string) error { return nil },
+		PublisherKeys:     testMarkerKeys,
+	}
+
+	_, _, err := r.ReconcileRestart(ctx, parent)
+	require.NoError(t, err, "a marker from an older channelsd must not fail on its child's name")
+
+	var child spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: wantChild}, &child),
+		"the child must exist under the current composer's name")
+	assert.LessOrEqual(t, len(child.Name), spiceboxv1alpha1.AgentSessionNameMaxLength)
+	assert.Equal(t, parentName, child.Spec.ForkedFrom)
+
+	var updatedParent spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: parentName}, &updatedParent))
+	assert.Equal(t, wantChild, updatedParent.Status.SupersededBy, "the parent must point at the child that exists")
+	assert.Nil(t, updatedParent.Status.PendingRestart, "the marker is consumed, not retried forever")
+
+	out, err := lineage.OutEdges(ctx, mem, parentScope)
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, wantChild, out[0].Peer, "lineage must name the child that exists")
+	childTurns, err := turn.NewAppender(mem, memory.Scope{Kind: "session", ID: ns + "/" + wantChild}).ReadAll(ctx)
+	require.NoError(t, err)
+	assert.NotEmpty(t, childTurns, "the child's memory is seeded under its real name")
 }

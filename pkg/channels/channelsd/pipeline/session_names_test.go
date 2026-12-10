@@ -47,7 +47,7 @@ func TestChildSessionNames_FitASessionName(t *testing.T) {
 				assert.Equal(t, got, namer(tc.parent), "a duplicate trigger must compute the same name")
 				if tc.wantFull {
 					assert.True(t, strings.HasPrefix(got, tc.parent+"-"), "%q must carry its parent %q in full", got, tc.parent)
-					assert.Len(t, got, len(tc.parent)+forkSuffixLen)
+					assert.Len(t, got, len(tc.parent)+spiceboxv1alpha1.RestartChildSuffixLen)
 				}
 			})
 		}

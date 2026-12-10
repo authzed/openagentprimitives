@@ -92,23 +92,48 @@ func TestBuildRunnerRBAC_NoJobsRuleWithoutAWorkspaceSource(t *testing.T) {
 		"a non-workspace agent must not receive batch/jobs at all")
 }
 
-// A session named past the limit (created while it was 63) has no workspace
-// Job name. Its Role then carries no get/delete rule on Jobs at all: a pinned
-// rule with no names to pin would be an UNPINNED rule, reaching every Job in
-// the namespace. Create stays, as for every workspace-bound session; the
-// workspacejob webhook refuses every name such a runner could send.
-func TestBuildRunnerRBAC_SessionNamedPastTheLimitGetsNoJobGetOrDelete(t *testing.T) {
-	sess, ac := workspaceSession(t)
-	sess.Name = strings.Repeat("a", spiceboxv1alpha1.AgentSessionNameMaxLength+1)
+// A session named past the limit (created while it was 63) may have no name
+// for one or both of its workspace Jobs; the cutoff is per prefix. Its Role
+// pins get/delete to exactly the names that exist, and with none it carries
+// no get/delete rule on Jobs at all: a pinned rule with no names to pin would
+// be an UNPINNED rule, reaching every Job in the namespace. Create stays, as
+// for every workspace-bound session; the workspacejob webhook refuses every
+// name such a runner has no Job under.
+func TestBuildRunnerRBAC_LegacyLongSessionPinsOnlyTheJobNamesItHas(t *testing.T) {
+	cases := []struct {
+		name       string
+		nameLen    int
+		wantPinned func(session string) []string
+	}{
+		{name: "54 bytes, the limit: both Jobs pinned", nameLen: 54,
+			wantPinned: func(s string) []string { return []string{"ws-sync-" + s, "ws-apply-" + s} }},
+		{name: "55 bytes: sync still fits (63) and is pinned, apply has no name", nameLen: 55,
+			wantPinned: func(s string) []string { return []string{"ws-sync-" + s} }},
+		{name: "56 bytes: neither fits, no get/delete rule at all", nameLen: 56,
+			wantPinned: func(string) []string { return nil }},
+		{name: "63 bytes, the old limit: no get/delete rule at all", nameLen: 63,
+			wantPinned: func(string) []string { return nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, ac := workspaceSession(t)
+			sess.Name = strings.Repeat("a", tc.nameLen)
 
-	_, role, _, _, _ := agentsession.BuildRunnerRBAC(sess, ac, "tok", nil, nil, "", "", "", "", "", "", nil)
+			_, role, _, _, _ := agentsession.BuildRunnerRBAC(sess, ac, "tok", nil, nil, "", "", "", "", "", "", nil)
 
-	for _, r := range role.Rules {
-		if !containsStr(r.APIGroups, "batch") || !containsStr(r.Resources, "jobs") {
-			continue
-		}
-		assert.Empty(t, r.ResourceNames, "there is no Job name to pin")
-		assert.NotContains(t, r.Verbs, "get", "an unpinned get would read every Job in the namespace")
-		assert.NotContains(t, r.Verbs, "delete", "an unpinned delete would reach every Job in the namespace")
+			var pinned []string
+			for _, r := range role.Rules {
+				if !containsStr(r.APIGroups, "batch") || !containsStr(r.Resources, "jobs") {
+					continue
+				}
+				if len(r.ResourceNames) > 0 {
+					pinned = append(pinned, r.ResourceNames...)
+					continue
+				}
+				assert.NotContains(t, r.Verbs, "get", "an unpinned get would read every Job in the namespace")
+				assert.NotContains(t, r.Verbs, "delete", "an unpinned delete would reach every Job in the namespace")
+			}
+			assert.ElementsMatch(t, tc.wantPinned(sess.Name), pinned)
+		})
 	}
 }

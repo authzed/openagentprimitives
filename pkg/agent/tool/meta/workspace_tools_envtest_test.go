@@ -196,15 +196,16 @@ func TestWorkspaceTools_JobNamesAtTheSessionNameLimit(t *testing.T) {
 		session string
 		tool    tool.Tool
 		jobName string // "" when the tool must refuse
+		limit   string // the limit the refusal must state
 	}{
 		{name: "sync_workspace at a 54-byte session name: Job created under the plain name",
 			session: longest, tool: newSync(longest), jobName: "ws-sync-" + longest},
 		{name: "apply_workspace at a 54-byte session name: Job created under the plain name",
 			session: longest, tool: newApply(longest), jobName: "ws-apply-" + longest},
 		{name: "sync_workspace at a 63-byte session name: refused naming the limit, no Job",
-			session: legacy, tool: newSync(legacy)},
+			session: legacy, tool: newSync(legacy), limit: "at most 55"},
 		{name: "apply_workspace at a 63-byte session name: refused naming the limit, no Job",
-			session: legacy, tool: newApply(legacy)},
+			session: legacy, tool: newApply(legacy), limit: "at most 54"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -222,7 +223,7 @@ func TestWorkspaceTools_JobNamesAtTheSessionNameLimit(t *testing.T) {
 				res, err := tc.tool.Execute(ctx, nil, sess)
 				require.NoError(t, err, "Execute must not return a Go error")
 				assert.True(t, res.IsError, "the tool must fail: %s", res.Content)
-				assert.Contains(t, res.Content, "at most 54", "the failure must state the limit")
+				assert.Contains(t, res.Content, tc.limit, "the failure must state the limit")
 				var jobs batchv1.JobList
 				require.NoError(t, env.Client.List(ctx, &jobs, client.InNamespace("default")))
 				for _, j := range jobs.Items {

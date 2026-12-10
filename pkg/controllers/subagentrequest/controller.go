@@ -1349,9 +1349,12 @@ func attendedChildBinding(rb *v1.ChannelBinding, subjectPrefix string) *v1.Chann
 // property the tree-ceiling exclusion above depends on to be exact rather than
 // approximate.
 //
-// Within AgentSessionNameMaxLength for every request the delegate tool
-// creates: SubagentRequestGenerateName leaves room for the suffix.
-func childName(sr *v1.SubagentRequest) string { return sr.Name + v1.DelegatedChildNameSuffix }
+// Within AgentSessionNameMaxLength for every request: one the delegate tool
+// creates today leaves room for the suffix and is named exactly
+// "<request>-child"; one created by a runner on an older release, before the
+// limit was lowered, is shortened to fit (v1.DelegatedChildName) rather than
+// having its child refused.
+func childName(sr *v1.SubagentRequest) string { return v1.DelegatedChildName(sr.Name) }
 
 // agentChannelNameFor is the name of the `agent` Channel a conversational
 // child talks over, and "" for a mode that gets no Channel at all. One

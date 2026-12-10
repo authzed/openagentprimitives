@@ -68,22 +68,25 @@ func (w *Webhook) Handle(ctx context.Context, req admission.Request) admission.R
 	if session.UID == "" || resolved == nil || !resolved.OverlayCut {
 		return admission.Denied("runner session has no ready workspace source")
 	}
-	syncName, err := workspace.SyncJobName(sessionName)
-	if err != nil {
-		return admission.Denied(err.Error())
-	}
-	applyName, err := workspace.ApplyJobName(sessionName)
-	if err != nil {
-		return admission.Denied(err.Error())
-	}
+	// Each operation is admitted only under the name its Job has. A session
+	// named before the limit was lowered may have no name for one of them
+	// (or either); that one admits nothing, and the denial says why.
+	syncName, syncErr := workspace.SyncJobName(sessionName)
+	applyName, applyErr := workspace.ApplyJobName(sessionName)
 	var op string
-	switch job.Name {
-	case syncName:
+	switch {
+	case syncErr == nil && job.Name == syncName:
 		op = "sync"
-	case applyName:
+	case applyErr == nil && job.Name == applyName:
 		op = "apply"
 	default:
-		return admission.Denied("runner may create only its own workspace reconcile Jobs")
+		reason := "runner may create only its own workspace reconcile Jobs"
+		for _, err := range []error{syncErr, applyErr} {
+			if err != nil {
+				reason += "; " + err.Error()
+			}
+		}
+		return admission.Denied(reason)
 	}
 	driver, ok := registry.Get(resolved.Kind)
 	if !ok {
@@ -91,6 +94,7 @@ func (w *Webhook) Handle(ctx context.Context, req admission.Request) admission.R
 	}
 	spec := workspacekinds.Spec{Kind: resolved.Kind, Locator: resolved.Locator, Ref: resolved.Revision}
 	var cmds []workspacekinds.Command
+	var err error
 	credEnv, credKey, credSecret := "", "", ""
 	if op == "apply" {
 		applier, applies := driver.(workspacekinds.Applier)

@@ -179,22 +179,25 @@ func TestRunnerJobNameIsTheOneTheRoleAndWebhookAccept(t *testing.T) {
 	}
 }
 
-// A session named past the limit (created while it was 63) has no reconcile
-// Job name. Its runner's tools fail with a message that states the limit and
-// create nothing, its Role grants no get or delete on Jobs at all, and the
-// webhook admits no Job for it: neither the plain concatenation it used to
-// try, nor the name of the shorter session its shortened name once equalled.
-func TestSessionNamedPastTheLimitCannotReachAnyWorkspaceJob(t *testing.T) {
+// A session named past the limit (created while it was 63) keeps each Job
+// only while the plain name still fits: sync up to a 55-byte session, apply up
+// to 54. A Job it has works exactly as before, end to end. A Job it lacks
+// fails the tool with a message stating that Job's limit and creates nothing,
+// is not pinned in its Role, and is admitted by the webhook under no name:
+// neither the plain concatenation it used to try, nor the name of the shorter
+// session its shortened name once equalled.
+func TestLegacyLongSessionKeepsOnlyTheWorkspaceJobsThatFit(t *testing.T) {
 	cases := []struct {
 		name        string
 		sessionName string
+		syncWorks   bool
 		denied      []string
 	}{
 		{
-			name:        "55-byte session: tools refuse, nothing pinned, the sibling's apply Job denied",
+			name:        "55-byte session: sync works end to end; apply refuses, is not pinned, and its names are denied",
 			sessionName: strings.Repeat("a", 55),
+			syncWorks:   true,
 			denied: []string{
-				"ws-sync-" + strings.Repeat("a", 55),
 				"ws-apply-" + strings.Repeat("a", 55),
 				// The plain apply Job of the 54-byte session the shortened name
 				// collided with; that session is allowed, its Job is its own.
@@ -202,7 +205,7 @@ func TestSessionNamedPastTheLimitCannotReachAnyWorkspaceJob(t *testing.T) {
 			},
 		},
 		{
-			name:        "56-byte session: tools refuse, nothing pinned, the old shortened sync name denied",
+			name:        "56-byte session: both refuse, nothing pinned, the old shortened sync name denied",
 			sessionName: strings.Repeat("a", 56),
 			denied: []string{
 				"ws-sync-" + strings.Repeat("a", 46) + "-b5ee638b",
@@ -210,7 +213,7 @@ func TestSessionNamedPastTheLimitCannotReachAnyWorkspaceJob(t *testing.T) {
 			},
 		},
 		{
-			name:        "63-byte session, the old limit: tools refuse, nothing pinned, plain names denied",
+			name:        "63-byte session, the old limit: both refuse, nothing pinned, plain names denied",
 			sessionName: strings.Repeat("a", 60) + "-zz",
 			denied:      []string{"ws-sync-" + strings.Repeat("a", 60) + "-zz", ("ws-apply-" + strings.Repeat("a", 60) + "-zz")[:63]},
 		},
@@ -219,22 +222,34 @@ func TestSessionNamedPastTheLimitCannotReachAnyWorkspaceJob(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, session, class := workspaceFixture(t, tc.sessionName)
 
-			results, created := runWorkspaceTools(t, s, session)
-			for _, res := range results {
-				assert.True(t, res.IsError, "the tool must fail, not report success: %s", res.Content)
-				assert.Contains(t, res.Content, "at most 54", "the failure must state the limit")
+			results, created := runWorkspaceTools(t, s, session) // [sync, apply]
+			require.Len(t, results, 2)
+			if tc.syncWorks {
+				assert.False(t, results[0].IsError, "sync_workspace must still work: %s", results[0].Content)
+				require.Len(t, created, 1, "only the sync Job is created")
+				assert.Equal(t, "ws-sync-"+tc.sessionName, created[0].Name, "under its plain name, as before")
+			} else {
+				assert.True(t, results[0].IsError, "sync_workspace must fail: %s", results[0].Content)
+				assert.Contains(t, results[0].Content, "at most 55", "the failure must state the sync Job's limit")
+				assert.Empty(t, created, "no Job may be created under a name the Role and webhook do not hold")
 			}
-			assert.Empty(t, created, "no Job may be created under a name the Role and webhook do not hold")
+			assert.True(t, results[1].IsError, "apply_workspace must fail: %s", results[1].Content)
+			assert.Contains(t, results[1].Content, "at most 54", "the failure must state the apply Job's limit")
 
 			pinned, unpinned, runner := jobRules(t, session, class)
-			assert.Empty(t, pinned, "there is no Job name to pin")
 			assert.False(t, unpinned, "an unpinned get/delete would reach every Job in the namespace")
-
 			w := New(fake.NewClientBuilder().WithScheme(s).WithObjects(session).Build(), admission.NewDecoder(s))
+			if tc.syncWorks {
+				assert.Equal(t, []string{"ws-sync-" + tc.sessionName}, pinned, "only the Job that exists is pinned")
+				resp := admit(t, w, runner, created[0])
+				assert.True(t, resp.Allowed, "the webhook must admit the runner's own sync Job: %v", resp.Result)
+			} else {
+				assert.Empty(t, pinned, "there is no Job name to pin")
+			}
 			for _, name := range tc.denied {
 				resp := admit(t, w, runner, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace}})
 				assert.False(t, resp.Allowed, "Job %q must be denied", name)
-				assert.Contains(t, resp.Result.Message, "at most 54")
+				assert.Contains(t, resp.Result.Message, "at most 54", "the denial must say why apply has no Job")
 			}
 		})
 	}

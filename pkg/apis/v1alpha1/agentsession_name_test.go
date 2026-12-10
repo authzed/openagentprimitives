@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 // A delegation's names form a chain: the SubagentRequest is the generateName
@@ -124,5 +126,85 @@ func TestAgentSessionNameRuleMatchesTheLimit(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, strings.Contains(string(raw), rule), "%s must carry the rule %q", path, rule)
 		assert.True(t, strings.Contains(string(raw), message), "%s must state %q", path, message)
+	}
+}
+
+// The child of a SubagentRequest is "<request>-child" whenever that fits, and
+// a request named by an older runner (up to 57 bytes) still gets a child the
+// CRD admits.
+func TestDelegatedChildName(t *testing.T) {
+	const random = "x7k2p"
+	cases := []struct {
+		name    string
+		request string
+		want    string // "" when the name has to be shortened
+	}{
+		{name: "short request: <request>-child", request: "subreq-demo-parent-" + random, want: "subreq-demo-parent-" + random + "-child"},
+		{name: "48 bytes, the longest the current composer makes: exactly 54, unchanged",
+			request: SubagentRequestGenerateName(strings.Repeat("p", 35)) + random,
+			want:    SubagentRequestGenerateName(strings.Repeat("p", 35)) + random + "-child"},
+		{name: "49 bytes: shortened to fit", request: strings.Repeat("r", 49)},
+		{name: "57 bytes, the longest an older runner made: shortened to fit",
+			request: "subreq-" + strings.Repeat("p", 44) + "-" + random},
+		{name: "253 bytes: shortened to fit", request: strings.Repeat("r", 253)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DelegatedChildName(tc.request)
+
+			assert.LessOrEqual(t, len(got), AgentSessionNameMaxLength)
+			assert.Empty(t, validation.IsDNS1123Label(got), "%q must be a DNS label", got)
+			assert.True(t, strings.HasSuffix(got, DelegatedChildNameSuffix), "%q", got)
+			assert.Equal(t, got, DelegatedChildName(tc.request), "must be a pure function of the request")
+			if tc.want != "" {
+				assert.Equal(t, tc.want, got)
+			}
+		})
+	}
+	prefix := "subreq-" + strings.Repeat("p", 44)
+	assert.NotEqual(t, DelegatedChildName(prefix+"-aaaaa"), DelegatedChildName(prefix+"-bbbbb"),
+		"two requests sharing the kept prefix must not share a child")
+}
+
+// A restart marker written by a channelsd on an older release names its child
+// with the parent carried whole up to 54 bytes. The operator names that child
+// as the current composer would for the same marker, so it fits, and every
+// marker a current channelsd writes is used exactly as written.
+func TestRestartChildNameFromMarker(t *testing.T) {
+	const suffix = "-fkabc123"
+	parent50 := strings.Repeat("p", 50)
+	parent60 := strings.Repeat("q", 60) // a session admitted under the old 63-byte limit
+	cases := []struct {
+		name   string
+		parent string
+		target string
+		want   string
+	}{
+		{name: "current marker for a short parent: unchanged",
+			parent: "demo-parent", target: "demo-parent" + suffix, want: "demo-parent" + suffix},
+		{name: "current marker for a 50-byte parent: unchanged",
+			parent: parent50, target: RestartChildName(parent50, suffix), want: RestartChildName(parent50, suffix)},
+		{name: "older marker for a 50-byte parent (59 bytes): the current composer's name",
+			parent: parent50, target: parent50 + suffix, want: RestartChildName(parent50, suffix)},
+		{name: "older marker for a 60-byte parent: the current composer's name",
+			parent: parent60, target: boundedname.Shorten(parent60, 54) + suffix, want: RestartChildName(parent60, suffix)},
+		{name: "over-long target of any other shape: shortened as a whole",
+			parent: "demo-parent", target: strings.Repeat("x", 60), want: boundedname.Shorten(strings.Repeat("x", 60), 54)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RestartChildNameFromMarker(tc.parent, tc.target)
+
+			assert.Equal(t, tc.want, got)
+			assert.LessOrEqual(t, len(got), AgentSessionNameMaxLength)
+			assert.Empty(t, validation.IsDNS1123Label(got), "%q must be a DNS label", got)
+			assert.Equal(t, got, RestartChildNameFromMarker(tc.parent, tc.target), "must be a pure function of the marker")
+		})
+	}
+	for _, mode := range []string{"-fk", "-ic", "-tk"} {
+		assert.NotEqual(t,
+			RestartChildNameFromMarker(parent50, parent50+mode+"aaaaaa"),
+			RestartChildNameFromMarker(parent50, parent50+mode+"bbbbbb"),
+			"two markers on one parent must not share a child")
 	}
 }

@@ -30,9 +30,11 @@ const reconcileMountPath = "/workspace"
 // room for either prefix inside the 63 a Job name may have. A shortened name
 // (a prefix and a hash) would itself be the plain name of some other, shorter
 // session, and the Role and webhook would then hand that session's runner this
-// one's Job. A session named longer than the limit (one created while it was
-// higher) has no reconcile Job name at all: the error says why, and no party
-// may make one up.
+// one's Job. A session named before that limit (under the old 63) whose name
+// leaves no room for this prefix has no sync Job name: the error says why,
+// and no party may make one up. The check is per prefix, so a 55-byte session
+// keeps sync_workspace ("ws-sync-" plus 55 is exactly 63) and only loses
+// apply_workspace.
 func SyncJobName(sessionName string) (string, error) {
 	return reconcileJobName(spiceboxv1alpha1.WorkspaceSyncJobNamePrefix, sessionName)
 }
@@ -45,14 +47,14 @@ func ApplyJobName(sessionName string) (string, error) {
 }
 
 // ErrSessionNameTooLongForWorkspaceJobs is returned for a session whose name
-// leaves no room for a reconcile Job name.
-var ErrSessionNameTooLongForWorkspaceJobs = errors.New("session name too long for workspace reconcile Jobs")
+// leaves no room for a reconcile Job's prefix.
+var ErrSessionNameTooLongForWorkspaceJobs = errors.New("session name too long for a workspace reconcile Job")
 
 func reconcileJobName(prefix, sessionName string) (string, error) {
-	if len(sessionName) > spiceboxv1alpha1.AgentSessionNameMaxLength {
-		return "", fmt.Errorf("%w: session %q is %d bytes; a session must be named with at most %d to sync or apply its workspace, because its reconcile Job is named %q plus the session name and a Job name may be at most %d (this session was created before that limit; start a new session to use the workspace tools)",
-			ErrSessionNameTooLongForWorkspaceJobs, sessionName, len(sessionName),
-			spiceboxv1alpha1.AgentSessionNameMaxLength, prefix, boundedname.LabelValueMaxLength)
+	if maxLen := boundedname.LabelValueMaxLength - len(prefix); len(sessionName) > maxLen {
+		return "", fmt.Errorf("%w: session %q is %d bytes; this workspace operation needs a session named with at most %d, because its Job is named %q plus the session name and a Job name may be at most %d (the session was created before the session-name limit was lowered to %d; start a new session to use it)",
+			ErrSessionNameTooLongForWorkspaceJobs, sessionName, len(sessionName), maxLen,
+			prefix, boundedname.LabelValueMaxLength, spiceboxv1alpha1.AgentSessionNameMaxLength)
 	}
 	return prefix + sessionName, nil
 }

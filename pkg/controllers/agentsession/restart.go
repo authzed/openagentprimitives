@@ -69,6 +69,32 @@ func EnsureChildSession(ctx context.Context, c client.Client, parent *spiceboxv1
 	return &fetched, nil
 }
 
+// resolveRestartTarget is the name the child of pr is created and found
+// under. Normally the marker's own target (RestartChildNameFromMarker returns
+// a target that fits unchanged). For a marker naming a child past the limit,
+// one exception comes first: if a session already exists under that exact
+// name, an operator on the older release created it under the old limit
+// before it was upgraded mid-restart, and the restart resumes on that child
+// rather than seeding and creating a second one.
+func (r *Reconciler) resolveRestartTarget(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alpha1.PendingRestart) (string, error) {
+	target := spiceboxv1alpha1.RestartChildNameFromMarker(sess.Name, pr.TargetSessionName)
+	if target == pr.TargetSessionName {
+		return target, nil
+	}
+	live := client.Reader(r.Client)
+	if r.APIReader != nil {
+		live = r.APIReader
+	}
+	existing, err := findChildSession(ctx, live, sess.Namespace, pr.TargetSessionName)
+	if err != nil {
+		return "", fmt.Errorf("ReconcileRestart: look up a child under the marker's own name: %w", err)
+	}
+	if existing != nil {
+		return pr.TargetSessionName, nil
+	}
+	return target, nil
+}
+
 // findChildSession returns the child AgentSession, or (nil, nil) when it does
 // not exist yet. A present child means the fork's seeding phase already
 // committed, so ReconcileRestart must resume at the idempotent tail rather than
@@ -393,6 +419,25 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	// runner name any victim and have the child stamped with their identity.
 	if verr := restartmarker.Verify(r.PublisherKeys, sess, pr); verr != nil {
 		return r.denyUnverifiedRestart(ctx, sess, pr, verr)
+	}
+
+	// The child's name, from here on. A marker written by a channelsd on an
+	// older release can name a child past the session-name limit, which the
+	// create would refuse on every retry. resolveRestartTarget gives the name
+	// to use instead; everything below (the child's memory scope, lineage, the
+	// sweep, the create and the lookups) reads it from this copy, so they all
+	// agree. The signed marker in status is left as it was: it was verified
+	// above and is only cleared, never rewritten.
+	target, terr := r.resolveRestartTarget(ctx, sess, pr)
+	if terr != nil {
+		return false, ctrl.Result{}, terr
+	}
+	if target != pr.TargetSessionName {
+		log.FromContext(ctx).Info("ReconcileRestart: restart marker names a child past the session-name limit; naming it to fit",
+			"session", sess.Namespace+"/"+sess.Name, "markerTarget", pr.TargetSessionName, "child", target)
+		bounded := *pr
+		bounded.TargetSessionName = target
+		pr = &bounded
 	}
 
 	// Already complete; clear the marker and signal "no further work". This is

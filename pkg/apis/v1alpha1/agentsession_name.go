@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"regexp"
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
@@ -93,10 +94,11 @@ const (
 // An AgentClass may be named with up to 253 bytes and with dots; a session may
 // not (AgentSessionNameMaxLength). So the class's name is included whole only
 // while it fits, 45 bytes, and beyond that as a readable prefix plus a hash of
-// the whole name (boundedname.Shorten), and its dots become dashes. For every
-// class name that could be used before, the result has the same shape as
-// before. The session's spec.class, not its name, is what says which class it
-// runs.
+// the whole name (boundedname.Shorten), and its dots become dashes. A class
+// name of 45 bytes or fewer gives the same shape as before; one of 46 to 49
+// bytes, which used to be included whole, is now shortened so the session fits
+// the 54-byte limit. The session's spec.class, not its name, is what says
+// which class it runs.
 func NewClassSessionName(agentClass string) string {
 	var random [classSessionRandomLen / 2]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -156,4 +158,72 @@ const (
 // the parent's namespace and full name, and the child is owned by the request.
 func SubagentRequestGenerateName(parentSession string) string {
 	return subagentRequestNamePrefix + boundedname.Shorten(parentSession, delegationParentMaxLen) + "-"
+}
+
+// DelegatedChildName is the name of the child AgentSession a SubagentRequest
+// named request creates: "<request>-child".
+//
+// A request named through SubagentRequestGenerateName always leaves room, and
+// its child's name is exactly that concatenation. A request named before the
+// session-name limit was lowered to 54 (by a runner still on an older release
+// when the CRD was upgraded) can be up to 57 bytes, which would put its child
+// past the limit and have the create refused. Such a request's name is
+// shortened first (boundedname.Shorten, a readable prefix plus a hash of the
+// whole name), so the delegation still runs. The result is a pure function of
+// the request's name, so every reconcile of the request computes the same
+// child; the request's status.childRef and the child's controller owner
+// reference are what tie the two together afterwards, never the name.
+func DelegatedChildName(request string) string {
+	return boundedname.Shorten(request, AgentSessionNameMaxLength-len(DelegatedChildNameSuffix)) + DelegatedChildNameSuffix
+}
+
+// RestartChildSuffixLen is the length of the suffix a restart, continuation or
+// takeover child's name puts after its parent's: "-fk", "-ic" or "-tk" plus 6
+// hex characters.
+const RestartChildSuffixLen = 9
+
+// restartChildSuffix matches that suffix at the end of a child's name.
+var restartChildSuffix = regexp.MustCompile(`-(fk|ic|tk)[0-9a-f]{6}$`)
+
+// RestartChildName is the name of a restart, continuation or takeover child of
+// the session named parent: the parent's name, shortened when it would not
+// leave room (boundedname.Shorten), then suffix (RestartChildSuffixLen bytes).
+// A parent of 45 bytes or fewer is carried whole. It is the one composer for
+// these names: channelsd uses it to write the restart marker, and the operator
+// uses it to read a marker an older channelsd wrote (RestartChildNameFromMarker).
+func RestartChildName(parent, suffix string) string {
+	return boundedname.Shorten(parent, AgentSessionNameMaxLength-len(suffix)) + suffix
+}
+
+// legacyAgentSessionNameMaxLength is the session-name limit before it was
+// lowered to make room for the workspace Job prefixes. Names composed under it
+// can still arrive from a component on an older release during an upgrade.
+const legacyAgentSessionNameMaxLength = boundedname.LabelValueMaxLength
+
+// RestartChildNameFromMarker is the name the operator gives the child for a
+// restart marker on the session named parent whose target is target.
+//
+// A target that fits AgentSessionNameMaxLength is used exactly as written, so
+// every marker a current channelsd writes is unchanged. A longer one was
+// written by a channelsd on an older release, which carried a parent of up to
+// 54 bytes whole; created as written, the child would be refused and the
+// marker retried forever. When the target is exactly what that older composer
+// made from this parent, the child is named as the current composer
+// (RestartChildName) names it for the same marker: the same suffix, which
+// hashes only the marker's own inputs, after the parent shortened to fit. Any
+// other over-long target is shortened as a whole (boundedname.Shorten).
+// Either way the result is a pure function of (parent, target), so every
+// reconcile of the marker computes the same child.
+func RestartChildNameFromMarker(parent, target string) string {
+	if len(target) <= AgentSessionNameMaxLength {
+		return target
+	}
+	if loc := restartChildSuffix.FindStringIndex(target); loc != nil {
+		suffix := target[loc[0]:]
+		legacyParentPart := boundedname.Shorten(parent, legacyAgentSessionNameMaxLength-RestartChildSuffixLen)
+		if target == legacyParentPart+suffix {
+			return RestartChildName(parent, suffix)
+		}
+	}
+	return boundedname.Shorten(target, AgentSessionNameMaxLength)
 }
