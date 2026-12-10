@@ -212,3 +212,48 @@ func TestExplicitEphemeralWithIdentityHasNoStateSecret(t *testing.T) {
 	assert.False(t, runnerRoleHasSecretVerb(t, ctx, env, "s-browser-xe", stateName, "update"),
 		"explicit-ephemeral toolbox must NOT grant secrets/update on a state Secret")
 }
+
+// TestBrowserStateSecretOwnerReferenceIsReasserted: the runner may update its
+// state Secret, and an update can drop the owner reference that ties the
+// Secret's lifetime to the session. The next reconcile puts it back, keeping
+// the runner's content, so captured cookies cannot outlive the session.
+func TestBrowserStateSecretOwnerReferenceIsReasserted(t *testing.T) {
+	env := testenv.Shared(t)
+	ctx := context.Background()
+	r := newBrowserReconciler(t, env)
+
+	sec := browserLoginSecret("btb-own-logins", "aa.com", "irrelevant-secret")
+	require.NoError(t, env.Client.Create(ctx, sec))
+	id := browserLoginIdentity("btb-own-id", "btb-own-logins")
+	require.NoError(t, env.Client.Create(ctx, id))
+	tb := browserToolbox("btb-own", "aa.com")
+	tb.Spec.State = ""
+	tb.Spec.Access.Identity = "btb-own-id"
+	require.NoError(t, env.Client.Create(ctx, tb))
+	ac := classWithBrowsers("ac-browser-own", spiceboxv1alpha1.AgentClassBrowserToolboxRef{Name: "web", Ref: "btb-own"})
+	require.NoError(t, env.Client.Create(ctx, ac))
+	markValid(t, env, ac)
+	sess := validSession("s-browser-own", "ac-browser-own")
+	require.NoError(t, env.Client.Create(ctx, sess))
+	reconcileToWork(t, ctx, r, "s-browser-own")
+
+	var live spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "s-browser-own"}, &live))
+	stateName := agentsession.BrowserStateSecretName(sess, "btb-own")
+	key := types.NamespacedName{Namespace: "default", Name: stateName}
+
+	// The runner writes state and, in the same update, drops the owner reference.
+	var stateSec corev1.Secret
+	require.NoError(t, env.Client.Get(ctx, key, &stateSec))
+	stateSec.Data = map[string][]byte{"state": []byte(`{"cookies":[]}`)}
+	stateSec.OwnerReferences = nil
+	require.NoError(t, env.Client.Update(ctx, &stateSec))
+
+	reconcileToWork(t, ctx, r, "s-browser-own")
+
+	var after corev1.Secret
+	require.NoError(t, env.Client.Get(ctx, key, &after))
+	require.Len(t, after.OwnerReferences, 1, "the session's owner reference is put back")
+	assert.Equal(t, live.UID, after.OwnerReferences[0].UID)
+	assert.Equal(t, `{"cookies":[]}`, string(after.Data["state"]), "the runner's content is kept")
+}

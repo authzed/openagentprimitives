@@ -663,11 +663,17 @@ func (r *Reconciler) mintBrowserToken(ctx context.Context, sess *spiceboxv1alpha
 func (r *Reconciler) ensureBrowserStateSecret(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.ResolvedBrowserToolbox) error {
 	name := BrowserStateSecretName(sess, rt.Ref)
 	key := types.NamespacedName{Namespace: sess.Namespace, Name: name}
-	_, err := r.getSecret(ctx, key)
+	existing, err := r.getSecret(ctx, key)
 	switch {
 	case err == nil:
-		// Already present — preserve the runner-written content verbatim.
-		return nil
+		// Already present — preserve the runner-written content verbatim. But
+		// the runner may update this Secret, and an update can drop the owner
+		// reference that deletes it with the session; put it back if it is
+		// gone, touching nothing else, so captured cookies and localStorage
+		// cannot outlive the session. (A patch grant would not prevent this
+		// either: patch can rewrite metadata too, so the reconciler is what
+		// keeps the reference.)
+		return r.reassertSessionOwner(ctx, sess, existing)
 	case errors.IsNotFound(err):
 		sec := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
@@ -855,4 +861,22 @@ func (r *Reconciler) cleanupOrphanedBrowserPods(ctx context.Context, sess *spice
 		}
 	}
 	return firstErr
+}
+
+// reassertSessionOwner restores sess's owner reference on sec when it is
+// missing, with a merge patch of the owner references only.
+func (r *Reconciler) reassertSessionOwner(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, sec *corev1.Secret) error {
+	want := sessionOwnerRef(sess)
+	for _, ref := range sec.OwnerReferences {
+		if ref.UID == sess.UID {
+			return nil
+		}
+	}
+	before := sec.DeepCopy()
+	sec.OwnerReferences = append(sec.OwnerReferences, want...)
+	if err := r.Client.Patch(ctx, sec, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("restore the session owner reference on Secret %q: %w", sec.Name, err)
+	}
+	log.FromContext(ctx).Info("restored the session owner reference on a browser state Secret", "secret", sec.Name)
+	return nil
 }
