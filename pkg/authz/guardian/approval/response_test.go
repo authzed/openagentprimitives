@@ -234,3 +234,43 @@ func TestOrchestrator_DeliverResponseEnvelope(t *testing.T) {
 		})
 	}
 }
+
+// A decision delivered twice while it is held for its typed answer — a replay
+// of the retained resolution racing the live envelope — must not push an
+// answerless copy to the waiter ahead of the answer. The duplicate is a no-op;
+// the answer, when it arrives, is what the waiter gets.
+func TestOrchestrator_DuplicateDecisionWhileHeldKeepsTheAnswer(t *testing.T) {
+	supplied := approval.Decision{Approved: true, ApproverID: "alice", ResponseSupplied: true}
+
+	t.Run("sequential duplicate", func(t *testing.T) {
+		orch := approval.New()
+		orch.SetResponseGrace(time.Minute)
+		ch := await(t, orch, "req-dup")
+		orch.DeliverDecision("req-dup", supplied)
+		orch.DeliverDecision("req-dup", supplied)
+		orch.DeliverResponse("req-dup", typedAnswer)
+		assert.Equal(t, typedAnswer, decided(t, ch).Response)
+	})
+
+	t.Run("replay racing the live envelope", func(t *testing.T) {
+		for i := 0; i < 200; i++ {
+			orch := approval.New()
+			orch.SetResponseGrace(time.Minute)
+			ch := await(t, orch, "req-race")
+			start := make(chan struct{})
+			done := make(chan struct{}, 2)
+			for j := 0; j < 2; j++ {
+				go func() {
+					<-start
+					orch.DeliverDecision("req-race", supplied)
+					done <- struct{}{}
+				}()
+			}
+			close(start)
+			<-done
+			<-done
+			orch.DeliverResponse("req-race", typedAnswer)
+			require.Equal(t, typedAnswer, decided(t, ch).Response, "iteration %d", i)
+		}
+	})
+}

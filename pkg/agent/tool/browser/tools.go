@@ -236,7 +236,13 @@ func (t *browserTool) NamedArgs(args map[string]any) (map[string]any, bool) {
 	for k, v := range args {
 		out[k] = v
 	}
-	out[hostArgKey] = t.sess.CurrentHost()
+	host := t.sess.CurrentHost()
+	if t.op == "press" {
+		// A press has no element tying it to a page, so the host it is
+		// authorized for is noted here and checked when it lands (press).
+		t.sess.notePressHost(pressKey(args), host)
+	}
+	out[hostArgKey] = host
 	return out, true
 }
 
@@ -302,7 +308,7 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 	case "click":
 		return t.afterAct(ctx, t.click(ctx, a.Ref)), nil
 	case "press":
-		return t.afterAct(ctx, t.press(ctx, a.Key)), nil
+		return t.afterAct(ctx, t.press(ctx, a.Key, pressKeyFromRaw(raw))), nil
 	case "select":
 		return t.afterAct(ctx, t.selectOption(ctx, a.Ref, a.Option)), nil
 	case "submit":
@@ -603,7 +609,7 @@ func (t *browserTool) read(ctx context.Context, pageNum int, ref string) agentto
 			}
 			startBackend = e.backendNodeID
 		}
-		lines, refs, e := snapshot(c, startBackend, t.sess.blankedSet())
+		lines, refs, e := snapshot(c, startBackend, t.sess.snapValues())
 		if e != nil {
 			return e
 		}
@@ -632,7 +638,7 @@ func (t *browserTool) find(ctx context.Context, text string) agenttool.Result {
 	}
 	var out agenttool.Result
 	runErr := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-		lines, refs, e := snapshot(c, 0, t.sess.blankedSet())
+		lines, refs, e := snapshot(c, 0, t.sess.snapValues())
 		if e != nil {
 			return e
 		}
@@ -872,7 +878,7 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	for {
 		var found bool
 		if e := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-			lines, refs, se := snapshot(c, 0, t.sess.blankedSet())
+			lines, refs, se := snapshot(c, 0, t.sess.snapValues())
 			if se != nil {
 				return se
 			}
@@ -995,9 +1001,12 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	}
 
 	// Record the field for C5's blanking pass IFF a credential actually landed in
-	// it. A plain-text type (no placeholder) leaves nothing to blank.
+	// it. A plain-text type (no placeholder) leaves nothing to blank, and is
+	// the agent's own entry, which a snapshot may show back to it.
 	if kinds.any() {
 		t.sess.markBlanked(backendNodeID)
+	} else {
+		t.sess.markAgentTyped(backendNodeID)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))
 }
@@ -1051,7 +1060,7 @@ func (t *browserTool) click(ctx context.Context, ref string) agenttool.Result {
 // Anything else is refused rather than typed letter-by-letter — chromedp.KeyEvent
 // would otherwise send "Enter" as five keystrokes. Refs are dropped afterward: a
 // keypress (Enter submitting a form, say) may change the page.
-func (t *browserTool) press(ctx context.Context, key string) agenttool.Result {
+func (t *browserTool) press(ctx context.Context, key, callKey string) agenttool.Result {
 	if strings.TrimSpace(key) == "" {
 		return errResult("press requires a key")
 	}
@@ -1065,6 +1074,15 @@ func (t *browserTool) press(ctx context.Context, key string) agenttool.Result {
 	}
 	var out agenttool.Result
 	runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+		// The keystroke lands on whatever page is showing, so it must be the
+		// host the press was authorized for: read the page's host in this same
+		// critical section and refuse if a redirect moved it.
+		if authorized, noted := t.sess.takePressHost(callKey); noted {
+			if here := hostInLock(c); here != authorized {
+				out = errResult("the page moved to another site after this key press was authorized, so it was not sent; read the page again")
+				return nil
+			}
+		}
 		if err := runAction(c, func(ac context.Context) error { return chromedp.KeyEvent(seq).Do(ac) }); err != nil {
 			return err
 		}
@@ -1125,6 +1143,8 @@ func (t *browserTool) selectOption(ctx context.Context, ref, option string) agen
 			out = errResult("select failed: ref %s is not a <select>, or has no option matching %q", ref, option)
 			return nil
 		}
+		// The agent chose this option, so a snapshot may show it.
+		t.sess.markAgentTyped(e.backendNodeID)
 		t.sess.clearRefs()
 		out = okResult(fmt.Sprintf("selected %q on ref %s", option, ref))
 		return nil
@@ -1433,4 +1453,48 @@ func okResult(content string) agenttool.Result {
 // runAction runs a single cdproto action against the chromedp-bound context.
 func runAction(ctx context.Context, fn func(context.Context) error) error {
 	return chromedp.Run(ctx, chromedp.ActionFunc(fn))
+}
+
+// pressKey is the identity of one press call's arguments, for matching the
+// host NamedArgs noted at authorization to the call that later lands.
+func pressKey(args map[string]any) string {
+	cp := make(map[string]any, len(args))
+	for k, v := range args {
+		if k != hostArgKey {
+			cp[k] = v
+		}
+	}
+	b, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func pressKeyFromRaw(raw json.RawMessage) string {
+	m := map[string]any{}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return ""
+		}
+	}
+	return pressKey(m)
+}
+
+// hostInLock reads the page's canonical host for a caller already holding the
+// session lock; "" when it cannot be read.
+func hostInLock(c context.Context) string {
+	var loc string
+	if err := runAction(c, func(ac context.Context) error { return chromedp.Location(&loc).Do(ac) }); err != nil {
+		return ""
+	}
+	u, err := url.Parse(loc)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	h, err := browserpolicy.CanonicalHost(u.Hostname())
+	if err != nil {
+		return ""
+	}
+	return h
 }

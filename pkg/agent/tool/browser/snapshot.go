@@ -17,11 +17,15 @@ import (
 // navigated since), the indentation depth (by rendered ancestors), and the DOM
 // backend node the ref resolves to.
 type snapNode struct {
-	ref           string
-	role          string
-	name          string
-	value         string
-	blanked       bool
+	ref     string
+	role    string
+	name    string
+	value   string
+	blanked bool
+	// hidden: a form field holding a value the agent did not enter itself (one
+	// the page restored from cookies or localStorage, a remembered login, text
+	// a person typed); the value is never shown.
+	hidden        bool
 	depth         int
 	backendNodeID int64
 }
@@ -43,7 +47,15 @@ type snapNode struct {
 // therefore persists until a real navigation, which is strictly fail-closed
 // (at worst a field removed mid-document stays over-blanked until the next nav,
 // a usability wart, never a leak).
-func snapshot(ctx context.Context, startBackendID int64, blanked map[int64]bool) ([]snapNode, map[string]refEntry, error) {
+// snapValues says which field values a snapshot may show: none for a blanked
+// field (a credential or a person's code was typed into it), and, for any
+// other text field holding a value, only one the agent itself entered.
+type snapValues struct {
+	blanked    map[int64]bool
+	agentTyped map[int64]bool
+}
+
+func snapshot(ctx context.Context, startBackendID int64, vis snapValues) ([]snapNode, map[string]refEntry, error) {
 	var nodes []*accessibility.Node
 	err := runAction(ctx, func(c context.Context) error {
 		var e error
@@ -53,7 +65,7 @@ func snapshot(ctx context.Context, startBackendID int64, blanked map[int64]bool)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading accessibility tree: %w", err)
 	}
-	lines, refs := buildSnapshot(nodes, startBackendID, blanked)
+	lines, refs := buildSnapshot(nodes, startBackendID, vis)
 	return lines, refs, nil
 }
 
@@ -65,7 +77,8 @@ func snapshot(ctx context.Context, startBackendID int64, blanked map[int64]bool)
 // happens here, once, rather than at render time, so every consumer of the
 // returned []snapNode (read's outline, find's matched lines) is blind to it by
 // construction.
-func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, blanked map[int64]bool) ([]snapNode, map[string]refEntry) {
+func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapValues) ([]snapNode, map[string]refEntry) {
+	blanked := vis.blanked
 	byID := make(map[accessibility.NodeID]*accessibility.Node, len(nodes))
 	for _, n := range nodes {
 		if n != nil {
@@ -120,6 +133,14 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, blanked ma
 		childDepth := depth
 		if !n.Ignored {
 			if disp, ok := interestingRole(axRole(n)); ok {
+				// A text field holding a value the agent did not type itself is
+				// shown without it, and its rendered text is suppressed like a
+				// blanked field's.
+				hidden := !selfBlanked && !ancestorBlanked && disp == "textbox" &&
+					axValueString(n.Value) != "" && !vis.agentTyped[backendID]
+				if hidden {
+					effectiveBlanked = true
+				}
 				if !ancestorBlanked {
 					// Either an ordinary node, or the exact element a placeholder was
 					// typed into (selfBlanked) — render it; render it here, but with
@@ -128,7 +149,7 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, blanked ma
 					ref := "e" + strconv.Itoa(counter)
 					name := axName(n)
 					var value string
-					if !selfBlanked {
+					if !selfBlanked && !hidden {
 						value = axValueString(n.Value)
 					}
 					lines = append(lines, snapNode{
@@ -137,6 +158,7 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, blanked ma
 						name:          name,
 						value:         value,
 						blanked:       selfBlanked,
+						hidden:        hidden,
 						depth:         depth,
 						backendNodeID: backendID,
 					})
@@ -185,6 +207,8 @@ func renderLine(ln snapNode) string {
 	switch {
 	case ln.blanked:
 		line += " value=[redacted: filled via a credential placeholder]"
+	case ln.hidden:
+		line += " value=[hidden: not entered by the agent]"
 	case ln.value != "":
 		line += fmt.Sprintf(" value=%q", ln.value)
 	}

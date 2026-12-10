@@ -61,7 +61,7 @@ func TestBuildSnapshotSuppressesBlankedSubtree(t *testing.T) {
 
 	// Blanked: the child's value-bearing line is gone; the input line stays but
 	// redacted; neither secret appears.
-	lines, refs := buildSnapshot(nodes, 0, map[int64]bool{200: true})
+	lines, refs := buildSnapshot(nodes, 0, snapValues{blanked: map[int64]bool{200: true}})
 	out := renderOutline(lines)
 	assert.NotContains(t, out, "childsecret", "a blanked node's value-child must be suppressed entirely")
 	assert.NotContains(t, out, "ownsecret", "a blanked node's own value must be redacted")
@@ -74,8 +74,9 @@ func TestBuildSnapshotSuppressesBlankedSubtree(t *testing.T) {
 	_, hasChildRef := refs["e3"]
 	assert.False(t, hasChildRef, "a suppressed descendant gets no ref")
 
-	// Not blanked: everything renders, both values present.
-	lines2, _ := buildSnapshot(nodes, 0, map[int64]bool{})
+	// Not blanked, and the agent typed the value itself: everything renders,
+	// both values present.
+	lines2, _ := buildSnapshot(nodes, 0, snapValues{agentTyped: map[int64]bool{200: true}})
 	out2 := renderOutline(lines2)
 	assert.Contains(t, out2, "ownsecret")
 	assert.Contains(t, out2, "childsecret")
