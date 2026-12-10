@@ -91,6 +91,10 @@ type Orchestrator struct {
 	// are dropped when the await ends (forget).
 	responses map[string]string
 	held      map[string]heldDecision
+	// delivered marks a request whose decision has already been handed to its
+	// waiter. Anything arriving for it afterwards — a duplicate decision, a
+	// late answer — has nothing to join and is dropped at once.
+	delivered map[string]bool
 
 	// responseGrace is how long a decision that says an answer was supplied
 	// waits for that answer before it is delivered without one.
@@ -118,6 +122,7 @@ func New() *Orchestrator {
 		bySess:        map[string]map[string]struct{}{},
 		responses:     map[string]string{},
 		held:          map[string]heldDecision{},
+		delivered:     map[string]bool{},
 		responseGrace: defaultResponseGrace,
 	}
 }
@@ -177,7 +182,7 @@ func (o *Orchestrator) Await(ctx context.Context, r Request) (Decision, error) {
 func (o *Orchestrator) DeliverDecision(requestID string, d Decision) {
 	o.mu.Lock()
 	ch, ok := o.pending[requestID]
-	if !ok {
+	if !ok || o.delivered[requestID] {
 		o.mu.Unlock()
 		return
 	}
@@ -185,15 +190,22 @@ func (o *Orchestrator) DeliverDecision(requestID string, d Decision) {
 		if text, have := o.responses[requestID]; have {
 			d.Response = text
 			delete(o.responses, requestID)
-		} else if _, already := o.held[requestID]; !already {
-			o.held[requestID] = heldDecision{
-				decision: d,
-				timer:    time.AfterFunc(o.responseGrace, func() { o.releaseHeld(requestID) }),
+		} else {
+			// Held for its answer. A second delivery of the same decision while
+			// it is held (a replay of the retained resolution racing the live
+			// envelope) is a no-op: delivering it would put an answerless copy
+			// ahead of the answer.
+			if _, already := o.held[requestID]; !already {
+				o.held[requestID] = heldDecision{
+					decision: d,
+					timer:    time.AfterFunc(o.responseGrace, func() { o.releaseHeld(requestID) }),
+				}
 			}
 			o.mu.Unlock()
 			return
 		}
 	}
+	o.delivered[requestID] = true
 	o.mu.Unlock()
 	select {
 	case ch <- d:
@@ -208,7 +220,9 @@ func (o *Orchestrator) DeliverDecision(requestID string, d Decision) {
 func (o *Orchestrator) DeliverResponse(requestID, text string) {
 	o.mu.Lock()
 	ch, ok := o.pending[requestID]
-	if !ok {
+	if !ok || o.delivered[requestID] {
+		// Not awaited, or its decision already went to the waiter without the
+		// answer: nothing to join, so it is dropped, never stored.
 		o.mu.Unlock()
 		return
 	}
@@ -220,6 +234,7 @@ func (o *Orchestrator) DeliverResponse(requestID, text string) {
 		return
 	}
 	delete(o.held, requestID)
+	o.delivered[requestID] = true
 	o.mu.Unlock()
 	h.timer.Stop()
 	h.decision.Response = text
@@ -236,6 +251,9 @@ func (o *Orchestrator) releaseHeld(requestID string) {
 	h, waiting := o.held[requestID]
 	ch, ok := o.pending[requestID]
 	delete(o.held, requestID)
+	if waiting && ok {
+		o.delivered[requestID] = true
+	}
 	o.mu.Unlock()
 	if !waiting || !ok {
 		return
@@ -275,6 +293,7 @@ func (o *Orchestrator) forget(requestID, sessionRef string) {
 	// Nothing outlives the await: an answer nobody took, or a held decision
 	// whose waiter gave up, is dropped here.
 	delete(o.responses, requestID)
+	delete(o.delivered, requestID)
 	if h, ok := o.held[requestID]; ok {
 		h.timer.Stop()
 		delete(o.held, requestID)
