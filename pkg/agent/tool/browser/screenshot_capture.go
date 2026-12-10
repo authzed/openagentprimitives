@@ -66,32 +66,30 @@ func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
 		}); ae != nil {
 			return ae
 		}
-		for _, id := range blanked {
-			var box *dom.BoxModel
-			if ae := runAction(c, func(ac context.Context) error {
-				var e error
-				box, e = dom.GetBoxModel().WithBackendNodeID(cdp.BackendNodeID(id)).Do(ac)
-				return e
-			}); ae != nil {
-				// Fail closed: a blanked field we can't locate means we can't
-				// prove the screenshot is clean.
-				return fmt.Errorf("redact: box for blanked node %d: %w", id, ae)
-			}
-			// An empty rect (a non-nil box with too few quad points) is also a
-			// resolution failure: we cannot prove what region holds the secret,
-			// so fail closed rather than ship an unredacted field.
-			if r := boxFromModelScaled(box, dpr); r.Empty() {
-				return fmt.Errorf("redact: empty box for blanked node %d", id)
-			} else {
-				boxes = append(boxes, r)
-			}
+		before, err := resolveRedactionBoxes(c, blanked, dpr)
+		if err != nil {
+			return err
 		}
+		boxes = before
 		if ae := runAction(c, func(ac context.Context) error {
 			var e error
 			shot, e = page.CaptureScreenshot().Do(ac)
 			return e
 		}); ae != nil {
 			return ae
+		}
+		// The page can reflow between resolving the boxes and taking the
+		// picture (a script, an animation), moving a field out from under its
+		// box. Resolve them again and fail closed if any moved. Both reads use
+		// the same coordinates as the capture: DOM.getBoxModel quads are
+		// relative to the viewport, which is what CaptureScreenshot shows
+		// (TestCaptureRedacted_ScrolledPage pins this on a scrolled page).
+		after, err := resolveRedactionBoxes(c, blanked, dpr)
+		if err != nil {
+			return err
+		}
+		if !sameRects(before, after) {
+			return fmt.Errorf("redact: a credential field moved during the capture")
 		}
 		return nil
 	})
@@ -134,4 +132,43 @@ func boxFromModelScaled(b *dom.BoxModel, dpr float64) image.Rectangle {
 		int(math.Floor(minX*dpr)), int(math.Floor(minY*dpr)),
 		int(math.Ceil(maxX*dpr)), int(math.Ceil(maxY*dpr)),
 	)
+}
+
+// resolveRedactionBoxes resolves each blanked field's box in screenshot pixels.
+// Any field that cannot be placed fails the capture closed.
+func resolveRedactionBoxes(c context.Context, blanked []int64, dpr float64) ([]image.Rectangle, error) {
+	out := make([]image.Rectangle, 0, len(blanked))
+	for _, id := range blanked {
+		var box *dom.BoxModel
+		if ae := runAction(c, func(ac context.Context) error {
+			var e error
+			box, e = dom.GetBoxModel().WithBackendNodeID(cdp.BackendNodeID(id)).Do(ac)
+			return e
+		}); ae != nil {
+			// Fail closed: a blanked field we can't locate means we can't
+			// prove the screenshot is clean.
+			return nil, fmt.Errorf("redact: box for blanked node %d: %w", id, ae)
+		}
+		// An empty rect (a non-nil box with too few quad points) is also a
+		// resolution failure: we cannot prove what region holds the secret,
+		// so fail closed rather than ship an unredacted field.
+		if r := boxFromModelScaled(box, dpr); r.Empty() {
+			return nil, fmt.Errorf("redact: empty box for blanked node %d", id)
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func sameRects(a, b []image.Rectangle) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
