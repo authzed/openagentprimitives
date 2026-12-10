@@ -32,6 +32,14 @@ import (
 // yet. Those arrive in later phases (identity-sourced sites in Phase B,
 // persistent state in Phase C) as additive fields, not a breaking change to
 // this spec.
+//
+// Trust model. A compromised runner can read the bound identity's website
+// logins: its Role grants get on exactly those credential Secrets, by name.
+// A code a person types for request_human_step is authorized by the
+// login-step card alone. Who marked a site unattended is the API server's
+// authenticated username, so it relies on the cluster's username prefixes
+// (system:, system:serviceaccount:), and a GitOps controller is recorded as
+// its own service account.
 type BrowserToolbox struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
