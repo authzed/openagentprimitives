@@ -26,12 +26,17 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
+	blobstore "github.com/authzed/openagentprimitives/pkg/platform/artifactstore/blob"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,10 +91,10 @@ func TestBuildPlanGatePending_AttachesScreenshot_WhenCaptureSucceeds(t *testing.
 	h := planGateHost(t, &published)
 	var calls int
 	var gotRequest string
-	h.captureScreenshot = func(_ context.Context, requestRef string) string {
+	h.captureScreenshot = func(_ context.Context, requestRef string) (string, string) {
 		calls++
 		gotRequest = requestRef
-		return "https://webd.example/interaction-screenshot?request=" + requestRef + "&session=ns%2Fs"
+		return "https://webd.example/interaction-screenshot?request=" + requestRef + "&session=ns%2Fs", ""
 	}
 
 	reqID, err := h.PublishApproval(context.Background(), planPhaseAsk())
@@ -111,7 +116,9 @@ func TestBuildPlanGatePending_AttachesScreenshot_WhenCaptureSucceeds(t *testing.
 func TestBuildPlanGatePending_NoScreenshot_WhenCaptureReturnsNil(t *testing.T) {
 	var published channelevents.Envelope
 	h := planGateHost(t, &published)
-	h.captureScreenshot = func(context.Context, string) string { return "" }
+	h.captureScreenshot = func(context.Context, string) (string, string) {
+		return "", "Not available: the page could not be captured."
+	}
 
 	reqID, err := h.PublishApproval(context.Background(), planPhaseAsk())
 	require.NoError(t, err)
@@ -121,6 +128,13 @@ func TestBuildPlanGatePending_NoScreenshot_WhenCaptureReturnsNil(t *testing.T) {
 
 	payload := decodeInteractionRequest(t, published)
 	assert.Empty(t, payload.ScreenshotURL)
+	var note string
+	for _, f := range payload.Fields {
+		if f.Label == screenshotUnavailableLabel {
+			note = f.Value
+		}
+	}
+	assert.Equal(t, "Not available: the page could not be captured.", note, "the card says no screenshot is available")
 }
 
 // TestBuildPlanGatePending_NoScreenshot_WhenCaptureScreenshotUnset proves the
@@ -148,8 +162,8 @@ func TestBuildLoginHumanStepPending_AttachesScreenshot_WhenCaptureSucceeds(t *te
 	var published channelevents.Envelope
 	l := loginHumanStepLoop(approval.New(), func(_, _ string, env channelevents.Envelope) { published = env })
 	h := newRunnerHost(l, hostSession{Namespace: "ns", Name: "s"})
-	h.captureScreenshot = func(_ context.Context, requestRef string) string {
-		return "https://webd.example/interaction-screenshot?request=" + requestRef + "&session=ns%2Fs"
+	h.captureScreenshot = func(_ context.Context, requestRef string) (string, string) {
+		return "https://webd.example/interaction-screenshot?request=" + requestRef + "&session=ns%2Fs", ""
 	}
 
 	reqID, err := h.PublishApproval(context.Background(), loginHumanStepAsk("approve the push"))
@@ -224,18 +238,25 @@ func (screenshotAskHook) Eval(_ context.Context, in pipeline.Input) pipeline.Dec
 // complete (storeScreenshotArtifact creates an ArtifactRender CR).
 func screenshotDispatchLoop(t *testing.T, tools []tool.Tool, published *channelevents.Envelope) *Loop {
 	t.Helper()
+	sessObj := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "s", UID: "uid-s"}}
+	c := fake.NewClientBuilder().WithScheme(browserScreenshotTestScheme(t)).WithObjects(sessObj).Build()
+	store := blobstore.NewMem()
+	t.Cleanup(func() { _ = store.Close() })
 	l := &Loop{
-		Tools:       tools,
-		SessionKey:  memory.NamespacedName{Namespace: "ns", Name: "s"},
-		Status:      LocalStatusPatcher(),
-		Approval:    approval.New(),
-		ChannelKind: "slack",
-		AgentName:   "demo-agent",
+		// The operator's store-and-record step, over a fake API server and an
+		// in-memory artifact store.
+		ScreenshotStore: operatorScreenshotStore{c: c, store: store},
+		Tools:           tools,
+		SessionKey:      memory.NamespacedName{Namespace: "ns", Name: "s"},
+		Status:          LocalStatusPatcher(),
+		Approval:        approval.New(),
+		ChannelKind:     "slack",
+		AgentName:       "demo-agent",
 		// A screenshot is captured only when its link can be built, which
 		// needs webd's external URL.
-		AgentSession: &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "s", UID: "uid-s"}},
+		AgentSession: sessObj,
 		WebdBaseURL:  func() string { return "https://webd.example" },
-		Client:       fake.NewClientBuilder().WithScheme(browserScreenshotTestScheme(t)).Build(),
+		Client:       c,
 		SpiceDBLookupSubjects: func(_ context.Context, _, _ string) ([]string, error) {
 			return []string{"user:owner@example.com"}, nil
 		},
@@ -285,6 +306,22 @@ func TestExecuteToolContained_AttachesScreenshot_ForScreenshotProviderToolWithWo
 	if id := cr.Labels["artifact.agentprimitives.authzed.com/id"]; id != "" {
 		assert.NotContains(t, string(envJSON), id, "nor its artifact id")
 	}
+	assert.Nil(t, cr.Spec.Payload, "the cluster object never holds the image bytes")
+	assert.NotEmpty(t, cr.Spec.PayloadRef, "only a reference to where the store keeps them")
+	crJSON, err := json.Marshal(cr)
+	require.NoError(t, err)
+	assert.NotContains(t, string(crJSON), base64.StdEncoding.EncodeToString(cap.png))
+}
+
+// operatorScreenshotStore runs the operator route's store-and-record step in
+// process.
+type operatorScreenshotStore struct {
+	c     client.Client
+	store artifactstore.Store
+}
+
+func (o operatorScreenshotStore) PutInteractionScreenshot(ctx context.Context, ns, session, requestRef string, png []byte) error {
+	return artifacts.StoreInteractionScreenshot(ctx, o.c, o.store, ns, session, requestRef, png)
 }
 
 // TestExecuteToolContained_NoScreenshot_WhenCaptureErrors_PublishStillHappens

@@ -125,7 +125,8 @@ func (d *artifactViewDeps) Screenshot(ctx context.Context, sess channelevents.Se
 	var match *spiceboxv1alpha1.ArtifactRender
 	for i := range list.Items {
 		cr := &list.Items[i]
-		if !artifacts.IsInteractionScreenshotFor(cr, sess.Name, requestRef) || !ownedByUID(cr, as.UID) {
+		if !artifacts.IsInteractionScreenshotFor(cr, sess.Name, requestRef) || !ownedByUID(cr, as.UID) ||
+			!storedByReference(cr, sess) {
 			continue
 		}
 		if match != nil {
@@ -160,4 +161,15 @@ func ownedByUID(cr *spiceboxv1alpha1.ArtifactRender, uid types.UID) bool {
 // the route that serves the image.
 func (d *artifactViewDeps) ScreenshotStanding(ctx context.Context, req channelevents.InteractionRequestPayload, subject string) (string, error) {
 	return d.Standing(ctx, req.AgentSessionRef, interactionscreenshot.Request{Payload: req}, subject)
+}
+
+// storedByReference reports whether cr is shaped the way the operator's
+// write-only route records a screenshot: no inline bytes, and a reference into
+// this session's own screenshot prefix in the artifact store. A render shaped
+// any other way — say one created directly by a session's runner, which may
+// create renders in its namespace — is not served as a screenshot.
+func storedByReference(cr *spiceboxv1alpha1.ArtifactRender, sess channelevents.SessionRef) bool {
+	prefix := artifacts.InteractionScreenshotKey(sess.Namespace, sess.Name, "")
+	prefix = strings.TrimSuffix(prefix, artifacts.InteractionScreenshotFilename)
+	return len(cr.Spec.Payload) == 0 && cr.Spec.PayloadRef != "" && strings.Contains(cr.Spec.PayloadRef, "/"+prefix)
 }

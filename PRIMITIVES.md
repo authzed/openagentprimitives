@@ -161,8 +161,19 @@ MCP servers, validated against a toolspec.
   may appear is the category's call
   (`channelinteractions.PrivateScreenshotLink`), applied once in the channelsd
   relay: never on a notice, a broadcast to all participants, a public note, or a
-  card edited to its verdict. Nothing is uploaded into Slack. The render is
-  owned by the AgentSession and deleted with it.
+  card edited to its verdict. Nothing is uploaded into Slack. The web chat,
+  whose frames and history every viewer of a session shares, never sends the
+  link on a shared frame or history card: it checks each viewer with the same
+  rule and sends the link only to the tabs whose viewer could decide. Storage:
+  the image bytes live only in the artifact store, never in a cluster object.
+  The runner hands them to the operator's write-only
+  `/interaction-screenshot/{ns}/{sess}` route (`pkg/memory/httpsrv`), which
+  accepts only that session's own token, picks the key under the session's
+  prefix, and records an ArtifactRender holding a reference
+  (`artifacts.StoreInteractionScreenshot`); the runner holds no store credential
+  and cannot read back what it stored. Without a store the ask goes out with a
+  note that no screenshot is available. The render is owned by the AgentSession,
+  and its finalizer deletes the stored bytes with it.
 - **Binaries:** `internal/cmd/streamclient/` (claims a streaming ToolCall via
   the gateway); tool execution is otherwise driven from `internal/cmd/runner/`
 

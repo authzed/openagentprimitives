@@ -1636,6 +1636,8 @@ func checkApprovalScreenshotAttached(t *testing.T, h *e2e.Harness, b bt.Bundle) 
 				// nothing that addresses the image itself.
 				assert.NotContains(t, pl.ScreenshotURL, renders.Items[i].Name,
 					"the screenshot link must not carry the render's name")
+				assert.Empty(t, renders.Items[i].Spec.Payload, "the image bytes never sit in the cluster object")
+				assert.NotEmpty(t, renders.Items[i].Spec.PayloadRef, "only a reference to the artifact store")
 			}
 		}
 		assert.True(t, found, "no screenshot render stored for request %s", pl.RequestRef)

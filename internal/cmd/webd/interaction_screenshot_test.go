@@ -31,9 +31,9 @@ var shotSess = channelevents.SessionRef{Namespace: "ns", Name: "s"}
 const shotReq = "req-shot-1"
 
 func screenshotRender(name string, owner types.UID, requestRef string) *spiceboxv1alpha1.ArtifactRender {
-	cr := artifacts.NewRender(name, shotSess.Namespace, shotSess.Name, owner, "artifact-"+name,
-		spiceboxv1alpha1.ArtifactRenderSpec{Kind: channelevents.ScreenshotRendererKind}, nil)
-	artifacts.MarkInteractionScreenshot(cr, requestRef)
+	cr := artifacts.NewInteractionScreenshotRender(shotSess.Namespace, shotSess.Name, owner, requestRef, "artifact-"+name,
+		"mem://"+artifacts.InteractionScreenshotKey(shotSess.Namespace, shotSess.Name, name))
+	cr.Name = name
 	return cr
 }
 
@@ -65,6 +65,19 @@ func TestArtifactViewDeps_Screenshot_FindsOnlyThisRequestsRenderOfTheLiveSession
 			objects: []runtime.Object{live, screenshotRender("ar-stale", "uid-old", shotReq)}},
 		{name: "session gone: not found",
 			objects: []runtime.Object{screenshotRender("ar-good", "uid-live", shotReq)}},
+		{name: "a render holding inline bytes (not recorded by the operator's route): not served",
+			objects: []runtime.Object{live, func() runtime.Object {
+				cr := screenshotRender("ar-inline", "uid-live", shotReq)
+				cr.Spec.PayloadRef = ""
+				cr.Spec.Payload = []byte("\x89PNG")
+				return cr
+			}()}},
+		{name: "a render pointing outside this session's screenshot prefix: not served",
+			objects: []runtime.Object{live, func() runtime.Object {
+				cr := screenshotRender("ar-elsewhere", "uid-live", shotReq)
+				cr.Spec.PayloadRef = "mem://ns/s/inbound-asset/x/page.png"
+				return cr
+			}()}},
 		{name: "two renders for one request: refused, not guessed between",
 			objects: []runtime.Object{live, screenshotRender("ar-a", "uid-live", shotReq), screenshotRender("ar-b", "uid-live", shotReq)},
 			wantErr: true},

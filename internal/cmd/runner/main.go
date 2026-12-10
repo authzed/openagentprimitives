@@ -2448,9 +2448,12 @@ func run(cfg *config) error {
 
 	loop := &runner.Loop{
 		WebdBaseURL: func() string { return cfg.webdBaseURL },
-		Provider:    provider,
-		Memory:      turnAppender,
-		Mem:         memSigned,
+		// The operator keeps a browser ask's screenshot for this session; the
+		// runner can only hand it over (see runner.ScreenshotStore).
+		ScreenshotStore: memHTTP,
+		Provider:        provider,
+		Memory:          turnAppender,
+		Mem:             memSigned,
 		// LifecycleMemory is the session-signed facade the runner sequencer
 		// Puts typed lifecycle transition events through (publisher
 		// session:<ns/name>). Same signing memory as Mem; named separately for

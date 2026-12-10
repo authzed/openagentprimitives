@@ -1,6 +1,18 @@
 package artifacts
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+
+	"path"
+
+	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
+	"github.com/google/uuid"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -53,4 +65,89 @@ func IsInteractionScreenshotFor(cr *spiceboxv1alpha1.ArtifactRender, session, re
 		}
 	}
 	return false
+}
+
+// Interaction screenshot storage. The image bytes live ONLY in the artifact
+// store, under the session's own key prefix; the ArtifactRender records a
+// reference to them (Spec.PayloadRef), never the bytes, so nobody who can read
+// cluster objects can read the image. The render's finalizer deletes the
+// stored bytes, and its owner reference deletes the render with the session.
+const (
+	// InteractionScreenshotFilename is the stored image's file name.
+	InteractionScreenshotFilename = "page.png"
+	// InteractionScreenshotAltText describes the stored image.
+	InteractionScreenshotAltText = "current page (credential fields redacted)"
+	// InteractionScreenshotRendererKind is the renderer that serves it.
+	InteractionScreenshotRendererKind = "image"
+)
+
+// InteractionScreenshotKey is the artifact-store key for one stored screenshot:
+// under "<ns>/<session>/", the per-session layout every session-scoped key in
+// the store shares, with a fresh id so two uploads never collide.
+func InteractionScreenshotKey(ns, session, id string) string {
+	return path.Join(ns, session, "interaction-screenshot", id, InteractionScreenshotFilename)
+}
+
+// NewInteractionScreenshotRender builds the ArtifactRender for a screenshot
+// already stored at payloadRef: owned by the session (by UID), marked as the
+// screenshot of requestRef, holding the reference and no bytes.
+func NewInteractionScreenshotRender(ns, session string, sessionUID types.UID, requestRef, artifactID string, payloadRef string) *spiceboxv1alpha1.ArtifactRender {
+	cr := NewRender(RenderName(session), ns, session, sessionUID, artifactID, spiceboxv1alpha1.ArtifactRenderSpec{
+		Kind:       InteractionScreenshotRendererKind,
+		PayloadRef: payloadRef,
+		Filename:   InteractionScreenshotFilename,
+		AltText:    InteractionScreenshotAltText,
+	}, nil)
+	MarkInteractionScreenshot(cr, requestRef)
+	return cr
+}
+
+// ErrInteractionScreenshotExists reports a request that already has a stored
+// screenshot.
+var ErrInteractionScreenshotExists = errors.New("a screenshot is already stored for this request")
+
+// ErrInteractionScreenshotNoSession reports a session that is gone or being
+// deleted, which could not own what would be stored.
+var ErrInteractionScreenshotNoSession = errors.New("the session is gone or being deleted")
+
+// StoreInteractionScreenshot stores png as the screenshot of the session's
+// request: the bytes go to store under the session's own prefix, and an
+// ArtifactRender owned by the live AgentSession (by UID) records a reference
+// to them. If recording fails the stored bytes are deleted, so nothing is left
+// without an owner to delete it. One screenshot per request.
+//
+// The operator's write-only /interaction-screenshot route is the production
+// caller; the runner never holds store credentials.
+func StoreInteractionScreenshot(ctx context.Context, c client.Client, store artifactstore.Store, ns, session, requestRef string, png []byte) error {
+	var as spiceboxv1alpha1.AgentSession
+	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: session}, &as); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ErrInteractionScreenshotNoSession
+		}
+		return fmt.Errorf("get AgentSession: %w", err)
+	}
+	if !as.DeletionTimestamp.IsZero() {
+		return ErrInteractionScreenshotNoSession
+	}
+	var existing spiceboxv1alpha1.ArtifactRenderList
+	if err := c.List(ctx, &existing, client.InNamespace(ns), InteractionScreenshotSelector(requestRef)); err != nil {
+		return fmt.Errorf("list renders: %w", err)
+	}
+	for i := range existing.Items {
+		if IsInteractionScreenshotFor(&existing.Items[i], session, requestRef) {
+			return ErrInteractionScreenshotExists
+		}
+	}
+	ref, err := store.Put(ctx, InteractionScreenshotKey(ns, session, uuid.NewString()), bytes.NewReader(png))
+	if err != nil {
+		return fmt.Errorf("store bytes: %w", err)
+	}
+	cr := NewInteractionScreenshotRender(ns, session, as.UID, requestRef, uuid.NewString(), string(ref))
+	if err := c.Create(ctx, cr); err != nil {
+		if derr := store.Delete(ctx, ref); derr != nil {
+			return fmt.Errorf("create render: %w (and deleting the unowned bytes at %s failed: %v)", err, ref, derr)
+		}
+		return fmt.Errorf("create render: %w", err)
+	}
+	return nil
 }

@@ -101,7 +101,7 @@ type runnerHost struct {
 	// browser.ScreenshotProvider with a non-nil capturer (D-R3) — so it is nil
 	// for every non-browser tool call, which is the browser-only gate. Never
 	// mutated after being set, like approvalEvent above.
-	captureScreenshot func(ctx context.Context, requestRef string) string
+	captureScreenshot func(ctx context.Context, requestRef string) (link, unavailable string)
 }
 
 // setColdStartPlacement records the SessionStart hook's turn-0 placement

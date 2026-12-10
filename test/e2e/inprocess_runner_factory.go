@@ -2156,6 +2156,12 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// in production; the same placeholder host sender_resolver.go uses.
 		WebdBaseURL: func() string { return "https://webd.example.invalid" },
 
+		// ScreenshotStore stands in for the operator's write-only route with
+		// the same store-and-record step it runs, over this scenario's
+		// artifact store. nil when no scenario installed one: a browser ask
+		// then goes out with a "no screenshot" note, as in production.
+		ScreenshotStore: f.screenshotStore(),
+
 		// LabelStore is the same instance threaded into every MCPTool
 		// in buildMCPTools above. The Loop's approval-emit path
 		// snapshots it into the outbound ToolApprovalRequestPayload.
@@ -4381,4 +4387,24 @@ func (f *InProcessRunnerFactory) subagentSendFunc(sess *spiceboxv1alpha1.AgentSe
 			},
 		)
 	}
+}
+
+// screenshotStore is the in-process stand-in for the operator's
+// /interaction-screenshot route: artifacts.StoreInteractionScreenshot over the
+// scenario's artifact store and API server. nil (a true nil interface) when
+// either is missing.
+func (f *InProcessRunnerFactory) screenshotStore() runner.ScreenshotStore {
+	if f.ArtifactStore == nil || f.K8s == nil {
+		return nil
+	}
+	return inprocessScreenshotStore{k8s: f.K8s, store: f.ArtifactStore}
+}
+
+type inprocessScreenshotStore struct {
+	k8s   client.Client
+	store artifactstore.Store
+}
+
+func (s inprocessScreenshotStore) PutInteractionScreenshot(ctx context.Context, ns, session, requestRef string, png []byte) error {
+	return artifacts.StoreInteractionScreenshot(ctx, s.k8s, s.store, ns, session, requestRef, png)
 }

@@ -899,6 +899,13 @@ type Loop struct {
 	// capability.RunnerEnv.WebdBaseURL.
 	WebdBaseURL func() string
 
+	// ScreenshotStore stores a browser ask's redacted page screenshot through
+	// the operator (see ScreenshotStore). nil means this installation keeps no
+	// screenshots: a browser ask then goes out with a note that none is
+	// available, and the image is never carried any other way. Declared as the
+	// interface; assign only a real value (AGENTS.md, typed nils).
+	ScreenshotStore ScreenshotStore
+
 	// ArtifactReader fetches stored attachment bytes for the hydration pass
 	// (hydrateAttachments, attachments.go). May be nil (kubectl-driven sessions
 	// with no artifact store); a nil reader degrades every attachment to reference
