@@ -1927,6 +1927,58 @@ func (s *AgentClassSpec) GetOwnerCeiling() *OwnerCeiling {
 	return s.Authz.OwnerCeiling
 }
 
+// ResolvesCredentialsInRunner reports whether any tool this class offers
+// resolves its upstream credential inside the runner: MCPServers (auth
+// headers) and ToolBundles (sandbox env). Only then does the runner read the
+// class's AgentIdentity, and only then does the per-session Role grant it.
+// SidecarToolboxes resolve controller-side and do not count.
+//
+// The runner and the AgentSession controller MUST both gate on this one
+// predicate. When they disagreed, a sidecar-only class's runner read an
+// AgentIdentity its Role never granted, and every session failed with
+// MCPAuthResolutionFailed.
+func (s *AgentClassSpec) ResolvesCredentialsInRunner() bool {
+	if s == nil {
+		return false
+	}
+	return len(s.MCPServers) > 0 || len(s.ToolBundles) > 0
+}
+
+// ConsumesAgentIdentity reports whether anything this class offers draws a
+// credential from its class-level AgentIdentity:
+//
+//   - SidecarToolboxes, always: the controller resolves a sidecar's upstream
+//     credential from the class identity in every identityMode.
+//   - MCPServers, unless identityMode is userPassthrough, where they resolve
+//     against the session user's identity instead.
+//   - A ToolBundle that names no agentIdentity of its own, under the same
+//     userPassthrough exception. A bundle naming its own identity never
+//     touches the class one.
+//
+// It feeds only the diagnostic AgentIdentityInUse condition and gates
+// nothing. It is deliberately NOT ResolvesCredentialsInRunner, which decides
+// the runner's read and the Role grant and stays the coarser, safe superset.
+func (s *AgentClassSpec) ConsumesAgentIdentity() bool {
+	if s == nil {
+		return false
+	}
+	if len(s.SidecarToolboxes) > 0 {
+		return true
+	}
+	if s.IdentityMode == IdentityModeUserPassthrough {
+		return false
+	}
+	if len(s.MCPServers) > 0 {
+		return true
+	}
+	for _, b := range s.ToolBundles {
+		if b.AgentIdentity == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // rosterPinRE matches the one pin form a roster entry may carry. Anything
 // else after an "@" is NOT a pin: it stays part of the literal entry, and the
 // CRD-level item pattern refuses it at admission — SplitRosterEntry never
