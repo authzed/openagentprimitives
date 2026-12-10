@@ -445,6 +445,13 @@ type Harness struct {
 	// ApplyGitHubChannel call, once h.K8s and h.nc exist.
 	githubWebhookHandler http.Handler
 
+	// inboundPipeline is the pipeline every channelsd subscription here
+	// delivers through, kept so the webhook admission queue (started with the
+	// github transport, once the fixture provider exists) reaches the same one.
+	inboundPipeline *pipeline.Pipeline
+	// admissionQueueStarted makes starting that queue idempotent.
+	admissionQueueStarted bool
+
 	// workshopMCP is the httptest.Server fronting the REAL
 	// pkg/tools/workshopmcp.Server, mounted by mountWorkshopMCP against
 	// h.K8s (env.Client) — see that func's doc for what this proves and what
@@ -1633,6 +1640,7 @@ func (h *Harness) startChannelsdPlumbing(t *testing.T, mgrCtx context.Context) {
 	// AgentSession controllers above), so a SpiceDB schema mismatch
 	// surfaces here as a test failure rather than a silent deny.
 	pl := pipeline.NewPipeline(h.K8s, h.SpiceDB, mem, pubAdapter, caps)
+	h.inboundPipeline = pl
 	pl.RecordGoalActor = func(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass, owner identity.CanonicalUserID, inboundRef string) error {
 		return goalactor.Record(ctx, h.goalActorSigned, pkgmemory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}, goalactor.Content{Owner: owner.String(), SessionUID: string(sess.UID), ClassUID: string(class.UID), InboundRef: inboundRef})
 	}

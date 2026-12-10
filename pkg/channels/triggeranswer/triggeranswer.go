@@ -185,7 +185,7 @@ func (t Trigger) AnswerCouldNotFinish(ctx context.Context, summary string) (Repo
 	}
 
 	surface, err := reporter.TriggerSurface(&ch, t.Binding, channelkinds.WebhookSecrets{Data: sec.Data},
-		channelkinds.TriggerStatusOptions{ProviderAPIBaseURL: t.ProviderAPIBaseURL})
+		channelkinds.TriggerStatusOptions{ProviderAPIBaseURL: t.ProviderAPIBaseURL, Reader: t.Client})
 	if err != nil {
 		// TriggerSurface does no I/O, so its refusal is a property of the
 		// Channel, the binding and the Secret as they stand (a Secret missing a

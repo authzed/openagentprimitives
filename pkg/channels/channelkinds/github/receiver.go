@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
@@ -29,7 +30,7 @@ import (
 // error from Verify becomes a 401 there (see that package's handle doc), so
 // every path here fails closed — there is no "no secret configured, so
 // allow" branch, and no error shape that means "probably fine".
-type receiver struct{}
+type receiver struct{ k8sClient client.Client }
 
 var _ channelkinds.WebhookReceiver = receiver{}
 var _ channelkinds.TriggerFactProvider = receiver{}
@@ -100,6 +101,7 @@ type prEvent struct {
 	Action      string `json:"action"`
 	Number      int    `json:"number"`
 	PullRequest struct {
+		State   string `json:"state"`
 		Title   string `json:"title"`
 		HTMLURL string `json:"html_url"`
 		Draft   bool   `json:"draft"`
@@ -201,6 +203,25 @@ func retargetedOffStack(ev prEvent) bool {
 // action ("opened") stranded a Channel that reviews on ready_for_review alone.
 var reviewActions = []string{"opened", "reopened", "ready_for_review", "synchronize"}
 
+// defaultReviewedActions are the pull_request actions a Channel reviews when
+// spec.github.events is empty. The CRD used to default the field; it cannot
+// any more, because a schema default would also land on a Channel whose
+// trigger is a workflow, which reviews no pull_request action at all.
+var defaultReviewedActions = []string{"opened", "synchronize", "reopened", "ready_for_review"}
+
+// reviewedActions is the set of pull_request actions cfg starts a review on:
+// what it lists, the defaults when it lists nothing, and nothing at all when
+// the Channel starts work from a configured trigger instead.
+func reviewedActions(cfg *spiceboxv1alpha1.GitHubChannelConfig) []string {
+	if cfg.Trigger != nil {
+		return nil
+	}
+	if len(cfg.Events) == 0 {
+		return defaultReviewedActions
+	}
+	return cfg.Events
+}
+
 // verdict is what Translate decides about one decoded, in-scope delivery.
 type verdict int
 
@@ -227,7 +248,8 @@ func decide(cfg *spiceboxv1alpha1.GitHubChannelConfig, ev prEvent) verdict {
 	// nil means false / true respectively - see the fields' doc comments.
 	skipStacked := cfg.SkipStacked != nil && *cfg.SkipStacked
 	skipDrafts := cfg.SkipDrafts == nil || *cfg.SkipDrafts
-	reviews := slices.ContainsFunc(cfg.Events, func(e string) bool { return slices.Contains(reviewActions, e) })
+	events := reviewedActions(cfg)
+	reviews := slices.ContainsFunc(events, func(e string) bool { return slices.Contains(reviewActions, e) })
 
 	// The deliveries that end a stacked deferral, admitted without being
 	// listed in Events:
@@ -237,7 +259,7 @@ func decide(cfg *spiceboxv1alpha1.GitHubChannelConfig, ev prEvent) verdict {
 	//     marking it ready is the PR's next and possibly last arrival.
 	retargeted := skipStacked && reviews && retargetedOffStack(ev)
 	readied := skipStacked && reviews && skipDrafts && ev.Action == "ready_for_review"
-	if !slices.Contains(cfg.Events, ev.Action) && !retargeted && !readied {
+	if !slices.Contains(events, ev.Action) && !retargeted && !readied {
 		return ignore
 	}
 	if ev.PullRequest.Draft && skipDrafts {
@@ -264,6 +286,12 @@ var objectIDPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 // when the delivery is genuine but uninteresting — a 204 at the route, never
 // an error, because retrying would produce the same answer.
 func (receiver) Translate(ctx context.Context, ch *spiceboxv1alpha1.Channel, r channelkinds.WebhookRequest) (*channelkinds.WebhookInbound, error) {
+	// A Channel with a configured trigger starts work from that trigger's
+	// event and from nothing else: its pull_request deliveries are verified
+	// and uninteresting, so one Channel never reviews a pull request twice.
+	if ch.Spec.GitHub != nil && ch.Spec.GitHub.Trigger != nil {
+		return translateWorkflow(ch, r)
+	}
 	if r.Headers.Get("X-GitHub-Event") != "pull_request" {
 		return nil, nil // ping and every other event type: verified, not interesting
 	}

@@ -302,6 +302,12 @@ type InProcessRunnerFactory struct {
 	// reason on the drift-check path.
 	TriggerStatusAPIBaseURL string
 
+	// WebdBaseURL is the externally reachable web URL links to a session's
+	// results are composed from. Empty (the default) leaves the runner with
+	// none, which is how every scenario that does not publish such a link
+	// runs.
+	WebdBaseURL string
+
 	// Tokens is the shared per-test tokens registry the harness also gives
 	// the AgentSession reconciler. buildLoop registers each session's audit
 	// signing public key here (under provenance.SessionPublisher) so a
@@ -1411,6 +1417,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// Redirects the trigger-status tools' provider calls at a stand-in.
 		// Empty in production and in every scenario that does not set it.
 		TriggerStatusAPIBaseURL: f.TriggerStatusAPIBaseURL,
+		WebdBaseURL:             f.webdBaseURLGetter(),
 		// Completion requirements + the bypass recorder, mirroring
 		// internal/cmd/runner/main.go: the class declares what a round must
 		// produce, and a recorded override lands on session status AND on the
@@ -4097,4 +4104,17 @@ func (f *InProcessRunnerFactory) subagentSendFunc(sess *spiceboxv1alpha1.AgentSe
 			},
 		)
 	}
+}
+
+// webdBaseURLGetter returns the getter the runner's capabilities read the
+// external web URL through, or nil when the factory was given none. Nil and
+// not a getter returning "": the capabilities tell "no URL is configured"
+// from "one is configured and empty", and only the first is how a scenario
+// without one has always run.
+func (f *InProcessRunnerFactory) webdBaseURLGetter() func() string {
+	if f.WebdBaseURL == "" {
+		return nil
+	}
+	base := f.WebdBaseURL
+	return func() string { return base }
 }

@@ -71,6 +71,12 @@ func (k *answerKind) TriggerSurface(
 	if opts.ProviderAPIBaseURL != "https://provider.test" {
 		return nil, errors.New("fixture: the provider override did not reach the kind")
 	}
+	// A kind whose trigger can be superseded re-reads cluster state before it
+	// publishes; without the reader that check is silently skipped for every
+	// answer the operator writes.
+	if opts.Reader == nil {
+		return nil, errors.New("fixture: no reader reached the kind, so it could not check the trigger is still current")
+	}
 	if k.noSurface {
 		return nil, nil // "this binding carries no trigger"
 	}

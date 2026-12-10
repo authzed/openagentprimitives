@@ -564,6 +564,17 @@ type Trigger struct {
 	// the same reasoning the git fixture's hand-written object id rests on.
 	ChannelKey string `json:"channelKey"`
 
+	// Admitted says this delivery does not start a session on arrival: the
+	// production route persists it, and the kind admits it later against the
+	// provider (a workflow_run that completes a set of CI workflows, for
+	// github). Two things follow for the driver. It seeds the fixture
+	// provider from the payload, so what the delivery claims is what the
+	// provider reports; and it finds the session by ChannelKey as a PREFIX,
+	// because the key an admitted session is bound under continues with an
+	// identity the admission computes from cluster state (object UIDs and
+	// generations) that no bundle can state ahead of the run.
+	Admitted bool `json:"admitted,omitempty"`
+
 	// HeadSHA is the commit the fixture provider reports as the pull request's
 	// current head.
 	//
@@ -601,6 +612,12 @@ type TriggerStatusAssertions struct {
 	// SummaryContains asserts each string appears in the published summary —
 	// the half a human reads on the pull request.
 	SummaryContains []string `json:"summaryContains,omitempty"`
+
+	// DetailsURLContains asserts each string appears in the link the status
+	// carries to the full result. Stated as fragments because the link names
+	// the session, whose name a bundle cannot know ahead of the run; the
+	// artifact id it also names is one the bundle pins.
+	DetailsURLContains []string `json:"detailsURLContains,omitempty"`
 
 	// Creates and Updates count the provider calls: one create for the claim, one
 	// update for the conclusion. The PAIR is the assertion that matters. A

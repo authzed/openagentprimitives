@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,11 @@ import (
 // the fixture provider API are all kind-specific, and a bundle that named an
 // unsupported kind must fail loudly rather than deliver something unsigned.
 const triggerChannelKind = "github"
+
+// admittedWebdBaseURL is the external web URL an admitted trigger's session is
+// given. A reserved name that resolves nowhere: nothing fetches it, and the
+// link built from it is only ever read back off the fixture provider.
+const admittedWebdBaseURL = "https://web.example.invalid"
 
 // setupTrigger prepares the fixture's INPUT Channel for a signed delivery, and
 // returns it.
@@ -56,6 +62,12 @@ func setupTrigger(t *testing.T, h *e2e.Harness, b bt.Bundle) *spiceboxv1alpha1.C
 	h.WireGitHubCredentials(t, ch.Namespace, ch.Spec.CredentialsRef.SecretName)
 	if b.Trigger.HeadSHA != "" {
 		h.FakeGitHub.SetHeadSHA(b.Trigger.HeadSHA)
+	}
+	if b.Trigger.Admitted {
+		// An admitted session publishes its report as a link on the trigger's
+		// own surface, and that link is composed from the external web URL. Set
+		// only here so the bundles that predate it run exactly as they did.
+		h.SetWebdBaseURL(admittedWebdBaseURL)
 	}
 	wireGitHubAppIdentities(t, h)
 	return &ch
@@ -115,11 +127,22 @@ func deliverTrigger(t *testing.T, h *e2e.Harness, dir string, b bt.Bundle, ch *s
 	body, err := os.ReadFile(filepath.Join(dir, "payloads", b.Trigger.Payload))
 	require.NoError(t, err, "trigger.payload")
 
+	if b.Trigger.Admitted {
+		// Before the delivery, because admission starts as soon as the route
+		// has persisted it.
+		h.FakeGitHub.SeedWorkflowRun(t, body, prNumberFromChannelKey(t, b.Trigger.ChannelKey))
+	}
+
 	resp := h.PostWebhookEvent(t, ch, b.Trigger.Event, body, h.SignWebhook(t, ch, body))
 	require.Equal(t, http.StatusAccepted, resp.StatusCode,
 		"the production webhook route refused the delivery; nothing downstream ran")
 
-	sessions := h.EventuallySessions(t, b.Trigger.ChannelKey, 1, 60*time.Second)
+	var sessions []spiceboxv1alpha1.AgentSession
+	if b.Trigger.Admitted {
+		sessions = eventuallyAdmittedSessions(t, h, ch, b.Trigger.ChannelKey, 60*time.Second)
+	} else {
+		sessions = h.EventuallySessions(t, b.Trigger.ChannelKey, 1, 60*time.Second)
+	}
 	require.Len(t, sessions, 1)
 	// A round ends Idle, unless the bundle's point is that it ends some other
 	// way (a runner-side failure ends Failed and never idles).
@@ -128,6 +151,33 @@ func deliverTrigger(t *testing.T, h *e2e.Harness, dir string, b bt.Bundle, ch *s
 		endPhase = spiceboxv1alpha1.AgentSessionPhaseIdle
 	}
 	h.WaitForSessionPhase(sessions[0].Namespace, sessions[0].Name, endPhase, 90*time.Second)
+}
+
+// eventuallyAdmittedSessions waits for the one session an admitted delivery
+// started on ch, and requires its binding key to continue keyPrefix.
+//
+// By the input Channel rather than by the key's label, because the label is a
+// hash of the whole key and an admitted session's key ends in an identity
+// computed during the run. The prefix is still asserted, so the part of the
+// key a bundle CAN state — which pull request the session is about — is held
+// to what the bundle says.
+func eventuallyAdmittedSessions(t *testing.T, h *e2e.Harness, ch *spiceboxv1alpha1.Channel, keyPrefix string, timeout time.Duration) []spiceboxv1alpha1.AgentSession {
+	t.Helper()
+	var out []spiceboxv1alpha1.AgentSession
+	e2e.Eventually(t, timeout, func() bool {
+		var list spiceboxv1alpha1.AgentSessionList
+		if err := h.K8s.List(context.Background(), &list, client.InNamespace(h.Namespace()),
+			client.MatchingLabels{spiceboxv1alpha1.LabelChannelName: ch.Name}); err != nil || len(list.Items) != 1 {
+			return false
+		}
+		out = list.Items
+		return true
+	}, "expected exactly one AgentSession started from Channel "+ch.Name+" once its delivery was admitted")
+	require.NotNil(t, out[0].Spec.InputChannel, "an admitted session records the input binding it was started from")
+	require.True(t, strings.HasPrefix(out[0].Spec.InputChannel.Key, keyPrefix+"@"),
+		"the admitted session is bound under %q, which does not continue trigger.channelKey %q",
+		out[0].Spec.InputChannel.Key, keyPrefix)
+	return out
 }
 
 // checkTriggerStatus asserts on what the run left on the triggering resource,
@@ -183,6 +233,12 @@ func checkTriggerStatus(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 			assert.Contains(t, run.Output.Summary, want,
 				"the summary a human reads on the pull request must carry this")
 		}
+	}
+
+	for _, want := range ts.DetailsURLContains {
+		assert.Contains(t, run.DetailsURL, want,
+			"the link from the status to the full result must carry this; a tool result "+
+				"saying the report was published reads the same whether or not it was")
 	}
 
 	creates, updates := h.FakeGitHub.CheckRunCalls()
@@ -288,4 +344,15 @@ func outputSlackChannelID(t *testing.T, h *e2e.Harness) string {
 	require.Len(t, ids, 1,
 		"assert.channel reads the one kind=slack output Channel's channelId; the fixture declares %d", len(ids))
 	return ids[0]
+}
+
+// prNumberFromChannelKey reads the pull request number out of
+// "pr:<owner>/<repo>#<n>", the same string ownerRepoFromChannelKey splits.
+func prNumberFromChannelKey(t *testing.T, key string) int {
+	t.Helper()
+	_, num, ok := strings.Cut(key, "#")
+	require.True(t, ok, "channelKey %q does not name a pull request number", key)
+	n, err := strconv.Atoi(num)
+	require.NoError(t, err, "channelKey %q does not name a pull request number", key)
+	return n
 }
