@@ -24,6 +24,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/admission"
+	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
 )
 
@@ -290,4 +291,137 @@ func TestAdmitterAdoptsPreAdmissionSessionsEnvtest(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+const handoverNamespace = "admission-handover"
+
+// TestAdmitterHandoverOnFullClusterEnvtest restarts a running conversation on
+// a full cluster, against a real apiserver: the session that replaces it
+// starts in the room the old one gives back, without waiting behind a
+// newcomer that joined the line first — and the operator restarting in the
+// middle of the handover changes nothing.
+//
+// The AgentSession reconciler does not run in envtest, so the test stands in
+// for its two parts: putting a session in line at the gate, and superseding
+// the old session — the second through the reconciler's own
+// SupersedeAndHandOver, so the write the admitter reads is the real one.
+func TestAdmitterHandoverOnFullClusterEnvtest(t *testing.T) {
+	env := testenv.Shared(t)
+	c := env.Client
+	ctx := context.Background()
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: handoverNamespace}}); !apierrors.IsAlreadyExists(err) {
+		require.NoError(t, err, "create namespace")
+	}
+	key := func(name string) client.ObjectKey { return client.ObjectKey{Namespace: handoverNamespace, Name: name} }
+	get := func(name string) *spiceboxv1alpha1.AgentSession {
+		t.Helper()
+		var s spiceboxv1alpha1.AgentSession
+		require.NoError(t, c.Get(ctx, key(name), &s), "get %s", name)
+		return &s
+	}
+	// enqueue creates a session and puts it in line as its gate would.
+	enqueue := func(name, forkedFrom string) {
+		t.Helper()
+		sess := &spiceboxv1alpha1.AgentSession{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: handoverNamespace},
+			Spec: spiceboxv1alpha1.AgentSessionSpec{
+				Class: testClass, ForkedFrom: forkedFrom,
+				Prompt: spiceboxv1alpha1.PromptSource{Inline: "review this"},
+			},
+		}
+		require.NoError(t, c.Create(ctx, sess), "create %s", name)
+		sess.Status.Phase = spiceboxv1alpha1.AgentSessionPhasePending
+		meta.SetStatusCondition(&sess.Status.Conditions, metav1.Condition{
+			Type: spiceboxv1alpha1.AgentSessionConditionAdmitted, Status: metav1.ConditionFalse,
+			Reason: spiceboxv1alpha1.ReasonAdmissionQueued, Message: "waiting in line",
+			LastTransitionTime: sess.CreationTimestamp,
+		})
+		require.NoError(t, c.Status().Update(ctx, sess), "queue %s", name)
+	}
+	admitted := func() map[string]string {
+		t.Helper()
+		var list spiceboxv1alpha1.AgentSessionList
+		require.NoError(t, c.List(ctx, &list, client.InNamespace(handoverNamespace)), "list sessions")
+		out := map[string]string{}
+		for i := range list.Items {
+			s := &list.Items[i]
+			if cond := meta.FindStatusCondition(s.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAdmitted); cond != nil && cond.Status == metav1.ConditionTrue && !isTerminal(s) {
+				out[s.Name] = cond.Reason
+			}
+		}
+		return out
+	}
+	eventually := func(what string, want map[string]string) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		var got map[string]string
+		for time.Now().Before(deadline) {
+			if got = admitted(); assert.ObjectsAreEqual(want, got) {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("%s: want live holders %v within 30s, got %v", what, want, got)
+	}
+	stays := func(what string, want map[string]string) {
+		t.Helper()
+		window := time.Now().Add(2 * time.Second)
+		for time.Now().Before(window) {
+			if !assert.Equal(t, want, admitted(), what) {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	// A full cluster: room for two, and two conversations running.
+	stop := startAdmitter(t, env, handoverNamespace)
+	enqueue("old", "")
+	enqueue("other", "")
+	full := map[string]string{"old": spiceboxv1alpha1.ReasonAdmitted, "other": spiceboxv1alpha1.ReasonAdmitted}
+	eventually("both conversations admitted", full)
+	old := get("old")
+	old.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseIdle // between turns, warm
+	require.NoError(t, c.Status().Update(ctx, old), "old goes Idle")
+
+	// A newcomer joins the line, then the old conversation is restarted: its
+	// replacement reaches the gate second.
+	enqueue("newcomer", "")
+	time.Sleep(1100 * time.Millisecond) // creationTimestamp is to the second: the replacement must be strictly later
+	enqueue("new", "old")
+	stays("nobody gets in while the old session still holds its room", full)
+	require.NotNil(t, get("new").Status.Admission, "the replacement is positioned in line meanwhile")
+	assert.Equal(t, int32(2), get("new").Status.Admission.Position, "behind the newcomer, as any later session is")
+
+	// The operator goes down; the old session is superseded while it is
+	// down; a new operator comes up. Everything it needs is on the objects.
+	stop()
+	reconciler := &agentsession.Reconciler{Client: c, APIReader: c, AdmissionEnabled: true}
+	require.NoError(t, reconciler.SupersedeAndHandOver(ctx, get("old"), "new"), "supersede the old session")
+	startAdmitter(t, env, handoverNamespace)
+
+	handed := map[string]string{"new": spiceboxv1alpha1.ReasonAdmissionInherited, "other": spiceboxv1alpha1.ReasonAdmitted}
+	eventually("the replacement takes the old session's room", handed)
+	stays("the newcomer does not get in ahead of, or beside, the replacement", handed)
+	replacement := get("new")
+	assert.Equal(t, &spiceboxv1alpha1.AdmissionHandover{From: "old", Outcome: spiceboxv1alpha1.AdmissionHandoverInherited},
+		replacement.Status.AdmissionHandover, "the takeover is recorded with the admission")
+	assert.Nil(t, replacement.Status.Admission, "an admitted session has no place in line")
+	waiting := get("newcomer")
+	assert.False(t, admission.IsAdmitted(waiting), "the newcomer is still waiting")
+	require.NotNil(t, waiting.Status.Admission)
+	assert.Equal(t, int32(1), waiting.Status.Admission.Position, "and now heads the line")
+	superseded := get("old")
+	assert.Equal(t, "new", superseded.Status.SupersededBy)
+	cond := meta.FindStatusCondition(superseded.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAdmitted)
+	require.NotNil(t, cond)
+	assert.Equal(t, spiceboxv1alpha1.ReasonAdmissionHandedOver, cond.Reason, "the old session's record says where its admission went")
+
+	// When room really frees, the newcomer is next.
+	other := get("other")
+	other.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseSucceeded
+	require.NoError(t, c.Status().Update(ctx, other), "other finishes")
+	eventually("the newcomer is admitted once a conversation ends", map[string]string{
+		"new": spiceboxv1alpha1.ReasonAdmissionInherited, "newcomer": spiceboxv1alpha1.ReasonAdmitted,
+	})
 }

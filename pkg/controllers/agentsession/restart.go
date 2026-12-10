@@ -90,9 +90,20 @@ func findChildSession(ctx context.Context, c client.Reader, ns, name string) (*s
 // it superseded by childName: SupersededBy populated, Phase →
 // Succeeded, and SupersededByRestart condition True. Idempotent.
 func SupersedeParent(ctx context.Context, c client.Client, parent *spiceboxv1alpha1.AgentSession, childName string) error {
+	return supersedeParent(ctx, c, parent, childName, nil)
+}
+
+// supersedeParent is SupersedeParent with an optional mutation applied to the
+// patched parent, so whatever else must change with the supersession lands in
+// the same status write as status.supersededBy — never before it, never
+// after.
+func supersedeParent(ctx context.Context, c client.Client, parent *spiceboxv1alpha1.AgentSession, childName string, also func(patched *spiceboxv1alpha1.AgentSession)) error {
 	base := parent.DeepCopy()
 	patched := parent.DeepCopy()
 	patched.Status.SupersededBy = childName
+	if also != nil {
+		also(patched)
+	}
 	// A restart-from-here parent (Idle/Succeeded) settles to Succeeded. A
 	// continuation-inherit parent may be terminal-Failed (a transient boot
 	// failure the child recovers from) — leave that Failed so the parent's
@@ -760,7 +771,7 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	}
 
 	// Step 8: supersede parent.
-	if err := SupersedeParent(ctx, r.Client, sess, child.Name); err != nil {
+	if err := r.SupersedeAndHandOver(ctx, sess, child.Name); err != nil {
 		return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: supersede parent: %w", err)
 	}
 

@@ -591,6 +591,15 @@ const (
 	// ReasonAdmissionReclaimed marks a session released so a session ahead of
 	// it in line could be admitted.
 	ReasonAdmissionReclaimed = "Reclaimed"
+	// ReasonAdmissionHandedOver marks a session that held admission when it
+	// was replaced by another (a restart, continuation or takeover): its
+	// admission is owed to the replacement named in status.supersededBy. Its
+	// transition time is when the handover began, which bounds how long the
+	// room is kept for a replacement that has not reached the line yet.
+	ReasonAdmissionHandedOver = "HandedOver"
+	// ReasonAdmissionInherited marks a session admitted by taking over the
+	// admission of the session it replaced, rather than through the line.
+	ReasonAdmissionInherited = "Inherited"
 	// ReasonAdmissionMisfit marks a session released because its pods did not
 	// fit where they were placed.
 	ReasonAdmissionMisfit = "PlacementMismatch"

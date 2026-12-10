@@ -52,7 +52,10 @@ var operatorOwnedStatusFields = map[string]bool{
 	"lastIdleAt":    true,
 	"sleptAt":       true,
 	// admission is the admitter's view of a waiting session's place in line.
-	"admission":              true,
+	"admission": true,
+	// admissionHandover is the admitter's set-once record of whether this
+	// session took over the admission of the session it replaced.
+	"admissionHandover":      true,
 	"awaitingUserInputSince": true,
 	// parentExchange is written by the RUNNER of a delegated child (the
 	// ask_parent meta tool, and the loop's two answer-arrived clears), like

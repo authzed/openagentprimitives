@@ -18,10 +18,27 @@ type Holder struct {
 	Unplaced Demand
 }
 
+// Handover is a waiting session that replaces one which held admission when
+// it was replaced (a restart, continuation or takeover), and is offered that
+// admission instead of a place in line.
+type Handover struct {
+	// Successor is the replacement, waiting at the gate. It is not also in
+	// Input.Waiting.
+	Successor Candidate
+	// Leaving is the part of the replaced session's pod set the capacity
+	// snapshot still counts against a node. Those pods are on their way out,
+	// and their room is what the successor is offered.
+	Leaving []PlacedPod
+}
+
 // Input is everything one admission pass needs.
 type Input struct {
 	Waiting []Candidate
 	Holders []Holder
+	// Handovers are settled before anyone in Waiting is considered, so the
+	// room a replaced session gives back goes to its replacement and never
+	// to the line in between.
+	Handovers []Handover
 	// Caps is the per-line limit on non-child holders. A line with no entry,
 	// or a cap <= 0, is uncapped.
 	Caps  map[string]int32
@@ -40,8 +57,13 @@ type Position struct {
 // still waiting stands in their line, and which lines' heads wait on their
 // cap rather than on room.
 type Decision struct {
-	Admit     []types.NamespacedName
-	Positions map[types.NamespacedName]Position
+	Admit []types.NamespacedName
+	// Inherit holds every handover successor that takes its predecessor's
+	// admission over. NotInherited holds the ones that do not: each was put
+	// in its line as an ordinary candidate, so it also appears in Admit or
+	// Positions.
+	Inherit, NotInherited []types.NamespacedName
+	Positions             map[types.NamespacedName]Position
 	// CapBlocked holds every line whose head is still waiting, is not a
 	// delegated child, and whose non-child holders (counting this pass's
 	// admissions) have reached the line's cap. Freeing space does nothing for
@@ -88,8 +110,9 @@ func (l *lineState) capBlocked() bool {
 // once it has waited past --capacity-hold-timeout, as any unadmitted session
 // does.
 //
-// Decide mutates in.Model: Unplaced holder demand and every admitted
-// candidate's demand are reserved on it. It does not modify in.Waiting or
+// Decide mutates in.Model: Unplaced holder demand, every inheriting
+// successor's demand (with its predecessor's leaving pods freed) and every
+// admitted candidate's demand are reserved on it. It does not modify in.Waiting or
 // in.Holders.
 func Decide(in Input) Decision {
 	for _, h := range in.Holders {
@@ -126,6 +149,42 @@ func Decide(in Input) Decision {
 		l := line(c.Line)
 		l.queue = append(l.queue, c)
 	}
+
+	// Handovers, oldest successor first. A successor inherits when its whole
+	// pod set fits once the pods its predecessor is giving up are counted as
+	// gone, and its line has a slot for it. The fit is checked, not assumed:
+	// the replacement is priced from its class as it is now, so a class
+	// edited to need more than the predecessor held is not waved through — it
+	// joins its line as an ordinary candidate and is admitted when it fits.
+	// The trial runs on a clone, so a successor that does not fit leaves the
+	// model counting its predecessor's pods for as long as they stand.
+	handovers := slices.Clone(in.Handovers)
+	slices.SortStableFunc(handovers, func(a, b Handover) int {
+		return cmp.Or(a.Successor.JoinedAt.Compare(b.Successor.JoinedAt),
+			cmp.Compare(a.Successor.Key.String(), b.Successor.Key.String()))
+	})
+	var inherit, notInherited []types.NamespacedName
+	for _, h := range handovers {
+		l := line(h.Successor.Line)
+		capped := !h.Successor.Child && l.capacity > 0 && l.nonChild >= l.capacity
+		trial := in.Model.Clone()
+		trial.Free(h.Leaving)
+		if capped || !trial.Reserve(h.Successor.Demand) {
+			notInherited = append(notInherited, h.Successor.Key)
+			l.queue = append(l.queue, h.Successor)
+			continue
+		}
+		in.Model.Free(h.Leaving)
+		in.Model.Reserve(h.Successor.Demand)
+		cpu, mem := h.Successor.Demand.Total()
+		l.cpuMilli += cpu
+		l.memBytes += mem
+		if !h.Successor.Child {
+			l.nonChild++
+		}
+		inherit = append(inherit, h.Successor.Key)
+	}
+
 	for _, l := range lines {
 		Order(l.queue)
 	}
@@ -188,5 +247,5 @@ func Decide(in Input) Decision {
 			capBlocked[l.name] = true
 		}
 	}
-	return Decision{Admit: admit, Positions: positions, CapBlocked: capBlocked}
+	return Decision{Admit: admit, Inherit: inherit, NotInherited: notInherited, Positions: positions, CapBlocked: capBlocked}
 }

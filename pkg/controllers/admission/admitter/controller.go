@@ -225,16 +225,41 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 		return requeue, errors.Join(errs...)
 	}
 
+	// Admissions owed to a replacement (handover.go). A replacement that has
+	// reached the gate is settled by Decide ahead of the line; until it has,
+	// its predecessor is counted as a holder so the room it is giving up, and
+	// its cap slot, stay out of the line's reach. A replacement already
+	// admitted in its own right has nothing to take over.
+	arriving := map[types.NamespacedName]*spiceboxv1alpha1.AgentSession{} // successor key → predecessor
+	for _, o := range offeredHandovers(sessions, now) {
+		key := client.ObjectKeyFromObject(o.successor)
+		switch {
+		case admission.IsAdmitted(o.successor):
+			if err := r.declineHandover(ctx, o.successor, o.predecessor, spiceboxv1alpha1.AdmissionHandoverReasonAlreadyAdmitted); err != nil {
+				errs = append(errs, err)
+			}
+		case isWaiting(o.successor) && !held[key]:
+			arriving[key] = o.predecessor
+		default:
+			holding = append(holding, o.predecessor)
+		}
+	}
+
 	in := admission.Input{}
 	byKey := make(map[types.NamespacedName]*spiceboxv1alpha1.AgentSession, len(waiting))
 	for _, sess := range waiting {
+		key := client.ObjectKeyFromObject(sess)
 		d, err := r.demand(ctx, sess)
 		if err != nil {
 			logger.Info("admission: cannot price session's pod set; it keeps waiting",
 				"session", sess.Namespace+"/"+sess.Name, "class", lineOf(sess), "err", err.Error())
+			if pred, ok := arriving[key]; ok {
+				// Not settled this pass, so the room is still owed.
+				delete(arriving, key)
+				holding = append(holding, pred)
+			}
 			continue
 		}
-		key := client.ObjectKeyFromObject(sess)
 		byKey[key] = sess
 		in.Waiting = append(in.Waiting, admission.Candidate{
 			Key:      key,
@@ -245,6 +270,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 		})
 	}
 	in.Caps, in.Waiting = r.capLines(ctx, in.Waiting, byKey)
+	// Split the arriving replacements out of the line: Decide offers each its
+	// predecessor's room first. One dropped by capLines (its class's cap
+	// could not be read) is not settled this pass, so its room is still owed.
+	settling := map[types.NamespacedName]bool{}
+	ordinary := in.Waiting[:0:0]
+	for _, c := range in.Waiting {
+		pred, ok := arriving[c.Key]
+		if !ok {
+			ordinary = append(ordinary, c)
+			continue
+		}
+		settling[c.Key] = true
+		h := admission.Handover{Successor: c}
+		if podsKnown {
+			if pd, perr := r.demand(ctx, pred); perr != nil {
+				logger.Info("admission: cannot price a replaced session's pod set; its replacement is offered only room that is already free",
+					"session", pred.Namespace+"/"+pred.Name, "class", lineOf(pred), "replacement", c.Key.Name, "err", perr.Error())
+			} else {
+				h.Leaving = boundPods(pred.Namespace, pd, pods)
+			}
+		}
+		in.Handovers = append(in.Handovers, h)
+	}
+	in.Waiting = ordinary
+	for key, pred := range arriving {
+		if !settling[key] {
+			holding = append(holding, pred)
+		}
+	}
 
 	pool := reclaimPool{
 		sessions:  map[types.NamespacedName]*spiceboxv1alpha1.AgentSession{},
@@ -289,6 +343,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.R
 	if !in.Model.Known() {
 		reason, message = spiceboxv1alpha1.ReasonAdmittedUnknownCapacity,
 			"Cluster capacity is unknown to the operator; admitted in line order without a fit check."
+	}
+	for _, key := range dec.Inherit {
+		if err := r.inherit(ctx, byKey[key], arriving[key], now, in.Model.Known()); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	// Recorded before the line's own writes below, which may admit the same
+	// session in its own right this pass.
+	for _, key := range dec.NotInherited {
+		if err := r.declineHandover(ctx, byKey[key], arriving[key], spiceboxv1alpha1.AdmissionHandoverReasonDoesNotFit); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	for _, key := range dec.Admit {
 		if err := r.admit(ctx, byKey[key], now, reason, message); err != nil {

@@ -18,6 +18,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -151,6 +152,54 @@ func (r *Reconciler) releaseAdmissionOnReclaim(sess *spiceboxv1alpha1.AgentSessi
 	}
 	r.setAdmissionReclaimed(sess)
 	return true
+}
+
+// SupersedeAndHandOver marks parent superseded by childName and, when parent
+// holds admission, offers that admission to the child in the same status
+// write: Admitted True → False/HandedOver. The admitter reads the pair —
+// status.supersededBy naming the child, and the HandedOver condition — as
+// "this room is owed to that session", keeps it out of the line's reach, and
+// admits the child with it when the child reaches the gate (see
+// admitter/handover.go). One write, so there is no moment at which the parent
+// is superseded but its admission is neither still its own nor on offer.
+//
+// Only a parent the admitter counts as a holder hands anything over: admitted
+// (or pre-admission, with its pods still up) and not terminal. A slept,
+// archived or failed parent holds nothing, and its replacement joins the line
+// like any new session.
+//
+// Whether the parent holds admission is read uncached. This reconciler is the
+// only writer that takes a session's admission away, and a cache still
+// showing Admitted=True after its own release landed would offer a room that
+// has already gone back to the line.
+func (r *Reconciler) SupersedeAndHandOver(ctx context.Context, parent *spiceboxv1alpha1.AgentSession, childName string) error {
+	if !r.AdmissionEnabled {
+		return SupersedeParent(ctx, r.Client, parent, childName)
+	}
+	live := parent
+	if r.APIReader != nil {
+		var fresh spiceboxv1alpha1.AgentSession
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(parent), &fresh); err != nil {
+			return fmt.Errorf("read %s/%s uncached before handing its admission over: %w", parent.Namespace, parent.Name, err)
+		}
+		live = &fresh
+	}
+	holds := !isTerminalPhase(live.Status.Phase) && (admission.IsAdmitted(live) || admission.PreAdmission(live))
+	if !holds {
+		return SupersedeParent(ctx, r.Client, live, childName)
+	}
+	log.FromContext(ctx).Info("handing the replaced session's admission to its replacement",
+		"session", parent.Namespace+"/"+parent.Name, "class", parent.Spec.Class, "replacement", childName)
+	now := metav1.NewTime(r.now())
+	return supersedeParent(ctx, r.Client, live, childName, func(patched *spiceboxv1alpha1.AgentSession) {
+		conditions.Set(patched, &patched.Status.Conditions, metav1.Condition{
+			Type:               spiceboxv1alpha1.AgentSessionConditionAdmitted,
+			Status:             metav1.ConditionFalse,
+			Reason:             spiceboxv1alpha1.ReasonAdmissionHandedOver,
+			Message:            fmt.Sprintf("replaced by %s, which is offered the admission this session held", childName),
+			LastTransitionTime: now,
+		})
+	})
 }
 
 // neverProvisioned reports whether sess has been given nothing to run in: it

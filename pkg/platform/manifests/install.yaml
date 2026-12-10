@@ -5439,6 +5439,38 @@ spec:
                 - lineLength
                 - position
                 type: object
+              admissionHandover:
+                description: |-
+                  AdmissionHandover records how the admission of the session this one
+                  replaced (spec.forkedFrom) was settled for it. Written once by the
+                  operator's admitter, in the same write that admits the session when it
+                  inherits, and never changed afterwards: its presence is what stops a
+                  predecessor's admission from being taken over a second time. Nil on a
+                  session that replaced nothing, or whose predecessor held no admission
+                  when it was replaced.
+                properties:
+                  from:
+                    description: |-
+                      From is the replaced session whose admission was on offer: this
+                      session's spec.forkedFrom.
+                    type: string
+                  outcome:
+                    description: |-
+                      Outcome is Inherited when this session took the admission over without
+                      waiting in line, and NotInherited when it did not and was admitted, or
+                      waits, like any other session.
+                    enum:
+                    - Inherited
+                    - NotInherited
+                    type: string
+                  reason:
+                    description: Reason says why a handover was not inherited. Empty
+                      when it was.
+                    type: string
+                required:
+                - from
+                - outcome
+                type: object
               agentWakeCredit:
                 description: |-
                   AgentWakeCredit is how many further AGENT-DRIVEN wakes this session will

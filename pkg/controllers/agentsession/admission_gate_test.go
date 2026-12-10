@@ -348,6 +348,33 @@ func TestAdmissionGate_TerminalReapReleases(t *testing.T) {
 	}
 }
 
+// A replaced session's admission is on offer to its replacement
+// (Admitted=False/HandedOver, stamped when it was superseded). Reaping its
+// pods afterwards must leave that record alone: rewritten as an ordinary
+// release, the offer — and its time, which bounds it — would be lost and the
+// room would go to the line instead of the replacement.
+func TestAdmissionGate_TerminalReapKeepsAHandedOverAdmission(t *testing.T) {
+	nowT := time.Date(2026, 11, 10, 17, 0, 0, 0, time.UTC)
+	offered := nowT.Add(-30 * time.Second)
+	sess := sessionCreatedAt("s1", "ac1", nowT.Add(-time.Hour))
+	sess.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseSucceeded
+	sess.Status.SupersededBy = "s1-fk1"
+	sess.Status.RunnerPodName = agentsession.RunnerPodName(sess)
+	finished := metav1.NewTime(offered)
+	sess.Status.FinishedAt = &finished
+	withAdmittedCondition(sess, metav1.ConditionFalse, spiceboxv1alpha1.ReasonAdmissionHandedOver, offered)
+
+	r, c := fakeReconciler(t, func() time.Time { return nowT }, sess)
+	r.AdmissionEnabled = true
+	runReconciles(t, r, "s1", 3)
+
+	got := getSession(t, c, "s1")
+	adm := apimeta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAdmitted)
+	require.NotNil(t, adm, "Admitted condition")
+	assert.Equal(t, spiceboxv1alpha1.ReasonAdmissionHandedOver, adm.Reason, "the offer stands through the reap")
+	assert.True(t, offered.Equal(adm.LastTransitionTime.Time), "and keeps its time: want %v got %v", offered, adm.LastTransitionTime)
+}
+
 // The sleep reap stamps SleptAt and releases admission in the same status
 // write (one WriteOwned): a wake clears SleptAt, so a release written
 // separately could be lost between the two, and the session would sit

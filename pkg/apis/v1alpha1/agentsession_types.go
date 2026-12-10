@@ -419,6 +419,16 @@ type AgentSessionStatus struct {
 	// +optional
 	Admission *AdmissionStatus `json:"admission,omitempty"`
 
+	// AdmissionHandover records how the admission of the session this one
+	// replaced (spec.forkedFrom) was settled for it. Written once by the
+	// operator's admitter, in the same write that admits the session when it
+	// inherits, and never changed afterwards: its presence is what stops a
+	// predecessor's admission from being taken over a second time. Nil on a
+	// session that replaced nothing, or whose predecessor held no admission
+	// when it was replaced.
+	// +optional
+	AdmissionHandover *AdmissionHandover `json:"admissionHandover,omitempty"`
+
 	// AwaitingUserInputSince is set when the agent yields via
 	// await_user_message and cleared on resume or terminal. It is the durable
 	// floor under the at-most-once turn_activity yield event: a non-nil value
@@ -1619,6 +1629,38 @@ type GoalExecutionReference struct {
 	GoalRevision  int64  `json:"goalRevision"`
 	ConsentDigest string `json:"consentDigest"`
 }
+
+// AdmissionHandover is the settled outcome of one replaced session's
+// admission for the session that replaced it.
+type AdmissionHandover struct {
+	// From is the replaced session whose admission was on offer: this
+	// session's spec.forkedFrom.
+	From string `json:"from"`
+	// Outcome is Inherited when this session took the admission over without
+	// waiting in line, and NotInherited when it did not and was admitted, or
+	// waits, like any other session.
+	// +kubebuilder:validation:Enum=Inherited;NotInherited
+	Outcome string `json:"outcome"`
+	// Reason says why a handover was not inherited. Empty when it was.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+}
+
+// AdmissionHandover outcomes and not-inherited reasons.
+const (
+	AdmissionHandoverInherited    = "Inherited"
+	AdmissionHandoverNotInherited = "NotInherited"
+
+	// AdmissionHandoverReasonAlreadyAdmitted: the replacement had been
+	// admitted in its own right before its predecessor's admission was
+	// offered.
+	AdmissionHandoverReasonAlreadyAdmitted = "AlreadyAdmitted"
+	// AdmissionHandoverReasonDoesNotFit: the replacement's pod set does not
+	// fit in the room its predecessor gives back (its class changed in
+	// between), or its class is at its session cap. It is admitted through
+	// the line instead.
+	AdmissionHandoverReasonDoesNotFit = "DoesNotFit"
+)
 
 // AdmissionStatus is a waiting session's place in its admission line.
 type AdmissionStatus struct {
