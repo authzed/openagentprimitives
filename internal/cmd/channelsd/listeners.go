@@ -248,7 +248,17 @@ func (m *channelManager) buildListenerDeps(ch *spiceboxv1alpha1.Channel, sec *co
 // check below either misses a gap or restarts forever.
 func (m *channelManager) buildListenerDepsLocked(ch *spiceboxv1alpha1.Channel, sec *corev1.Secret) channelkinds.Deps {
 	nc := m.nc
+	// The decision pipe is also what answers "may this person see the
+	// request": asserted off the pipeline rather than threaded separately, so
+	// the reveal check and the decision check are provably the same object.
+	// Declared as the interface so a pipeline that does not implement it
+	// leaves a true nil, which the listener treats as "reveal nothing".
+	var reviewer channelkinds.InteractionReviewer
+	if r, ok := m.pipe.(channelkinds.InteractionReviewer); ok {
+		reviewer = r
+	}
 	return channelkinds.Deps{
+		InteractionReviewer:   reviewer,
 		Channel:               ch,
 		Secret:                sec,
 		NATSPublish:           func(subj string, p []byte) error { return nc.Publish(subj, p) },

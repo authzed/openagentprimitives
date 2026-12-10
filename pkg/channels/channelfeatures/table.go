@@ -45,6 +45,21 @@ var baseline = []Feature{MessageDelivery, StatusIndicator}
 // Baseline returns the features required with no AgentClass in play.
 func Baseline() []Feature { return append([]Feature(nil), baseline...) }
 
+// recommended is what a NEW channel setup asks for on top of the baseline and
+// the chosen capabilities, without any agent requiring it.
+//
+// It is deliberately separate from baseline, and ActiveFor deliberately does
+// not include it. ActiveFor is what the missing-permission check is computed
+// from, so anything in it is something an existing channel is reported
+// broken for lacking. A recommended feature has a working fallback: asking
+// for it makes new setups better, and a channel set up before it existed
+// keeps working and keeps reporting healthy.
+var recommended = []Feature{ApproverPresence}
+
+// Recommended returns the features a new channel setup requests although no
+// agent requires them. Never part of ActiveFor; see recommended.
+func Recommended() []Feature { return append([]Feature(nil), recommended...) }
+
 // Capabilities returns capability name → defaultOn for every entry in the
 // table. Used by the mirror test to compare against the capability registry.
 func Capabilities() map[string]bool {

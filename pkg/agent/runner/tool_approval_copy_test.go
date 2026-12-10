@@ -94,3 +94,29 @@ func TestWhatLine_FallbackAvoidsWireIdentifiers(t *testing.T) {
 	assert.NotContains(t, got, "=3A", "the escaped id is storage spelling")
 	assert.NotContains(t, got, "git_repo", "and the wire type name is an identifier")
 }
+
+// The card reads top to bottom as an approver decides: what is being asked,
+// in one sentence; why; what it touches; and only then the tool itself, whose
+// description is often machine-oriented (a toolspec's argv rules). The
+// "what" sentence is the card's body, so it is not repeated as a field.
+func TestToolApprovalCard_ReadsWhatWhyPermissionThenTool(t *testing.T) {
+	c := toolApprovalCopy{
+		ToolName:        "vaultnote",
+		ToolDescription: "Allowed subcommands: read. Argv-only.",
+		Permission:      "read",
+		ResourceType:    "vault_note",
+		PermissionTitle: "Read this vault note",
+		Justification:   "the user asked for the quarter's figures",
+		What:            "Read the contents of vault note payroll-q3.",
+	}
+
+	var labels []string
+	for _, f := range toolApprovalFields(c) {
+		labels = append(labels, f.Label)
+	}
+	assert.Equal(t, []string{"Why", "Permission", "Tool"}, labels,
+		"reason, then what it touches, then the tool; the request itself is the body")
+	assert.Equal(t, "*Approval Lab* wants to Read the contents of vault note payroll-q3.",
+		toolApprovalBody("Approval Lab", c.What),
+		"the body is the same sentence the conversation's public note shows")
+}

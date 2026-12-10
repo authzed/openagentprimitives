@@ -181,7 +181,7 @@ func TestInteractionSender_ForgedResponseRef_RefusedAndLogged(t *testing.T) {
 			// A client that would happily reach anything, so the refusal is
 			// provably the guard's and not the transport's.
 			s := &interactionSender{client: fc, httpClient: http.DefaultClient, delivery: newInteractionDeliveryStore()}
-			s.delivery.record("r1", deliveryRef{ChannelID: "DOWNER", TS: "1.1"}, deliveryRef{ChannelID: "CHAN", TS: "2.2"})
+			s.delivery.record("r1", soloPrompt(deliveryRef{ChannelID: "DOWNER", TS: "1.1"}), deliveryRef{ChannelID: "CHAN", TS: "2.2"})
 
 			_, err := s.Send(ctx, channelkinds.SessionInfo{Namespace: "default", Name: "s1"}, tc.env(t))
 			tc.check(t, fc, err)

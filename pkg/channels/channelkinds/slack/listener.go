@@ -314,8 +314,11 @@ func (l *slackListener) concreteAPIClient() *slackapi.Client {
 func (l *slackListener) surfaceClickFailure(ctx context.Context, responseURL, channelID, userID, msg string) {
 	logger := log.FromContext(ctx)
 	if responseURL != "" {
+		// response_type is stated: the clicked message may be a PUBLIC one
+		// (an approval note), and this must reach only the clicker and leave
+		// that message as it is.
 		if err := l.postResponseURL(ctx, responseURL,
-			map[string]any{"replace_original": false, "text": msg}); err != nil {
+			map[string]any{"replace_original": false, "response_type": "ephemeral", "text": msg}); err != nil {
 			logger.Info("slack: surface click failure via response_url failed; trying ephemeral",
 				"userID", userID, "err", err.Error())
 		} else {
@@ -330,6 +333,15 @@ func (l *slackListener) surfaceClickFailure(ctx context.Context, responseURL, ch
 	if err := PostEphemeral(ctx, l.ephemeralSurface(), channelID, userID, msg); err != nil {
 		logger.Info("slack: surface click failure via ephemeral failed",
 			"channelID", channelID, "userID", userID, "err", err.Error())
+	}
+}
+
+// replyToClick answers a click privately in the conversation and thread it
+// came from (see click_reply.go), falling back to its response_url.
+func (l *slackListener) replyToClick(ctx context.Context, cb slackapi.InteractionCallback, reply clickReply, requestRef string) {
+	if err := deliverClickReply(ctx, l.ephemeralSurface(), l.postResponseURL, clickReplyTarget(ctx, cb),
+		cb.User.ID, decisionResponseRef(ctx, cb), reply, log.FromContext(ctx), requestRef); err != nil {
+		log.FromContext(ctx).Info("slack: a clicker was left without an answer", "requestRef", requestRef, "err", err.Error())
 	}
 }
 
@@ -689,6 +701,9 @@ func (l *slackListener) handle(ctx context.Context, evt socketmode.Event) {
 //     Details; see handleInteractionDetailsAction (interaction_details.go). It
 //     is the sole Show-Details affordance: every decision category renders
 //     through the unified Interaction model.
+//   - discInteractionReview ("interaction_review") — the Review button on a
+//     public approval note whose card is private; see
+//     handleInteractionReviewClick (interaction_review.go).
 //   - discInteraction ("interaction") decision buttons — multiplayer-session
 //     approvals (permission_request), tool_approval, info_leakage, and every
 //     other decision category (identity_choice, …); see
@@ -734,6 +749,16 @@ func (l *slackListener) onInteraction(ctx context.Context, cb slackapi.Interacti
 	// publish. Checked BEFORE handleInteractionDecisionClick so a Details click
 	// can never fall through into the decision-publish path.
 	if handled, err := l.handleInteractionDetailsAction(ctx, cb); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+	// Review button on a public approval note, discriminated by
+	// `v:"interaction_review"`. Checks that the clicker could decide the
+	// request and, only then, opens its card in a modal; publishes nothing.
+	// Checked before handleInteractionDecisionClick for the same reason as
+	// Show-Details above: a Review click must never reach the decision path.
+	if handled, err := l.handleInteractionReviewClick(ctx, cb); err != nil {
 		return err
 	} else if handled {
 		return nil
@@ -859,19 +884,29 @@ func (l *slackListener) handleInteractionDecisionClick(ctx context.Context, cb s
 		},
 		// ResponseRef round-trips to Applied.ResponseRef (the decision pipe
 		// copies it verbatim) so interactionSender.sendDecisionApplied can edit
-		// THIS clicker's own ephemeral/DM in place rather than posting a fresh
-		// message or falling back to the session-initiator notice.
-		ResponseRef: cb.ResponseURL,
+		// the message that was clicked in place rather than posting a fresh
+		// message or falling back to the session-initiator notice. A click
+		// inside the review modal has no response_url of its own and borrows
+		// the one its Review click arrived with (decisionResponseRef).
+		ResponseRef: decisionResponseRef(ctx, cb),
+	}
+	// Remember where this click was made, so a refusal of it — rendered
+	// later by the sender — can be answered in this thread rather than at
+	// channel level.
+	if l.interactionDelivery != nil {
+		l.interactionDelivery.clicks.remember(pl.ResponseRef, clickReplyTarget(ctx, cb), time.Now())
 	}
 	if err := channelevents.PublishIn(l.deps.NATSPublish, ns, name,
 		channelevents.KindInteractionDecision, pl); err != nil {
 		// The publish failed: the runner's awaited interaction decision never
 		// arrives and the paused session hangs. Tell the clicker their choice
 		// didn't register so they can retry.
-		l.surfaceClickFailure(ctx, cb.ResponseURL, cb.Container.ChannelID, cb.User.ID,
-			"⚠️ Couldn't record your choice — the agent wasn't reachable. Please try clicking again.")
+		l.replyToClick(ctx, cb, replyNotRecorded, v.R)
 		return true, fmt.Errorf("interaction decision: publish: %w", err)
 	}
+	// A decision made inside the review modal: take its buttons away now that
+	// the decision is on its way. A no-op for a click on a message.
+	l.settleReviewModal(ctx, cb, v.R)
 	log.FromContext(ctx).Info("slack: interaction decision click published",
 		"category", v.C, "requestRef", v.R, "actionId", v.D, "session", v.S,
 		"decider", cb.User.ID, "deciderEmail", clickerExt.Email)

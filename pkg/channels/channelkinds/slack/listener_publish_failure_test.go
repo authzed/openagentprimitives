@@ -81,7 +81,7 @@ func TestOnInteractionPermissionRequest_PublishFails_SurfacesToApprover(t *testi
 	require.Error(t, err, "publish failure must still be returned (don't swallow)")
 	require.Len(t, posts, 1, "approver must be told their click didn't register")
 	assert.Equal(t, "https://hooks.slack.com/actions/perm", posts[0].url, "surfaced via cb.ResponseURL")
-	assert.Contains(t, responseTextOf(t, posts[0].body), "Couldn't record your choice")
+	assert.Contains(t, responseTextOf(t, posts[0].body), "wasn't recorded")
 }
 
 // Site 1 fallback: when the permission_request click has no response_url, the

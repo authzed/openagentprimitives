@@ -35,9 +35,11 @@ In the clip, Jordan starts the rollout and Alex asks to help drive it. Instead o
 ## Sensitive actions need the same sign-off
 
 With Alex in, `srebot` works toward the deploy — and hits a step too consequential to run unattended:
-shipping `hotfix-1.4.2` to production. It posts an **approval card** and pauses, setting its status to
-_waiting for an owner to approve_. Because owners are easy to miss in a busy thread, OAP also **DMs the card
-to the owners**, so any of them can approve without opening the channel.
+shipping `hotfix-1.4.2` to production. It posts an **approval request** in the thread and pauses, setting
+its status to _waiting for an owner to approve_. The request names the owners it is waiting on and shows only
+a one-line summary; an owner in the conversation presses **Review** to open the full card privately and
+decide. Owners who are not in the conversation are **sent the card directly**, so any of them can approve
+without opening the channel.
 
 <Screenshot name="mp-dm" />
 
@@ -53,8 +55,10 @@ The card is a first-class **interaction**, not free-form text — the buttons, t
 ## Approval resolves everywhere at once
 
 Because an approval is one interaction with one outcome, resolving it in the DM resolves it **in the thread
-too**. The card's buttons are replaced in place with a green _Approved by Jordan_ line, `srebot` posts that it
-received the approval, and the rollout runs to completion — all visible to everyone still watching the thread.
+too**. The request's buttons are replaced in place with a green _Approved by Jordan_ line, `srebot` posts
+that it received the approval, and the rollout runs to completion — all visible to everyone still watching
+the thread. The thread shows the outcome and who decided; the private details of what was approved stay with
+the people who were asked.
 
 <Screenshot name="mp-complete" />
 

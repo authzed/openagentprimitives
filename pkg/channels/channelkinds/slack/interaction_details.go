@@ -91,12 +91,26 @@ const (
 	detailsFooterRunes     = 300
 )
 
+// detailsAlreadyShown says which of a request's details the surrounding view
+// already states, so they are not shown a second time.
+type detailsAlreadyShown struct {
+	// justification is set when the card above states the agent's reason.
+	justification bool
+}
+
 // renderInteractionDetailsModal builds the Block Kit body for the Show-Details
-// modal from a decoded ToolApprovalDetails blob: Resource/Permission, the
-// upstream MCP tool description, the agent's justification, the raw args, and a
-// session/request footer — the exact set ToolApprovalDetails carries. The tool
-// NAME is intentionally absent (there is no Tool field): the prompt's own
-// trusted Lead line already names it.
+// modal from a decoded ToolApprovalDetails blob: the agent's justification,
+// the arguments being approved, and then — under "Technical details" — the
+// tool's own description, the resource and permission as the authorization
+// system names them, and a footer of state impact, session, request and args
+// hash. The tool NAME is intentionally absent (there is no Tool field): the
+// prompt's own trusted Lead line already names it.
+//
+// The order is the order an approver reads in: why, then exactly what is
+// being approved, then the material written for machines, which is there for
+// anyone who wants it but should not compete with the decision. The tool's
+// description is labelled neutrally: a tool may be an MCP server's, a sandbox
+// toolspec's or a sidecar's, and the details do not say which.
 //
 // This is a WIRE BOUNDARY, like buildInteractionRequestBlocks and
 // buildInteractionAppliedBlocks: d arrives verbatim from the delivery cache or
@@ -120,35 +134,25 @@ const (
 //     same spans, and a delimiter contract that holds only while every OTHER
 //     contributor behaves is not a contract — so they are made span-safe too.
 func renderInteractionDetailsModal(d channelevents.ToolApprovalDetails, requestRef, sessRef string) []slackapi.Block {
+	return renderToolApprovalDetails(d, requestRef, sessRef, detailsAlreadyShown{})
+}
+
+// renderToolApprovalDetails is renderInteractionDetailsModal for a view that
+// already shows some of the details above them (the review modal shows the
+// card first); those are left out here rather than said twice.
+func renderToolApprovalDetails(d channelevents.ToolApprovalDetails, requestRef, sessRef string, shown detailsAlreadyShown) []slackapi.Block {
 	d = escapeToolApprovalDetails(d)
 	requestRef, sessRef = inertSpanValue(requestRef), inertSpanValue(sessRef)
 
 	var blocks []slackapi.Block
 
-	if d.ResourceType != "" || d.ResourceID != "" || d.Permission != "" {
-		blocks = append(blocks, slackapi.NewSectionBlock(
-			slackapi.NewTextBlockObject("mrkdwn",
-				fmt.Sprintf("*Resource*: `%s:%s` · *Permission*: `%s`",
-					truncateRunes(d.ResourceType, detailsIdentifierRunes),
-					truncateRunes(d.ResourceID, detailsIdentifierRunes),
-					truncateRunes(d.Permission, detailsIdentifierRunes)),
-				false, false),
-			nil, nil,
-		))
-	}
-
-	if desc := summarizeForSlackSection(d.ToolDescription, 2800); desc != "" {
-		blocks = append(blocks, slackapi.NewSectionBlock(
-			slackapi.NewTextBlockObject("mrkdwn", "*Tool description (from MCP)*\n"+desc, false, false),
-			nil, nil,
-		))
-	}
-
-	if just := summarizeForSlackSection(d.Justification, 2800); just != "" {
-		blocks = append(blocks, slackapi.NewSectionBlock(
-			slackapi.NewTextBlockObject("mrkdwn", "*Justification*\n"+just, false, false),
-			nil, nil,
-		))
+	if !shown.justification {
+		if just := summarizeForSlackSection(d.Justification, 2800); just != "" {
+			blocks = append(blocks, slackapi.NewSectionBlock(
+				slackapi.NewTextBlockObject("mrkdwn", "*Why*\n"+just, false, false),
+				nil, nil,
+			))
+		}
 	}
 
 	// Args: deliberately NOT label-substituted, same rationale as
@@ -159,9 +163,30 @@ func renderInteractionDetailsModal(d channelevents.ToolApprovalDetails, requestR
 	if argsText := summarizeArgsForContext(d.ArgsJSON, 2800); argsText != "" {
 		blocks = append(blocks, slackapi.NewSectionBlock(
 			slackapi.NewTextBlockObject("mrkdwn",
-				"*Args*\n```\n"+argsText+"\n```",
+				"*Arguments*\n```\n"+argsText+"\n```",
 				false, false),
 			nil, nil,
+		))
+	}
+
+	blocks = append(blocks, slackapi.NewDividerBlock(), slackapi.NewSectionBlock(
+		slackapi.NewTextBlockObject("mrkdwn", "*Technical details*", false, false), nil, nil))
+
+	if desc := summarizeForSlackSection(d.ToolDescription, 2800); desc != "" {
+		blocks = append(blocks, slackapi.NewSectionBlock(
+			slackapi.NewTextBlockObject("mrkdwn", "*Tool description*\n"+desc, false, false),
+			nil, nil,
+		))
+	}
+
+	if d.ResourceType != "" || d.ResourceID != "" || d.Permission != "" {
+		blocks = append(blocks, slackapi.NewContextBlock("",
+			slackapi.NewTextBlockObject("mrkdwn",
+				fmt.Sprintf("Resource: `%s:%s` · Permission: `%s`",
+					truncateRunes(d.ResourceType, detailsIdentifierRunes),
+					truncateRunes(d.ResourceID, detailsIdentifierRunes),
+					truncateRunes(d.Permission, detailsIdentifierRunes)),
+				false, false),
 		))
 	}
 

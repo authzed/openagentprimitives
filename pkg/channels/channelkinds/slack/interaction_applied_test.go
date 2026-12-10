@@ -248,6 +248,12 @@ func TestInteractionSender_Applied_ResponseURLCarriesTheRebuiltCard(t *testing.T
 		httpClient: responseURLClient(srv),
 		delivery:   newInteractionDeliveryStore(),
 	}
+	// The card was sent privately to one recipient and there is no public
+	// note, so the click can only have been on that card and the full
+	// resolved card is what replaces it. (With nothing recorded as delivered
+	// the click's origin is unknown, and it gets the public form instead —
+	// see TestResolvedNoteOfAPrivateCardCarriesOnlyTheOutcome.)
+	s.delivery.record("req-tool-1", soloPrompt(deliveryRef{ChannelID: "C01CHAN", TS: "111.222", Ephemeral: true}), deliveryRef{})
 	s.delivery.recordRequest("req-tool-1", approvedToolCallRequest())
 
 	p := approvedToolCallApplied()
@@ -278,7 +284,7 @@ func TestInteractionSender_Applied_ResponseURLCarriesTheRebuiltCard(t *testing.T
 func TestInteractionSender_Applied_RecordedPromptEditCarriesTheRebuiltCard(t *testing.T) {
 	c := &fakeSlackClient{}
 	s := &interactionSender{client: c, delivery: newInteractionDeliveryStore()}
-	s.delivery.record("req-tool-1", deliveryRef{ChannelID: "C01CHAN", TS: "111.222"}, deliveryRef{})
+	s.delivery.record("req-tool-1", soloPrompt(deliveryRef{ChannelID: "C01CHAN", TS: "111.222"}), deliveryRef{})
 	s.delivery.recordRequest("req-tool-1", approvedToolCallRequest())
 
 	_, err := s.Send(context.Background(), sessionWithChannel("C01CHAN", "ts"),
@@ -346,11 +352,12 @@ func TestBuildInteractionAppliedBlocks_DeciderMentionStaysLive(t *testing.T) {
 // out to three separate surfaces — including the PUBLIC note, which the whole
 // conversation sees rather than the one approver.
 //
-// The two rows are the sender's two prompt-edit routes: a click carries a
-// response_url and that copy is edited (the recorded prompt ref is then
-// deliberately skipped — see sendDecisionApplied), while a decision resolved
-// without a click falls back to the recorded ref. The public-note edit runs on
-// both.
+// The two rows are the sender's two routes to the card that was clicked: a
+// click carries a response_url and that copy is edited, while a decision
+// resolved without a click has none. Either way the public note and the
+// recorded card are both edited by ref — with a note in play the click may
+// have come from the note itself, so the recorded card is never assumed to be
+// the one the response_url reached (see sendDecisionApplied).
 func TestInteractionSender_Applied_EditedSurfacesCarryTheInertPayload(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -359,10 +366,10 @@ func TestInteractionSender_Applied_EditedSurfacesCarryTheInertPayload(t *testing
 		updatesNamed string
 	}{
 		{
-			name:         "clicked: the response_url copy and the public note are both inert",
+			name:         "clicked: the response_url copy, the recorded prompt and the public note are all inert",
 			withClick:    true,
-			wantUpdates:  1,
-			updatesNamed: "the public note (the response_url edit stands in for the prompt)",
+			wantUpdates:  2,
+			updatesNamed: "the recorded prompt and the public note",
 		},
 		{
 			name:         "no click (timeout/out-of-band): the recorded prompt and the public note are both inert",
@@ -379,7 +386,7 @@ func TestInteractionSender_Applied_EditedSurfacesCarryTheInertPayload(t *testing
 			c := &fakeSlackClient{}
 			s := &interactionSender{client: c, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
 			s.delivery.record("req-tool-1",
-				deliveryRef{ChannelID: "C01CHAN", TS: "111.222"},
+				soloPrompt(deliveryRef{ChannelID: "C01CHAN", TS: "111.222"}),
 				deliveryRef{ChannelID: "C01CHAN", TS: "333.444"})
 			s.delivery.recordRequest("req-tool-1", lureShapedToolCallRequest())
 

@@ -118,7 +118,31 @@ func TestPortalAndPermissionRegistered(t *testing.T) {
 	require.True(t, ok, "permission_request must be registered")
 	assert.Equal(t, "", perm.Park, "permission_request does not park the owner's session")
 	assert.Equal(t, channelinteractions.DecideOwner, perm.Deciders)
-	assert.Equal(t, channelinteractions.SurfaceDMOnly, perm.Surface)
+	assert.Equal(t, channelinteractions.SurfaceEphemeralDMFallback, perm.Surface,
+		"permission_request no longer forces a direct message: it is offered from its public note, "+
+			"and only an owner outside the conversation is messaged directly")
+}
+
+// TestOnlyStartApprovalDeclaresItsCardPublic pins which categories let a
+// public message carry the decision itself. The property defaults to private,
+// so this list changes only when somebody reads a category's publisher and
+// decides every field it can set is safe for the whole conversation — and
+// this test is where that decision has to be written down.
+func TestOnlyStartApprovalDeclaresItsCardPublic(t *testing.T) {
+	var public []string
+	for _, c := range channelinteractions.All() {
+		if c.CardIsPublic {
+			public = append(public, c.Name)
+		}
+	}
+	assert.Equal(t, []string{StartApproval}, public,
+		"a category whose card may carry anything private must leave CardIsPublic false")
+
+	for _, name := range []string{ToolApproval, PermissionRequest} {
+		c, ok := channelinteractions.Get(name)
+		require.True(t, ok, "%s must be registered", name)
+		assert.False(t, c.CardIsPublic, "%s can carry private detail, so a public message may only offer a review step", name)
+	}
 }
 
 func TestUserPreferenceConfirmRegistered(t *testing.T) {

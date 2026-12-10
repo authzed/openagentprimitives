@@ -3214,14 +3214,15 @@ func (p *Pipeline) handlePermissionDeny(
 
 	// 4. Publish interaction_request(permission_request). The generic
 	// "interaction" sub-channel sender posts the public "awaiting approval" note
-	// and DMs the owner an Approve/Deny prompt. A publish failure must surface as
-	// an internal error, never as a parallel inline post — that would duplicate
+	// the owner acts from, and sends the owner the card directly when they are
+	// not in that conversation. A publish failure must
+	// surface as an internal error, never as a parallel inline post — that would duplicate
 	// the rejection once the bus recovers and the relay drains.
 	// Resolve AgentClass.Spec.IdentityMode so the sender can show an
 	// elevated-risk warning under userPassthrough, where approval grants the
 	// requester proxy use of the approver's connected accounts. A lookup miss
 	// falls back to the standard approval UX rather than blocking the approval
-	// DM on a transient API blip.
+	// prompt on a transient API blip.
 	var identityMode string
 	var ac spiceboxv1alpha1.AgentClass
 	acFound := false
@@ -3235,7 +3236,7 @@ func (p *Pipeline) handlePermissionDeny(
 		}
 	}
 	// Under userPassthrough, name the approver's linked services concretely in
-	// the warning DM. Any failing step degrades to the generic "your connected
+	// the card's warning. Any failing step degrades to the generic "your connected
 	// accounts" phrasing — still effective, just a blunter signal.
 	var linkedServices []string
 	if identityMode == spiceboxv1alpha1.IdentityModeUserPassthrough && acFound {
@@ -3255,9 +3256,16 @@ func (p *Pipeline) handlePermissionDeny(
 	// requester's files cannot survive the approve-replay. Naming that here, in
 	// the one public message this flow sends, tells them up front rather than
 	// letting the file vanish once they're approved.
-	publicNote := "⏳ Approval needed — your request to join this session is awaiting approval."
+	//
+	// The note states the request as a fact — who asked, to do what — and the
+	// surface restates it as an outcome once it is decided (see
+	// InteractionAudience.PublicNoteAction). PublicNoteBody is then only
+	// pending-time detail: the attachment caveat, which stops being useful
+	// once the request is settled.
+	requester := toEnvelopeIdentity(ev.ExternalIDs)
+	var publicNote string
 	if len(ev.Attachments) > 0 {
-		publicNote += " Note: " + pluralAttachedFiles(len(ev.Attachments)) + " on this message won't carry through once approved — please re-send after approval."
+		publicNote = "Note: " + pluralAttachedFiles(len(ev.Attachments)) + " on this message won't carry through once approved — please re-send after approval."
 	}
 	// The approver identity keeps the raw+email form from the started-by
 	// annotations rather than a precomputed canonical stuffed into ExternalID:
@@ -3283,10 +3291,12 @@ func (p *Pipeline) handlePermissionDeny(
 			{ID: "deny", Label: "Deny", Style: channelevents.ActionStyleDanger, Kind: channelevents.ActionKindDecision},
 		},
 		Audience: channelevents.InteractionAudience{
-			Scope:          channelevents.AudienceApprovers,
-			Approvers:      []channelevents.ExternalIdentity{approver},
-			PublicNote:     true,
-			PublicNoteBody: publicNote,
+			Scope:               channelevents.AudienceApprovers,
+			Approvers:           []channelevents.ExternalIdentity{approver},
+			PublicNote:          true,
+			PublicNoteBody:      publicNote,
+			PublicNoteRequester: &requester,
+			PublicNoteAction:    "join this session",
 		},
 	}
 	if err := req.Validate(); err != nil {
@@ -3470,8 +3480,42 @@ type InboundAssetMember struct {
 // lockInteraction bounds lock storage while serializing competing outcomes for
 // the same request, including recovery.
 func (p *Pipeline) lockInteraction(namespace, session, request string) func() {
-	digest := sha256.Sum256([]byte(namespace + "/" + session + "/" + request))
-	lock := &p.interactionTransitions[int(digest[0])%len(p.interactionTransitions)]
+	lock := p.interactionLock(namespace, session, request)
 	lock.Lock()
 	return lock.Unlock
+}
+
+func (p *Pipeline) interactionLock(namespace, session, request string) *sync.Mutex {
+	digest := sha256.Sum256([]byte(namespace + "/" + session + "/" + request))
+	return &p.interactionTransitions[int(digest[0])%len(p.interactionTransitions)]
+}
+
+// interactionLockPoll is how often lockInteractionCtx retries a held lock.
+const interactionLockPoll = 5 * time.Millisecond
+
+// lockInteractionCtx is lockInteraction for a caller that cannot wait
+// indefinitely: it gives up with ctx's error once ctx is done, instead of
+// blocking behind whatever holds the lock.
+//
+// The locks are striped, so the holder may be a slow decision handler for an
+// unrelated request. A review has only as long as its caller's deadline —
+// past that the surface can no longer open what it asked for — so it must
+// hear "not in time" rather than an answer that arrives too late to use.
+func (p *Pipeline) lockInteractionCtx(ctx context.Context, namespace, session, request string) (func(), error) {
+	lock := p.interactionLock(namespace, session, request)
+	if lock.TryLock() {
+		return lock.Unlock, nil
+	}
+	ticker := time.NewTicker(interactionLockPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if lock.TryLock() {
+				return lock.Unlock, nil
+			}
+		}
+	}
 }

@@ -231,7 +231,18 @@ func registerPrompts() {
 		Tone:      channelinteractions.ToneWaiting,
 		Deciders:  channelinteractions.DecideOwner, // the session owner (started_by) approves the join
 		Resurface: channelinteractions.ResurfaceNone,
-		Surface:   channelinteractions.SurfaceDMOnly, // the owner may not be in the requester's channel
+		// CardIsPublic stays false. Most of this card is already in the
+		// thread (who asked, and what they said), but under userPassthrough
+		// its body names the approver's own connected services
+		// (permissionRequestBody), which nobody else in the channel should be
+		// shown. So the public note offers only Review, and the card opens
+		// privately for somebody who may decide.
+		//
+		// ResurfaceNone above also means no durable copy of the request is
+		// kept, so after a restart Review would have nothing to open. For
+		// that reason an owner is sent the card by direct message whether or
+		// not they are in the session's channel: a decision made from the
+		// message needs no stored copy.
 	})
 	channelinteractions.Register(channelinteractions.Category{
 		Name: StartApproval,
@@ -241,7 +252,15 @@ func registerPrompts() {
 		// guest must not be able to admit other guests.
 		Deciders:  channelinteractions.DecidePlatformAdmin,
 		Resurface: channelinteractions.ResurfaceNone,
-		Surface:   channelinteractions.SurfaceDMOnly, // an admin is rarely in the guest's channel
+		// The whole card is who asked and the message they posted in this
+		// very conversation, over fixed platform copy (start_gate.go) — there
+		// is nothing on it the channel has not already seen. So the public
+		// note carries Approve and Deny directly; who may press them is still
+		// decided at click time, by DecidePlatformAdmin above.
+		//
+		// An admin is rarely in the guest's channel, and then gets the same
+		// card by direct message.
+		CardIsPublic: true,
 	})
 	channelinteractions.Register(channelinteractions.Category{
 		Name: ProviderErrorRetry,
@@ -319,9 +338,14 @@ func registerPrompts() {
 		// The prompt content is fixed for the life of the request, so a
 		// re-interacting owner gets the cached envelope republished verbatim.
 		Resurface: channelinteractions.ResurfaceCached,
-		// Surface = ephemeral-with-DM-fallback (default). The publisher sets
-		// Audience.PublicNote — the only category that does — and the expiry
-		// ticker keeps that public note's elapsed time current.
+		// The publisher sets Audience.PublicNote, and the expiry ticker keeps
+		// that note's elapsed time current.
+		//
+		// CardIsPublic stays false: the card carries the tool's arguments, the
+		// agent's justification and the full Details, any of which may hold
+		// data only the resource's owners should read. The public note
+		// therefore says only that an approval is pending and offers Review;
+		// the card opens privately for somebody who may decide.
 	})
 	channelinteractions.Register(channelinteractions.Category{
 		Name:             InfoLeakage,

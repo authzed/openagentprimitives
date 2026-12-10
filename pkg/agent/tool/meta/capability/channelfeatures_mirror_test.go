@@ -50,6 +50,11 @@ func TestEveryChannelFeatureIsReachable(t *testing.T) {
 	for _, f := range channelfeatures.Baseline() {
 		reachable[f] = true
 	}
+	// Requested at setup without any capability requiring it — reachable by
+	// that route, and deliberately not through ActiveFor.
+	for _, f := range channelfeatures.Recommended() {
+		reachable[f] = true
+	}
 
 	// Build a class granting every mapped capability, then resolve.
 	class := allCapabilitiesClass(t)

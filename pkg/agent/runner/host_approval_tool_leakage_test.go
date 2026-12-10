@@ -132,7 +132,8 @@ func TestBuildToolCallPending_BuildsInteractionRequest(t *testing.T) {
 		fields[f.Label] = f.Value
 	}
 	assert.Contains(t, fields, "Why")
-	assert.Contains(t, fields, "What")
+	assert.NotContains(t, fields, "What", "what is being asked is the card's body, not a row")
+	assert.Contains(t, pl.Body, " wants to ", "the body says who wants to do what")
 	// Human copy, not wire identifiers. This card used to print the raw tool id
 	// and permission name in backticks, on a surface a person decides from,
 	// while the plan-gate card beside it resolved both to declared phrases.
