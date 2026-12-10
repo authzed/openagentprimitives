@@ -1024,13 +1024,14 @@ func sessionsForUserIdentityChange(items []spiceboxv1alpha1.AgentSession, subjec
 //
 // This is intentionally namespace-scoped rather than matched against a
 // specific session field: the identity that actually drives
-// reconcileCredentialGrants is the AgentClass's class-level default
-// (sessionRuntimeIdentity in credential_grants.go resolves
-// ac.Spec.AgentIdentity, in sess.Namespace — it does not consult
-// sess.Spec.AgentIdentity). Precisely matching "sessions bound to this
-// AgentIdentity" would require loading each session's AgentClass inside the
-// map func. Since AgentIdentity changes are rare (rotation/revocation, not a
-// per-turn event) and reconcileCredentialGrants is idempotent (a no-op write
+// reconcileCredentialGrants depends on the session's AgentClass as well as
+// the session (sessionRuntimeIdentity in credential_grants.go resolves
+// AgentClassSpec.SessionAgentIdentity: the session's own spec.agentIdentity,
+// else the class's, in sess.Namespace, and bundles may name their own).
+// Precisely matching "sessions bound to this AgentIdentity" would require
+// loading each session's AgentClass inside the map func. Since AgentIdentity
+// changes are rare (rotation/revocation, not a per-turn event) and
+// reconcileCredentialGrants is idempotent (a no-op write
 // when the desired grant set is unchanged — see applyGrantDiff), a
 // namespace-wide over-enqueue on every non-terminal session is correct and
 // far simpler than threading class resolution through the watch. Terminal
@@ -1821,13 +1822,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			var earliestBundleStart time.Time
 			bundleSessionStatuses := make([]spiceboxv1alpha1.ResolvedBundle, 0, len(ac.Spec.ToolBundles))
 			for _, b := range ac.Spec.ToolBundles {
-				identity := b.AgentIdentity
-				if identity == "" {
-					identity = sess.Spec.AgentIdentity
-				}
-				if identity == "" {
-					identity = ac.Spec.AgentIdentity
-				}
+				identity := ac.Spec.BundleAgentIdentity(&sess, b)
 
 				if err := r.ensureSandboxNetworkPolicy(ctx, &sess, b); err != nil {
 					return ctrl.Result{}, err
@@ -2136,29 +2131,32 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// 3. RBAC + memory-token Secret. Token is generated once and stored.
 
-	// Resolve the tool credential pin set. When the AgentClass references tools
-	// that resolve credentials runner-side — MCPServers or sandbox toolBundles —
-	// and names an AgentIdentity, the runner reads that identity and its
-	// credential-backed Secrets, so the per-session Role pins
-	// agentidentities/secrets `get` to exactly those names. A not-yet-created
-	// AgentIdentity requeues rather than falling back to an unpinned Role.
-	// SidecarToolboxes resolve creds controller-side and do not drive this pin.
+	// Resolve the tool credential pin set. The runner reads exactly the
+	// identity AgentClassSpec.RunnerAgentIdentity names — the session's own
+	// spec.agentIdentity, else the class's, only when a tool resolves
+	// credentials runner-side (MCPServers or sandbox toolBundles) and never
+	// under userPassthrough, where it reads the SessionUserIdentity instead —
+	// plus that identity's credential-backed Secrets, so the per-session Role
+	// pins agentidentities/secrets `get` to exactly those names. A
+	// not-yet-created AgentIdentity requeues rather than falling back to an
+	// unpinned Role. SidecarToolboxes resolve creds controller-side and do not
+	// drive this pin.
 	mcpAgentIdentityName := ""
 	var mcpSecretNames []string
-	if ac.Spec.ResolvesCredentialsInRunner() && ac.Spec.AgentIdentity != "" {
+	if runnerIdentity := ac.Spec.RunnerAgentIdentity(&sess, ResolveEffectiveIdentityMode(&sess, &ac)); runnerIdentity != "" {
 		var ai spiceboxv1alpha1.AgentIdentity
-		aiKey := types.NamespacedName{Namespace: sess.Namespace, Name: ac.Spec.AgentIdentity}
+		aiKey := types.NamespacedName{Namespace: sess.Namespace, Name: runnerIdentity}
 		if err := r.Client.Get(ctx, aiKey, &ai); err != nil {
 			if errors.IsNotFound(err) {
 				log.FromContext(ctx).Info(
 					"tool AgentIdentity not found yet; requeuing before building per-session RBAC",
 					"session", sess.Namespace+"/"+sess.Name,
-					"agentIdentity", ac.Spec.AgentIdentity)
+					"agentIdentity", runnerIdentity)
 				return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
 			}
-			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", ac.Spec.AgentIdentity, err)
+			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", runnerIdentity, err)
 		}
-		mcpAgentIdentityName = ac.Spec.AgentIdentity
+		mcpAgentIdentityName = runnerIdentity
 		mcpSecretNames = collectCredentialSecretNames(ctx, &ai)
 	}
 

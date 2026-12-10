@@ -2930,15 +2930,15 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // identityMode=agent (or unset)
-		// Gate on the same predicate as the production runner
-		// (AgentClassSpec.ResolvesCredentialsInRunner): a class whose tools
-		// resolve nothing runner-side never reads its identity there, and the
-		// per-session Role does not grant the read. Reading it unconditionally
+		// Read exactly the identity the production runner reads
+		// (AgentClassSpec.RunnerAgentIdentity: the session's own, else the
+		// class's, and none when no tool resolves credentials runner-side),
+		// which is also the one the per-session Role grants. Reading another
 		// here would let the harness pass where production fails.
 		var agentIdentity spiceboxv1alpha1.AgentIdentity
-		if class.Spec.AgentIdentity != "" && class.Spec.ResolvesCredentialsInRunner() {
-			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
-				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", class.Spec.AgentIdentity, err)
+		if identityName := class.Spec.RunnerAgentIdentity(sess, spiceboxv1alpha1.IdentityModeAgent); identityName != "" {
+			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: identityName}, &agentIdentity); err != nil {
+				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", identityName, err)
 			}
 			runtimeIdentity = runner.RuntimeIdentityFromAgentIdentity(&agentIdentity)
 		}
@@ -3454,13 +3454,13 @@ func (f *InProcessRunnerFactory) buildSandboxTools(
 		// Resolve the per-bundle RuntimeIdentity through the SAME shared helper
 		// internal/cmd/runner/main.go uses, so the harness exercises the real
 		// credential-source decision (passthrough → session-ns projected Secret;
-		// agent → bundle/class AgentIdentity) rather than a hardcoded
+		// agent → bundle/session/class AgentIdentity) rather than a hardcoded
 		// agent-identity path.
 		// Pass the RESOLVED effective mode (Task 10): a userPassthrough re-spawn of
 		// an ask|dynamic class must resolve per-bundle credentials from the
 		// SessionUserIdentity, not the class AgentIdentity. Static classes are
 		// unaffected (effMode == class.Spec.IdentityMode for them).
-		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, class, bundleCfg, effMode)
+		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, sess, class, bundleCfg, effMode)
 		if err != nil {
 			return nil, nil, fmt.Errorf("buildSandboxTools: %w", err)
 		}

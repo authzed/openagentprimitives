@@ -1332,6 +1332,14 @@ const (
 	ReasonAgentSessionMCPConstraintCompileError = "MCPConstraintCompileError"
 )
 
+// ReasonAgentSessionBundleIdentityResolutionFailed is set on the AgentSession
+// Failed condition when the runner cannot read the AgentIdentity a ToolBundle
+// resolves its credentials from (AgentClassSpec.BundleAgentIdentity): the
+// identity does not exist, or the runner is not allowed to read it. Fatal at
+// start, like MCPAuthResolutionFailed, so the session reports why instead of
+// its runner pod restarting on the same error.
+const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
+
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token
 // grants (a credential value that won't resolve, or a SpiceDB write failure). It

@@ -34,8 +34,10 @@ import (
 //     not apply, so the AgentIdentity is never consulted. The caller owns the
 //     session-fatal handling of a missing SessionUserIdentity; this function
 //     never reloads it.
-//   - effectiveMode=agent (or unset): ToolBundle.AgentIdentity overrides the
-//     class-level AgentIdentity for this bundle. An absent name means no
+//   - effectiveMode=agent (or unset): the bundle reads the identity
+//     AgentClassSpec.BundleAgentIdentity names — the bundle's own
+//     agentIdentity, else the session's spec.agentIdentity, else the class's.
+//     An absent name means no
 //     credentials — a nil AgentIdentity projects to a zero RuntimeIdentity, so
 //     credresolve.Descriptors resolves no descriptors when the toolkit declares
 //     no sensitive envs (and errors when it does).
@@ -44,6 +46,7 @@ func BundleRuntimeIdentity(
 	c client.Client,
 	ns string,
 	sessionRuntimeIdentity RuntimeIdentity,
+	sess *spiceboxv1alpha1.AgentSession,
 	class *spiceboxv1alpha1.AgentClass,
 	bundleCfg spiceboxv1alpha1.ToolBundle,
 	effectiveMode string,
@@ -55,7 +58,7 @@ func BundleRuntimeIdentity(
 		// The override rule lives on the class spec, where the per-session
 		// Role's agentidentities grant is derived from the same names — this
 		// Get runs as the session's runner ServiceAccount.
-		bundleIdentityName := class.Spec.BundleAgentIdentity(bundleCfg)
+		bundleIdentityName := class.Spec.BundleAgentIdentity(sess, bundleCfg)
 		var bundleAI *spiceboxv1alpha1.AgentIdentity
 		if bundleIdentityName != "" {
 			var ai spiceboxv1alpha1.AgentIdentity

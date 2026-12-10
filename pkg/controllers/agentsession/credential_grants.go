@@ -319,7 +319,7 @@ func (r *Reconciler) reconcileCredentialGrants(
 	// grant EXISTS for a credID actually presented — whereas a missing one is the
 	// exact deny-on-first-use bug this closes.
 	for _, bundleCfg := range ac.Spec.ToolBundles {
-		bundleRID, brErr := runner.BundleRuntimeIdentity(ctx, r.Client, sess.Namespace, rid, ac, bundleCfg, effectiveMode)
+		bundleRID, brErr := runner.BundleRuntimeIdentity(ctx, r.Client, sess.Namespace, rid, sess, ac, bundleCfg, effectiveMode)
 		if brErr != nil {
 			// The runner performs the authoritative, user-facing bundle-identity
 			// resolution; don't mask it here. This bundle's grants are simply not
@@ -500,10 +500,7 @@ func (r *Reconciler) resolveSidecarCredential(
 	provider := upstreamAuth.Provider
 
 	// Pick the AgentIdentity: session override wins, else AgentClass default.
-	identityName := sess.Spec.AgentIdentity
-	if identityName == "" {
-		identityName = ac.Spec.AgentIdentity
-	}
+	identityName := ac.Spec.SessionAgentIdentity(sess)
 	if envVar == "" || provider == "" || identityName == "" {
 		return nil, nil, spiceboxv1alpha1.CredentialSource{}, false, nil
 	}
@@ -596,15 +593,19 @@ func (r *Reconciler) sessionRuntimeIdentity(
 	}
 
 	// agent mode (static agent/unset, or ask|dynamic provisional/resolved-agent).
-	// Note: a class-level AgentIdentity of "" still needs the bundle enumeration
-	// to run — a ToolBundle may carry its own agentIdentity override — so the
-	// caller must not treat a zero RuntimeIdentity here as "no bundle grants".
-	if ac.Spec.AgentIdentity == "" {
-		return credresolve.RuntimeIdentity{}, nil, mode, nil // no class-level credentials
+	// The session-level identity (the session's own spec.agentIdentity, else
+	// the class's) is the one the runner resolves MCP auth from, so the grants
+	// bind the same credentials. Note: an empty one still needs the bundle
+	// enumeration to run — a ToolBundle may carry its own agentIdentity
+	// override — so the caller must not treat a zero RuntimeIdentity here as
+	// "no bundle grants".
+	identityName := ac.Spec.SessionAgentIdentity(sess)
+	if identityName == "" {
+		return credresolve.RuntimeIdentity{}, nil, mode, nil // no session-level credentials
 	}
 	var ai spiceboxv1alpha1.AgentIdentity
-	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: ac.Spec.AgentIdentity}, &ai); err != nil {
-		return credresolve.RuntimeIdentity{}, nil, mode, fmt.Errorf("get AgentIdentity %q for token grants: %w", ac.Spec.AgentIdentity, err)
+	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: identityName}, &ai); err != nil {
+		return credresolve.RuntimeIdentity{}, nil, mode, fmt.Errorf("get AgentIdentity %q for token grants: %w", identityName, err)
 	}
 	return credresolve.RuntimeIdentityFromAgentIdentity(&ai), nil, mode, nil
 }
