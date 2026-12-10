@@ -29,6 +29,7 @@
 package slack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -222,9 +223,45 @@ func buildInteractionReviewModal(req channelevents.InteractionRequestPayload, se
 		cat = channelinteractions.Category{Tone: channelinteractions.ToneRoutine}
 	}
 
-	card := escapePublisherPayload(req)
-	details := card.Details
-	card.Details = nil // inlined below, not offered as a button
+	// Each fact is stated once. The card above owns what an approver decides
+	// on — what is asked, why, what it touches — and the details below own the
+	// arguments and the technical material. Where a tool approval's details
+	// repeat a card row, the copy that belongs to the other half is dropped:
+	// the tool's description (often written for machines, such as a
+	// toolspec's argv rules) moves down into the technical details, and the
+	// justification already on the card is not repeated below. The session
+	// moves down too, into the technical footer. Matching is on the values
+	// themselves, so a card whose rows say something else keeps them.
+	shownReq := req
+	var toolDetails *channelevents.ToolApprovalDetails
+	if trimmed := bytes.TrimSpace(req.Details); len(trimmed) > 0 && trimmed[0] == '{' {
+		var d channelevents.ToolApprovalDetails
+		if err := json.Unmarshal(trimmed, &d); err != nil {
+			return slackapi.ModalViewRequest{}, fmt.Errorf("decode details: %w", err)
+		}
+		toolDetails = &d
+	}
+	var shown detailsAlreadyShown
+	if toolDetails != nil {
+		toolText := strings.TrimSpace(toolDetails.ToolDescription)
+		reason := strings.TrimSpace(toolDetails.Justification)
+		shownReq.Fields = nil
+		for _, f := range req.Fields {
+			value := strings.TrimSpace(f.Value)
+			if toolText != "" && value == toolText {
+				continue // stated under Technical details instead
+			}
+			if reason != "" && value == reason {
+				shown.justification = true
+			}
+			shownReq.Fields = append(shownReq.Fields, f)
+		}
+		// The technical footer names the session; the card need not.
+		shownReq.AgentSessionRef = channelevents.SessionRef{}
+	}
+
+	card := escapePublisherPayload(shownReq)
+	card.Details = nil // shown below, not offered as a button
 	actions := card.Actions
 	card.Actions = nil
 
@@ -233,8 +270,12 @@ func buildInteractionReviewModal(req channelevents.InteractionRequestPayload, se
 		cardBlocks = append(cardBlocks, splitOversizeSection(b)...)
 	}
 	var detailBlocks []slackapi.Block
-	if len(details) > 0 {
-		rendered, err := renderRawInteractionDetailsModal(details, req.RequestRef, sessRef)
+	switch {
+	case toolDetails != nil:
+		detailBlocks = append([]slackapi.Block{slackapi.NewDividerBlock()},
+			renderToolApprovalDetails(*toolDetails, req.RequestRef, sessRef, shown)...)
+	case len(req.Details) > 0:
+		rendered, err := renderRawInteractionDetailsModal(req.Details, req.RequestRef, sessRef)
 		if err != nil {
 			return slackapi.ModalViewRequest{}, fmt.Errorf("render details: %w", err)
 		}

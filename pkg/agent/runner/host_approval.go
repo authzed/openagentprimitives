@@ -707,6 +707,7 @@ func (h *runnerHost) buildToolCallPending(ctx context.Context, reqID string, ask
 		Category:        categories.ToolApproval,
 		RequestRef:      reqID,
 		Lead:            toolApprovalLead(),
+		Body:            toolApprovalBody(h.l.agentClassDisplayName(), card.What),
 		Fields:          toolApprovalFields(card),
 		Actions:         approveDenyActions(),
 		Details:         detJSON,
@@ -1472,8 +1473,12 @@ type toolApprovalCopy struct {
 	What          string
 }
 
-// toolApprovalFields authors the Why / What / Tool / Permission rows of the
-// approval card.
+// toolApprovalFields authors the Why / Permission / Tool rows of the approval
+// card, in the order an approver reads them: why it is being asked, what it
+// touches, and last the tool itself — whose description is often written for
+// machines (a toolspec's argv rules) and so belongs below the decision-making
+// facts. What is being asked is not a row: it is the card's body
+// (toolApprovalBody), the same sentence the public note shows.
 //
 // NO WIRE IDENTIFIERS. This card used to print "Tool: `gitlike_git`" and
 // "Permission: `push`" — an internal tool id and a SpiceDB permission name  14
@@ -1487,10 +1492,16 @@ func toolApprovalFields(c toolApprovalCopy) []channelevents.InteractionField {
 	}
 	return []channelevents.InteractionField{
 		{Label: "Why", Value: why},
-		{Label: "What", Value: c.What},
-		{Label: "Tool", Value: humanToolName(c.ToolName, c.ToolDescription)},
 		{Label: "Permission", Value: humanPermission(c.Permission, c.ResourceType, c.PermissionTitle)},
+		{Label: "Tool", Value: humanToolName(c.ToolName, c.ToolDescription)},
 	}
+}
+
+// toolApprovalBody is the card's opening sentence: who wants to do what. It
+// is the public note's sentence verbatim, so the card and the note describe
+// the request in the same words.
+func toolApprovalBody(agentDisplayName, what string) string {
+	return toolApprovalPublicNoteBody(agentDisplayName, what)
 }
 
 // humanToolName prefers the tool's own description, else a humanized form of
