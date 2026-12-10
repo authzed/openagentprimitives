@@ -48,6 +48,12 @@ type Session struct {
 	gateURL string
 	token   string
 
+	// pressHosts records, per press call's arguments, the hosts NamedArgs
+	// read when those presses were authorized, most recent last. A press takes
+	// the most recent one when it lands. Guarded by pressMu.
+	pressMu    sync.Mutex
+	pressHosts map[string][]string
+
 	// newAllocator creates the chromedp allocator for parent. Overridable only
 	// for tests; production always dials the gate's /json/version with the token.
 	newAllocator func(parent context.Context) (context.Context, context.CancelFunc)
@@ -512,4 +518,39 @@ func (s *Session) Close() {
 	s.hold = map[string]heldCred{}
 	s.blanked = map[int64]bool{}
 	s.credMu.Unlock()
+}
+
+// maxNotedPresses bounds the hosts remembered per press arguments.
+const maxNotedPresses = 16
+
+func (s *Session) notePressHost(key, host string) {
+	s.pressMu.Lock()
+	defer s.pressMu.Unlock()
+	if s.pressHosts == nil {
+		s.pressHosts = map[string][]string{}
+	}
+	hs := append(s.pressHosts[key], host)
+	if len(hs) > maxNotedPresses {
+		hs = hs[len(hs)-maxNotedPresses:]
+	}
+	s.pressHosts[key] = hs
+}
+
+// takePressHost returns and forgets the most recent host noted for key.
+// noted=false means the call was never authorized through NamedArgs (a direct
+// Execute, as in tests); production dispatch always authorizes through it.
+func (s *Session) takePressHost(key string) (host string, noted bool) {
+	s.pressMu.Lock()
+	defer s.pressMu.Unlock()
+	hs := s.pressHosts[key]
+	if len(hs) == 0 {
+		return "", false
+	}
+	host = hs[len(hs)-1]
+	if len(hs) == 1 {
+		delete(s.pressHosts, key)
+	} else {
+		s.pressHosts[key] = hs[:len(hs)-1]
+	}
+	return host, true
 }

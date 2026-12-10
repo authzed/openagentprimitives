@@ -219,3 +219,37 @@ func TestCurrentHostReadsLivePage(t *testing.T) {
 	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": fx.siteBase + "/"}).IsError)
 	assert.Equal(t, "site.test", bt.sess.CurrentHost(), "CurrentHost returns the canonical live host")
 }
+
+// TestPressLandsOnlyOnTheHostItWasAuthorizedFor: a press has no element to
+// pin it to a page, so a page that moved to another host between the
+// authorization (which reads the host through NamedArgs) and the keystroke
+// must not receive it. Simulated by authorizing the press while the session
+// reports another host, then pressing on the real page.
+func TestPressLandsOnlyOnTheHostItWasAuthorizedFor(t *testing.T) {
+	fx := startFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<!doctype html><html><body>` +
+			`<script>document.addEventListener('keydown',function(e){document.getElementById('out').textContent='key:'+e.key});</script>` +
+			`<p id="out">idle</p></body></html>`))
+	}))
+	fx.rt.Spec.Interaction = "act"
+	tools := fx.synthTools(t, false)
+	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": fx.siteBase + "/"}).IsError)
+	press := toolBy(t, tools, "press")
+	bt := press.(*browserTool)
+
+	live := bt.sess.currentHost
+	bt.sess.currentHost = func() string { return "elsewhere.test" }
+	_, ok := bt.NamedArgs(map[string]any{"key": "a"})
+	require.True(t, ok)
+	bt.sess.currentHost = live
+
+	refused := run(t, press, map[string]any{"key": "a"})
+	assert.True(t, refused.IsError, "a press authorized for another host must not land: %s", refused.Content)
+	after := run(t, toolBy(t, tools, "read"), map[string]any{})
+	assert.Contains(t, after.Content, "idle", "no keystroke reached the page")
+
+	_, ok = bt.NamedArgs(map[string]any{"key": "a"})
+	require.True(t, ok)
+	pressed := run(t, press, map[string]any{"key": "a"})
+	assert.False(t, pressed.IsError, "a press authorized for this page lands: %s", pressed.Content)
+}
