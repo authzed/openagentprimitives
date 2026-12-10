@@ -119,8 +119,8 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapVa
 	// child does, in its NAME. So blanking by backendNodeID must suppress the
 	// WHOLE subtree under a blanked node, not just that one node's value, or
 	// the exact bytes redacted on the parent line reappear one line below it.
-	var walk func(n *accessibility.Node, depth int, ancestorBlanked bool)
-	walk = func(n *accessibility.Node, depth int, ancestorBlanked bool) {
+	var walk func(n *accessibility.Node, depth int, ancestorBlanked, insideEditable bool)
+	walk = func(n *accessibility.Node, depth int, ancestorBlanked, insideEditable bool) {
 		if n == nil || seen[n.NodeID] {
 			return // nil child id or a cycle: never panic, never loop forever
 		}
@@ -130,17 +130,24 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapVa
 		selfBlanked := blanked[backendID]
 		effectiveBlanked := ancestorBlanked || selfBlanked
 
+		// Free text the agent did not enter is hidden. Free text is anything the
+		// accessibility tree marks editable (plain or rich): text, search, email
+		// and number inputs, textareas, password fields, an editable combobox
+		// (an input with a datalist), a contenteditable region. Its value and
+		// the text rendered inside it are suppressed like a blanked field's,
+		// unless the agent typed it since the last navigation. A select is not
+		// editable: its value is one of the page's own fixed options, and is
+		// shown however it was chosen.
+		editable := axEditable(n)
+		hidden := editable && !insideEditable && !selfBlanked && !ancestorBlanked &&
+			axValueString(n.Value) != "" && !vis.agentTyped[backendID]
+		if hidden {
+			effectiveBlanked = true
+		}
+
 		childDepth := depth
 		if !n.Ignored {
 			if disp, ok := interestingRole(axRole(n)); ok {
-				// A text field holding a value the agent did not type itself is
-				// shown without it, and its rendered text is suppressed like a
-				// blanked field's.
-				hidden := !selfBlanked && !ancestorBlanked && disp == "textbox" &&
-					axValueString(n.Value) != "" && !vis.agentTyped[backendID]
-				if hidden {
-					effectiveBlanked = true
-				}
 				if !ancestorBlanked {
 					// Either an ordinary node, or the exact element a placeholder was
 					// typed into (selfBlanked) — render it; render it here, but with
@@ -172,11 +179,11 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapVa
 			}
 		}
 		for _, cid := range n.ChildIDs {
-			walk(byID[cid], childDepth, effectiveBlanked)
+			walk(byID[cid], childDepth, effectiveBlanked, insideEditable || editable)
 		}
 	}
 	for _, r := range roots {
-		walk(r, 0, false)
+		walk(r, 0, false, false)
 	}
 	return lines, refs
 }
@@ -276,4 +283,16 @@ func axValueString(v *accessibility.Value) string {
 		return s
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// axEditable reports whether the accessibility tree marks n editable (its
+// "editable" property, plaintext or richtext): free text a person, saved
+// state or the agent can put anything into.
+func axEditable(n *accessibility.Node) bool {
+	for _, p := range n.Properties {
+		if p != nil && p.Name == accessibility.PropertyNameEditable {
+			return true
+		}
+	}
+	return false
 }
