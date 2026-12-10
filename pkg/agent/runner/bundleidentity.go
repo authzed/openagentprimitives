@@ -52,10 +52,10 @@ func BundleRuntimeIdentity(
 	case spiceboxv1alpha1.IdentityModeUserPassthrough:
 		return sessionRuntimeIdentity, nil
 	default: // effectiveMode=agent (or unset)
-		bundleIdentityName := bundleCfg.AgentIdentity
-		if bundleIdentityName == "" {
-			bundleIdentityName = class.Spec.AgentIdentity
-		}
+		// The override rule lives on the class spec, where the per-session
+		// Role's agentidentities grant is derived from the same names — this
+		// Get runs as the session's runner ServiceAccount.
+		bundleIdentityName := class.Spec.BundleAgentIdentity(bundleCfg)
 		var bundleAI *spiceboxv1alpha1.AgentIdentity
 		if bundleIdentityName != "" {
 			var ai spiceboxv1alpha1.AgentIdentity
