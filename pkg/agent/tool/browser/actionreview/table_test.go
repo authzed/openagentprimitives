@@ -19,10 +19,11 @@ func TestTable_ReviewModelChoice(t *testing.T) {
 		noModel  bool
 		want     string
 	}{
-		{name: "unset: the session provider's fast model", provider: "anthropic", want: "claude-haiku-4-5"},
+		{name: "unset: the session provider's fast model", provider: "anthropic", want: "claude-haiku-5-5"},
 		{name: "unset on openai: openai's fast model", provider: "openai", want: "gpt-5.4-mini"},
 		{name: "set on the toolbox: that model", provider: "anthropic", review: &spiceboxv1alpha1.BrowserActionReview{Model: "claude-sonnet-4-6"}, want: "claude-sonnet-4-6"},
-		{name: "a provider with no fast model: none, so a person is asked", provider: "test", want: ""},
+		{name: "a provider with no fast model: none, so a person is asked", provider: "openrouter", want: ""},
+		{name: "an unregistered provider: none", provider: "test", want: ""},
 		{name: "no provider: none", noModel: true, want: ""},
 	}
 	for _, tc := range cases {

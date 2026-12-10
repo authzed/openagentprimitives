@@ -108,6 +108,10 @@ var Anthropic = map[string]ModelInfo{
 	"claude-haiku-4-5":          {Pricing: WithCacheRatios(1, 5), Capabilities: llm.NewCapabilitySet(), NativeInputMIMEs: anthropicNativeInput()},
 	"claude-haiku-4-5-20251001": {Pricing: WithCacheRatios(1, 5), Capabilities: llm.NewCapabilitySet(), NativeInputMIMEs: anthropicNativeInput()},
 	"claude-fable-5":            {Pricing: WithCacheRatios(10, 50), Capabilities: nativeFiles(), NativeInputMIMEs: anthropicNativeInput()},
+	// Haiku 5.5 is listed without a price: none is recorded here yet, and an
+	// entry with no price takes the unknown-price path (llmpricing drops it)
+	// rather than billing at $0.
+	"claude-haiku-5-5": {Capabilities: llm.NewCapabilitySet(), NativeInputMIMEs: anthropicNativeInput()},
 }
 
 // OpenAI is the canonical built-in model table for OpenAI models (gpt-5.3-codex
@@ -136,7 +140,6 @@ var OpenRouter = map[string]ModelInfo{
 	"openrouter/auto":             {Capabilities: llm.NewCapabilitySet()},
 	"anthropic/claude-3.5-sonnet": {Pricing: WithoutCacheRatios(3.00, 15.00), Capabilities: llm.NewCapabilitySet()},
 	"openai/gpt-5.4":              {Pricing: WithoutCacheRatios(2.50, 15.00), Capabilities: llm.NewCapabilitySet()},
-	"anthropic/claude-haiku-4.5":  {Capabilities: llm.NewCapabilitySet()},
 }
 
 // byProvider is the ordered provider-name → built-in-table mapping, and the
@@ -145,12 +148,17 @@ var OpenRouter = map[string]ModelInfo{
 var byProvider = []struct {
 	provider string
 	models   map[string]ModelInfo
-	// tiers names the provider's model for each Tier.
+	// tiers names the provider's model for each Tier. A provider whose table
+	// has no current model of a tier leaves it unset; DefaultModel then reports
+	// none, and a caller that needs one fails closed.
 	tiers map[Tier]string
 }{
-	{provider: "anthropic", models: Anthropic, tiers: map[Tier]string{TierFast: "claude-haiku-4-5"}},
+	{provider: "anthropic", models: Anthropic, tiers: map[Tier]string{TierFast: "claude-haiku-5-5"}},
+	// gpt-5.4-mini is this table's small model, and the one the repo already
+	// pairs with Anthropic's fast model (pkg/agent/preview/markup).
 	{provider: "openai", models: OpenAI, tiers: map[Tier]string{TierFast: "gpt-5.4-mini"}},
-	{provider: "openrouter", models: OpenRouter, tiers: map[Tier]string{TierFast: "anthropic/claude-haiku-4.5"}},
+	// OpenRouter's table lists no small model, so it has no fast tier.
+	{provider: "openrouter", models: OpenRouter},
 }
 
 // Tables returns every built-in per-provider model table. It is the seam for
