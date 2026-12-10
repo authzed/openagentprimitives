@@ -47,6 +47,13 @@ type WebhookAdmissionSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	ChannelUID types.UID `json:"channelUID"`
+	// DeliveryID is the provider's identifier for the delivery (github's
+	// X-GitHub-Delivery), so a log line can be matched to the provider's own
+	// delivery log. Not authenticated: it is a header, not covered by the
+	// signature, and nothing decides anything on it.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	DeliveryID string `json:"deliveryID,omitempty"`
 	// Event is the verified provider event name.
 	// +kubebuilder:validation:MaxLength=128
 	// +optional

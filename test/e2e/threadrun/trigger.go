@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,7 +130,7 @@ func deliverTrigger(t *testing.T, h *e2e.Harness, dir string, b bt.Bundle, ch *s
 	if b.Trigger.Admitted {
 		// Before the delivery, because admission starts as soon as the route
 		// has persisted it.
-		h.FakeGitHub.SeedWorkflowRun(t, body)
+		h.FakeGitHub.SeedWorkflowRun(t, body, prNumberFromChannelKey(t, b.Trigger.ChannelKey))
 	}
 
 	resp := h.PostWebhookEvent(t, ch, b.Trigger.Event, body, h.SignWebhook(t, ch, body))
@@ -343,4 +344,15 @@ func outputSlackChannelID(t *testing.T, h *e2e.Harness) string {
 	require.Len(t, ids, 1,
 		"assert.channel reads the one kind=slack output Channel's channelId; the fixture declares %d", len(ids))
 	return ids[0]
+}
+
+// prNumberFromChannelKey reads the pull request number out of
+// "pr:<owner>/<repo>#<n>", the same string ownerRepoFromChannelKey splits.
+func prNumberFromChannelKey(t *testing.T, key string) int {
+	t.Helper()
+	_, num, ok := strings.Cut(key, "#")
+	require.True(t, ok, "channelKey %q does not name a pull request number", key)
+	n, err := strconv.Atoi(num)
+	require.NoError(t, err, "channelKey %q does not name a pull request number", key)
+	return n
 }
