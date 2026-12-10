@@ -256,12 +256,23 @@ const credentialRollbackAttempts = 4
 // The value is never formatted into an error or a log line.
 func rollbackCredential(ctx context.Context, c client.Client, written writtenPrerequisite) error {
 	key := types.NamespacedName{Namespace: written.namespace, Name: written.name}
-	leftInPlace := func(why string) error {
-		return fmt.Errorf("Secret %s/%s was left in place: %s. A token stored there is used in preference to %s "+
-			"on the next run", written.namespace, written.name, why, ngrokAuthTokenEnv)
+	// leftInPlace reports a Secret this rollback did not undo. The warning that
+	// its token will be preferred next run is given only when the Secret as just
+	// read holds one: planNgrokAuthToken prefers a stored token only when it is
+	// non-empty, so the warning is false of an emptied key or an empty
+	// replacement, and sends the operator looking for a credential that is not
+	// there.
+	leftInPlace := func(why string, sec *corev1.Secret) error {
+		left := fmt.Sprintf("Secret %s/%s was left in place: %s", written.namespace, written.name, why)
+		if len(sec.Data[NgrokAuthTokenKey]) == 0 {
+			return errors.New(left)
+		}
+		return fmt.Errorf("%s. The token stored there is used in preference to %s on the next run",
+			left, ngrokAuthTokenEnv)
 	}
+	var sec corev1.Secret
 	for attempt := 0; attempt < credentialRollbackAttempts; attempt++ {
-		var sec corev1.Secret
+		sec = corev1.Secret{}
 		if err := c.Get(ctx, key, &sec); err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil
@@ -269,11 +280,11 @@ func rollbackCredential(ctx context.Context, c client.Client, written writtenPre
 			return fmt.Errorf("get Secret %s/%s: %w", written.namespace, written.name, err)
 		}
 		if sec.UID != written.uid {
-			return leftInPlace("it is not the object this install wrote to, so another actor replaced it")
+			return leftInPlace("it is not the object this install wrote to, so another actor replaced it", &sec)
 		}
 		if !written.credential.holds(sec.Data[NgrokAuthTokenKey]) {
 			return leftInPlace(fmt.Sprintf("its %q is no longer the value this install wrote, so someone changed it",
-				NgrokAuthTokenKey))
+				NgrokAuthTokenKey), &sec)
 		}
 
 		var err error
@@ -299,7 +310,7 @@ func rollbackCredential(ctx context.Context, c client.Client, written writtenPre
 		}
 	}
 	return leftInPlace(fmt.Sprintf("it changed on each of %d attempts to undo this install's write",
-		credentialRollbackAttempts))
+		credentialRollbackAttempts), &sec)
 }
 
 func (p WebdOnDemandPlan) String() string {
@@ -727,6 +738,10 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	// than only that it did not happen in time, and so its advice follows the
 	// reason the controller gave rather than a guess at the usual one.
 	lastSeen, lastReason := "the endpoint was never read", ""
+	// boundaryReadErr is a read that failed because the bound had already run
+	// out; see pastDeadline. It is reported with the refusal rather than in
+	// place of it.
+	var boundaryReadErr error
 	pollErr := wait.PollUntilContextTimeout(ctx, publicEndpointPollInterval, timeout, true,
 		func(ctx context.Context) (bool, error) {
 			var pe v1alpha1.PublicEndpoint
@@ -737,6 +752,12 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 					// writing this cluster, and a hard failure here would name
 					// the wrong cause.
 					lastSeen, lastReason = "the endpoint is no longer on the cluster", ""
+					return false, nil
+				}
+				if pastDeadline(ctx) {
+					// Keep what the previous poll saw and let the loop end on
+					// the context, so the refusal carries it.
+					boundaryReadErr = err
 					return false, nil
 				}
 				return false, fmt.Errorf("get PublicEndpoint %s: %w", WebdName, err)
@@ -754,9 +775,33 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	if !wait.Interrupted(pollErr) {
 		return pollErr
 	}
-	return fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
+	refusal := fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
 		"without one this cluster has no address a webhook provider can deliver to. %s",
 		WebdName, timeout.Round(time.Second), lastSeen, notReadyAdvice(lastReason, undoneOnFailure))
+	if boundaryReadErr != nil {
+		return fmt.Errorf("%w (the read made as the wait ran out also failed: %v)", refusal, boundaryReadErr)
+	}
+	return refusal
+}
+
+// pastDeadline reports whether ctx's deadline has passed by the clock, whether
+// or not ctx has noticed yet.
+//
+// It exists for the poll that lands ON the bound. The wait's timer and the
+// context's deadline fire at the same instant, and when the timer wins, the
+// poll's read runs against a context that is expired but not yet Done.
+// client-go's rate limiter refuses that read with "rate: Wait(n=1) would exceed
+// context deadline", which does not wrap context.DeadlineExceeded, so the read
+// fails with an error nothing identifies as the deadline. Without this check
+// that error replaced the whole refusal: the endpoint's state, the reason and
+// the advice went, and the operator was handed a sentence about a rate limiter.
+// The clock is the one thing that says what actually happened.
+func pastDeadline(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	dl, ok := ctx.Deadline()
+	return ok && !time.Now().Before(dl)
 }
 
 // notReadyReason is the reason the controller recorded for the endpoint not
@@ -791,6 +836,11 @@ func notReadyReason(pe *v1alpha1.PublicEndpoint) string {
 // inspect the endpoint, or to add a token to a Secret nothing will read until
 // they re-run, sends them to objects that are gone. An endpoint that was
 // already there stays, and so does the pointer to it.
+//
+// This is written BEFORE the rollback runs, and the rollback can leave the
+// credential in place — a token someone rotated, a Secret someone replaced —
+// and reports it when it does. So the advice defers to that report rather than
+// promising an empty cluster the two messages would then disagree about.
 func notReadyAdvice(reason string, undoneOnFailure bool) string {
 	secret := fmt.Sprintf("Secret %s/%s (key %q)", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey)
 	precedence := fmt.Sprintf("a valid ngrok authtoken goes in %s when that Secret holds one, because a stored token "+
@@ -810,9 +860,9 @@ func notReadyAdvice(reason string, undoneOnFailure bool) string {
 		fix = "The operator's logs say what it was waiting on"
 	}
 	if undoneOnFailure {
-		return fmt.Sprintf("%s This install removes the endpoint it created, and any credential it wrote for it, "+
-			"when it fails, so there is nothing left on the cluster to inspect. %s. Then re-run this install",
-			cause, fix)
+		return fmt.Sprintf("%s This install removes the endpoint it created, and the credential it wrote, when it "+
+			"fails; if the rollback reports something it left in place, that is what remains. %s. Then re-run "+
+			"this install", cause, fix)
 	}
 	return fmt.Sprintf("%s %s. Then check `kubectl get publicendpoint %s -o yaml`", cause, fix, WebdName)
 }
