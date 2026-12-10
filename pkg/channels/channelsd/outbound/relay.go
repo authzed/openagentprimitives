@@ -525,6 +525,13 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 		logger.Info("outbound relay: drop, reserved kind not yet implemented", "kind", string(env.Kind))
 		return
 	}
+	// Private detail the request's category does not let it show is taken off
+	// here, first, before anything records or delivers it: the parked-prompt
+	// record a re-surface replays verbatim, the expired-in-transit record, the
+	// interaction history and every sender all see the envelope as placed.
+	if env = placePrivateDetail(env, logger); env.Kind == "" {
+		return
+	}
 
 	// The SUBJECT is the routing authority, not the envelope. This subscription
 	// is the cluster-wide "ap.session.*.*.out.>", while a runner's per-session

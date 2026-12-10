@@ -2447,9 +2447,10 @@ func run(cfg *config) error {
 	}
 
 	loop := &runner.Loop{
-		Provider: provider,
-		Memory:   turnAppender,
-		Mem:      memSigned,
+		WebdBaseURL: func() string { return cfg.webdBaseURL },
+		Provider:    provider,
+		Memory:      turnAppender,
+		Mem:         memSigned,
 		// LifecycleMemory is the session-signed facade the runner sequencer
 		// Puts typed lifecycle transition events through (publisher
 		// session:<ns/name>). Same signing memory as Mem; named separately for

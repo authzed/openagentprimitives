@@ -2152,6 +2152,10 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// which is exactly today's pre-existing fallback.
 		Client: f.K8s,
 
+		// WebdBaseURL lets a browser ask's screenshot be taken and linked, as
+		// in production; the same placeholder host sender_resolver.go uses.
+		WebdBaseURL: func() string { return "https://webd.example.invalid" },
+
 		// LabelStore is the same instance threaded into every MCPTool
 		// in buildMCPTools above. The Loop's approval-emit path
 		// snapshots it into the outbound ToolApprovalRequestPayload.

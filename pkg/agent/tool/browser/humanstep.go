@@ -42,11 +42,11 @@ type HumanStepRequester interface {
 	// does NOT block — there is no decision leg; the agent has reported it cannot
 	// proceed, and a human steps in out of band.
 	//
-	// capturer: see Confirm's doc. The screenshot matters MOST here — a person
-	// taking over to solve a CAPTCHA must see the page — so the login_captcha
-	// notice attaches a redacted screenshot exactly like Confirm/RequestCode,
-	// best-effort and never blocking the notice.
-	Captcha(ctx context.Context, prompt string, capturer BrowserScreenshotCapturer) error
+	// It carries no screenshot. A notice is addressed to every participant and
+	// nobody decides it, while a screenshot is private detail shown only to the
+	// people who can decide a request; the person who takes over sees the page
+	// in the browser itself.
+	Captcha(ctx context.Context, prompt string) error
 }
 
 // HumanStepCodeOutcome is the result of a RequestCode round-trip. Exactly one of

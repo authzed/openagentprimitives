@@ -41,7 +41,7 @@ func (f *fakeHumanStep) RequestCode(_ context.Context, prompt string, _ BrowserS
 	return f.codeOutcome, f.codeErr
 }
 
-func (f *fakeHumanStep) Captcha(_ context.Context, prompt string, _ BrowserScreenshotCapturer) error {
+func (f *fakeHumanStep) Captcha(_ context.Context, prompt string) error {
 	f.captchaCalls++
 	f.captchaPrompt = prompt
 	return f.captchaErr

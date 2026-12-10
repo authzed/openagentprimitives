@@ -7,19 +7,19 @@ package runner
 //
 //   - The HOST-BUILDER seam: buildPlanGatePending (the web_host#act acting
 //     approval) and buildLoginHumanStepPending (request_human_step's
-//     login_human_step ask) attach payload.Screenshot from h.captureScreenshot
+//     login_human_step ask) attach payload.ScreenshotURL from h.captureScreenshot
 //     when it is set and returns a non-nil ref, and leave it nil otherwise.
 //   - The DISPATCH seam: executeToolContained sets host.captureScreenshot ONLY
 //     when the dispatched tool.Tool implements browser.ScreenshotProvider with
 //     a non-nil capturer (D-R3) — proven end to end through the real capture +
 //     store path (storeScreenshotArtifact over a fake k8s client), a capture
-//     error (Screenshot stays nil, the ask still publishes, and the failure is
+//     error (ScreenshotURL stays empty, the ask still publishes, and the failure is
 //     logged), and a plain tool that never captures at all.
 //
 // Required assertions (brief + D-R3 ruling):
 //
-//	(i)   a browser ask with a working capturer sets payload.Screenshot
-//	(ii)  a capture error leaves Screenshot nil AND the interaction still
+//	(i)   a browser ask with a working capturer sets payload.ScreenshotURL
+//	(ii)  a capture error leaves ScreenshotURL empty AND the interaction still
 //	      publishes (never blocks the approval), with the failure logged
 //	(iii) a non-browser tool never invokes any capturer at all
 
@@ -39,10 +39,13 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	browsertool "github.com/authzed/openagentprimitives/pkg/agent/tool/browser"
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/guardian/approval"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // fakeCapturer is a stub browser.BrowserScreenshotCapturer: returns a scripted
@@ -81,11 +84,12 @@ func (f *fakeCapturer) callCount() int {
 func TestBuildPlanGatePending_AttachesScreenshot_WhenCaptureSucceeds(t *testing.T) {
 	var published channelevents.Envelope
 	h := planGateHost(t, &published)
-	ref := &channelevents.AttachmentRef{RenderName: "shot-1", ArtifactID: "art-1", MIME: "image/png", Filename: "page.png", AltText: "current page"}
 	var calls int
-	h.captureScreenshot = func(_ context.Context) *channelevents.AttachmentRef {
+	var gotRequest string
+	h.captureScreenshot = func(_ context.Context, requestRef string) string {
 		calls++
-		return ref
+		gotRequest = requestRef
+		return "https://webd.example/interaction-screenshot?request=" + requestRef + "&session=ns%2Fs"
 	}
 
 	reqID, err := h.PublishApproval(context.Background(), planPhaseAsk())
@@ -95,19 +99,19 @@ func TestBuildPlanGatePending_AttachesScreenshot_WhenCaptureSucceeds(t *testing.
 	require.NoError(t, pa.onPublish(context.Background()))
 
 	assert.Equal(t, 1, calls, "the plan_phase builder must call captureScreenshot exactly once")
+	assert.Equal(t, reqID, gotRequest, "the screenshot is taken for this very request")
 	payload := decodeInteractionRequest(t, published)
-	require.NotNil(t, payload.Screenshot, "a working capturer must attach a screenshot")
-	assert.Equal(t, "shot-1", payload.Screenshot.RenderName)
-	assert.Equal(t, "art-1", payload.Screenshot.ArtifactID)
+	assert.Equal(t, "https://webd.example/interaction-screenshot?request="+reqID+"&session=ns%2Fs", payload.ScreenshotURL,
+		"the payload carries the request's link")
 }
 
 // TestBuildPlanGatePending_NoScreenshot_WhenCaptureReturnsNil proves a capture
 // that resolved to nil (the real closure already logged why) leaves
-// Screenshot unset — and the card still publishes.
+// ScreenshotURL unset — and the card still publishes.
 func TestBuildPlanGatePending_NoScreenshot_WhenCaptureReturnsNil(t *testing.T) {
 	var published channelevents.Envelope
 	h := planGateHost(t, &published)
-	h.captureScreenshot = func(_ context.Context) *channelevents.AttachmentRef { return nil }
+	h.captureScreenshot = func(context.Context, string) string { return "" }
 
 	reqID, err := h.PublishApproval(context.Background(), planPhaseAsk())
 	require.NoError(t, err)
@@ -116,7 +120,7 @@ func TestBuildPlanGatePending_NoScreenshot_WhenCaptureReturnsNil(t *testing.T) {
 	require.NoError(t, pa.onPublish(context.Background()), "a nil screenshot must never block the publish")
 
 	payload := decodeInteractionRequest(t, published)
-	assert.Nil(t, payload.Screenshot)
+	assert.Empty(t, payload.ScreenshotURL)
 }
 
 // TestBuildPlanGatePending_NoScreenshot_WhenCaptureScreenshotUnset proves the
@@ -134,7 +138,7 @@ func TestBuildPlanGatePending_NoScreenshot_WhenCaptureScreenshotUnset(t *testing
 	require.NoError(t, pa.onPublish(context.Background()))
 
 	payload := decodeInteractionRequest(t, published)
-	assert.Nil(t, payload.Screenshot)
+	assert.Empty(t, payload.ScreenshotURL)
 }
 
 // TestBuildLoginHumanStepPending_AttachesScreenshot_WhenCaptureSucceeds mirrors
@@ -144,8 +148,9 @@ func TestBuildLoginHumanStepPending_AttachesScreenshot_WhenCaptureSucceeds(t *te
 	var published channelevents.Envelope
 	l := loginHumanStepLoop(approval.New(), func(_, _ string, env channelevents.Envelope) { published = env })
 	h := newRunnerHost(l, hostSession{Namespace: "ns", Name: "s"})
-	ref := &channelevents.AttachmentRef{RenderName: "shot-2", ArtifactID: "art-2", MIME: "image/png", Filename: "page.png", AltText: "current page"}
-	h.captureScreenshot = func(_ context.Context) *channelevents.AttachmentRef { return ref }
+	h.captureScreenshot = func(_ context.Context, requestRef string) string {
+		return "https://webd.example/interaction-screenshot?request=" + requestRef + "&session=ns%2Fs"
+	}
 
 	reqID, err := h.PublishApproval(context.Background(), loginHumanStepAsk("approve the push"))
 	require.NoError(t, err)
@@ -154,8 +159,8 @@ func TestBuildLoginHumanStepPending_AttachesScreenshot_WhenCaptureSucceeds(t *te
 	require.NoError(t, pa.onPublish(context.Background()))
 
 	payload := decodeInteractionRequest(t, published)
-	require.NotNil(t, payload.Screenshot, "a working capturer must attach a screenshot to the login_human_step card")
-	assert.Equal(t, "shot-2", payload.Screenshot.RenderName)
+	assert.Equal(t, "https://webd.example/interaction-screenshot?request="+reqID+"&session=ns%2Fs", payload.ScreenshotURL,
+		"a working capturer must attach the request's link to the login_human_step card")
 }
 
 // TestBuildLoginHumanStepPending_NoScreenshot_WhenCaptureScreenshotUnset proves
@@ -172,7 +177,7 @@ func TestBuildLoginHumanStepPending_NoScreenshot_WhenCaptureScreenshotUnset(t *t
 	require.NoError(t, pa.onPublish(context.Background()))
 
 	payload := decodeInteractionRequest(t, published)
-	assert.Nil(t, payload.Screenshot)
+	assert.Empty(t, payload.ScreenshotURL)
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +231,11 @@ func screenshotDispatchLoop(t *testing.T, tools []tool.Tool, published *channele
 		Approval:    approval.New(),
 		ChannelKind: "slack",
 		AgentName:   "demo-agent",
-		Client:      fake.NewClientBuilder().WithScheme(browserScreenshotTestScheme(t)).Build(),
+		// A screenshot is captured only when its link can be built, which
+		// needs webd's external URL.
+		AgentSession: &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "s", UID: "uid-s"}},
+		WebdBaseURL:  func() string { return "https://webd.example" },
+		Client:       fake.NewClientBuilder().WithScheme(browserScreenshotTestScheme(t)).Build(),
 		SpiceDBLookupSubjects: func(_ context.Context, _, _ string) ([]string, error) {
 			return []string{"user:owner@example.com"}, nil
 		},
@@ -259,8 +268,23 @@ func TestExecuteToolContained_AttachesScreenshot_ForScreenshotProviderToolWithWo
 
 	assert.Equal(t, 1, cap.callCount(), "the dispatched tool's capturer must be invoked exactly once")
 	payload := decodeInteractionRequest(t, published)
-	require.NotNil(t, payload.Screenshot, "a ScreenshotProvider tool with a working capturer must attach a screenshot")
-	assert.Equal(t, "image/png", payload.Screenshot.MIME)
+	require.NotEmpty(t, payload.ScreenshotURL, "a ScreenshotProvider tool with a working capturer must attach a screenshot link")
+	assert.True(t, channelevents.ScreenshotURLNames(payload.ScreenshotURL, payload.AgentSessionRef, payload.RequestRef),
+		"the link names this very request and nothing else")
+
+	// The stored render is addressable only through the request: neither its
+	// name nor its artifact id appears anywhere in what was published.
+	var renders spiceboxv1alpha1.ArtifactRenderList
+	require.NoError(t, l.Client.List(context.Background(), &renders))
+	require.Len(t, renders.Items, 1, "one screenshot stored for the one ask")
+	cr := renders.Items[0]
+	assert.True(t, artifacts.IsInteractionScreenshotFor(&cr, "s", payload.RequestRef))
+	envJSON, err := json.Marshal(published)
+	require.NoError(t, err)
+	assert.NotContains(t, string(envJSON), cr.Name, "the render's name never leaves the runner")
+	if id := cr.Labels["artifact.agentprimitives.authzed.com/id"]; id != "" {
+		assert.NotContains(t, string(envJSON), id, "nor its artifact id")
+	}
 }
 
 // TestExecuteToolContained_NoScreenshot_WhenCaptureErrors_PublishStillHappens
@@ -286,7 +310,7 @@ func TestExecuteToolContained_NoScreenshot_WhenCaptureErrors_PublishStillHappens
 
 	assert.Equal(t, 1, cap.callCount(), "the capturer must still be invoked (and fail)")
 	payload := decodeInteractionRequest(t, published)
-	assert.Nil(t, payload.Screenshot, "a capture failure must never attach a screenshot")
+	assert.Empty(t, payload.ScreenshotURL, "a capture failure must never attach a screenshot link")
 	assert.Contains(t, logs.String(), "browser screenshot: capture failed", "a capture failure must be logged with context")
 	assert.Contains(t, logs.String(), "cdp: target closed")
 }
@@ -304,7 +328,7 @@ func TestExecuteToolContained_NeverCaptures_ForNonScreenshotProviderTool(t *test
 	_, _ = l.executeToolContained(context.Background(), sess, ft, "read_file", json.RawMessage(`{}`), "tu-1", "", containParams{})
 
 	payload := decodeInteractionRequest(t, published)
-	assert.Nil(t, payload.Screenshot, "a non-browser tool must never attach a screenshot")
+	assert.Empty(t, payload.ScreenshotURL, "a non-browser tool must never attach a screenshot link")
 }
 
 // guardedBuf is a mutex-guarded io.Writer for slog output, mirroring

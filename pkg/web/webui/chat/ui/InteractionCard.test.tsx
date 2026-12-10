@@ -1,7 +1,7 @@
 import * as React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent, within } from "@testing-library/react";
-import { InteractionCard } from "./InteractionCard";
+import { InteractionCard, screenshotLink } from "./InteractionCard";
 import type { InteractionAppliedInner, InteractionRequestInner } from "./types";
 
 afterEach(cleanup);
@@ -642,35 +642,42 @@ describe("InteractionCard resolved-state collapsing", () => {
     expect(container.querySelector("details")).toBeNull();
     expect(screen.getByText("Phase 1")).toBeTruthy();
   });
+});
 
-  it("renders the screenshot as an inline img built from the same-origin artifact-download URL", () => {
+describe("screenshotLink", () => {
+  it.each([
+    ["https://webd.example/interaction-screenshot?request=r1&session=ns%2Fs", true],
+    ["http://localhost:8080/interaction-screenshot?request=r1&session=ns%2Fs", true],
+    ["javascript:alert(1)//interaction-screenshot", false],
+    ["https://evil.example/elsewhere?request=r1", false],
+    ["/interaction-screenshot?request=r1", false],
+    ["", false],
+    [undefined, false],
+  ])("%s -> rendered=%s", (raw, rendered) => {
+    expect(screenshotLink(raw as string | undefined) !== "").toBe(rendered);
+  });
+});
+
+describe("InteractionCard screenshot link", () => {
+  const url = "https://webd.example/interaction-screenshot?request=req-1&session=default%2Fsess-1";
+
+  it("renders the screenshot as a link that sends no referrer, never as an image", () => {
     const { container } = render(
+      <InteractionCard request={{ ...baseRequest, category: "plan_phase", screenshotUrl: url }} onDecision={vi.fn()} />,
+    );
+    const link = screen.getByText("View the page screenshot").closest("a")!;
+    expect(link.getAttribute("href")).toBe(url);
+    expect(link.getAttribute("rel")).toContain("noreferrer");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("renders nothing for a URL that is not the screenshot route", () => {
+    render(
       <InteractionCard
-        request={{
-          ...baseRequest,
-          screenshot: {
-            artifactId: "art-1",
-            renderName: "shot-1",
-            mime: "image/png",
-            filename: "page.png",
-            altText: "the page",
-          },
-        }}
+        request={{ ...baseRequest, category: "plan_phase", screenshotUrl: "https://evil.example/x" }}
         onDecision={vi.fn()}
       />,
     );
-    const img = container.querySelector("img") as HTMLImageElement | null;
-    expect(img).toBeTruthy();
-    const src = img?.getAttribute("src") ?? "";
-    expect(src).toContain("/artifact-download?");
-    expect(src).toContain("artifactId=art-1");
-    expect(src).toContain(`sessionRef=${baseRequest.agentSessionRef.namespace}%2F${baseRequest.agentSessionRef.name}`);
-    expect(src).toContain("fn=page.png");
-    expect(img?.getAttribute("alt")).toBe("the page");
-  });
-
-  it("renders no img when the request carries no screenshot (the common case)", () => {
-    const { container } = render(<InteractionCard request={{ ...baseRequest }} onDecision={vi.fn()} />);
-    expect(container.querySelector("img")).toBeNull();
+    expect(screen.queryByText("View the page screenshot")).toBeNull();
   });
 });

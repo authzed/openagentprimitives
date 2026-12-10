@@ -188,11 +188,7 @@ func (h *Host) SubChannelSenderFor(_ context.Context, sess *spiceboxv1alpha1.Age
 			minter: h.deps.AgentUIMinter,
 		}, nil
 	case "interaction":
-		return &interactionSender{
-			sink:      h.sink,
-			minter:    h.deps.ArtifactViewMinter,
-			principal: h.principal,
-		}, nil
+		return &interactionSender{sink: h.sink}, nil
 	default:
 		return nil, nil
 	}

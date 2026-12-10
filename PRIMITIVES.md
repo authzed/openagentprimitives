@@ -139,18 +139,30 @@ MCP servers, validated against a toolspec.
   localStorage after each acting call and on graceful stop into a per-session
   Secret — the one Secret the runner is RBAC-allowed to write, never
   model-visible — and re-injects it when the pod wakes after a reap, so a login
-  survives pod churn (`pkg/agent/tool/browser/capture.go`). Phase D attaches a
-  **redacted** page screenshot to every browser approval/human-step card — the
-  acting-approval (`web_host#act`) plan-gate ask, `request_human_step`'s
-  confirm/code prompts, and the CAPTCHA notice — so the human deciding sees the
-  same page the agent does, not just its summary: credential-filled fields are
-  painted opaque black (`pkg/agent/tool/browser/screenshot_capture.go` resolves
-  each filled field's box via `dom.GetBoxModel` and fails closed on any
-  unresolved box; `pkg/agent/tool/browser/screenshot_redact.go` does the pixel
-  paint-over) before the PNG is ever stored, and the screenshot is attached to
-  `channelevents.InteractionRequestPayload.Screenshot` — never placed in the
-  model's context. Slack uploads it into the approval thread, the web chat
-  embeds it inline, and the local TUI links it via a signed artifact-view URL.
+  survives pod churn (`pkg/agent/tool/browser/capture.go`). Phase D offers a
+  **redacted** page screenshot on the browser asks someone decides — the
+  acting-approval (`web_host#act`) plan-gate ask and `request_human_step`'s
+  confirm/code prompts (the CAPTCHA notice, which nobody decides, carries none):
+  credential-filled fields are painted opaque black
+  (`pkg/agent/tool/browser/screenshot_capture.go` resolves each filled field's
+  box via `dom.GetBoxModel` and fails closed on any unresolved box;
+  `pkg/agent/tool/browser/screenshot_redact.go` does the pixel paint-over)
+  before the PNG is stored, and it is never placed in the model's context. The
+  screenshot is private detail: the request carries only a LINK
+  (`InteractionRequestPayload.ScreenshotURL`) naming the session and request —
+  no artifact id, render name or token — to webd's `/interaction-screenshot`
+  (`pkg/web/webui/interactionscreenshot`). Every fetch is checked when it is
+  made, against the request's durable record, with the decision pipe's own
+  standing rule (`pkg/channels/channelinteractions/standing`): only someone who
+  could decide that request sees it, before and after resolution, while the
+  session is retained; every refusal — not signed in, a link preview, a
+  participant who cannot decide, a stranger, a check that could not be answered
+  — is the same uncacheable 404 as a request that never existed. Where the link
+  may appear is the category's call
+  (`channelinteractions.PrivateScreenshotLink`), applied once in the channelsd
+  relay: never on a notice, a broadcast to all participants, a public note, or a
+  card edited to its verdict. Nothing is uploaded into Slack. The render is
+  owned by the AgentSession and deleted with it.
 - **Binaries:** `internal/cmd/streamclient/` (claims a streaming ToolCall via
   the gateway); tool execution is otherwise driven from `internal/cmd/runner/`
 

@@ -400,7 +400,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref st
 	case "", "captcha":
 		// No actionable kind: a CAPTCHA, or any step the agent cannot do. Surface a
 		// notice and tell the model a person must step in.
-		if err := t.humanStep.Captcha(ctx, prompt, t.ScreenshotCapturer()); err != nil {
+		if err := t.humanStep.Captcha(ctx, prompt); err != nil {
 			return errResult("request_human_step: could not notify anyone that human intervention is needed: %v", err)
 		}
 		return errResult("request_human_step: this step needs a person and cannot be completed automatically; a notice has been sent asking someone to take over in the browser")

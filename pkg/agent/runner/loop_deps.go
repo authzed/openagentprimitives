@@ -892,6 +892,13 @@ type Loop struct {
 	Client    k8sclient.Client
 	Artifacts *artifacts.Service
 
+	// WebdBaseURL returns webd's externally reachable base URL, live. A browser
+	// ask's page screenshot is offered as a link to webd's
+	// /interaction-screenshot route, so without it no screenshot is taken at
+	// all. nil (or "") means unknown. Same value as
+	// capability.RunnerEnv.WebdBaseURL.
+	WebdBaseURL func() string
+
 	// ArtifactReader fetches stored attachment bytes for the hydration pass
 	// (hydrateAttachments, attachments.go). May be nil (kubectl-driven sessions
 	// with no artifact store); a nil reader degrades every attachment to reference

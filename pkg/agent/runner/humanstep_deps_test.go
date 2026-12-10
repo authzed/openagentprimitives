@@ -211,7 +211,7 @@ func TestNewLateBoundHumanStepRequester_LoopNotReady_FailsClosed(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not ready")
 
-	cerr := req.Captcha(context.Background(), "there is a captcha", nil)
+	cerr := req.Captcha(context.Background(), "there is a captcha")
 	require.Error(t, cerr)
 	assert.Contains(t, cerr.Error(), "not ready")
 }

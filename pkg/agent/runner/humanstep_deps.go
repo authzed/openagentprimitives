@@ -203,7 +203,7 @@ func (s *humanStepRequester) RequestCode(ctx context.Context, prompt string, cap
 // The capturer (the live browser session) is threaded into the notice
 // publisher so the notice carries a redacted screenshot — the surface where a
 // screenshot matters MOST, since a person must see the page to take over.
-func (s *humanStepRequester) Captcha(ctx context.Context, prompt string, capturer browsertool.BrowserScreenshotCapturer) error {
+func (s *humanStepRequester) Captcha(ctx context.Context, prompt string) error {
 	if s.loopFn == nil {
 		return fmt.Errorf("human step captcha unavailable (session not ready)")
 	}
@@ -211,5 +211,5 @@ func (s *humanStepRequester) Captcha(ctx context.Context, prompt string, capture
 	if l == nil {
 		return fmt.Errorf("human step captcha unavailable (session not ready)")
 	}
-	return l.publishLoginCaptchaNotice(ctx, prompt, capturer)
+	return l.publishLoginCaptchaNotice(ctx, prompt)
 }

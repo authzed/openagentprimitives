@@ -1284,9 +1284,7 @@ func (h *runnerHost) buildLoginHumanStepPending(ctx context.Context, reqID strin
 	// gate; request_human_step is itself a browser tool (D-R3), so the same
 	// host.captureScreenshot closure is set for this ask kind too.
 	if h.captureScreenshot != nil {
-		if ref := h.captureScreenshot(ctx); ref != nil {
-			pl.Screenshot = ref
-		}
+		pl.ScreenshotURL = h.captureScreenshot(ctx, reqID)
 	}
 	env, eerr := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if eerr != nil {
@@ -2349,9 +2347,7 @@ func (h *runnerHost) buildPlanGatePending(
 	// failure already returned nil (logged at the closure) — only attach when
 	// non-nil.
 	if h.captureScreenshot != nil {
-		if ref := h.captureScreenshot(ctx); ref != nil {
-			pl.Screenshot = ref
-		}
+		pl.ScreenshotURL = h.captureScreenshot(ctx, reqID)
 	}
 	env, eerr := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if eerr != nil {
