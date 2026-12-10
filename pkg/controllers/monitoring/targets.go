@@ -118,7 +118,7 @@ func Targets() []Target {
 					BadStatus:     metav1.ConditionFalse,
 					Level:         channelevents.MonitoringLevelWarning,
 					Category:      "credential",
-					Hint:          "add the tool that uses the identity to AgentClass {name}, or drop its spec.agentIdentity",
+					Hint:          "add the tool that uses the identity to AgentClass {name}; its AgentIdentityInUse message says whether spec.agentIdentity can be dropped instead",
 				},
 			},
 		},

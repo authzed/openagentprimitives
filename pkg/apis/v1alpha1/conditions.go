@@ -330,8 +330,9 @@ const (
 	AgentClassConditionSubagentsPinned = "SubagentsPinned"
 	// AgentClassConditionAgentIdentityInUse is True when spec.agentIdentity is
 	// empty, names an AgentIdentity with no credentials, or something the
-	// class offers draws on it (AgentClassSpec.ConsumesAgentIdentity: an
-	// MCPServer, a ToolBundle, or a SidecarToolbox). False when the class
+	// class offers draws on it (AgentClassSpec.ConsumesAgentIdentity: a
+	// SidecarToolbox, or, outside identityMode userPassthrough, an MCPServer
+	// or a ToolBundle without its own agentIdentity). False when the class
 	// names an AgentIdentity that carries credentials but no tool consumes
 	// them — usually a tool ref dropped from the class while the identity
 	// stayed bound. Purely diagnostic, same as CapabilitiesValid: does NOT

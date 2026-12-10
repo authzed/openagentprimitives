@@ -42,7 +42,32 @@ func agentIdentityUnusedProblem(ctx context.Context, reader client.Reader, ac *s
 		names = append(names, c.Name)
 	}
 	return spiceboxv1alpha1.ReasonAgentIdentityUnused, fmt.Sprintf(
-		"spec.agentIdentity %q carries credential(s) %s, but the class offers no MCPServer, ToolBundle, or SidecarToolbox that uses them — "+
-			"add the tool that needs them, or drop spec.agentIdentity",
-		ac.Spec.AgentIdentity, strings.Join(names, ", ")), nil
+		"spec.agentIdentity %q carries credential(s) %s, but %s — %s",
+		ac.Spec.AgentIdentity, strings.Join(names, ", "), whyUnused(&ac.Spec), unusedAdvice(&ac.Spec)), nil
+}
+
+// whyUnused says why no tool draws on the class identity, mirroring the
+// branches of AgentClassSpec.ConsumesAgentIdentity, so the message names the
+// actual cause rather than implying the class has no tools at all.
+func whyUnused(spec *spiceboxv1alpha1.AgentClassSpec) string {
+	switch {
+	case spec.IdentityMode == spiceboxv1alpha1.IdentityModeUserPassthrough && (len(spec.MCPServers) > 0 || len(spec.ToolBundles) > 0):
+		return "under identityMode userPassthrough its MCPServers and ToolBundles use the session user's credentials, and it offers no SidecarToolbox"
+	case len(spec.ToolBundles) > 0:
+		return "every ToolBundle names its own agentIdentity, and the class offers no MCPServer or SidecarToolbox"
+	default:
+		return "the class offers no MCPServer, ToolBundle, or SidecarToolbox that uses them"
+	}
+}
+
+// unusedAdvice is the fix to suggest. identityMode ask|dynamic requires
+// spec.agentIdentity (CEL on AgentClassSpec), so dropping it is not advice
+// the apiserver would accept there.
+func unusedAdvice(spec *spiceboxv1alpha1.AgentClassSpec) string {
+	switch spec.IdentityMode {
+	case spiceboxv1alpha1.IdentityModeAsk, spiceboxv1alpha1.IdentityModeDynamic:
+		return fmt.Sprintf("add the tool that needs them; identityMode %s requires spec.agentIdentity, so to drop it, change identityMode first", spec.IdentityMode)
+	default:
+		return "add the tool that needs them, or drop spec.agentIdentity"
+	}
 }

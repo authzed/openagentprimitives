@@ -1945,14 +1945,38 @@ func (s *AgentClassSpec) ResolvesCredentialsInRunner() bool {
 }
 
 // ConsumesAgentIdentity reports whether anything this class offers draws a
-// credential from its AgentIdentity: the runner-side tools of
-// ResolvesCredentialsInRunner, plus SidecarToolboxes, whose upstream
-// credential the controller resolves from the same identity.
+// credential from its class-level AgentIdentity:
+//
+//   - SidecarToolboxes, always: the controller resolves a sidecar's upstream
+//     credential from the class identity in every identityMode.
+//   - MCPServers, unless identityMode is userPassthrough, where they resolve
+//     against the session user's identity instead.
+//   - A ToolBundle that names no agentIdentity of its own, under the same
+//     userPassthrough exception. A bundle naming its own identity never
+//     touches the class one.
+//
+// It feeds only the diagnostic AgentIdentityInUse condition and gates
+// nothing. It is deliberately NOT ResolvesCredentialsInRunner, which decides
+// the runner's read and the Role grant and stays the coarser, safe superset.
 func (s *AgentClassSpec) ConsumesAgentIdentity() bool {
 	if s == nil {
 		return false
 	}
-	return s.ResolvesCredentialsInRunner() || len(s.SidecarToolboxes) > 0
+	if len(s.SidecarToolboxes) > 0 {
+		return true
+	}
+	if s.IdentityMode == IdentityModeUserPassthrough {
+		return false
+	}
+	if len(s.MCPServers) > 0 {
+		return true
+	}
+	for _, b := range s.ToolBundles {
+		if b.AgentIdentity == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // rosterPinRE matches the one pin form a roster entry may carry. Anything
