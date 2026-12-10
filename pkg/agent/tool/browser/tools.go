@@ -596,7 +596,7 @@ func (t *browserTool) read(ctx context.Context, pageNum int, ref string) agentto
 			}
 			startBackend = e.backendNodeID
 		}
-		lines, refs, e := snapshot(c, startBackend, t.sess.blankedSet())
+		lines, refs, e := snapshot(c, startBackend, t.sess.snapValues())
 		if e != nil {
 			return e
 		}
@@ -625,7 +625,7 @@ func (t *browserTool) find(ctx context.Context, text string) agenttool.Result {
 	}
 	var out agenttool.Result
 	runErr := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-		lines, refs, e := snapshot(c, 0, t.sess.blankedSet())
+		lines, refs, e := snapshot(c, 0, t.sess.snapValues())
 		if e != nil {
 			return e
 		}
@@ -865,7 +865,7 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	for {
 		var found bool
 		if e := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-			lines, refs, se := snapshot(c, 0, t.sess.blankedSet())
+			lines, refs, se := snapshot(c, 0, t.sess.snapValues())
 			if se != nil {
 				return se
 			}
@@ -988,9 +988,12 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	}
 
 	// Record the field for C5's blanking pass IFF a credential actually landed in
-	// it. A plain-text type (no placeholder) leaves nothing to blank.
+	// it. A plain-text type (no placeholder) leaves nothing to blank, and is
+	// the agent's own entry, which a snapshot may show back to it.
 	if kinds.any() {
 		t.sess.markBlanked(backendNodeID)
+	} else {
+		t.sess.markAgentTyped(backendNodeID)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))
 }
@@ -1127,6 +1130,8 @@ func (t *browserTool) selectOption(ctx context.Context, ref, option string) agen
 			out = errResult("select failed: ref %s is not a <select>, or has no option matching %q", ref, option)
 			return nil
 		}
+		// The agent chose this option, so a snapshot may show it.
+		t.sess.markAgentTyped(e.backendNodeID)
 		t.sess.clearRefs()
 		out = okResult(fmt.Sprintf("selected %q on ref %s", option, ref))
 		return nil
