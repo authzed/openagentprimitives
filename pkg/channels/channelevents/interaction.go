@@ -306,6 +306,22 @@ type InteractionRequestPayload struct {
 	// Details is the category's opaque side-band payload (tool_approval puts
 	// ToolApprovalDetails here). Never rendered as copy by a surface.
 	Details json.RawMessage `json:"details,omitempty"`
+	// ScreenshotURL, when set, is the link to a REDACTED screenshot of the page
+	// a browser-originated request is about (an acting approval, a sign-in
+	// step). It is PRIVATE DETAIL, like Details: a surface places it only on a
+	// private rendering of the request (channelinteractions.PrivateScreenshotLink),
+	// never on anything a whole channel can see, and never on the resolution.
+	//
+	// It names the request, not the image: the URL is webd's
+	// InteractionScreenshotPath with this request's session and requestRef, and
+	// carries no artifact id, render name or token. The image is served only to
+	// a signed-in person who could decide THIS request, checked when the link
+	// is opened; to anyone else, and to a client that is not signed in, the
+	// response is identical to "not found". So the link is safe to hold and
+	// useless to forward. Empty for every non-browser request. Never delivered
+	// to the model.
+	// +optional
+	ScreenshotURL string `json:"screenshotUrl,omitempty"`
 	// Resources names the source resources whose #owner may decide a
 	// DecideResourceOwners interaction (tool_call → resource#owner, info_leakage
 	// → data#owner). Empty ⇒ the session approve-set decides. Persisted onto the

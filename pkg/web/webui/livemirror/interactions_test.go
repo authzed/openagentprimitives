@@ -91,3 +91,23 @@ func TestReadHistoryReplaysApprovalBetweenMessages(t *testing.T) {
 	require.Equal(t, at.Add(time.Second), result.Timeline[1].CreatedAt)
 	require.Equal(t, "Done", result.Timeline[2].Text)
 }
+
+func TestReplayInteractionHoldsTheScreenshotLinkOffTheCard(t *testing.T) {
+	now := time.Now().UTC()
+	source := channelevents.SessionRef{Namespace: "demo", Name: "child"}
+	link := channelevents.InteractionScreenshotURL("https://webd.example", source, "review")
+	request := channelevents.InteractionRequestPayload{AgentSessionRef: source, Category: "plan_phase", RequestRef: "review", Lead: "Approve this plan",
+		Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceApprovers,
+			Approvers: []channelevents.ExternalIdentity{{Kind: "email", ExternalID: "owner@example.test", Email: "owner@example.test"}}},
+		ScreenshotURL: link}
+	raw, err := json.Marshal(interactionhistory.Content{Source: source, SourceUID: "child-uid", At: now, Request: &request})
+	require.NoError(t, err)
+	items, err := replayInteractions([]memory.Entry{{Kind: interactionhistory.KindName, Content: raw, Provenance: &memory.Provenance{Publisher: "system:channelsd"}}})
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Empty(t, items[0].InteractionRequest.ScreenshotURL, "the card every reader is served carries no link")
+	require.Equal(t, link, items[0].ScreenshotURL, "the link is held for a surface that checks each viewer")
+	served, err := json.Marshal(items)
+	require.NoError(t, err)
+	require.NotContains(t, string(served), "interaction-screenshot", "nothing serialized carries the link")
+}

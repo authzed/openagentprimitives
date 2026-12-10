@@ -22,6 +22,7 @@ import type {
   InteractionItem,
   InteractionRequestInner,
 } from "./types";
+import { INTERACTION_SCREENSHOT_PATH } from "./types";
 
 // outcomeIcon maps an InteractionAppliedInner.outcome (channelevents.Outcome*)
 // to its resolved-state glyph, mirroring MessageList's planItemIcon. Unknown
@@ -309,6 +310,25 @@ function anyExternal(fields: InteractionField[] | undefined): boolean {
   return (fields ?? []).some((f) => walk(f.items));
 }
 
+// screenshotLink returns the payload's screenshot URL only when it is an
+// http(s) link to webd's interaction-screenshot route, else "". The payload is
+// publisher-authored; this keeps any other URL off the card.
+export function screenshotLink(raw: string | undefined): string {
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    // This page is served by webd, so webd's configured address is this
+    // page's origin: a link on any other origin (scheme, host or port) is not
+    // shown.
+    if (u.origin === window.location.origin && u.pathname === INTERACTION_SCREENSHOT_PATH) {
+      return u.toString();
+    }
+  } catch {
+    // not a URL
+  }
+  return "";
+}
+
 // InteractionCard renders one channelevents interaction prompt: the generic
 // request/applied envelope that replaced the per-prompt-type kind families
 // (tool approval, credential link, info leakage, identity choice, ...).
@@ -489,6 +509,25 @@ export function InteractionCard(props: {
           </details>
         </>
       ) : <CardExcerpt excerpt={request.excerpt} />}
+
+      {screenshotLink(request.screenshotUrl) && (
+        // A LINK, never an <img>: the screenshot is private detail that opens
+        // only for someone who could decide this request, and an inline image
+        // would make every participant's browser fetch it (and render a broken
+        // image for each one refused). webd checks standing when it is opened.
+        <div className="text-xs leading-snug">
+          <a
+            href={screenshotLink(request.screenshotUrl)}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerPolicy="no-referrer"
+            className="underline text-muted-foreground hover:text-foreground"
+          >
+            View the page screenshot
+          </a>{" "}
+          <span className="text-muted-foreground">(opens for people who can decide this request)</span>
+        </div>
+      )}
 
       {!!request.consents?.length && (
         <details className="text-xs leading-snug">

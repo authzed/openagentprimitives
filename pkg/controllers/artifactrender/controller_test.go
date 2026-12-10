@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -197,4 +199,31 @@ func bigBytes(n int) []byte {
 func seedStore(s *blobstore.Store, content string) artifactstore.Ref {
 	ref, _ := s.Put(context.Background(), "test", strings.NewReader(content))
 	return ref
+}
+
+// An interaction screenshot's render holds only a reference to its bytes; the
+// finalizer — which runs when the render's owning AgentSession is deleted —
+// removes both the stored screenshot and the rendered copy.
+func TestReconcile_FinalizerDeletesAnInteractionScreenshotsStoredBytes(t *testing.T) {
+	scheme := testfixtures.NewScheme(t)
+	store := blobstore.NewMem()
+	ctx := context.Background()
+	payloadRef, err := store.Put(ctx, artifacts.InteractionScreenshotKey("default", "s", "id-1"), strings.NewReader("\x89PNG\r\n\x1a\nPIXELS"))
+	require.NoError(t, err)
+	outRef := seedStore(store, "rendered copy")
+	now := metav1.Now()
+	cr := artifacts.NewInteractionScreenshotRender("default", "s", "uid-s", "req-1", "artifact-1", string(payloadRef))
+	cr.Finalizers = []string{spiceboxv1alpha1.FinalizerArtifactRender}
+	cr.DeletionTimestamp = &now
+	cr.Status = spiceboxv1alpha1.ArtifactRenderStatus{Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputRef: string(outRef)}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr).WithStatusSubresource(cr).Build()
+	r := &artifactrender.Reconciler{Client: c, Store: store, MaxOutputAbsolute: 10 << 20}
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: "default"}})
+	require.NoError(t, err)
+
+	for _, ref := range []artifactstore.Ref{payloadRef, outRef} {
+		exists, err := store.Exists(ctx, ref)
+		require.NoError(t, err)
+		assert.False(t, exists, "%s must be deleted with the render", ref)
+	}
 }

@@ -224,7 +224,7 @@ func sessionMessagesHandler(d Deps, reg *Registry) http.Handler {
 			writeError(d.Logger(), w, http.StatusInternalServerError, "failed to load conversation history")
 			return
 		}
-		writeJSON(d.Logger(), w, http.StatusOK, messagesResponse{Timeline: items})
+		writeJSON(d.Logger(), w, http.StatusOK, messagesResponse{Timeline: withViewerScreenshots(r.Context(), d, items, subject)})
 	})
 }
 
@@ -512,6 +512,7 @@ func wsHandler(d Deps, reg *Registry) http.Handler {
 
 		ref := browser.SessionRef{Namespace: key.Namespace, Name: key.Name}
 		sink := newWSSink(conn, d.Logger(), ref)
+		sink.subject = subject
 		entry, err := reg.Attach(r.Context(), key, subject, sink)
 		if err != nil {
 			// Torn down (or vanished) between the pre-upgrade authorize check

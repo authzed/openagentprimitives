@@ -448,6 +448,21 @@ export interface InteractionRequestInner {
   audience: { scope: string };
   expiresAt?: string;
   interruptible?: boolean;
+  // screenshotUrl, when set, links to the redacted page screenshot taken when
+  // a browser action raised this request (channelevents.
+  // InteractionRequestPayload.ScreenshotURL). It names the request, not the
+  // image, and carries no credential: webd opens it only for someone who
+  // could decide the request, and answers everyone else "not found".
+  screenshotUrl?: string;
+}
+
+// InteractionScreenshotPayload is the server's per-viewer offer of a request's
+// screenshot link (chat's interactionScreenshotMsg). It is sent only to a tab
+// whose viewer could decide the request; the shared interaction_request frame
+// never carries the link.
+export interface InteractionScreenshotPayload {
+  requestRef: string;
+  url: string;
 }
 
 // InteractionRequestPayload mirrors builtin.MsgInteractionRequest
@@ -543,6 +558,7 @@ export type ChatFrame =
   | { type: "interaction_request"; session: SessionRef; payload: InteractionRequestPayload }
   | { type: "interaction_applied"; session: SessionRef; payload: InteractionAppliedPayload }
   | { type: "interaction_decision_rejected"; session: SessionRef; payload: InteractionDecisionRejectedPayload }
+  | { type: "interaction_screenshot"; session: SessionRef; payload: InteractionScreenshotPayload }
   | { type: "tool_session_event"; session: SessionRef; payload: ToolSessionEventPayload }
   | { type: "tool_session_delta"; session: SessionRef; payload: ToolSessionDeltaPayload }
   | { type: string; session: SessionRef; payload?: unknown };
@@ -656,3 +672,7 @@ export interface SessionNotice {
   // nextStep is what the user can DO, absent when there is nothing but wait.
   nextStep?: string;
 }
+
+// INTERACTION_SCREENSHOT_PATH is webd's interaction screenshot route
+// (channelevents.InteractionScreenshotPath).
+export const INTERACTION_SCREENSHOT_PATH = "/interaction-screenshot";

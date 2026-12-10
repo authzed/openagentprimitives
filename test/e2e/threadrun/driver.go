@@ -58,6 +58,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/plangateaudit"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/pttag"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/userpreference"
+	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 	blobstore "github.com/authzed/openagentprimitives/pkg/platform/artifactstore/blob"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
@@ -496,6 +497,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// wantSessionPhaseFor is "" and this is a no-op.
 	checkSessionPhase(t, h, b)
 	checkApprovalPromptCount(t, h, b)
+	checkApprovalScreenshotAttached(t, h, b)
 	checkSystemPrompt(t, h, b)
 	checkTriggerStatus(t, h, b)
 	checkChannelPosts(t, h, b)
@@ -1594,6 +1596,52 @@ func checkApprovalPromptCount(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 	}
 	assert.Len(t, h.PublishedApprovalPrompts(), *b.Assert.ApprovalPrompts,
 		"published interaction approval prompts")
+}
+
+// checkApprovalScreenshotAttached asserts that at least one published
+// interaction approval prompt carries a screenshot link naming its own request
+// (InteractionRequestPayload.ScreenshotURL), as delivered to the channel after
+// the relay placed private detail, AND that the runner stored a screenshot
+// render for exactly that request of this session — the render webd's
+// /interaction-screenshot route serves. This reads the recorded PAYLOAD and the
+// stored render, not the reply: a scripted turn says the same words whether or
+// not the screenshot was taken.
+func checkApprovalScreenshotAttached(t *testing.T, h *e2e.Harness, b bt.Bundle) {
+	t.Helper()
+	if !b.Assert.ApprovalScreenshotAttached {
+		return
+	}
+	ns, name := h.SessionRef()
+	prompts := h.PublishedApprovalPrompts()
+	var withLink []channelevents.InteractionRequestPayload
+	for _, p := range prompts {
+		if p.Payload.ScreenshotURL == "" {
+			continue
+		}
+		assert.True(t, channelevents.ScreenshotURLNames(p.Payload.ScreenshotURL, p.Payload.AgentSessionRef, p.Payload.RequestRef),
+			"a screenshot link must name its own request and nothing else: %q", p.Payload.ScreenshotURL)
+		withLink = append(withLink, p.Payload)
+	}
+	require.NotEmpty(t, withLink,
+		"expected at least one published approval prompt to carry a screenshot link (got %d prompts)", len(prompts))
+	for _, pl := range withLink {
+		var renders spiceboxv1alpha1.ArtifactRenderList
+		require.NoError(t, h.K8s.List(context.Background(), &renders, client.InNamespace(ns),
+			artifacts.InteractionScreenshotSelector(pl.RequestRef)))
+		found := false
+		for i := range renders.Items {
+			if artifacts.IsInteractionScreenshotFor(&renders.Items[i], name, pl.RequestRef) {
+				found = true
+				// The link never names the render: a reader of the card learns
+				// nothing that addresses the image itself.
+				assert.NotContains(t, pl.ScreenshotURL, renders.Items[i].Name,
+					"the screenshot link must not carry the render's name")
+				assert.Empty(t, renders.Items[i].Spec.Payload, "the image bytes never sit in the cluster object")
+				assert.NotEmpty(t, renders.Items[i].Spec.PayloadRef, "only a reference to the artifact store")
+			}
+		}
+		assert.True(t, found, "no screenshot render stored for request %s", pl.RequestRef)
+	}
 }
 
 // checkPlanGate evaluates the plan-gate assertions against the recorded log.

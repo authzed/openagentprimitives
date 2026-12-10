@@ -1280,6 +1280,12 @@ func (h *runnerHost) buildLoginHumanStepPending(ctx context.Context, reqID strin
 		ExpiresAt:       expiresAtPtr(hostNow().Add(h.loginHumanStepTTL())),
 		Interruptible:   true,
 	}
+	// Best-effort redacted screenshot — see buildPlanGatePending's identical
+	// gate; request_human_step is itself a browser tool (D-R3), so the same
+	// host.captureScreenshot closure is set for this ask kind too.
+	if h.captureScreenshot != nil {
+		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields)
+	}
 	env, eerr := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if eerr != nil {
 		return nil, fmt.Errorf("build login_human_step interaction envelope: %w", eerr)
@@ -2333,6 +2339,15 @@ func (h *runnerHost) buildPlanGatePending(
 		if err := memapproval.RecordRequest(ctx, h.l.Mem, scope, reqID, memapproval.Request{RequestID: reqID, Details: pl.Details}); err != nil {
 			return nil, fmt.Errorf("record plan consent details: %w", err)
 		}
+	}
+	// Best-effort redacted screenshot: h.captureScreenshot is set ONLY when
+	// THIS call's tool implements browser.ScreenshotProvider with a live
+	// capturer (D-R3, see executeToolContained), so a non-browser plan_phase
+	// ask leaves it nil and never attempts a capture. Any capture/store
+	// failure already returned nil (logged at the closure) — only attach when
+	// non-nil.
+	if h.captureScreenshot != nil {
+		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields)
 	}
 	env, eerr := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if eerr != nil {
@@ -3527,4 +3542,15 @@ func resourceDisplayLabel(displays map[string]plangate.ResourceDisplay, resource
 		return ""
 	}
 	return plangate.DeriveLabel(d.Label, resourceID)
+}
+
+// withScreenshot runs a browser ask's screenshot capture and returns the link
+// to carry, or no link and fields extended with a note that no screenshot is
+// available.
+func withScreenshot(ctx context.Context, capture func(context.Context, string) (string, string), reqID string, fields []channelevents.InteractionField) (string, []channelevents.InteractionField) {
+	link, unavailable := capture(ctx, reqID)
+	if link == "" && unavailable != "" {
+		fields = append(fields, channelevents.InteractionField{Label: screenshotUnavailableLabel, Value: unavailable})
+	}
+	return link, fields
 }

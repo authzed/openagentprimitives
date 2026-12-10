@@ -2135,6 +2135,33 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// reaches the provider natively could never pass.
 		ArtifactReader: env.ArtifactReader,
 
+		// Client mirrors internal/cmd/runner/main.go's identical field: the real
+		// manager-cached client over this test's envtest apiserver (f.K8s, the
+		// SAME client the placeholder-pod and RunnerEnv.Client wiring above
+		// already use). Wiring it here is scoped to exactly one consumer this
+		// harness previously left dark: browser_screenshot.go's
+		// storeScreenshotArtifact, which fails closed ("no k8s client wired")
+		// and ships every browser approval/human-step card text-only without
+		// it. It does NOT also turn on applyUIResource's widget-persistence
+		// path (loop.go's uiResourceDeps{Client: l.Client, Artifacts:
+		// l.Artifacts, ...}) — that path gates on BOTH deps.Client AND
+		// deps.Artifacts being non-nil, and Artifacts is deliberately left
+		// unset below, so every other e2e scenario's widget behavior is
+		// unchanged by this field. nil only for a factory built directly in a
+		// unit test with no K8s set (f.K8s itself defaults to nil there),
+		// which is exactly today's pre-existing fallback.
+		Client: f.K8s,
+
+		// WebdBaseURL lets a browser ask's screenshot be taken and linked, as
+		// in production; the same placeholder host sender_resolver.go uses.
+		WebdBaseURL: func() string { return "https://webd.example.invalid" },
+
+		// ScreenshotStore stands in for the operator's write-only route with
+		// the same store-and-record step it runs, over this scenario's
+		// artifact store. nil when no scenario installed one: a browser ask
+		// then goes out with a "no screenshot" note, as in production.
+		ScreenshotStore: f.screenshotStore(),
+
 		// LabelStore is the same instance threaded into every MCPTool
 		// in buildMCPTools above. The Loop's approval-emit path
 		// snapshots it into the outbound ToolApprovalRequestPayload.
@@ -4360,4 +4387,24 @@ func (f *InProcessRunnerFactory) subagentSendFunc(sess *spiceboxv1alpha1.AgentSe
 			},
 		)
 	}
+}
+
+// screenshotStore is the in-process stand-in for the operator's
+// /interaction-screenshot route: artifacts.StoreInteractionScreenshot over the
+// scenario's artifact store and API server. nil (a true nil interface) when
+// either is missing.
+func (f *InProcessRunnerFactory) screenshotStore() runner.ScreenshotStore {
+	if f.ArtifactStore == nil || f.K8s == nil {
+		return nil
+	}
+	return inprocessScreenshotStore{k8s: f.K8s, store: f.ArtifactStore}
+}
+
+type inprocessScreenshotStore struct {
+	k8s   client.Client
+	store artifactstore.Store
+}
+
+func (s inprocessScreenshotStore) PutInteractionScreenshot(ctx context.Context, ns, session, requestRef string, png []byte) error {
+	return artifacts.StoreInteractionScreenshot(ctx, s.k8s, s.store, ns, session, requestRef, png)
 }

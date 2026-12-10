@@ -823,6 +823,17 @@ type Assertions struct {
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
 
+	// ApprovalScreenshotAttached asserts that at least one published
+	// interaction approval prompt carries a screenshot link
+	// (InteractionRequestPayload.ScreenshotURL) naming its own request, and
+	// that the runner stored the redacted page screenshot for exactly that
+	// request — what a browser acting-approval or human-step card offers to
+	// the people who can decide it. False (the default) means "do not check";
+	// a scripted reply says the same words whether or not the screenshot was
+	// taken, so this reads the recorded payload and the stored render, not the
+	// transcript.
+	ApprovalScreenshotAttached bool `json:"approvalScreenshotAttached,omitempty"`
+
 	// AgentReplyNotContains is the negative companion, checked against the SAME
 	// per-turn reply, in order: the reply to turn i must NOT contain
 	// AgentReplyNotContains[i]. The only way a bundle can claim a person did not
