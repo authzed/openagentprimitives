@@ -51,6 +51,12 @@ type Session struct {
 	// review records the acting calls reviewed before they run (review.go).
 	review reviewState
 
+	// pressHosts records, per press call's arguments, the hosts NamedArgs
+	// read when those presses were authorized, most recent last. A press takes
+	// the most recent one when it lands. Guarded by pressMu.
+	pressMu    sync.Mutex
+	pressHosts map[string][]string
+
 	// newAllocator creates the chromedp allocator for parent. Overridable only
 	// for tests; production always dials the gate's /json/version with the token.
 	newAllocator func(parent context.Context) (context.Context, context.CancelFunc)
@@ -94,7 +100,8 @@ type Session struct {
 	hold map[string]heldCred
 	// blanked is the set of DOM backend node IDs a credential was typed into,
 	// recorded by the type tool for Phase C Task C5's blanking pass to consume.
-	blanked map[int64]bool
+	blanked    map[int64]bool
+	agentTyped map[int64]bool
 
 	// store persists captured session state (cookies + localStorage) across reap
 	// and wake for a `persistent` toolbox (Task C9). nil for an `ephemeral`
@@ -492,6 +499,34 @@ func (s *Session) clearBlanked() {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 	s.blanked = map[int64]bool{}
+	s.agentTyped = map[int64]bool{}
+}
+
+// markAgentTyped records that the agent itself entered backendNodeID's value
+// as plain text (or chose its option), so a snapshot may show it. Cleared with
+// the blanked set on navigation.
+func (s *Session) markAgentTyped(backendNodeID int64) {
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+	if s.agentTyped == nil {
+		s.agentTyped = map[int64]bool{}
+	}
+	s.agentTyped[backendNodeID] = true
+}
+
+// snapValues returns copies of the blanked and agent-typed sets for a
+// snapshot.
+func (s *Session) snapValues() snapValues {
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+	v := snapValues{blanked: make(map[int64]bool, len(s.blanked)), agentTyped: make(map[int64]bool, len(s.agentTyped))}
+	for id := range s.blanked {
+		v.blanked[id] = true
+	}
+	for id := range s.agentTyped {
+		v.agentTyped[id] = true
+	}
+	return v
 }
 
 // Close tears down the browser connection and its goroutines, and clears the
@@ -522,4 +557,39 @@ func (s *Session) Close() {
 	s.hold = map[string]heldCred{}
 	s.blanked = map[int64]bool{}
 	s.credMu.Unlock()
+}
+
+// maxNotedPresses bounds the hosts remembered per press arguments.
+const maxNotedPresses = 16
+
+func (s *Session) notePressHost(key, host string) {
+	s.pressMu.Lock()
+	defer s.pressMu.Unlock()
+	if s.pressHosts == nil {
+		s.pressHosts = map[string][]string{}
+	}
+	hs := append(s.pressHosts[key], host)
+	if len(hs) > maxNotedPresses {
+		hs = hs[len(hs)-maxNotedPresses:]
+	}
+	s.pressHosts[key] = hs
+}
+
+// takePressHost returns and forgets the most recent host noted for key.
+// noted=false means the call was never authorized through NamedArgs (a direct
+// Execute, as in tests); production dispatch always authorizes through it.
+func (s *Session) takePressHost(key string) (host string, noted bool) {
+	s.pressMu.Lock()
+	defer s.pressMu.Unlock()
+	hs := s.pressHosts[key]
+	if len(hs) == 0 {
+		return "", false
+	}
+	host = hs[len(hs)-1]
+	if len(hs) == 1 {
+		delete(s.pressHosts, key)
+	} else {
+		s.pressHosts[key] = hs[:len(hs)-1]
+	}
+	return host, true
 }

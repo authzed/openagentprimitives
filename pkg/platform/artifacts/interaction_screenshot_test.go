@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -102,4 +103,36 @@ func TestStoreInteractionScreenshot_Refusals(t *testing.T) {
 		assert.Error(t, err)
 		assert.Empty(t, storedKeys(t, store))
 	})
+}
+
+// Two stores for the same request racing each other — both pass the
+// existence check before either creates — must leave exactly one render and
+// one stored image.
+func TestStoreInteractionScreenshot_ConcurrentStoresKeepOne(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		c, store := shotFixture(t, liveSession())
+		var wg sync.WaitGroup
+		errs := make([]error, 8)
+		for j := range errs {
+			wg.Add(1)
+			go func(j int) {
+				defer wg.Done()
+				errs[j] = artifacts.StoreInteractionScreenshot(context.Background(), c, store, "ns", "s", "req-1", []byte(shotPNG))
+			}(j)
+		}
+		wg.Wait()
+		ok := 0
+		for _, err := range errs {
+			if err == nil {
+				ok++
+			} else {
+				assert.ErrorIs(t, err, artifacts.ErrInteractionScreenshotExists)
+			}
+		}
+		assert.Equal(t, 1, ok, "exactly one store wins")
+		var list spiceboxv1alpha1.ArtifactRenderList
+		require.NoError(t, c.List(context.Background(), &list))
+		assert.Len(t, list.Items, 1, "one render")
+		assert.Len(t, storedKeys(t, store), 1, "one stored image; the losers' bytes are deleted")
+	}
 }

@@ -3,8 +3,12 @@ package artifacts
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"path"
 
@@ -27,6 +31,9 @@ const (
 	// LabelInteractionScreenshotRequest selects the renders taken for one
 	// request; its value is the request ref, shortened to fit a label value.
 	LabelInteractionScreenshotRequest = "agentprimitives.authzed.com/interaction-screenshot-request"
+	// AnnotationInteractionScreenshotRequest shares its key with the label on
+	// purpose: a label and an annotation live in separate maps.
+	//
 	// AnnotationInteractionScreenshotRequest is the full request ref, so a
 	// label collision after shortening cannot serve one request's image for
 	// another.
@@ -92,7 +99,7 @@ func InteractionScreenshotKey(ns, session, id string) string {
 // already stored at payloadRef: owned by the session (by UID), marked as the
 // screenshot of requestRef, holding the reference and no bytes.
 func NewInteractionScreenshotRender(ns, session string, sessionUID types.UID, requestRef, artifactID string, payloadRef string) *spiceboxv1alpha1.ArtifactRender {
-	cr := NewRender(RenderName(session), ns, session, sessionUID, artifactID, spiceboxv1alpha1.ArtifactRenderSpec{
+	cr := NewRender(InteractionScreenshotRenderName(session, requestRef), ns, session, sessionUID, artifactID, spiceboxv1alpha1.ArtifactRenderSpec{
 		Kind:       InteractionScreenshotRendererKind,
 		PayloadRef: payloadRef,
 		Filename:   InteractionScreenshotFilename,
@@ -147,7 +154,21 @@ func StoreInteractionScreenshot(ctx context.Context, c client.Client, store arti
 		if derr := store.Delete(ctx, ref); derr != nil {
 			return fmt.Errorf("create render: %w (and deleting the unowned bytes at %s failed: %v)", err, ref, derr)
 		}
+		// The render's name is fixed per request, so a concurrent store of the
+		// same request that got there first shows up here.
+		if apierrors.IsAlreadyExists(err) {
+			return ErrInteractionScreenshotExists
+		}
 		return fmt.Errorf("create render: %w", err)
 	}
 	return nil
+}
+
+// InteractionScreenshotRenderName is the one render name a request's
+// screenshot can have: fixed per (session, request), so two stores of the same
+// request cannot both create one — the second fails with AlreadyExists. The
+// request ref is hashed, because it is not a valid object name.
+func InteractionScreenshotRenderName(session, requestRef string) string {
+	sum := sha256.Sum256([]byte(requestRef))
+	return boundedname.Shorten(renderNamePrefix+session+"-shot-"+hex.EncodeToString(sum[:8]), validation.DNS1123SubdomainMaxLength)
 }

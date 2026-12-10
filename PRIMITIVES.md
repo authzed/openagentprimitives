@@ -139,11 +139,15 @@ MCP servers, validated against a toolspec.
   localStorage after each acting call and on graceful stop into a per-session
   Secret — the one Secret the runner is RBAC-allowed to write, never
   model-visible — and re-injects it when the pod wakes after a reap, so a login
-  survives pod churn (`pkg/agent/tool/browser/capture.go`). Phase D offers a
-  **redacted** page screenshot on the browser asks someone decides — the
-  acting-approval (`web_host#act`) plan-gate ask and `request_human_step`'s
-  confirm/code prompts (the CAPTCHA notice, which nobody decides, carries none):
-  credential-filled fields are painted opaque black
+  survives pod churn (`pkg/agent/tool/browser/capture.go`). The session
+  controller restores the Secret's owner reference if an update drops it, so
+  that state is deleted with the session. Observation shows a text field's value
+  only when the agent typed it as plain text (or chose its option); any other
+  value — restored by the page from that state, remembered, or typed by a person
+  — is hidden. Phase D offers a **redacted** page screenshot on the browser asks
+  someone decides — the acting-approval (`web_host#act`) plan-gate ask and
+  `request_human_step`'s confirm/code prompts (the CAPTCHA notice, which nobody
+  decides, carries none): credential-filled fields are painted opaque black
   (`pkg/agent/tool/browser/screenshot_capture.go` resolves each filled field's
   box via `dom.GetBoxModel` and fails closed on any unresolved box;
   `pkg/agent/tool/browser/screenshot_redact.go` does the pixel paint-over)
@@ -189,7 +193,18 @@ MCP servers, validated against a toolspec.
   and an approval lets that one call run and leaves no grant. The hook records
   what it judged against the call's id, and the browser tool re-reads the target
   inside the same session lock as the action and refuses if the page changed in
-  between.
+  between. Trust model, by design:
+  - a compromised runner can read the bound identities' website logins: its Role
+    grants `get` on exactly those credential Secrets, by name, and nothing
+    wider;
+  - a code a person types for `request_human_step` is authorized by the
+    login-step card alone, by whoever can decide it, and typed into the page the
+    agent named;
+  - who marked a site `unattended` is the API server's authenticated username,
+    so it relies on the cluster's username prefixes (`system:` for system
+    components, `system:serviceaccount:` for service accounts), and a GitOps
+    controller applying the toolbox is recorded as its own service account, not
+    as the person who merged the change.
 - **Binaries:** `internal/cmd/streamclient/` (claims a streaming ToolCall via
   the gateway); tool execution is otherwise driven from `internal/cmd/runner/`
 

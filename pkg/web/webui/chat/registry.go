@@ -285,6 +285,8 @@ func (r *Registry) startRelay() error {
 		// goroutine dispatching this subscription, ahead of the chat user's
 		// own reply.
 		Accept: r.acceptsSession,
+		// A screenshot link is kept only when it points at this webd.
+		WebdBaseURL: r.deps.TrustedOrigin,
 		// KindTurnActivity is a control-plane watchdog signal the relay routes
 		// to OnTurnActivity BEFORE any Sender, so this seam is the only way the
 		// coarse active⇄paused transition reaches the chat UI: it clears the

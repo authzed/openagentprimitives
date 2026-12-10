@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/go-logr/logr"
 
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -29,6 +31,10 @@ import (
 
 // screenshotStandingTimeout bounds one viewer's standing check.
 const screenshotStandingTimeout = 15 * time.Second
+
+// screenshotStandingParallelism bounds how many history cards' standing
+// checks run at once.
+const screenshotStandingParallelism = 8
 
 // interactionScreenshotMsg carries one request's screenshot link to the one tab
 // whose viewer may see it.
@@ -86,7 +92,7 @@ func (e *sessionEntry) offerScreenshot(targets []emitter, req channelevents.Inte
 			continue
 		}
 		go func(t emitter, viewer string) {
-			if link := viewerScreenshotLink(context.Background(), e.screenshotStanding, req, viewer, e.logger); link != "" {
+			if link := viewerScreenshotLink(e.lifetime(), e.screenshotStanding, req, viewer, e.logger); link != "" {
 				t.Emit(interactionScreenshotMsg{Session: ref, RequestRef: req.RequestRef, URL: link})
 			}
 		}(t, vs.viewer())
@@ -98,15 +104,31 @@ func (e *sessionEntry) offerScreenshot(targets []emitter, req channelevents.Inte
 func withViewerScreenshots(ctx context.Context, d Deps, items []timelineEntry, subject string) []timelineEntry {
 	out := make([]timelineEntry, len(items))
 	copy(out, items)
+	var g errgroup.Group
+	g.SetLimit(screenshotStandingParallelism)
 	for i := range out {
 		if out[i].ScreenshotURL == "" || out[i].InteractionRequest == nil {
 			continue
 		}
-		req := *out[i].InteractionRequest
-		req.ScreenshotURL = out[i].ScreenshotURL
-		if link := viewerScreenshotLink(ctx, d.ScreenshotStanding, req, subject, d.Logger()); link != "" {
-			out[i].InteractionRequest = &req
-		}
+		g.Go(func() error {
+			req := *out[i].InteractionRequest
+			req.ScreenshotURL = out[i].ScreenshotURL
+			if link := viewerScreenshotLink(ctx, d.ScreenshotStanding, req, subject, d.Logger()); link != "" {
+				out[i].InteractionRequest = &req
+			}
+			return nil
+		})
 	}
+	// Every check reports its own failure and hides its link; nothing is
+	// returned to wait on.
+	_ = g.Wait()
 	return out
+}
+
+// lifetime is the context work started by the entry runs under.
+func (e *sessionEntry) lifetime() context.Context {
+	if e.ctx != nil {
+		return e.ctx
+	}
+	return context.Background()
 }

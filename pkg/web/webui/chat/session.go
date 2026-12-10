@@ -151,6 +151,11 @@ type sessionEntry struct {
 	// shows nobody a link.
 	screenshotStanding standingFunc
 
+	// ctx lives as long as the session's wiring: stop cancels it. Work the
+	// entry starts on its own goroutines (a viewer's standing check) runs
+	// under it. nil (a test entry) means context.Background.
+	ctx context.Context
+
 	// mu guards sinks/lastActivity/torndown together so attach-vs-teardown
 	// (and detach-vs-teardown) can never race: a session that has already
 	// been marked torndown can never gain a new sink, and a sink can never
@@ -440,6 +445,7 @@ func wireSessionEntry(
 	sessCtx, cancel := context.WithCancel(context.Background())
 	entry.listener = &boundListener{l: host.Listener(), ns: ns, sessionName: sessionName}
 	entry.stop = cancel
+	entry.ctx = sessCtx
 	entry.deleteK8s = func(ctx context.Context) {
 		deleteChatK8sObjects(ctx, d, sess, ch, creds)
 	}

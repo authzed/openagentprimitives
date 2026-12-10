@@ -1220,7 +1220,7 @@ describe("ChatView — websocket frame rendering", () => {
   it("shows the screenshot link only once this tab is offered it, and keeps it across a re-published request", async () => {
     await sendFirstMessage();
     const S = { namespace: NS, name: NAME };
-    const url = "https://webd.example/interaction-screenshot?request=req-shot&session=ns%2Fs";
+    const url = `${window.location.origin}/interaction-screenshot?request=req-shot&session=ns%2Fs`;
     const request = {
       type: "interaction_request" as const,
       session: S,

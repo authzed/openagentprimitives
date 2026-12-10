@@ -151,9 +151,16 @@ func (f *credFiller) resolve(ctx context.Context, pageHost string, inputIsPasswo
 	}
 
 	// Rule 2: the host must have a catalog entry in THIS toolbox's identity.
-	entry, ok := f.catalogEntryFor(host)
+	entry, covering, ok := f.catalogEntryFor(host)
 	if !ok {
 		return "", "", fmt.Errorf("no stored login for host %q in this browser toolbox", host)
+	}
+	// And the page must be covered by the very host rule that supplies the
+	// login, with its Exact flag: a login stored for exactly bank.com is not
+	// typed on statements.bank.com just because the placeholder names
+	// bank.com, a parent of the page's host.
+	if !browserpolicy.Match(covering, pageHost) {
+		return "", "", fmt.Errorf("the stored login for %q does not cover the current page host", host)
 	}
 
 	// Rule 3: a password may only land in a type=password input.
@@ -191,20 +198,22 @@ func (f *credFiller) resolve(ctx context.Context, pageHost string, inputIsPasswo
 }
 
 // catalogEntryFor returns the catalog entry whose hosts cover host (via the same
-// suffix-by-label match the egress policy uses), and whether one was found.
-func (f *credFiller) catalogEntryFor(host string) (spiceboxv1alpha1.BrowserLoginRef, bool) {
+// suffix-by-label match the egress policy uses), the host rule that covered it,
+// and whether one was found.
+func (f *credFiller) catalogEntryFor(host string) (spiceboxv1alpha1.BrowserLoginRef, browserpolicy.Site, bool) {
 	for _, e := range f.catalog {
 		for _, h := range e.Hosts {
 			ch, err := browserpolicy.CanonicalHost(h.Host)
 			if err != nil {
 				continue
 			}
-			if browserpolicy.Match(browserpolicy.Site{Host: ch, Exact: h.Exact}, host) {
-				return e, true
+			site := browserpolicy.Site{Host: ch, Exact: h.Exact}
+			if browserpolicy.Match(site, host) {
+				return e, site, true
 			}
 		}
 	}
-	return spiceboxv1alpha1.BrowserLoginRef{}, false
+	return spiceboxv1alpha1.BrowserLoginRef{}, browserpolicy.Site{}, false
 }
 
 // credentialFor returns host's credential from the §5.3 hold, Fetching it (once)

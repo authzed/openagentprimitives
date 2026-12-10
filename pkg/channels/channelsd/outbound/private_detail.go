@@ -22,7 +22,12 @@ import (
 //
 // A payload that does not decode is returned unchanged; every sender rejects it
 // for the same reason, so it is never rendered.
-func placePrivateDetail(env channelevents.Envelope, logger logr.Logger) channelevents.Envelope {
+//
+// The link must also be served by webd itself: webdBase is webd's external
+// address, and a link on any other scheme or host — or any link at all when
+// that address is unknown — is removed here, so no surface or record ever
+// carries a link pointing somewhere else.
+func placePrivateDetail(env channelevents.Envelope, webdBase func() string, logger logr.Logger) channelevents.Envelope {
 	if env.Kind != channelevents.KindInteractionRequest {
 		return env
 	}
@@ -33,6 +38,9 @@ func placePrivateDetail(env channelevents.Envelope, logger logr.Logger) channele
 		return env
 	}
 	allowed := channelinteractions.PrivateScreenshotLink(pl)
+	if allowed != "" && (webdBase == nil || !channelevents.ScreenshotURLOnWebd(allowed, webdBase())) {
+		allowed = ""
+	}
 	if allowed == pl.ScreenshotURL {
 		return env
 	}

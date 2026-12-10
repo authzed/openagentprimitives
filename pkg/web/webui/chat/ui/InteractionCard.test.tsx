@@ -682,9 +682,13 @@ describe("InteractionCard resolved-state collapsing", () => {
 });
 
 describe("screenshotLink", () => {
+  // The chat is served by webd itself, so a screenshot link is good only on
+  // the page's own origin.
+  const here = window.location.origin;
   it.each([
-    ["https://webd.example/interaction-screenshot?request=r1&session=ns%2Fs", true],
-    ["http://localhost:8080/interaction-screenshot?request=r1&session=ns%2Fs", true],
+    [`${here}/interaction-screenshot?request=r1&session=ns%2Fs`, true],
+    ["https://evil.example/interaction-screenshot?request=r1&session=ns%2Fs", false],
+    ["http://webd.example:8080/interaction-screenshot?request=r1&session=ns%2Fs", false],
     ["javascript:alert(1)//interaction-screenshot", false],
     ["https://evil.example/elsewhere?request=r1", false],
     ["/interaction-screenshot?request=r1", false],
@@ -696,7 +700,7 @@ describe("screenshotLink", () => {
 });
 
 describe("InteractionCard screenshot link", () => {
-  const url = "https://webd.example/interaction-screenshot?request=req-1&session=default%2Fsess-1";
+  const url = `${window.location.origin}/interaction-screenshot?request=req-1&session=default%2Fsess-1`;
 
   it("renders the screenshot as a link that sends no referrer, never as an image", () => {
     const { container } = render(
