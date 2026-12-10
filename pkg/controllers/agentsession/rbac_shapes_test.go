@@ -1,6 +1,7 @@
 package agentsession_test
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
@@ -131,6 +132,19 @@ func inlineClass() *spiceboxv1alpha1.AgentClass {
 			SystemPrompt: spiceboxv1alpha1.PromptSource{Inline: "you are an agent"},
 		},
 	}
+}
+
+// bundleClass is inlineClass with one ToolBundle per given identity name (an
+// empty name is a bundle that inherits the class identity) under identityMode.
+func bundleClass(identityMode string, bundleIdentities ...string) *spiceboxv1alpha1.AgentClass {
+	ac := inlineClass()
+	ac.Spec.IdentityMode = identityMode
+	for i, id := range bundleIdentities {
+		ac.Spec.ToolBundles = append(ac.Spec.ToolBundles, spiceboxv1alpha1.ToolBundle{
+			Name: fmt.Sprintf("bundle-%d", i), Class: "sandbox-class", AgentIdentity: id,
+		})
+	}
+	return ac
 }
 
 // TestBuildRunnerRBACRuleSetPerSessionShape enumerates the session shapes the
@@ -294,6 +308,49 @@ func TestBuildRunnerRBACRuleSetPerSessionShape(t *testing.T) {
 			extra: []string{
 				wantRule(rbacShapesGroup, "agentidentities", []string{"tool-identity"}, "get"),
 			},
+		},
+		{
+			name: "class names no identity, one bundle names its own: that identity is pinned, and no Secret",
+			sess: shapeSession(nil, nil),
+			ac:   bundleClass("", "bundle-id"),
+			extra: []string{
+				wantRule(rbacShapesGroup, "agentidentities", []string{"bundle-id"}, "get"),
+			},
+		},
+		{
+			name:                 "bundles override the class identity: one rule, every name once, sorted",
+			sess:                 shapeSession(nil, nil),
+			ac:                   bundleClass("", "zeta-id", "", "alpha-id", "zeta-id", "tool-identity"),
+			mcpAgentIdentityName: "tool-identity",
+			mcpSecretNames:       []string{"cred-a"},
+			extra: []string{
+				wantRule(rbacShapesGroup, "agentidentities", []string{"alpha-id", "tool-identity", "zeta-id"}, "get"),
+				// Only the class identity's Secrets: the runner never reads a
+				// bundle identity's credential values.
+				wantRule("", "secrets", []string{"cred-a"}, "get"),
+			},
+		},
+		{
+			name: "userPassthrough class: a bundle's identity is never read, so it is not pinned",
+			sess: shapeSession(nil, nil),
+			ac:   bundleClass(spiceboxv1alpha1.IdentityModeUserPassthrough, "bundle-id"),
+		},
+		{
+			name: "ask class before the choice: the runner boots as the agent, so the bundle identity is pinned",
+			sess: shapeSession(nil, nil),
+			ac:   bundleClass(spiceboxv1alpha1.IdentityModeAsk, "bundle-id"),
+			extra: []string{
+				wantRule(rbacShapesGroup, "agentidentities", []string{"bundle-id"}, "get"),
+			},
+		},
+		{
+			name: "ask class resolved to userPassthrough: the bundle identity is no longer pinned",
+			sess: func() *spiceboxv1alpha1.AgentSession {
+				s := shapeSession(nil, nil)
+				s.Status.EffectiveIdentityMode = spiceboxv1alpha1.IdentityModeUserPassthrough
+				return s
+			}(),
+			ac: bundleClass(spiceboxv1alpha1.IdentityModeAsk, "bundle-id"),
 		},
 		{
 			name: "class binds a WorkspaceSource: batch/jobs is granted",

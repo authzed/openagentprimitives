@@ -113,6 +113,13 @@ func Targets() []Target {
 					Level:         channelevents.MonitoringLevelWarning,
 					Category:      "reconcile",
 				},
+				{
+					ConditionType: spiceboxv1alpha1.AgentClassConditionAgentIdentityInUse,
+					BadStatus:     metav1.ConditionFalse,
+					Level:         channelevents.MonitoringLevelWarning,
+					Category:      "credential",
+					Hint:          "add the tool that uses the identity to AgentClass {name}; its AgentIdentityInUse message says whether spec.agentIdentity can be dropped instead",
+				},
 			},
 		},
 		{
