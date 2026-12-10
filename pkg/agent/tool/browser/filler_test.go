@@ -231,3 +231,24 @@ func TestFillGrammarParsesMixedText(t *testing.T) {
 	assert.True(t, strings.HasPrefix(got, "login: "))
 	assert.True(t, strings.HasSuffix(got, " !"))
 }
+
+// TestFillExactCatalogEntryRefusesASubdomainPage: a login stored for exactly
+// bank.example is never typed on a subdomain of it, even though the
+// placeholder's own host (bank.example) is a parent of the page's host. The
+// page must be covered by the catalog entry that supplies the login, with that
+// entry's Exact flag.
+func TestFillExactCatalogEntryRefusesASubdomainPage(t *testing.T) {
+	ff := &fakeFetcher{}
+	f := newCredFiller(&Session{}, []spiceboxv1alpha1.BrowserLoginRef{{
+		ID: "login-bank", Label: "Bank",
+		Hosts: []spiceboxv1alpha1.BrowserLoginHost{{Host: "bank.example", Exact: true}},
+	}}, ff.fetch())
+
+	_, _, err := f.Fill(context.Background(), "statements.bank.example", true, "{{login.bank.example.password}}")
+	require.Error(t, err, "an exact login must not be typed on a subdomain page")
+	assert.Equal(t, 0, ff.fetches, "refused before any fetch")
+
+	got, _, err := f.Fill(context.Background(), "bank.example", true, "{{login.bank.example.password}}")
+	require.NoError(t, err, "the exact host itself is still filled")
+	assert.Equal(t, stubPassword, got)
+}
