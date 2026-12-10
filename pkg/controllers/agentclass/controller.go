@@ -1415,6 +1415,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			"agentclass", ac.Namespace+"/"+ac.Name)
 	}
 
+	// A named member that pinned delegation will refuse: settings require a
+	// digest pin and the spec.subagents entry carries none. Unlike a selector
+	// match, the member stays on status.resolvedSubagents: the author wrote
+	// the entry and fixes it by adding a pin, so the gap is said out loud
+	// here, not hidden. Purely diagnostic, same posture as the two above.
+	if reason, msg := subagentsPinnedProblem(&ac, requirePins); reason == "" {
+		conditions.SetTrue(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSubagentsPinned, spiceboxv1alpha1.ReasonSubagentsPinned)
+	} else {
+		conditions.SetFalse(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSubagentsPinned, reason, msg)
+		log.FromContext(ctx).Info("agentclass names subagents without a digest pin while settings require digest-pinned delegation; delegation to them is refused (graceful, not blocking readiness)",
+			"agentclass", ac.Namespace+"/"+ac.Name, "subagents", ac.Spec.Subagents)
+	}
+
 	// All references resolve.
 	ac.Status.ObservedGeneration = ac.Generation
 	conditions.SetTrue(&ac, &ac.Status.Conditions,

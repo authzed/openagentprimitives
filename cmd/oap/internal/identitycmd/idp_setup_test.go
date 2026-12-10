@@ -346,6 +346,95 @@ func TestIdpSetup_ReSetup_KeepsExistingSecret(t *testing.T) {
 	assert.Equal(t, []string{"example.com"}, gotCR.Spec.AllowedEmailDomains, "kept domains must be unchanged")
 }
 
+// TestApplyClusterIdentityProvider_StatusWriteBetweenReadAndUpdate_Retries:
+// the provider's controller writes status to the object the command is
+// updating, so its write can land between the command's read and its update.
+// The interceptor stages exactly that interleaving on the first update — the
+// one the background writer in the test above only hits by chance — and the
+// apply must absorb the conflict: the new spec lands, the controller's status
+// survives, and the caller sees no "object was modified".
+func TestApplyClusterIdentityProvider_StatusWriteBetweenReadAndUpdate_Retries(t *testing.T) {
+	cidp := &spiceboxv1alpha1.ClusterIdentityProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: spiceboxv1alpha1.ClusterIdentityProviderName},
+		Spec: spiceboxv1alpha1.ClusterIdentityProviderSpec{
+			Kind: "oidc", Issuer: "https://login.example.com", ClientID: "old-client-id",
+		},
+	}
+	var updates int
+	c := fake.NewClientBuilder().
+		WithScheme(aptest.Scheme(t)).
+		WithStatusSubresource(&spiceboxv1alpha1.ClusterIdentityProvider{}).
+		WithObjects(cidp).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*spiceboxv1alpha1.ClusterIdentityProvider); ok {
+					updates++
+					if updates == 1 {
+						// The controller's status write wins the race: the
+						// object this update was built from is now stale.
+						markIdpValid(t, cl)
+					}
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	want := cidp.Spec
+	want.ClientID = "new-client-id"
+	require.NoError(t, ApplyClusterIdentityProvider(context.Background(), c, want),
+		"a concurrent status write must be retried, not surfaced as a conflict")
+	assert.Equal(t, 2, updates, "the first update conflicts; the retry re-reads and succeeds")
+
+	var got spiceboxv1alpha1.ClusterIdentityProvider
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: spiceboxv1alpha1.ClusterIdentityProviderName}, &got))
+	assert.Equal(t, "new-client-id", got.Spec.ClientID, "the caller's spec must be the one applied")
+	require.Len(t, got.Status.Conditions, 1, "the controller's status write must survive the retried update")
+	assert.Equal(t, spiceboxv1alpha1.ConditionIdPValid, got.Status.Conditions[0].Type)
+}
+
+// TestApplyClusterIdentityProvider_CreatedBetweenReadAndCreate_Updates: a
+// first-time apply reads, finds nothing, and creates. If something else
+// creates the object in between, the create is refused as AlreadyExists — and
+// the apply must then do what it would have done had it read a moment later:
+// update the object that is there with the caller's spec.
+func TestApplyClusterIdentityProvider_CreatedBetweenReadAndCreate_Updates(t *testing.T) {
+	name := spiceboxv1alpha1.ClusterIdentityProviderName
+	var creates int
+	c := fake.NewClientBuilder().
+		WithScheme(aptest.Scheme(t)).
+		WithStatusSubresource(&spiceboxv1alpha1.ClusterIdentityProvider{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*spiceboxv1alpha1.ClusterIdentityProvider); ok {
+					creates++
+					if creates == 1 {
+						// The other setup wins the race with a spec of its own.
+						require.NoError(t, cl.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
+							ObjectMeta: metav1.ObjectMeta{Name: name},
+							Spec: spiceboxv1alpha1.ClusterIdentityProviderSpec{
+								Kind: "oidc", Issuer: "https://login.example.com", ClientID: "other-client-id",
+							},
+						}), "the staged competing create must land")
+					}
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	want := spiceboxv1alpha1.ClusterIdentityProviderSpec{
+		Kind: "oidc", Issuer: "https://login.example.com", ClientID: "new-client-id",
+	}
+	require.NoError(t, ApplyClusterIdentityProvider(context.Background(), c, want),
+		"losing a first-time create race must fall back to updating, not fail with AlreadyExists")
+	assert.Equal(t, 1, creates, "the retry reads the object that now exists and updates it; it does not create again")
+
+	var got spiceboxv1alpha1.ClusterIdentityProvider
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: name}, &got))
+	assert.Equal(t, "new-client-id", got.Spec.ClientID, "the caller's spec must be the one applied")
+}
+
 // TestIdpSetup_SecretProbeError_Returns verifies that a non-NotFound error
 // probing the existing client-secret Secret is surfaced (not swallowed as
 // "secret absent").
