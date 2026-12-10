@@ -188,6 +188,20 @@ func (c Config) Validate() error {
 			return fmt.Errorf("desktop config: unknown external channel kind %q", c.Channel.Kind)
 		}
 	}
+	// Ngrok is optional — no error when unset. InstallSources is checked
+	// apart (ValidateInstallSources): a bad allowlist entry turns install
+	// links off, it does not make the rest of the config unusable.
+	return nil
+}
+
+// ValidateInstallSources reports the first malformed or duplicate entry of
+// a stored allowlist, by name. It is NOT part of Validate: a hand-edited
+// entry that is wrong must not send a working install back to first-run
+// setup. Instead every link is refused while the list is bad (linkinstall
+// validates the sources before matching any), and the settings save path
+// refuses to store a bad list. A bad list is never treated as unset, so it
+// can never fall back to DefaultInstallSources.
+func (c Config) ValidateInstallSources() error {
 	if c.InstallSources != nil {
 		seen := map[string]struct{}{}
 		for _, s := range *c.InstallSources {
@@ -200,7 +214,6 @@ func (c Config) Validate() error {
 			seen[s.Prefix] = struct{}{}
 		}
 	}
-	// Ngrok is optional — no error when unset.
 	return nil
 }
 

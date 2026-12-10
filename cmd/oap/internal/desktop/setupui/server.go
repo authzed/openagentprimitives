@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 
@@ -67,6 +68,9 @@ type Server struct {
 	timeline        *Timeline
 	onConfig        OnConfigFunc
 	onOpenDashboard OnOpenDashboardFunc
+	// logf records a failure the client cannot be told about (a response
+	// write that failed). nil means the standard logger; see SetLogf.
+	logf func(format string, args ...any)
 
 	ln      net.Listener
 	httpSrv *http.Server
@@ -82,6 +86,21 @@ func New(timeline *Timeline, onConfig OnConfigFunc) *Server {
 		onConfig: onConfig,
 		errCh:    make(chan error, 1),
 	}
+}
+
+// SetLogf routes the server's own failures (a response write that failed)
+// to logf, the desktop app's log. Without it they go to the standard logger.
+// Call before Start.
+func (s *Server) SetLogf(logf func(format string, args ...any)) {
+	s.logf = logf
+}
+
+func (s *Server) logFailure(format string, args ...any) {
+	if s.logf != nil {
+		s.logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // SetOnOpenDashboard registers the callback invoked by POST
@@ -114,9 +133,9 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("/open-dashboard", s.handleOpenDashboard)
 	// The install-progress page OAP Desktop shows in a small native window
 	// while it installs an agent, plus the relay mark both pages share.
-	mux.HandleFunc("/installing", serveStatic("static/installing.html", "text/html; charset=utf-8"))
-	mux.HandleFunc("/relay.js", serveStatic("static/relay.js", "text/javascript; charset=utf-8"))
-	mux.HandleFunc("/relay.css", serveStatic("static/relay.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("/installing", s.serveStatic("static/installing.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("/relay.js", s.serveStatic("static/relay.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("/relay.css", s.serveStatic("static/relay.css", "text/css; charset=utf-8"))
 
 	srv := &http.Server{Handler: desktop.LoopbackGuard(mux)}
 	safehttp.HardenServer(srv)
@@ -177,7 +196,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 // The install-progress page takes its agent name from the query string, but
 // only its own script reads it (into textContent): the served bytes never
 // depend on the request.
-func serveStatic(name, contentType string) http.HandlerFunc {
+func (s *Server) serveStatic(name, contentType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -190,7 +209,11 @@ func serveStatic(name, contentType string) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Content-Type", contentType)
-		_, _ = w.Write(b)
+		if _, err := w.Write(b); err != nil {
+			// The client (the app's own window, on loopback) went away mid
+			// response; nothing can be sent back, so it is logged.
+			s.logFailure("setupui: write %s: %v", name, err)
+		}
 	}
 }
 

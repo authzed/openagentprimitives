@@ -274,6 +274,7 @@ func runDesktop(ctx context.Context, out io.Writer, _ *apcmd.Globals) error {
 	}()
 
 	srv := setupui.New(st.timeline, st.onConfigSubmit)
+	srv.SetLogf(st.logf)
 	srv.SetOnOpenDashboard(func() error {
 		st.openDashboard()
 		return nil
@@ -2777,13 +2778,17 @@ func (s *desktopState) onConfigSubmit(cfg desktop.Config, password string) error
 	}
 	cfg.AdminPasswordHash = hash
 
-	// Preserve UI preferences the setup form doesn't surface (the setup form
-	// builds cfg from its own fields only, so a re-run would otherwise reset
-	// HealthNotifications back to nil/default).
+	// Preserve the settings the setup form doesn't surface: it builds cfg
+	// from its own fields only, so a re-run would otherwise reset each of
+	// them. For InstallSources that is a security setting, not a preference:
+	// nil means the default allowlist, so dropping a stored [] (links off)
+	// or a custom list would silently turn links back on. The existing file
+	// is read without Validate, so this works for the invalid config that
+	// sent the user back to setup in the first place.
 	if existing, err := desktop.Load(s.support); err != nil {
-		s.logf("preserve health-notification preference: load existing config: %v", err)
+		s.logf("setup: keep settings the form doesn't show: load existing config: %v", err)
 	} else {
-		cfg.HealthNotifications = existing.HealthNotifications
+		cfg = keepUnsurfacedSettings(cfg, existing)
 	}
 
 	if err := cfg.Save(s.support); err != nil {
@@ -2792,6 +2797,19 @@ func (s *desktopState) onConfigSubmit(cfg desktop.Config, password string) error
 	s.timeline.SetNeedsConfig(false)
 	s.startBringUp(cfg)
 	return nil
+}
+
+// keepUnsurfacedSettings returns submitted (the first-run form's Config)
+// with every setting the form has no field for taken from existing. The form
+// owns Model and the admin password; everything else is set from Settings
+// (or by hand) and must survive a re-run of setup. Channel is the exception:
+// no external channel kind exists yet, so any stored Channel fails Validate,
+// and carrying it over would make the config just submitted unusable.
+func keepUnsurfacedSettings(submitted, existing desktop.Config) desktop.Config {
+	submitted.Ngrok = existing.Ngrok
+	submitted.HealthNotifications = existing.HealthNotifications
+	submitted.InstallSources = existing.InstallSources
+	return submitted
 }
 
 // bringUpStepNames returns the ordered step names setupui.Timeline is

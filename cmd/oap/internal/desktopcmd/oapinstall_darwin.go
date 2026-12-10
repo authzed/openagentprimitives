@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/apcmd"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/menubaricons"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/kube"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
@@ -32,7 +34,7 @@ const (
 
 // installDialogText derives the confirm dialog's title and body from the
 // bundle: displayName (falling back to agent.name) and the short description,
-// each bundle-supplied field flattened by sanitizeDialogText so it cannot
+// each bundle-supplied field flattened by desktop.FlattenDialogText so it cannot
 // forge a line of the dialog or hide text in it.
 func installDialogText(b *oap.Bundle) (title, message string) {
 	a := b.Manifest.Agent
@@ -40,9 +42,9 @@ func installDialogText(b *oap.Bundle) (title, message string) {
 	if title == "" {
 		title = a.Name
 	}
-	title = sanitizeDialogText(title, maxDialogTitleRunes)
-	message = fmt.Sprintf("Install %s v%s into your local cluster?", title, sanitizeDialogText(a.Version, maxDialogTitleRunes))
-	if desc := sanitizeDialogText(a.Description, maxDialogDescriptionRunes); desc != "" {
+	title = desktop.FlattenDialogText(title, maxDialogTitleRunes)
+	message = fmt.Sprintf("Install %s v%s into your local cluster?", title, desktop.FlattenDialogText(a.Version, maxDialogTitleRunes))
+	if desc := desktop.FlattenDialogText(a.Description, maxDialogDescriptionRunes); desc != "" {
 		message = desc + "\n\n" + message
 	}
 	return title, message
@@ -252,6 +254,9 @@ func installOapBundle(ctx context.Context, kb *kube.Bundle, out io.Writer, oapBy
 // osascript exits non-zero on "User canceled." — or the dialog otherwise
 // couldn't be shown (e.g. no display attached); either way the caller treats
 // it identically as "nothing to install", never as an error to surface.
+// chooseOapFileDialog is chooseOapFile, swapped by tests.
+var chooseOapFileDialog = chooseOapFile
+
 func chooseOapFile() (string, bool) {
 	out, err := osascript(`POSIX path of (choose file of type {"oap"} with prompt "Choose a .oap agent bundle")`).Output()
 	if err != nil {
@@ -272,8 +277,24 @@ func chooseOapFile() (string, bool) {
 // flips to a working state for the duration and is restored to Running
 // afterward regardless of outcome: the cluster itself stays up whether the
 // install succeeded, needed configuration, or failed outright.
+//
+// It takes the same gate as oap:// links, from before the file picker opens
+// until the install ends, so only one install of either kind runs at a time:
+// two installs of one bundle would apply the same objects concurrently, and
+// each would set the menu bar back to Running when it ended, under the
+// other. A second install is refused with a notice rather than queued: this
+// one was chosen deliberately and can simply be chosen again, while a queued
+// one would start unannounced, after a dialog the user may have walked away
+// from.
 func (s *desktopState) installAgentFromFile() {
-	path, ok := chooseOapFile()
+	if !s.linkGate.Acquire() {
+		s.logf("install agent: file install refused, another install is in progress")
+		installNotify(installBusyMessage)
+		return
+	}
+	defer s.releaseLinkGate()
+
+	path, ok := chooseOapFileDialog()
 	if !ok {
 		return // user cancelled (or no display) — not an error, nothing to notify
 	}
@@ -320,6 +341,33 @@ func (s *desktopState) installAgentFromFile() {
 	s.installApproved(data, label, installDisplayName(preview, label), bundleSource{})
 }
 
+// installBusyMessage is the notice for a file install refused because another
+// install (from a link or a file) holds the gate.
+const installBusyMessage = "Another agent install is already in progress. Try again once it finishes."
+
+// Seams for the cluster half of installApproved, swapped by tests so the
+// running-state checks are exercised without a VM.
+var (
+	clusterBundle = func(dg *apcmd.Globals) (*kube.Bundle, error) { return dg.Bundle() }
+	installBundle = func(s *desktopState, kb *kube.Bundle, data []byte, src bundleSource) (*install.Result, error) {
+		return installOapBundle(s.ctx, kb, s.logWriter(), data, demoChatNamespace, src)
+	}
+	installStatus = (*desktopState).setStatus
+)
+
+// runningCluster returns the cluster's client config while the cluster is
+// running, and nil otherwise. s.dg is set once and never cleared, so it alone
+// says nothing about whether the VM is up; running is what Stop and
+// Uninstall clear, under s.mu, the moment they are confirmed.
+func (s *desktopState) runningCluster() *apcmd.Globals {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running {
+		return nil
+	}
+	return s.dg
+}
+
 // installApproved installs bundle bytes the user has already approved into
 // demoChatNamespace — the post-approval half shared by the .oap file picker
 // and oap:// install links. label names the source in logs (a file name or an
@@ -327,25 +375,45 @@ func (s *desktopState) installAgentFromFile() {
 // is shown by runInstallWithProgress (installprogress_darwin.go): a progress
 // window while it runs, then the new chat or a dialog. src is the provenance
 // recorded on the install.
+//
+// Approval can take as long as the user leaves a dialog open, and Stop or
+// Uninstall may be chosen meanwhile, so the cluster is checked at the moment
+// the install proceeds, not when the request arrived: once before the
+// progress window opens, and again as the install starts. A cluster stopped
+// DURING the install makes it fail against the downed VM; the menu bar is
+// then left to the stop, never set back to Running.
 func (s *desktopState) installApproved(data []byte, label, name string, src bundleSource) {
-	s.mu.Lock()
-	dg := s.dg
-	s.mu.Unlock()
 	// Fail before the progress window opens: an install that cannot start
 	// should not flash a window up first.
+	dg := s.runningCluster()
 	if dg == nil {
+		s.logf("install agent: %s refused, the cluster isn't running", label)
 		s.reportInstallOutcome(name, label, nil, errClusterNotRunning)
 		return
 	}
-	kb, err := dg.Bundle()
+	kb, err := clusterBundle(dg)
 	if err != nil {
 		s.reportInstallOutcome(name, label, nil, fmt.Errorf("could not connect to the local cluster: %w", err))
 		return
 	}
 
 	s.runInstallWithProgress(name, label, func() (*install.Result, error) {
-		s.setStatus(menubaricons.StateSetup, "Installing agent…", "OAP Desktop — installing agent…")
-		defer s.setStatus(menubaricons.StateRunning, "Running", "OAP Desktop — running")
-		return installOapBundle(s.ctx, kb, s.logWriter(), data, demoChatNamespace, src)
+		if s.runningCluster() == nil {
+			return nil, errClusterNotRunning
+		}
+		installStatus(s, menubaricons.StateSetup, "Installing agent…", "OAP Desktop — installing agent…")
+		defer s.restoreRunningStatus()
+		return installBundle(s, kb, data, src)
 	})
+}
+
+// restoreRunningStatus sets the menu bar back to Running after an install,
+// but only while the cluster still runs: a Stop or Uninstall confirmed
+// during the install has set (or is setting) its own state.
+func (s *desktopState) restoreRunningStatus() {
+	if s.runningCluster() == nil {
+		s.logf("install agent: cluster stopped during the install; leaving the menu bar to the stop")
+		return
+	}
+	installStatus(s, menubaricons.StateRunning, "Running", "OAP Desktop — running")
 }

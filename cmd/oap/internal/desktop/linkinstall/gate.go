@@ -115,6 +115,22 @@ func (g *Gate) Offer(link string, r Readiness) Decision {
 	}
 }
 
+// Acquire claims the gate for an install that did not come from a link (the
+// "Install agent from .oap…" menu item), so only one install of either kind
+// runs at a time. It reports false, claiming nothing, while another install
+// holds the gate. A cancel cooldown does not apply: it exists to stop a page
+// re-firing a link under a dismissing click, not a deliberate menu choice.
+// The caller must Release.
+func (g *Gate) Acquire() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.busy {
+		return false
+	}
+	g.busy = true
+	return true
+}
+
 // CoolDown refuses every offered link for d. Called when the user cancels an
 // install's approval dialog, so a page that fires a link again right away
 // cannot put the dialog back under a user who is clicking to dismiss it.

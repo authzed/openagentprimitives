@@ -15,6 +15,24 @@ func TestGate(t *testing.T) {
 		name string
 		run  func(t *testing.T, g *Gate)
 	}{
+		{"Acquire when idle: true, then a link is RejectBusy until Release", func(t *testing.T, g *Gate) {
+			require.True(t, g.Acquire())
+			assert.Equal(t, RejectBusy, g.Offer("a", Ready))
+			g.Release()
+			assert.Equal(t, RunNow, g.Offer("a", Ready))
+		}},
+		{"Acquire while a link install runs: false", func(t *testing.T, g *Gate) {
+			require.Equal(t, RunNow, g.Offer("a", Ready))
+			assert.False(t, g.Acquire())
+		}},
+		{"Acquire twice: second is false", func(t *testing.T, g *Gate) {
+			require.True(t, g.Acquire())
+			assert.False(t, g.Acquire())
+		}},
+		{"Acquire during a cancel cooldown: true, a menu install is not a page re-firing a link", func(t *testing.T, g *Gate) {
+			g.CoolDown(time.Minute)
+			assert.True(t, g.Acquire())
+		}},
 		{"ready and idle: RunNow", func(t *testing.T, g *Gate) {
 			assert.Equal(t, RunNow, g.Offer("a", Ready))
 		}},

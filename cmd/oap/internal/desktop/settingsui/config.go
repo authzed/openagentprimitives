@@ -247,6 +247,15 @@ func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// A list this request writes must be well formed. One it leaves alone is
+	// not checked, so a bad hand-edited entry (which only turns install links
+	// off) never blocks saving an unrelated setting.
+	if req.ResetInstallSources || req.InstallSources != nil {
+		if err := updated.ValidateInstallSources(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 
 	if err := updated.Save(s.deps.SupportDir); err != nil {
 		s.deps.Logf("settingsui: save config: %v", err)

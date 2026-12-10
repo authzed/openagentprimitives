@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode"
 
 	"oras.land/oras-go/v2/registry"
 
@@ -30,7 +29,9 @@ var (
 	// digest, or a ref that names a digest resolved to a different one.
 	ErrDigestMismatch = errors.New("pulled digest differs from the verified digest")
 	// ErrInvalidSource means a configured install source is malformed, so
-	// the allowlist itself cannot be evaluated.
+	// the allowlist itself cannot be evaluated and no link is installed: a
+	// bad list is never read as "use the default". The error is an
+	// *InvalidSourceError naming the entry.
 	ErrInvalidSource = errors.New("invalid install source")
 	// ErrInvalidRef means the link's ref is not a usable OCI reference.
 	ErrInvalidRef = errors.New("invalid OCI reference")
@@ -40,6 +41,19 @@ var (
 	// was approved, but the user did not decline either.
 	ErrConfirmFailed = errors.New("install approval dialog failed")
 )
+
+// InvalidSourceError is a malformed install-source entry, by prefix as
+// stored, so the refusal can say which entry to fix. It is ErrInvalidSource.
+type InvalidSourceError struct {
+	Prefix string
+	Err    error
+}
+
+func (e *InvalidSourceError) Error() string {
+	return fmt.Sprintf("%s %q: %v", ErrInvalidSource, e.Prefix, e.Err)
+}
+
+func (e *InvalidSourceError) Unwrap() []error { return []error{ErrInvalidSource, e.Err} }
 
 // Prompt is what the user is asked to approve.
 type Prompt struct {
@@ -70,7 +84,7 @@ func Prepare(ctx context.Context, ref string, d Deps) ([]byte, Prompt, error) {
 	// about the ref and each failure can be reported as what it is.
 	for _, src := range d.Sources {
 		if err := oci.ValidatePrefix(src.Prefix); err != nil {
-			return nil, Prompt{}, fmt.Errorf("install source check for %q: %w: %w", ref, ErrInvalidSource, err)
+			return nil, Prompt{}, fmt.Errorf("install source check for %q: %w", ref, &InvalidSourceError{Prefix: src.Prefix, Err: err})
 		}
 	}
 	_, ok, err := desktop.AllowedSource(d.Sources, ref)
@@ -166,8 +180,8 @@ func DialogText(p Prompt) (title, message string) {
 		if name == "" {
 			name = a.Name
 		}
-		fmt.Fprintf(&b, "Agent: %s v%s", sanitize(name, maxNameRunes), sanitize(a.Version, maxNameRunes))
-		if d := sanitize(a.Description, maxDescRunes); d != "" {
+		fmt.Fprintf(&b, "Agent: %s v%s", desktop.FlattenDialogText(name, maxNameRunes), desktop.FlattenDialogText(a.Version, maxNameRunes))
+		if d := desktop.FlattenDialogText(a.Description, maxDescRunes); d != "" {
 			fmt.Fprintf(&b, "\nDescription: %s", d)
 		}
 	}
@@ -178,24 +192,3 @@ const (
 	maxNameRunes = 80
 	maxDescRunes = 300
 )
-
-// sanitize flattens bundle-supplied text to one line (every non-printable
-// rune becomes a space, runs collapse) and caps it at max runes, so it can
-// never forge a header line in the dialog. Non-printable covers more than
-// control characters: format runes such as U+202E RIGHT-TO-LEFT OVERRIDE and
-// U+200B ZERO WIDTH SPACE could visually reorder or hide text, and Go's %q
-// escapes them as \uXXXX, which AppleScript rejects as a syntax error, so the
-// dialog would then fail to show at all. unicode.IsPrint is the same set %q
-// leaves unescaped.
-func sanitize(s string, max int) string {
-	s = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) {
-			return ' '
-		}
-		return r
-	}, s)), " ")
-	if r := []rune(s); len(r) > max {
-		return string(r[:max]) + "\u2026"
-	}
-	return s
-}

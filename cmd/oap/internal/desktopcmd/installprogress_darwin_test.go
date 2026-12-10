@@ -6,13 +6,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/apcmd"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/linkinstall"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/menubaricons"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/kube"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap/install"
 )
@@ -77,31 +79,6 @@ func TestAgentChatURL(t *testing.T) {
 	}
 }
 
-func TestSanitizeDialogText(t *testing.T) {
-	long := strings.Repeat("é", 600)
-	cases := []struct {
-		name, in, want string
-	}{
-		{name: "plain text: unchanged", in: "install failed: boom", want: "install failed: boom"},
-		{name: "newlines and tabs: flattened to single spaces", in: "line one\n\n\tline two\r\nthree", want: "line one line two three"},
-		{name: "other control chars: dropped to spaces, not passed to osascript", in: "a\x00b\x1bc\x7fd", want: "a b c d"},
-		{name: "leading/trailing whitespace: trimmed", in: "  \n x \n ", want: "x"},
-		{name: "format runes: RLO, zero-width space and BOM become spaces", in: "safe\u202Eexe.txt\u200Bx\uFEFFy", want: "safe exe.txt x y"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, sanitizeDialogText(tc.in, maxDialogMessageRunes))
-		})
-	}
-
-	t.Run("over the cap: truncated by runes with an ellipsis, still valid UTF-8", func(t *testing.T) {
-		got := sanitizeDialogText(long, maxDialogMessageRunes)
-		assert.True(t, utf8.ValidString(got))
-		assert.Equal(t, maxDialogMessageRunes+1, utf8.RuneCountInString(got))
-		assert.True(t, strings.HasSuffix(got, "…"))
-	})
-}
-
 func TestInstallDisplayName(t *testing.T) {
 	withDisplay := &oap.Bundle{Manifest: &oap.Manifest{Agent: oap.Agent{Name: "demo-agent", DisplayName: "Demo Agent"}}}
 	nameOnly := &oap.Bundle{Manifest: &oap.Manifest{Agent: oap.Agent{Name: "demo-agent"}}}
@@ -136,6 +113,22 @@ func TestRunInstallWithProgress_RoutesEachOutcome(t *testing.T) {
 			check: func(t *testing.T, rec *installUIRecorder) {
 				require.Len(t, rec.notes, 1)
 				assert.Contains(t, rec.notes[0], "adopted 1 pre-existing object(s)")
+			},
+		},
+		{
+			name:       "success with warnings only: chat opens and a notes notice is posted",
+			result:     &install.Result{Name: "demo-agent", Warnings: []string{"capacity clamped", "x"}},
+			wantEvents: []string{"window-open:Demo", "window-close", "notify", "chat"},
+			check: func(t *testing.T, rec *installUIRecorder) {
+				assert.Equal(t, []string{"Installed demo-agent with 2 note(s) — see logs"}, rec.notes)
+			},
+		},
+		{
+			name:       "success with adoption and warnings: one notice naming both",
+			result:     &install.Result{Name: "demo-agent", Adopted: []string{"Secret/x"}, Warnings: []string{"w"}},
+			wantEvents: []string{"window-open:Demo", "window-close", "notify", "chat"},
+			check: func(t *testing.T, rec *installUIRecorder) {
+				assert.Equal(t, []string{"Installed demo-agent — adopted 1 pre-existing object(s) and 1 other note(s), see logs"}, rec.notes)
 			},
 		},
 		{
@@ -200,14 +193,144 @@ func TestRunInstallWithProgress_PanicStillClosesWindow(t *testing.T) {
 	assert.Equal(t, []string{"window-open:Demo", "window-close"}, rec.events)
 }
 
-func TestInstallApproved_NoClusterShowsDialogWithoutWindow(t *testing.T) {
-	rec := stubInstallUI(t)
-	s := stateForTest(t) // no s.dg: the cluster isn't running
-	s.installApproved([]byte("unused"), "demo.oap", "Demo", bundleSource{})
-	assert.Equal(t, []string{"dialog"}, rec.events, "no progress window flashes up for an install that cannot start")
-	require.Len(t, rec.dialogs, 1)
-	assert.Equal(t, "Couldn't install Demo", rec.dialogs[0].title)
-	assert.Contains(t, rec.dialogs[0].message, "isn't running yet")
+// installRunRecorder stubs the cluster half of installApproved: the kube
+// client, the install itself and the menu bar status it sets.
+type installRunRecorder struct {
+	installs int
+	statuses []string
+	// during runs inside the stubbed install, to interleave a Stop.
+	during func(s *desktopState)
+}
+
+func stubInstallRun(t *testing.T) *installRunRecorder {
+	t.Helper()
+	rec := &installRunRecorder{}
+	origBundle, origInstall, origStatus := clusterBundle, installBundle, installStatus
+	t.Cleanup(func() { clusterBundle, installBundle, installStatus = origBundle, origInstall, origStatus })
+	clusterBundle = func(*apcmd.Globals) (*kube.Bundle, error) { return &kube.Bundle{}, nil }
+	installBundle = func(s *desktopState, _ *kube.Bundle, _ []byte, _ bundleSource) (*install.Result, error) {
+		rec.installs++
+		if rec.during != nil {
+			rec.during(s)
+		}
+		return &install.Result{Name: "demo-agent"}, nil
+	}
+	installStatus = func(_ *desktopState, state menubaricons.State, title, _ string) {
+		rec.statuses = append(rec.statuses, title)
+	}
+	return rec
+}
+
+// stopNow is what Stop and Uninstall do to the running flag the moment they
+// are confirmed.
+func stopNow(s *desktopState) {
+	s.mu.Lock()
+	s.markStoppedLocked()
+	s.mu.Unlock()
+}
+
+func TestInstallApproved_RunsOnlyWhileTheClusterRuns(t *testing.T) {
+	cases := []struct {
+		name         string
+		dg           bool
+		running      bool
+		during       func(s *desktopState)
+		wantInstalls int
+		wantEvents   []string
+		wantStatuses []string
+	}{
+		{
+			name:       "cluster never started (no client): refused with a dialog, no window, nothing installed",
+			wantEvents: []string{"dialog"},
+		},
+		{
+			name:       "cluster stopped while the approval dialog was open: refused, nothing installed, status untouched",
+			dg:         true,
+			wantEvents: []string{"dialog"},
+		},
+		{
+			name:         "cluster running: installs, then the menu bar returns to Running",
+			dg:           true,
+			running:      true,
+			wantInstalls: 1,
+			wantEvents:   []string{"window-open:Demo", "window-close", "chat"},
+			wantStatuses: []string{"Installing agent…", "Running"},
+		},
+		{
+			name:         "cluster stopped during the install: the menu bar is never set back to Running",
+			dg:           true,
+			running:      true,
+			during:       stopNow,
+			wantInstalls: 1,
+			wantEvents:   []string{"window-open:Demo", "window-close", "chat"},
+			wantStatuses: []string{"Installing agent…"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ui := stubInstallUI(t)
+			run := stubInstallRun(t)
+			run.during = tc.during
+			s := stateForTest(t)
+			if tc.dg {
+				s.dg = &apcmd.Globals{Kubeconfig: "unused"}
+			}
+			s.running = tc.running
+
+			s.installApproved([]byte("unused"), "demo.oap", "Demo", bundleSource{})
+
+			assert.Equal(t, tc.wantInstalls, run.installs)
+			assert.Equal(t, tc.wantEvents, ui.events)
+			assert.Equal(t, tc.wantStatuses, run.statuses)
+			if tc.wantInstalls == 0 {
+				require.Len(t, ui.dialogs, 1)
+				assert.Equal(t, "Couldn't install Demo", ui.dialogs[0].title)
+				assert.Contains(t, ui.dialogs[0].message, "isn't running")
+			}
+		})
+	}
+}
+
+func TestInstallAgentFromFile_OneInstallAtATime(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, s *desktopState, ui *installUIRecorder)
+	}{
+		{"another install holds the gate: refused with a notice, the file picker never opens", func(t *testing.T, s *desktopState, ui *installUIRecorder) {
+			require.Equal(t, linkinstall.RunNow, s.linkGate.Offer("oap://link", linkinstall.Ready))
+			picked := false
+			stubFilePicker(t, func() (string, bool) { picked = true; return "", false })
+			s.installAgentFromFile()
+			assert.False(t, picked)
+			assert.Equal(t, []string{"Another agent install is already in progress. Try again once it finishes."}, ui.notes)
+		}},
+		{"the file install holds the gate from the picker on: a link arriving meanwhile is refused as busy", func(t *testing.T, s *desktopState, ui *installUIRecorder) {
+			var during linkinstall.Decision
+			stubFilePicker(t, func() (string, bool) {
+				during = s.linkGate.Offer("oap://link", linkinstall.Ready)
+				return "", false
+			})
+			s.installAgentFromFile()
+			assert.Equal(t, linkinstall.RejectBusy, during)
+			assert.Equal(t, linkinstall.RunNow, s.linkGate.Offer("oap://link", linkinstall.Ready), "released once the file install ends")
+			assert.Empty(t, ui.notes)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ui := stubInstallUI(t)
+			s := stateForTest(t)
+			s.running = true
+			tc.run(t, s, ui)
+		})
+	}
+}
+
+func stubFilePicker(t *testing.T, fn func() (string, bool)) {
+	t.Helper()
+	orig := chooseOapFileDialog
+	t.Cleanup(func() { chooseOapFileDialog = orig })
+	chooseOapFileDialog = fn
 }
 
 func TestNotifyFailed_ReachesTheDesktopLogHook(t *testing.T) {

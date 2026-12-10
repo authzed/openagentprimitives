@@ -626,6 +626,23 @@ func TestConfigInstallSources(t *testing.T) {
 		assert.Equal(t, seed, saved)
 	})
 
+	t.Run("PUT that does not touch a malformed stored list succeeds and keeps it as stored", func(t *testing.T) {
+		seed := seedWithSources("ghcr.io/acme/agents")
+		dir, s := installSourcesServer(t, seed)
+		status, outcomes, saved := putInstallSources(t, dir, s, nil)
+		require.Equal(t, http.StatusOK, status, "an unrelated save must not be blocked by a bad allowlist entry")
+		require.NotNil(t, saved.InstallSources)
+		assert.Equal(t, []desktop.InstallSource{{Prefix: "ghcr.io/acme/agents"}}, *saved.InstallSources)
+		assert.Empty(t, outcomes)
+	})
+
+	t.Run("PUT replacing a malformed stored list with a valid one succeeds", func(t *testing.T) {
+		dir, s := installSourcesServer(t, seedWithSources("ghcr.io/acme/agents"))
+		status, _, saved := putInstallSources(t, dir, s, map[string]any{"installSources": []string{installSourcesFixture}})
+		require.Equal(t, http.StatusOK, status)
+		assert.Equal(t, []desktop.InstallSource{{Prefix: installSourcesFixture}}, *saved.InstallSources)
+	})
+
 	t.Run("PUT with a duplicate prefix is 400 and nothing is saved", func(t *testing.T) {
 		seed := seedWithSources(installSourcesFixture)
 		dir, s := installSourcesServer(t, seed)
