@@ -1,6 +1,7 @@
 package agentclass
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -314,7 +315,7 @@ func TestResolveSubagents(t *testing.T) {
 	assert.Equal(t, []string{"demo-writer", "demo-asker", "demo-coder"}, roster,
 		"named members first, then selector matches sorted; never the class itself or an unlabelled class")
 
-	got, err := resolveSubagents(&front, roster, classes, false, namedSubagentPinVerdicts(&front, classes, false))
+	got, err := resolveSubagents(&front, roster, classes, false, mustPinVerdicts(t, &front, classes, false))
 	require.NoError(t, err)
 	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
 		{Name: "demo-coder", DisplayName: "Coder", Description: "Fixes   code.\nRuns tests.",
@@ -323,7 +324,7 @@ func TestResolveSubagents(t *testing.T) {
 			Modes: []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask}},
 	}, got, "sorted by name; an ask-mode member is omitted because delegation to it is always refused")
 
-	pinned, err := resolveSubagents(&front, roster, classes, true, namedSubagentPinVerdicts(&front, classes, true))
+	pinned, err := resolveSubagents(&front, roster, classes, true, mustPinVerdicts(t, &front, classes, true))
 	require.NoError(t, err)
 	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
 		{Name: "demo-writer", DisplayName: "Writer", Description: "Drafts prose.",
@@ -420,6 +421,28 @@ func TestValidateRoster_SelectorEdges(t *testing.T) {
 	assert.NoError(t, ValidateRoster("a", rosters, 3))
 }
 
+// mustPinVerdicts is namedSubagentPinVerdicts over a namespace's class list, for
+// tests whose lookup cannot fail.
+func mustPinVerdicts(t *testing.T, ac *spiceboxv1alpha1.AgentClass, classes []spiceboxv1alpha1.AgentClass, requirePins bool) map[string]spiceboxv1alpha1.SubagentPinVerdict {
+	t.Helper()
+	verdicts, err := namedSubagentPinVerdicts(ac, classesByName(classes), requirePins)
+	require.NoError(t, err)
+	return verdicts
+}
+
+// A failed class lookup is returned, never read as "not refused": a zero
+// verdict would silently clear the SubagentsPinned warning and every mark.
+func TestNamedSubagentPinVerdicts_LookupErrorIsReturned(t *testing.T) {
+	boom := errors.New("read failed")
+	ac := &spiceboxv1alpha1.AgentClass{Spec: spiceboxv1alpha1.AgentClassSpec{
+		Subagents: []string{"demo-coder@sha256:" + strings.Repeat("ab", 32)},
+	}}
+	verdicts, err := namedSubagentPinVerdicts(ac, func(string) (*spiceboxv1alpha1.AgentClass, error) { return nil, boom }, true)
+	require.ErrorIs(t, err, boom)
+	assert.Contains(t, err.Error(), "demo-coder", "the error names the member whose pin could not be checked")
+	assert.Nil(t, verdicts)
+}
+
 // The remedy each group of the SubagentsPinned message ends with, worded as the
 // SubagentRequest controller's denial for the same refusal.
 const (
@@ -513,7 +536,7 @@ func TestSubagentsPinnedProblem(t *testing.T) {
 				}
 				classes = append(classes, member)
 			}
-			reason, msg, names := subagentsPinnedProblem(namedSubagentPinVerdicts(ac, classes, tc.requirePins))
+			reason, msg, names := subagentsPinnedProblem(mustPinVerdicts(t, ac, classes, tc.requirePins))
 			assert.Equal(t, tc.wantReason, reason)
 			if tc.wantNames != nil {
 				assert.Equal(t, tc.wantNames, names, "only the refused members, sorted")

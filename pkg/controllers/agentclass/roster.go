@@ -135,26 +135,41 @@ var subagentPinProblems = []struct {
 
 // namedSubagentPinVerdicts asks the digest pin check about every class named
 // in ac's spec.subagents and returns the answer per name. It is the same
-// CheckSubagentPin the SubagentRequest controller enforces at delegation, read
-// against classes, ac's namespace's AgentClass list the roster block already
-// holds, so it costs no read of its own. Pure.
-func namedSubagentPinVerdicts(ac *spiceboxv1alpha1.AgentClass, classes []spiceboxv1alpha1.AgentClass, requirePins bool) map[string]spiceboxv1alpha1.SubagentPinVerdict {
+// CheckSubagentPin the SubagentRequest controller enforces at delegation;
+// lookup finds a named class (nil when it does not exist). The reconciler
+// passes classesByName over the namespace list the roster block already
+// holds, so it costs no read of its own.
+//
+// A lookup error is returned with the member named, never folded into a zero
+// verdict: that would read as "not refused" and silently clear the warning
+// and every mark on status.
+func namedSubagentPinVerdicts(ac *spiceboxv1alpha1.AgentClass, lookup func(name string) (*spiceboxv1alpha1.AgentClass, error), requirePins bool) (map[string]spiceboxv1alpha1.SubagentPinVerdict, error) {
 	names := ac.Spec.RosterNames()
 	if len(names) == 0 {
-		return nil
+		return nil, nil
 	}
+	out := make(map[string]spiceboxv1alpha1.SubagentPinVerdict, len(names))
+	for _, name := range names {
+		v, err := ac.Spec.CheckSubagentPin(name, requirePins, func() (*spiceboxv1alpha1.AgentClass, error) {
+			return lookup(name)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("check digest pin for subagent %q: %w", name, err)
+		}
+		out[name] = v
+	}
+	return out, nil
+}
+
+// classesByName is a namedSubagentPinVerdicts lookup over a namespace's
+// AgentClass list. It cannot fail: a name absent from the list is a class
+// that does not exist.
+func classesByName(classes []spiceboxv1alpha1.AgentClass) func(name string) (*spiceboxv1alpha1.AgentClass, error) {
 	byName := make(map[string]*spiceboxv1alpha1.AgentClass, len(classes))
 	for i := range classes {
 		byName[classes[i].Name] = &classes[i]
 	}
-	out := make(map[string]spiceboxv1alpha1.SubagentPinVerdict, len(names))
-	for _, name := range names {
-		// The lookup reads a map and cannot fail, so neither can the check.
-		out[name], _ = ac.Spec.CheckSubagentPin(name, requirePins, func() (*spiceboxv1alpha1.AgentClass, error) {
-			return byName[name], nil
-		})
-	}
-	return out
+	return func(name string) (*spiceboxv1alpha1.AgentClass, error) { return byName[name], nil }
 }
 
 // subagentsPinnedProblem reports (reason, message, names) for

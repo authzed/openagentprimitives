@@ -792,7 +792,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := ValidateRoster(ac.Name, rosters, r.MaxDelegationDepth); err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
-		pinVerdicts = namedSubagentPinVerdicts(&ac, classes.Items, requirePins)
+		pinVerdicts, err = namedSubagentPinVerdicts(&ac, classesByName(classes.Items), requirePins)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("check subagent digest pins: %w", err)
+		}
 		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items, requirePins, pinVerdicts)
 		if err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
