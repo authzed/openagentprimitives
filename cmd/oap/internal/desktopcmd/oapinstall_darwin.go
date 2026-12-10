@@ -248,15 +248,15 @@ func installOapBundle(ctx context.Context, kb *kube.Bundle, out io.Writer, oapBy
 	return result, nil
 }
 
+// chooseOapFileDialog is chooseOapFile, swapped by tests.
+var chooseOapFileDialog = chooseOapFile
+
 // chooseOapFile shows the native macOS "choose file" dialog restricted to
 // .oap files and returns the chosen file's POSIX path. Mirrors notify/
 // confirmDialog's osascript-wrapper style. False means the user cancelled —
 // osascript exits non-zero on "User canceled." — or the dialog otherwise
 // couldn't be shown (e.g. no display attached); either way the caller treats
 // it identically as "nothing to install", never as an error to surface.
-// chooseOapFileDialog is chooseOapFile, swapped by tests.
-var chooseOapFileDialog = chooseOapFile
-
 func chooseOapFile() (string, bool) {
 	out, err := osascript(`POSIX path of (choose file of type {"oap"} with prompt "Choose a .oap agent bundle")`).Output()
 	if err != nil {
