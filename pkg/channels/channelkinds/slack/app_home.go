@@ -188,6 +188,15 @@ func (l *slackListener) buildHomeInputForUser(ctx context.Context, slackUserID s
 		Description:  ac.Spec.Description,
 		IdentityMode: ac.Spec.IdentityMode,
 	}
+	// A link that fails validation is dropped, never rendered: admission
+	// applies the same rule, so this is a class that reached storage some
+	// other way.
+	if docsURL, err := ac.Spec.DocsURL(); err != nil {
+		log.FromContext(ctx).Info("app_home: AgentClass spec.docs is not an acceptable link; omitting the Documentation button",
+			"namespace", ac.Namespace, "class", ac.Name, "err", err.Error())
+	} else {
+		card.DocsURL = docsURL
+	}
 	if ac.Spec.IdentityMode == spiceboxv1alpha1.IdentityModeUserPassthrough {
 		// Required services: the union of provider labels across the
 		// AgentClass's MCPServers, intersected with the user's linked

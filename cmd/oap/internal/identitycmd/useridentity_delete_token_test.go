@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/useridentity"
@@ -205,4 +206,64 @@ func TestRunUserIdentityDeleteToken_MissingIdentityErrors(t *testing.T) {
 	err := runUserIdentityDeleteToken(ctx, &out, c, "u-missing", "github-pat")
 	require.Error(t, err, "unknown UserIdentity must error")
 	assert.Contains(t, err.Error(), "get UserIdentity", "error mentions the failing get")
+}
+
+// TestRunUserIdentityDeleteToken_StatusWriteBetweenReadAndUpdate_Retries: a
+// UserIdentity's status is written by components that know nothing of this
+// command, and any such write between the command's read and its update makes
+// the update stale. Staged here on the first update, it must be absorbed — the
+// credential is removed, the sibling and the status write both survive, and
+// the caller sees no "object was modified".
+func TestRunUserIdentityDeleteToken_StatusWriteBetweenReadAndUpdate_Retries(t *testing.T) {
+	ctx := context.Background()
+	scheme := newUserIdentityDeleteTokenScheme(t)
+	const uiName = "u-bob"
+
+	ui := &spiceboxv1alpha1.UserIdentity{
+		ObjectMeta: metav1.ObjectMeta{Name: uiName},
+		Spec: spiceboxv1alpha1.UserIdentitySpec{
+			Subject: "user:Ym9iQGV4YW1wbGUuY29t",
+			Credentials: []spiceboxv1alpha1.AgentCredential{
+				staticCred("github-pat", useridentity.MasterSecretName(uiName, "github-pat")),
+				staticCred("anthropic-oauth", useridentity.MasterSecretName(uiName, "anthropic-oauth")),
+			},
+		},
+	}
+	var updates int
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&spiceboxv1alpha1.UserIdentity{}).
+		WithObjects(ui, masterSecret(useridentity.MasterSecretName(uiName, "anthropic-oauth"))).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*spiceboxv1alpha1.UserIdentity); ok {
+					updates++
+					if updates == 1 {
+						// A status writer wins the race: the object this
+						// update was built from is now stale.
+						var cur spiceboxv1alpha1.UserIdentity
+						require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: uiName}, &cur))
+						cur.Status.ObservedGeneration = 7
+						require.NoError(t, cl.Status().Update(ctx, &cur), "the staged status write must land")
+					}
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+	var out bytes.Buffer
+	require.NoError(t, runUserIdentityDeleteToken(ctx, &out, c, uiName, "anthropic-oauth"),
+		"a concurrent status write must be retried, not surfaced as a conflict")
+	assert.Equal(t, 2, updates, "the first update conflicts; the retry re-reads and succeeds")
+
+	var got spiceboxv1alpha1.UserIdentity
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: uiName}, &got))
+	require.Len(t, got.Spec.Credentials, 1, "only the sibling credential remains")
+	assert.Equal(t, "github-pat", got.Spec.Credentials[0].Name, "surviving credential name")
+	assert.Equal(t, int64(7), got.Status.ObservedGeneration, "the concurrent status write must survive the retried update")
+
+	err := c.Get(ctx, client.ObjectKey{
+		Namespace: spiceboxv1alpha1.IdentitiesNamespace,
+		Name:      useridentity.MasterSecretName(uiName, "anthropic-oauth"),
+	}, &corev1.Secret{})
+	assert.True(t, apierrors.IsNotFound(err), "target master Secret should be deleted")
 }

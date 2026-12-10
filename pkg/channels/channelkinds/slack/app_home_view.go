@@ -12,6 +12,7 @@
 //	*<DisplayName>*                                    ← section (hero name)
 //	🤖 Uses an operator account · has its own creds    ← context (identity badge)
 //	<Description>                                       ← section
+//	[ Documentation ]                                  ← actions (class has spec.docs)
 //	──────────────────────────────
 //	*Your connections*                                 ← section (passthrough only)
 //	✅ GitHub — linked
@@ -75,6 +76,11 @@ type appHomeAgent struct {
 	Name        string // metadata.name — stable identifier
 	DisplayName string // Spec.DisplayName or Name fallback — the hero title
 	Description string // Spec.Description (when present)
+
+	// DocsURL is the class's VALIDATED documentation link
+	// (AgentClassSpec.DocsURL), "" when the class has none. Whoever fills this
+	// in validates first: it lands in a button's URL slot as-is.
+	DocsURL string
 
 	// IdentityMode: "" (operator-default) or "userPassthrough".
 	IdentityMode string
@@ -193,6 +199,19 @@ func agentPageBlocks(a appHomeAgent, externalBaseURL string, reserved int) []sla
 		blocks = append(blocks, slackapi.NewSectionBlock(
 			slackapi.NewTextBlockObject(slackapi.MarkdownType, slots.Description, false, false),
 			nil, nil))
+	}
+
+	// Documentation button (both modes). The label is this package's own word
+	// and the class supplies only the destination, so a class cannot dress the
+	// link up as something else — the reason it is a button and not a link in
+	// the description.
+	if a.DocsURL != "" {
+		btn := slackapi.NewButtonBlockElement(
+			"home:docs:"+a.Name,
+			a.Name,
+			slackapi.NewTextBlockObject(slackapi.PlainTextType, "Documentation", false, false),
+		).WithURL(a.DocsURL)
+		blocks = append(blocks, slackapi.NewActionBlock("docs_actions:"+a.Name, btn))
 	}
 
 	// Connections + Manage button (passthrough only — operator-mode agents
@@ -372,6 +391,9 @@ const appHomeTitleRunes = 150
 //   - PortalLinkURL is a URL slot (WithURL), and LinkedServices[].CredentialName
 //     composes an image URL — neither is mrkdwn, and escaping either would
 //     corrupt a link the user is meant to follow.
+//   - DocsURL is a URL slot too (WithURL), under a fixed label. It is
+//     class-supplied, so it is constrained by shape instead of by sweeping:
+//     v1alpha1.ValidateAgentClassDocs, applied before it reaches appHomeAgent.
 //   - identityBadgeShort is this package's own sentence. It is capped with a
 //     plain truncateRunes because it carries no code span for a cut to split.
 //

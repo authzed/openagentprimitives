@@ -328,6 +328,17 @@ const (
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and its pinned members keep working.
 	AgentClassConditionSubagentsPinned = "SubagentsPinned"
+	// AgentClassConditionAgentIdentityInUse is True when spec.agentIdentity is
+	// empty, names an AgentIdentity with no credentials, or something the
+	// class offers draws on it (AgentClassSpec.ConsumesAgentIdentity: a
+	// SidecarToolbox, or, outside identityMode userPassthrough, an MCPServer
+	// or a ToolBundle without its own agentIdentity). False when the class
+	// names an AgentIdentity that carries credentials but no tool consumes
+	// them — usually a tool ref dropped from the class while the identity
+	// stayed bound. Purely diagnostic, same as CapabilitiesValid: does NOT
+	// block readiness. The monitoring watcher posts the False transition to
+	// role=monitoring Channels.
+	AgentClassConditionAgentIdentityInUse = "AgentIdentityInUse"
 )
 
 // AgentClass reasons.
@@ -501,6 +512,13 @@ const (
 	// ReasonSubagentsUnpinned is set when settings require digest-pinned
 	// delegation and spec.subagents names one or more classes without a pin.
 	ReasonSubagentsUnpinned = "SubagentsUnpinned"
+
+	// ReasonAgentIdentityInUse is the Reason on
+	// AgentClassConditionAgentIdentityInUse when status=True.
+	ReasonAgentIdentityInUse = "AgentIdentityInUse"
+	// ReasonAgentIdentityUnused is set when the class names an AgentIdentity
+	// carrying credentials but offers no tool that consumes any of them.
+	ReasonAgentIdentityUnused = "AgentIdentityUnused"
 )
 
 // AgentSession condition types.
