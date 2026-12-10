@@ -588,6 +588,13 @@ func testIntegration() error {
 	// it proves every component role grants exactly what its code needs and no
 	// more, catching an over- or under-tightened cluster role here instead of
 	// at deploy time.
+	//
+	// ./cmd/oap/internal/publicendpoint is named on its own because nothing
+	// under ./cmd is otherwise in this tier, and its rollback test is only
+	// worth having against a real apiserver with the real PublicEndpoint
+	// controller: the controller's own writes to the endpoint and its credential
+	// Secret are what the rollback has to survive, and a fake client performs
+	// none of them.
 	return withSpicedbSweep("test:integration", envs, func(envs map[string]string) error {
 		// -timeout is PER PACKAGE and defaults to 10m. That is too tight for the
 		// heaviest envtest packages under -race on a CI runner: pkg/platform/oap/install
@@ -595,7 +602,8 @@ func testIntegration() error {
 		// normal variance tips it over 10m and fails the whole suite. e2e already
 		// sets an explicit budget for the same reason; match it here.
 		return sh.RunWithV(envs, "go", "test", "-race", "-count=1", "-tags=integration",
-			"-timeout=30m", testParallel(4), "./pkg/...", "./test/...", "./toolkits/...")
+			"-timeout=30m", testParallel(4), "./pkg/...", "./test/...", "./toolkits/...",
+			"./cmd/oap/internal/publicendpoint/...")
 	})
 }
 

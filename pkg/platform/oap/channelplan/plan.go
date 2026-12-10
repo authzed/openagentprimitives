@@ -142,8 +142,8 @@ type ChannelConflict struct {
 // NO PRODUCTION CALLER TAKES THAT ARM TODAY, and it is worth saying so rather
 // than leaving a reader to infer a mode that does not exist. `oap agent
 // install` registers no --apply flag (only `oap channel create` does), and
-// wireDeclaredChannels' own check() refuses a missing cluster connection
-// BEFORE it plans; admind always has a client. The arm is exercised by tests,
+// its channel pass's own check() refuses a missing cluster connection BEFORE
+// it plans; admind always has a client. The arm is exercised by tests,
 // and it is kept because "no cluster" has to be answerable as an honest
 // unknown rather than as a panic or a false "absent" — which is what
 // WiringKnown is for.
