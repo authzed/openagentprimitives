@@ -3,6 +3,7 @@ package installcmd
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -27,25 +28,37 @@ func TestExtendableTimeout_FiresWithDeadlineExceeded(t *testing.T) {
 // TestExtendableTimeout_ResetExtendsWindow is the regression for the post-AI-fix
 // "context deadline exceeded": resetting before the window elapses must restart
 // the clock, so the context is still live well past the original deadline.
+//
+// It runs on synctest's fake clock. The claim is about where the deadline sits
+// relative to the reset, and on a real clock a sleep that overshoots — which is
+// all a loaded machine needs to do — moves the checks past the very deadline
+// they are meant to land before.
 func TestExtendableTimeout_ResetExtendsWindow(t *testing.T) {
-	ctx, reset, cancel := newExtendableTimeout(context.Background(), 40*time.Millisecond)
-	t.Cleanup(cancel)
+	synctest.Test(t, func(t *testing.T) {
+		const window = 40 * time.Millisecond
+		ctx, reset, cancel := newExtendableTimeout(context.Background(), window)
+		defer cancel()
 
-	// Simulate a long interactive fix session, resetting on the way out.
-	time.Sleep(25 * time.Millisecond)
-	reset()
+		// Simulate a long interactive fix session, resetting on the way out.
+		time.Sleep(25 * time.Millisecond)
+		reset()
 
-	// Past the ORIGINAL 40ms deadline it must still be live (reset pushed it out).
-	time.Sleep(30 * time.Millisecond) // 55ms total > 40ms original
-	assert.NoError(t, ctx.Err(), "reset must extend the window past the original deadline")
+		// Past the ORIGINAL deadline it must still be live (reset pushed it out).
+		time.Sleep(30 * time.Millisecond) // 55ms total > 40ms original
+		synctest.Wait()
+		require.NoError(t, ctx.Err(), "reset must extend the window past the original deadline")
 
-	// And it still eventually fires on the fresh window.
-	select {
-	case <-ctx.Done():
-		assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-	case <-time.After(time.Second):
-		t.Fatal("extendable timeout never fired after reset")
-	}
+		// The fresh window is a full one, measured from the reset: live one
+		// tick before it closes...
+		time.Sleep(window - 30*time.Millisecond - time.Nanosecond)
+		synctest.Wait()
+		require.NoError(t, ctx.Err(), "the reset window must run its full length")
+
+		// ...and it still fires when it does.
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "the reset window must still expire")
+	})
 }
 
 // TestExtendableTimeout_PropagatesParentCancel proves SIGINT (modeled as parent

@@ -2769,10 +2769,17 @@ func schemaHasAllRels(schema *spicedb.Schema, want []SchemaRel) bool {
 // reconcile that create triggers. Every scenario that drives traffic gates on
 // this call, so this is the one place that makes "the class is ready to serve
 // a message" true rather than merely likely. See WaitForAuthzSchema.
+//
+// Valid=True counts only when the controller stamped it for the class's
+// CURRENT generation. A test that edits a class's spec and then waits here is
+// waiting for the edit to be validated, and the Valid=True left by the apply
+// before it would otherwise satisfy the wait at once, letting the test go on
+// against a class the controller has not looked at yet.
 func (h *Harness) WaitForAgentClassValid(name string, deadline time.Duration) {
 	h.t.Helper()
 	cutoff := time.Now().Add(deadline)
 	var lastCond *metav1.Condition
+	var lastGeneration int64
 	var lastErr error
 	for time.Now().Before(cutoff) {
 		var ac spiceboxv1alpha1.AgentClass
@@ -2783,7 +2790,8 @@ func (h *Harness) WaitForAgentClassValid(name string, deadline time.Duration) {
 				spiceboxv1alpha1.AgentClassConditionValid)
 			if cond != nil {
 				lastCond = cond
-				if cond.Status == metav1.ConditionTrue {
+				lastGeneration = ac.Generation
+				if cond.Status == metav1.ConditionTrue && cond.ObservedGeneration == ac.Generation {
 					h.WaitForAuthzSchema(authzSchemaBarrier)
 					return
 				}
@@ -2798,9 +2806,9 @@ func (h *Harness) WaitForAgentClassValid(name string, deadline time.Duration) {
 		h.t.Fatalf("AgentClass %s/%s: get failed within %s: %v",
 			h.opts.Namespace, name, deadline, lastErr)
 	case lastCond != nil:
-		h.t.Fatalf("AgentClass %s/%s did not reach Valid=True within %s; last condition: status=%s reason=%s message=%q",
-			h.opts.Namespace, name, deadline,
-			lastCond.Status, lastCond.Reason, lastCond.Message)
+		h.t.Fatalf("AgentClass %s/%s did not reach Valid=True for generation %d within %s; last condition: status=%s reason=%s message=%q observedGeneration=%d",
+			h.opts.Namespace, name, lastGeneration, deadline,
+			lastCond.Status, lastCond.Reason, lastCond.Message, lastCond.ObservedGeneration)
 	default:
 		h.t.Fatalf("AgentClass %s/%s did not reach Valid=True within %s (no Valid condition ever observed — controllers may not be running)",
 			h.opts.Namespace, name, deadline)

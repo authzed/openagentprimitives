@@ -1542,6 +1542,7 @@ func run(cfg *config) {
 
 	if err := (&workspacesource.Reconciler{
 		Client:                    mgr.GetClient(),
+		APIReader:                 mgr.GetAPIReader(), // live re-check before starting a refresh Job; the cache can trail the last status write
 		BaseStorageClass:          cfg.workspaceBaseStorageClass,
 		BaseSize:                  cfg.workspaceBaseSize,
 		MaterializeImage:          cfg.materializeImage,

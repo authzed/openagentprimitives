@@ -89,6 +89,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	agentsession "github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
@@ -1807,6 +1808,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		runner.WithPlanningNotes(runner.PlanningNotesOf(class)),
 		runner.WithUserProfileActive(profileActive),
 		runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)),
+		runner.WithDocsURL(runner.DocsURLOf(slog.Default(), class)),
 	}
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -2312,6 +2314,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		if sess.Spec.InputChannel != nil {
 			loop.ChannelKind = sess.Spec.InputChannel.Kind
 		}
+		loop.HasSessionOpening = outputbind.HasSessionOpening(sess)
 		loop.GuardianGrantWriter = f.SpiceDB.Writer(grants.Source)
 		loop.SlotRevoker = f.SpiceDB.Relations()
 		// RelationsWithFloor mirrors cmd/runner/main.go: advance the session
@@ -2927,8 +2930,13 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // identityMode=agent (or unset)
+		// Gate on the same predicate as the production runner
+		// (AgentClassSpec.ResolvesCredentialsInRunner): a class whose tools
+		// resolve nothing runner-side never reads its identity there, and the
+		// per-session Role does not grant the read. Reading it unconditionally
+		// here would let the harness pass where production fails.
 		var agentIdentity spiceboxv1alpha1.AgentIdentity
-		if class.Spec.AgentIdentity != "" {
+		if class.Spec.AgentIdentity != "" && class.Spec.ResolvesCredentialsInRunner() {
 			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
 				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", class.Spec.AgentIdentity, err)
 			}

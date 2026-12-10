@@ -76,10 +76,10 @@ func TestDriverForResolvesOneDriverPerCapability(t *testing.T) {
 // end of that stream into each field's default with a nil error, which is how a
 // run reports answers nobody gave.
 //
-// /dev/null earns its own row: it is a character device, so the
-// os.ModeCharDevice test this project uses elsewhere calls it interactive.
-// `some-command < /dev/null` is precisely the case the rule exists for, so the
-// weaker check would have passed the one input it was written to catch.
+// /dev/null earns its own row: it is a character device, so a test for
+// os.ModeCharDevice alone calls it interactive. `some-command < /dev/null` is
+// precisely the case the rule exists for, so that weaker check would pass the
+// one input it has to catch.
 func TestATerminalWriterIsNotEvidenceAnybodyCanAnswer(t *testing.T) {
 	devNull, err := os.Open(os.DevNull)
 	require.NoError(t, err)
@@ -131,4 +131,30 @@ func TestTTYWithNoChromeStillRendersAFrame(t *testing.T) {
 	require.NotNil(t, d.(*ttyDriver).chrome, "a nil chrome must be substituted with a railless one")
 	assert.Equal(t, -1, d.(*ttyDriver).chrome.StepIndex("anything"),
 		"a railless chrome resolves no step, which Render marks every step pending for")
+}
+
+// TestOnlyTheTerminalDriverReadsMultiline pins which drivers a multi-line
+// question may be asked under. The line-oriented one must stay out: huh's
+// accessible renderer reads a multi-line field as a single line.
+func TestOnlyTheTerminalDriverReadsMultiline(t *testing.T) {
+	th := NewTheme(Caps{})
+	tty := TTY(TTYOpts{Out: io.Discard, Theme: th})
+	reframed, ok := tty.(Reframer)
+	require.True(t, ok)
+
+	cases := []struct {
+		name   string
+		driver Driver
+		want   bool
+	}{
+		{name: "terminal driver: reads several lines", driver: tty, want: true},
+		{name: "terminal driver, reframed: still the same terminal", driver: reframed.Reframe(NewChrome("", nil, th), "s"), want: true},
+		{name: "line-oriented driver: one line at a time", driver: Plain(strings.NewReader(""), io.Discard, th), want: false},
+		{name: "fail-closed driver: reads nothing", driver: NonInteractive(), want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, readsMultiline(tc.driver))
+		})
+	}
 }

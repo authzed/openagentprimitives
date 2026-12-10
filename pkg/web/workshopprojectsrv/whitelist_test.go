@@ -30,6 +30,10 @@ var projectedFields = map[string]bool{
 	// preference entry IDs than the source's, so a rehearsal save can never
 	// collide with the real class's own values.
 	"UserPreferences": true,
+	// Docs is a public https link with no query string and no credentials
+	// (ValidateAgentClassDocs), and it adds a section to the agent's prompt —
+	// the same parity argument as UserPreferences.
+	"Docs": true,
 }
 
 // notProjectedFields is the explicit "no" list: every AgentClassSpec field
@@ -59,6 +63,7 @@ var notProjectedFields = map[string]bool{
 	"Authz":                  true,
 	"Subagents":              true,
 	"SubagentModes":          true,
+	"SubagentSelector":       true,
 	"ToolGuard":              true,
 	"Capabilities":           true,
 	"CompletionRequirements": true,

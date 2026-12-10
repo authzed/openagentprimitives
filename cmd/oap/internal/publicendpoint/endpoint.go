@@ -19,6 +19,8 @@ package publicendpoint
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -82,62 +84,96 @@ type WebdOnDemandPlan struct {
 	ensure           bool
 	token            string
 	replacesLocalURL bool
+	// noCredential is the unattended half of !ensure: nothing on the cluster
+	// or in the environment holds a tunnel credential, and there was nobody to
+	// ask for one. See MissingCredential.
+	noCredential bool
 }
 
-type createdPrerequisite struct {
+// writtenPrerequisite is one object an Apply wrote, and enough about the write
+// for Rollback to take back exactly that and nothing else.
+type writtenPrerequisite struct {
 	kind            string
 	name, namespace string
 	uid             types.UID
-	resourceVersion string
+	// credential is set for the tunnel credential Secret only, and is how
+	// Rollback tells its own write from anything that happened afterwards.
+	credential *writtenCredential
+}
+
+// writtenCredential is what one run did to the tunnel credential Secret.
+//
+// It holds a digest of the value, never the value: a receipt outlives the
+// Apply that produced it and is formatted into diagnostics, and "is the key
+// still what this run wrote" is the only question Rollback asks of it.
+type writtenCredential struct {
+	// filled is true when the Secret was already on the cluster holding no
+	// token and this run wrote one into it. Rollback then empties the key
+	// again rather than deleting an object it did not create.
+	filled bool
+	// keyWasPresent records, for a filled Secret, that the key existed with an
+	// empty value, so undoing the fill restores that rather than removing the
+	// key.
+	keyWasPresent bool
+	valueDigest   [sha256.Size]byte
+}
+
+// holds reports whether value is exactly what this run wrote.
+func (w *writtenCredential) holds(value []byte) bool {
+	digest := sha256.Sum256(value)
+	return subtle.ConstantTimeCompare(digest[:], w.valueDigest[:]) == 1
 }
 
 // AppliedWebdOnDemand is the recoverable receipt for Kubernetes prerequisites
-// created while resolving graph channels. It retains only object identity and
-// observed preconditions, never the tunnel credential itself.
+// written while resolving graph channels. It retains object identity and a
+// digest of the credential this run wrote, never the tunnel credential itself.
 type AppliedWebdOnDemand struct {
-	created []createdPrerequisite
+	written []writtenPrerequisite
 }
 
 func (a AppliedWebdOnDemand) String() string {
-	return fmt.Sprintf("AppliedWebdOnDemand{created:%d}", len(a.created))
+	return fmt.Sprintf("AppliedWebdOnDemand{written:%d}", len(a.written))
 }
 
 func (a AppliedWebdOnDemand) GoString() string { return a.String() }
 
-func (a *AppliedWebdOnDemand) recordObserved(ctx context.Context, c client.Client, kind string, created client.Object) error {
-	if a == nil || created == nil {
+// recordObserved adds obj to the receipt after confirming it is still the
+// object this run wrote. credential is nil for anything but the tunnel
+// credential Secret.
+func (a *AppliedWebdOnDemand) recordObserved(ctx context.Context, c client.Client, kind string, wrote client.Object, credential *writtenCredential) error {
+	if a == nil || wrote == nil {
 		return nil
 	}
-	observed, err := prerequisiteObject(kind, created.GetNamespace(), created.GetName())
+	observed, err := prerequisiteObject(kind, wrote.GetNamespace(), wrote.GetName())
 	if err != nil {
 		return err
 	}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(created), observed); err != nil {
+	if err := c.Get(ctx, client.ObjectKeyFromObject(wrote), observed); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
-		// Retain the identity Create returned. Its resourceVersion may be stale,
-		// but that only makes the guarded rollback refuse to delete; it can
-		// never widen cleanup to a replacement object.
-		a.record(kind, created)
-		return fmt.Errorf("observe created %s %s/%s for rollback: %w",
-			kind, created.GetNamespace(), created.GetName(), err)
+		// Retain the identity the write returned. Its UID is what rollback's
+		// precondition is made of, so cleanup still cannot widen to a
+		// replacement object.
+		a.record(kind, wrote, credential)
+		return fmt.Errorf("observe written %s %s/%s for rollback: %w",
+			kind, wrote.GetNamespace(), wrote.GetName(), err)
 	}
-	if created.GetUID() != "" && observed.GetUID() != created.GetUID() {
-		return fmt.Errorf("observe created %s %s/%s for rollback: object was replaced before it could be recorded",
-			kind, created.GetNamespace(), created.GetName())
+	if wrote.GetUID() != "" && observed.GetUID() != wrote.GetUID() {
+		return fmt.Errorf("observe written %s %s/%s for rollback: object was replaced before it could be recorded",
+			kind, wrote.GetNamespace(), wrote.GetName())
 	}
-	a.record(kind, observed)
+	a.record(kind, observed, credential)
 	return nil
 }
 
-func (a *AppliedWebdOnDemand) record(kind string, obj client.Object) {
+func (a *AppliedWebdOnDemand) record(kind string, obj client.Object, credential *writtenCredential) {
 	if a == nil || obj == nil {
 		return
 	}
-	a.created = append(a.created, createdPrerequisite{
-		kind: kind, name: obj.GetName(), namespace: obj.GetNamespace(),
-		uid: obj.GetUID(), resourceVersion: obj.GetResourceVersion(),
+	a.written = append(a.written, writtenPrerequisite{
+		kind: kind, name: obj.GetName(), namespace: obj.GetNamespace(), uid: obj.GetUID(),
+		credential: credential,
 	})
 }
 
@@ -152,29 +188,118 @@ func prerequisiteObject(kind, namespace, name string) (client.Object, error) {
 	}
 }
 
-// Rollback deletes only prerequisites created by the Apply that produced this
-// receipt. UID and resourceVersion preconditions prevent cleanup from deleting
-// an object another actor replaced or changed after it was observed.
+// Rollback takes back only what the Apply that produced this receipt wrote. A
+// UID precondition on every delete keeps cleanup from removing an object
+// another actor put there under the same name.
+//
+// The endpoint is identified by UID alone. Its controller adds a finalizer and
+// rewrites status on every transition, including each retry of a tunnel the
+// provider will not open, so requiring it to be unchanged would make rollback
+// succeed only when the controller happened to be idle. The credential Secret
+// is held to more than identity — see rollbackCredential.
+//
+// Anything left in place is reported in the returned error, never dropped: a
+// credential that survives a failed install decides what the next run does.
 func (a *AppliedWebdOnDemand) Rollback(ctx context.Context, c client.Client) error {
 	if a == nil {
 		return nil
 	}
 	var errs []error
-	for i := len(a.created) - 1; i >= 0; i-- {
-		created := a.created[i]
-		obj, err := prerequisiteObject(created.kind, created.namespace, created.name)
+	for i := len(a.written) - 1; i >= 0; i-- {
+		written := a.written[i]
+		if written.credential != nil {
+			if err := rollbackCredential(ctx, c, written); err != nil {
+				errs = append(errs, fmt.Errorf("rollback endpoint prerequisite: %w", err))
+			}
+			continue
+		}
+		obj, err := prerequisiteObject(written.kind, written.namespace, written.name)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("rollback endpoint prerequisite: %w", err))
 			continue
 		}
-		uid, rv := created.uid, created.resourceVersion
-		err = c.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+		err = c.Delete(ctx, obj, client.Preconditions{UID: &written.uid})
 		if err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("rollback endpoint prerequisite: delete %s %s/%s: %w",
-				created.kind, created.namespace, created.name, err))
+				written.kind, written.namespace, written.name, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// credentialRollbackAttempts bounds how often rollbackCredential re-reads the
+// Secret after losing a write race. Each loss means somebody wrote to it
+// between this run's read and its write; a few are the controller's metadata
+// and one more read settles it, and a Secret that keeps moving is reported
+// rather than chased.
+const credentialRollbackAttempts = 4
+
+// rollbackCredential undoes this run's write to the tunnel credential Secret:
+// it deletes a Secret this run created, and empties the key of one it filled
+// in. It does either only while the Secret is the same object AND the key
+// still holds exactly the value this run wrote.
+//
+// THE VALUE IS THE TEST, not the resourceVersion. The endpoint's controller
+// adopts this Secret on its first reconcile — a label and an owner annotation —
+// so its version always moves after this run wrote it, and a version pin
+// refused every rollback on a real cluster. That left a credential the provider
+// had just turned down on the cluster, where the next run prefers it to a
+// corrected one in the environment. Metadata is not what this run is taking
+// back; the token is. A key holding anything else was changed by a person, and
+// their credential is left where they put it.
+//
+// Read, compare, then write under the version just read. The precondition is
+// what makes the comparison mean something: without it a token rotated by hand
+// between the read and the delete would be destroyed on the strength of a
+// value that was no longer there. A conflict re-reads and re-compares.
+//
+// The value is never formatted into an error or a log line.
+func rollbackCredential(ctx context.Context, c client.Client, written writtenPrerequisite) error {
+	key := types.NamespacedName{Namespace: written.namespace, Name: written.name}
+	leftInPlace := func(why string) error {
+		return fmt.Errorf("Secret %s/%s was left in place: %s. A token stored there is used in preference to %s "+
+			"on the next run", written.namespace, written.name, why, ngrokAuthTokenEnv)
+	}
+	for attempt := 0; attempt < credentialRollbackAttempts; attempt++ {
+		var sec corev1.Secret
+		if err := c.Get(ctx, key, &sec); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("get Secret %s/%s: %w", written.namespace, written.name, err)
+		}
+		if sec.UID != written.uid {
+			return leftInPlace("it is not the object this install wrote to, so another actor replaced it")
+		}
+		if !written.credential.holds(sec.Data[NgrokAuthTokenKey]) {
+			return leftInPlace(fmt.Sprintf("its %q is no longer the value this install wrote, so someone changed it",
+				NgrokAuthTokenKey))
+		}
+
+		var err error
+		if written.credential.filled {
+			if written.credential.keyWasPresent {
+				sec.Data[NgrokAuthTokenKey] = []byte{}
+			} else {
+				delete(sec.Data, NgrokAuthTokenKey)
+			}
+			// Update carries the version just read, so it is refused if the
+			// Secret moved since the comparison above.
+			err = c.Update(ctx, &sec)
+		} else {
+			err = c.Delete(ctx, &sec, client.Preconditions{UID: &written.uid, ResourceVersion: &sec.ResourceVersion})
+		}
+		switch {
+		case err == nil, apierrors.IsNotFound(err):
+			return nil
+		case apierrors.IsConflict(err):
+			continue
+		default:
+			return fmt.Errorf("undo the write to Secret %s/%s: %w", written.namespace, written.name, err)
+		}
+	}
+	return leftInPlace(fmt.Sprintf("it changed on each of %d attempts to undo this install's write",
+		credentialRollbackAttempts))
 }
 
 func (p WebdOnDemandPlan) String() string {
@@ -184,8 +309,9 @@ func (p WebdOnDemandPlan) String() string {
 func (p WebdOnDemandPlan) GoString() string { return p.String() }
 
 // NeedsReadyURL reports whether execution will ensure and wait for the
-// endpoint. A false result means the operator declined a missing credential
-// or webd already has another public-address owner.
+// endpoint. A false result means the operator declined a missing credential,
+// an unattended run had none to use, or webd already has another
+// public-address owner.
 func (p WebdOnDemandPlan) NeedsReadyURL() bool { return p.ensure }
 
 // ReplacesLocalURL reports that the URL observed during planning is only the
@@ -193,6 +319,33 @@ func (p WebdOnDemandPlan) NeedsReadyURL() bool { return p.ensure }
 // Apply publishes the tunnel URL, or ask the operator for a public URL when
 // they declined the tunnel credential.
 func (p WebdOnDemandPlan) ReplacesLocalURL() bool { return p.replacesLocalURL }
+
+// MissingCredential is non-empty exactly when no tunnel was planned because
+// the run had no credential to open one with and nobody to ask for one, and it
+// says where a credential goes. It is empty for an operator who was asked and
+// declined: they made a choice, and the wizard asks them for an address
+// instead.
+//
+// It reports the credential and nothing about the endpoint. This plan is also
+// what a run gets when a PublicEndpoint already exists and is not Ready, so
+// "no tunnel was opened" would be a claim about an object the message has not
+// looked at. And the environment variable is "empty or unset" rather than
+// "not set": a whitespace-only value is trimmed to nothing before it is used.
+//
+// A caller with nobody at the terminal reports it rather than waiting. An
+// endpoint with no credential sits at Pending/AuthTokenSecretMissing for as
+// long as it exists, so the bounded wait could only ever run out, and it would
+// do so on behalf of a channel flow that an unattended run does not enter.
+func (p WebdOnDemandPlan) MissingCredential() string {
+	if !p.noCredential {
+		return ""
+	}
+	return fmt.Sprintf("this cluster has no public address a webhook provider can deliver to, and this run has "+
+		"no usable tunnel credential: Secret %s/%s holds no %q and %s is empty or unset, and nobody is at this "+
+		"terminal to ask. Export %s and re-run this install to open the tunnel, or re-run it at a terminal, "+
+		"where it asks",
+		cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv, ngrokAuthTokenEnv)
+}
 
 // SensitiveValues returns execution-only values for registration with the
 // caller's redactor. Callers must not render or serialize them.
@@ -239,7 +392,7 @@ func PrepareWebdOnDemand(ctx context.Context, c client.Client, strat cloud.Strat
 		return WebdOnDemandPlan{}, err
 	}
 	if !available {
-		return WebdOnDemandPlan{replacesLocalURL: true}, nil
+		return WebdOnDemandPlan{replacesLocalURL: true, noCredential: ask == nil}, nil
 	}
 	return WebdOnDemandPlan{ensure: true, token: token, replacesLocalURL: true}, nil
 }
@@ -266,13 +419,11 @@ func planNgrokAuthToken(ctx context.Context, c client.Client, ask TokenPrompter)
 		token = strings.TrimSpace(token)
 	}
 	if token == "" {
-		if ask == nil {
-			// An unattended run made no decision to stay private. Preserve the
-			// existing behavior: execution creates the pending endpoint and its
-			// bounded wait reports the missing credential instead of silently
-			// treating absence of a terminal as a decline.
-			return "", true, nil
-		}
+		// Declined, or nobody to ask. Neither plans an endpoint, because
+		// without a credential it never leaves Pending and the wait for it can
+		// only run out. They are not the same answer, though: an unattended
+		// run made no decision to stay private, so PrepareWebdOnDemand records
+		// which one this was and the caller says so (MissingCredential).
 		return "", false, nil
 	}
 	return token, true, nil
@@ -287,10 +438,10 @@ func (p WebdOnDemandPlan) Apply(ctx context.Context, out io.Writer, c client.Cli
 	}
 	if p.token != "" {
 		fixed := func(context.Context) (string, error) { return p.token, nil }
-		created, err := ensureNgrokAuthTokenSecretTracked(ctx, out, c, fixed)
+		sec, wrote, err := ensureNgrokAuthTokenSecretTracked(ctx, out, c, fixed)
 		var observeErr error
-		if created != nil {
-			observeErr = receipt.recordObserved(ctx, c, "Secret", created)
+		if wrote != nil {
+			observeErr = receipt.recordObserved(ctx, c, "Secret", sec, wrote)
 		}
 		if err != nil || observeErr != nil {
 			return receipt, errors.Join(err, observeErr)
@@ -299,7 +450,7 @@ func (p WebdOnDemandPlan) Apply(ctx context.Context, out io.Writer, c client.Cli
 	created, err := ensureWebdOnDemandReadyTracked(ctx, out, c, strat, timeout, nil)
 	var observeErr error
 	if created != nil {
-		observeErr = receipt.recordObserved(ctx, c, "PublicEndpoint", created)
+		observeErr = receipt.recordObserved(ctx, c, "PublicEndpoint", created, nil)
 	}
 	return receipt, errors.Join(err, observeErr)
 }
@@ -528,27 +679,27 @@ func ensureWebdOnDemandTracked(ctx context.Context, out io.Writer, c client.Clie
 	return true, created, nil
 }
 
-// EnsureWebdOnDemandReady is EnsureWebdOnDemand plus a BOUNDED wait for the
-// endpoint to publish a public URL, for the caller that cannot go on without
-// one: a channel wizard registers its webhook with a third party, and an
-// address that is not live yet is an address that gets registered wrong.
+// ensureWebdOnDemandReadyTracked is EnsureWebdOnDemand plus a BOUNDED wait for
+// the endpoint to publish a public URL, for the caller that cannot go on
+// without one: a channel wizard registers its webhook with a third party, and
+// an address that is not live yet is an address that gets registered wrong.
 //
-// The bound is the point. A cluster with no ngrok credential never reaches
-// Ready — the endpoint sits at Pending/AuthTokenSecretMissing by design, since
-// a token that has not arrived is not a failure — so an unbounded wait would
-// hang `oap agent install` with nothing on screen. The refusal says which
-// endpoint, how long it waited, what phase it was left in, and what to do.
-func EnsureWebdOnDemandReady(ctx context.Context, out io.Writer, c client.Client, strat cloud.Strategy, timeout time.Duration, ask TokenPrompter) error {
-	_, err := ensureWebdOnDemandReadyTracked(ctx, out, c, strat, timeout, ask)
-	return err
-}
-
+// The bound is the point. An endpoint whose tunnel cannot open never reaches
+// Ready, so an unbounded wait would hang `oap agent install` with nothing on
+// screen. The refusal says which endpoint, how long it waited, what state it
+// was left in, and what to do.
+//
+// It returns the endpoint when this call created it, so the caller can undo
+// exactly that.
 func ensureWebdOnDemandReadyTracked(ctx context.Context, out io.Writer, c client.Client, strat cloud.Strategy, timeout time.Duration, ask TokenPrompter) (*v1alpha1.PublicEndpoint, error) {
 	ensured, created, err := ensureWebdOnDemandTracked(ctx, out, c, strat, ask)
 	if err != nil || !ensured {
 		return created, err
 	}
-	return created, awaitWebdReady(ctx, out, c, timeout)
+	// A caller that gets an endpoint back from here undoes it when this fails
+	// (AppliedWebdOnDemand.Rollback), so the refusal must not send the operator
+	// to inspect an object that is about to be gone.
+	return created, awaitWebdReady(ctx, out, c, timeout, created != nil)
 }
 
 // publicEndpointPollInterval is how often the wait re-reads the endpoint.
@@ -561,7 +712,11 @@ const publicEndpointPollInterval = 2 * time.Second
 // A non-positive timeout is refused rather than treated as "forever" or as "do
 // not wait": both are silent, and one of them is the hang this bound exists to
 // prevent.
-func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout time.Duration) error {
+//
+// undoneOnFailure says the endpoint was created by this run and is removed when
+// the run fails, which changes what the refusal can usefully tell the operator
+// to do next — see notReadyAdvice.
+func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout time.Duration, undoneOnFailure bool) error {
 	if timeout <= 0 {
 		return fmt.Errorf("cannot wait for the public endpoint %q: the wait was given no bound (%s)", WebdName, timeout)
 	}
@@ -569,8 +724,9 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 		timeout.Round(time.Second), WebdName)
 
 	// What the last poll saw, so the refusal can say what did not happen rather
-	// than only that it did not happen in time.
-	lastSeen := "the endpoint was never read"
+	// than only that it did not happen in time, and so its advice follows the
+	// reason the controller gave rather than a guess at the usual one.
+	lastSeen, lastReason := "the endpoint was never read", ""
 	pollErr := wait.PollUntilContextTimeout(ctx, publicEndpointPollInterval, timeout, true,
 		func(ctx context.Context) (bool, error) {
 			var pe v1alpha1.PublicEndpoint
@@ -580,12 +736,12 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 					// Keep polling and let the bound speak: something else is
 					// writing this cluster, and a hard failure here would name
 					// the wrong cause.
-					lastSeen = "the endpoint is no longer on the cluster"
+					lastSeen, lastReason = "the endpoint is no longer on the cluster", ""
 					return false, nil
 				}
 				return false, fmt.Errorf("get PublicEndpoint %s: %w", WebdName, err)
 			}
-			lastSeen = describePublicEndpointState(&pe)
+			lastSeen, lastReason = describePublicEndpointState(&pe), notReadyReason(&pe)
 			if pe.Status.Phase == v1alpha1.PublicEndpointPhaseReady && pe.Status.URL != "" {
 				cliout.Info(out, "  PublicEndpoint %s is Ready at %s", WebdName, pe.Status.URL)
 				return true, nil
@@ -599,11 +755,66 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 		return pollErr
 	}
 	return fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
-		"without one this cluster has no address a webhook provider can deliver to. "+
-		"Most often the tunnel has no credential yet: put an ngrok authtoken in Secret %s/%s under key %q "+
-		"(or export %s and re-run), then check `kubectl get publicendpoint %s -o yaml`",
-		WebdName, timeout.Round(time.Second), lastSeen,
-		cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv, WebdName)
+		"without one this cluster has no address a webhook provider can deliver to. %s",
+		WebdName, timeout.Round(time.Second), lastSeen, notReadyAdvice(lastReason, undoneOnFailure))
+}
+
+// notReadyReason is the reason the controller recorded for the endpoint not
+// being Ready, or empty when it has recorded none.
+func notReadyReason(pe *v1alpha1.PublicEndpoint) string {
+	cond := meta.FindStatusCondition(pe.Status.Conditions, v1alpha1.PublicEndpointConditionReady)
+	if cond == nil || cond.Status == metav1.ConditionTrue {
+		return ""
+	}
+	return cond.Reason
+}
+
+// notReadyAdvice is what to do about a wait that ran out, chosen by the reason
+// the controller recorded when the wait ended.
+//
+// It reads the REASON and never the message. The reason is the controller's own
+// closed vocabulary; the message is free text — under TunnelStartFailed it is
+// the provider's error, which is not ours to parse and changes without notice.
+//
+// So no branch asserts a cause the reason does not establish, and each one
+// points at the message the refusal has already quoted for the rest:
+//
+//   - AuthTokenSecretMissing is reported for a missing or empty key, and ALSO
+//     when the controller could not adopt or read a Secret that holds a
+//     perfectly good token. "The tunnel has no credential" is true of only the
+//     first.
+//   - TunnelStartFailed is reported for a credential the provider turned down,
+//     a provider outage and a session limit alike, and retried in all three.
+//
+// undoneOnFailure picks the next step. A run that created the endpoint removes
+// it, and the credential it wrote, when it fails; telling that operator to
+// inspect the endpoint, or to add a token to a Secret nothing will read until
+// they re-run, sends them to objects that are gone. An endpoint that was
+// already there stays, and so does the pointer to it.
+func notReadyAdvice(reason string, undoneOnFailure bool) string {
+	secret := fmt.Sprintf("Secret %s/%s (key %q)", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey)
+	precedence := fmt.Sprintf("a valid ngrok authtoken goes in %s when that Secret holds one, because a stored token "+
+		"is used in preference to %s, and in %s otherwise", secret, ngrokAuthTokenEnv, ngrokAuthTokenEnv)
+
+	var cause, fix string
+	switch reason {
+	case v1alpha1.ReasonPublicEndpointAuthTokenMissing:
+		cause = fmt.Sprintf("The endpoint's controller could not use the credential in %s; the message above says "+
+			"whether the key is missing or empty, or the Secret could not be adopted or read.", secret)
+		fix = "Fix what it names; if a token is what is missing, " + precedence
+	case v1alpha1.ReasonPublicEndpointTunnelFailed:
+		cause = "The tunnel has a credential and the provider did not open it; the message above is the provider's."
+		fix = "If it turns the credential down, " + precedence
+	default:
+		cause = "The state above is as far as the endpoint got."
+		fix = "The operator's logs say what it was waiting on"
+	}
+	if undoneOnFailure {
+		return fmt.Sprintf("%s This install removes the endpoint it created, and any credential it wrote for it, "+
+			"when it fails, so there is nothing left on the cluster to inspect. %s. Then re-run this install",
+			cause, fix)
+	}
+	return fmt.Sprintf("%s %s. Then check `kubectl get publicendpoint %s -o yaml`", cause, fix, WebdName)
 }
 
 // describePublicEndpointState renders what an endpoint's status says, for a
@@ -670,11 +881,14 @@ func isLoopbackURL(raw string) bool {
 // shell. Filling in a Secret that holds no token is not a rotation, so that one
 // is written.
 func ensureNgrokAuthTokenSecret(ctx context.Context, out io.Writer, c client.Client, ask TokenPrompter) error {
-	_, err := ensureNgrokAuthTokenSecretTracked(ctx, out, c, ask)
+	_, _, err := ensureNgrokAuthTokenSecretTracked(ctx, out, c, ask)
 	return err
 }
 
-func ensureNgrokAuthTokenSecretTracked(ctx context.Context, out io.Writer, c client.Client, ask TokenPrompter) (*corev1.Secret, error) {
+// ensureNgrokAuthTokenSecretTracked also reports what it wrote: the Secret and
+// a writtenCredential when this call created the Secret or filled its key, and
+// neither when it left the cluster as it found it.
+func ensureNgrokAuthTokenSecretTracked(ctx context.Context, out io.Writer, c client.Client, ask TokenPrompter) (*corev1.Secret, *writtenCredential, error) {
 	// The cluster answers first: a Secret that HOLDS a token settles the
 	// question, so neither the environment nor the operator is consulted.
 	// Asking either one here would report a missing credential to a cluster
@@ -694,14 +908,14 @@ func ensureNgrokAuthTokenSecretTracked(ctx context.Context, out io.Writer, c cli
 	case err == nil && len(existing.Data[NgrokAuthTokenKey]) > 0:
 		cliout.Info(out, "  Secret %s/%s already holds a %q, leaving it alone",
 			cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey)
-		return nil, nil
+		return nil, nil, nil
 	case err == nil:
 		// Present but empty-handed: fall through and ask, then fill THIS object
 		// in rather than creating a second one.
 	case apierrors.IsNotFound(err):
 		// Nothing there: fall through and ask, then create.
 	default:
-		return nil, fmt.Errorf("get secret %s/%s: %w", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, err)
+		return nil, nil, fmt.Errorf("get secret %s/%s: %w", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, err)
 	}
 	secretExists := err == nil
 
@@ -716,7 +930,7 @@ func ensureNgrokAuthTokenSecretTracked(ctx context.Context, out io.Writer, c cli
 			// Never read as "declined". An interrupted question and an
 			// operator choosing to stay private are different answers, and
 			// only one of them should leave this run quiet about it.
-			return nil, fmt.Errorf("ask for the %s: %w", ngrokAuthTokenEnv, askErr)
+			return nil, nil, fmt.Errorf("ask for the %s: %w", ngrokAuthTokenEnv, askErr)
 		}
 		token, source = strings.TrimSpace(typed), "the answer you gave"
 	}
@@ -724,7 +938,7 @@ func ensureNgrokAuthTokenSecretTracked(ctx context.Context, out io.Writer, c cli
 		cliout.Info(out, "  no tunnel credential yet; the tunnel stays Pending until Secret %s/%s has a %q key "+
 			"(set %s, or re-run this and answer the question)",
 			cloud.WebdServiceNamespace, NgrokAuthTokenSecret, NgrokAuthTokenKey, ngrokAuthTokenEnv)
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Data, not StringData, in both branches: StringData is a write-only
@@ -738,14 +952,17 @@ func ensureNgrokAuthTokenSecretTracked(ctx context.Context, out io.Writer, c cli
 		if existing.Data == nil {
 			existing.Data = map[string][]byte{}
 		}
+		_, keyWasPresent := existing.Data[NgrokAuthTokenKey]
 		existing.Data[NgrokAuthTokenKey] = []byte(token)
 		if err := c.Update(ctx, &existing); err != nil {
-			return nil, fmt.Errorf("update secret %s/%s: %w", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, err)
+			return nil, nil, fmt.Errorf("update secret %s/%s: %w", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, err)
 		}
 		// The value is a credential: say that it landed, never what it is.
 		cliout.Info(out, "  filled in the %q of Secret %s/%s from %s",
 			NgrokAuthTokenKey, cloud.WebdServiceNamespace, NgrokAuthTokenSecret, source)
-		return nil, nil
+		return &existing, &writtenCredential{
+			filled: true, keyWasPresent: keyWasPresent, valueDigest: sha256.Sum256([]byte(token)),
+		}, nil
 	}
 
 	sec := &corev1.Secret{
@@ -757,8 +974,8 @@ func ensureNgrokAuthTokenSecretTracked(ctx context.Context, out io.Writer, c cli
 		Data: map[string][]byte{NgrokAuthTokenKey: []byte(token)},
 	}
 	if err := c.Create(ctx, sec); err != nil {
-		return nil, fmt.Errorf("create secret %s/%s: %w", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, err)
+		return nil, nil, fmt.Errorf("create secret %s/%s: %w", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, err)
 	}
 	cliout.Info(out, "  created Secret %s/%s from %s", cloud.WebdServiceNamespace, NgrokAuthTokenSecret, source)
-	return sec, nil
+	return sec, &writtenCredential{valueDigest: sha256.Sum256([]byte(token))}, nil
 }

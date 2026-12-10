@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -239,13 +240,23 @@ func TestReviewbotTriggerStatus_ComposedPublicationKeepsModelTextOffThePullReque
 	// Opt the class into composed-only publication, as the shipped reviewbot
 	// example does, and wait for re-validation BEFORE the webhook spawns a
 	// session that assembles tools against it.
-	var class spiceboxv1alpha1.AgentClass
-	require.NoError(t, h.K8s.Get(context.Background(),
-		client.ObjectKey{Namespace: ch.Namespace, Name: "demo-reviewbot"}, &class))
-	class.Spec.Capabilities = map[string]apiextensionsv1.JSON{
-		"trigger_status": {Raw: []byte(`{"publishedText":"composed"}`)},
-	}
-	require.NoError(t, h.K8s.Update(context.Background(), &class))
+	//
+	// Get + mutate + Update is wrapped in RetryOnConflict: the AgentClass
+	// controller is still validating the class ApplyGitHubChannel just applied,
+	// and its status write bumps resourceVersion between this Get and Update,
+	// so an unretried Update fails with a spurious optimistic-concurrency
+	// conflict — same reason harness.go wraps its own read-modify-write.
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var class spiceboxv1alpha1.AgentClass
+		if err := h.K8s.Get(context.Background(),
+			client.ObjectKey{Namespace: ch.Namespace, Name: "demo-reviewbot"}, &class); err != nil {
+			return err
+		}
+		class.Spec.Capabilities = map[string]apiextensionsv1.JSON{
+			"trigger_status": {Raw: []byte(`{"publishedText":"composed"}`)},
+		}
+		return h.K8s.Update(context.Background(), &class)
+	}))
 	h.WaitForAgentClassValid("demo-reviewbot", 30*time.Second)
 
 	h.LLM.OnUserMessage("demo-org/platform#42").

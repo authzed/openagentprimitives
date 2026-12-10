@@ -127,6 +127,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"    // register fake kind (tests/e2e)
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"  // register github kind: input-only, but its INPUT binding is what the trigger-status capability resolves
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"   // register local (TUI) kind
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack" // register slack kind
@@ -800,6 +801,10 @@ func run(cfg *config) error {
 	// absent agentIdentity field means no credentials; leave the identity
 	// zero-valued so credresolve.Descriptors resolves no descriptors (a kind
 	// with no requirements yields an empty slice; one with requirements errors).
+	// The load is skipped when no tool resolves credentials runner-side
+	// (AgentClassSpec.ResolvesCredentialsInRunner): nothing below would read
+	// it, and the per-session Role grants `get` on it under that same predicate,
+	// so reading it anyway is forbidden and fails the session.
 	//
 	// identityMode=ask|dynamic: resolve an EFFECTIVE mode. On first boot the
 	// choice is not yet made (status.effectiveIdentityMode empty), so boot on a
@@ -835,7 +840,7 @@ func run(cfg *config) error {
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // effectiveMode=agent (static agent/unset, ask|dynamic provisional, or re-spawn→agent)
-		if class.Spec.AgentIdentity != "" {
+		if class.Spec.AgentIdentity != "" && class.Spec.ResolvesCredentialsInRunner() {
 			var agentIdentity spiceboxv1alpha1.AgentIdentity
 			if err := c.Get(rootCtx, client.ObjectKey{Namespace: ns, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
 				if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionMCPAuthResolutionFailed,
@@ -2144,6 +2149,7 @@ func run(cfg *config) error {
 	// token whether or not the class offers lookup_user_for_mention, so the
 	// warning about it cannot ride with that tool.
 	composeOpts = append(composeOpts, runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)))
+	composeOpts = append(composeOpts, runner.WithDocsURL(runner.DocsURLOf(slog.Default(), &class)))
 	composeOpts = append(composeOpts, runner.WithFineGrainedInfoLeakage(runner.FineGrainedInfoLeakageActive(&class)))
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -2586,6 +2592,7 @@ func run(cfg *config) error {
 	if sess.Spec.InputChannel != nil {
 		loop.ChannelKind = sess.Spec.InputChannel.Kind
 	}
+	loop.HasSessionOpening = outputbind.HasSessionOpening(&sess)
 	// Same closure-over-the-stamped-value the capability.RunnerEnv.WebdBaseURL
 	// above uses (the address can arrive after this process started); consulted
 	// only when the per-turn pinned-message recompute has a concluded trigger

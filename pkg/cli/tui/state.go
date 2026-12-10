@@ -94,3 +94,20 @@ const KeyNonInteractive = "tui.non-interactive"
 
 // NonInteractive reports whether the run was told not to prompt.
 func (s *State) NonInteractive() bool { return s.Bool(KeyNonInteractive) }
+
+// KeyMultilineInput records whether the run's driver can take an answer that
+// spans several lines. Set by RunWith from the driver it resolved, never by a
+// screen and never by a flag, for the same reasons as KeyNonInteractive.
+//
+// It exists because this is a fact about the DRIVER, and a screen sees only ctx
+// and State. Capabilities cannot stand in for it: a terminal writer with a
+// piped reader has capabilities that say bubbletea and gets the line-oriented
+// driver anyway (see readerCanAnswer), and a line-oriented driver handed a
+// multi-line field reads the first line and reports success.
+const KeyMultilineInput = "tui.multiline-input"
+
+// MultilineInput reports whether a question may be answered with several
+// lines on this run. A flow consults it to decide whether to OFFER a
+// multi-line question at all; NewMultiline consults it to refuse one that was
+// offered anyway.
+func (s *State) MultilineInput() bool { return s.Bool(KeyMultilineInput) }

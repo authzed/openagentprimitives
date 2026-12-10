@@ -136,6 +136,7 @@ func minimalPeerClass(name string) *spiceboxv1alpha1.AgentClass {
 		Spec: spiceboxv1alpha1.AgentClassSpec{
 			DisplayName:  "Support Agent",
 			Description:  "Answers support questions in this thread.",
+			Docs:         "https://docs.example.com/agents/support",
 			SystemPrompt: spiceboxv1alpha1.PromptSource{Inline: "you are a helpful support agent"},
 			Skills: []spiceboxv1alpha1.AgentSkill{
 				{Name: "triage", Ref: "local//triage@v1"},
@@ -346,6 +347,7 @@ func TestProjectAgent_ReachableClass_ProjectsPromptAndSkills(t *testing.T) {
 	assert.Equal(t, wsNamespace, standin.Namespace, "the stand-in lives IN the workshop namespace, an ordinary same-namespace AgentClass")
 	assert.Equal(t, peerClass.Spec.DisplayName, standin.Spec.DisplayName)
 	assert.Equal(t, peerClass.Spec.SystemPrompt, standin.Spec.SystemPrompt, "system prompt is carried over verbatim")
+	assert.Equal(t, peerClass.Spec.Docs, standin.Spec.Docs, "docs link is carried over verbatim")
 	assert.Equal(t, peerClass.Spec.Skills, standin.Spec.Skills, "skills are carried over by value")
 	assert.Contains(t, standin.Spec.Description, "STAND-IN", "description's first sentence marks this as a stand-in")
 	assert.Contains(t, standin.Spec.Description, "holds no credentials", "description's first sentence says it holds no credentials")
