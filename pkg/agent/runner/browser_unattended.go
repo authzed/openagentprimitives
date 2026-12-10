@@ -29,6 +29,10 @@ type UnattendedSiteGrant struct {
 	ToolboxRef string
 	// Host is the declared site, canonical.
 	Host string
+	// MarkedBy and MarkedByKind are who marked the site unattended, as the
+	// operator's admission webhook recorded it; both empty when not recorded.
+	MarkedBy     string
+	MarkedByKind string
 	// Binding grants the session act on Host.
 	Binding authz.SlotBinding
 }
@@ -121,10 +125,13 @@ func UnattendedBrowserSiteGrants(toolboxes []spiceboxv1alpha1.ResolvedBrowserToo
 					"browser", rt.Name, "host", host, "err", err.Error())
 				continue
 			}
+			markedBy, markedByKind := unattendedMarkFor(rt.UnattendedSites, site.Host)
 			out = append(out, UnattendedSiteGrant{
-				Toolbox:    rt.Name,
-				ToolboxRef: rt.Ref,
-				Host:       host,
+				Toolbox:      rt.Name,
+				ToolboxRef:   rt.Ref,
+				Host:         host,
+				MarkedBy:     markedBy,
+				MarkedByKind: markedByKind,
 				Binding: authz.SlotBinding{
 					ResourceType: browserschema.WebHostType,
 					ResourceID:   id,
@@ -138,6 +145,17 @@ func UnattendedBrowserSiteGrants(toolboxes []spiceboxv1alpha1.ResolvedBrowserToo
 		}
 	}
 	return out
+}
+
+// unattendedMarkFor returns who marked host unattended, from the resolved
+// toolbox's record, or empty when nothing recorded it.
+func unattendedMarkFor(marks []spiceboxv1alpha1.BrowserUnattendedSiteMark, host string) (by, kind string) {
+	for _, m := range marks {
+		if m.Host == host {
+			return m.MarkedBy, m.MarkedByKind
+		}
+	}
+	return "", ""
 }
 
 // UnattendedGrantedBy is the GrantedBy value on the audit record of a grant an
@@ -217,9 +235,17 @@ func GrantUnattendedBrowserSites(ctx context.Context, deps UnattendedGrantDeps, 
 			ResourceID:   g.Binding.ResourceID.String(),
 			Permission:   g.Binding.Permission,
 			GrantedBy:    UnattendedGrantedBy(deps.Session.Namespace, g.ToolboxRef),
-			Message: fmt.Sprintf("granted without a prompt: BrowserToolbox %q declares %s unattended",
-				g.ToolboxRef, g.Host),
+			ConfiguredBy: spiceboxv1alpha1.UnattendedMarkNotRecorded,
 		}
+		if g.MarkedBy != "" {
+			decision.ConfiguredBy, decision.ConfiguredByKind = g.MarkedBy, g.MarkedByKind
+		}
+		marked := "who marked it is not recorded"
+		if g.MarkedBy != "" {
+			marked = fmt.Sprintf("marked by %s %s", g.MarkedByKind, g.MarkedBy)
+		}
+		decision.Message = fmt.Sprintf("granted without a prompt: BrowserToolbox %q declares %s unattended (%s)",
+			g.ToolboxRef, g.Host, marked)
 		if err := authzdecision.Record(writeCtx, deps.Mem, scope, "unattended:"+g.ToolboxRef+":"+g.Host, decision); err != nil {
 			recordErrs = append(recordErrs, fmt.Errorf("record unattended grant of %s: %w", g.Host, err))
 		}

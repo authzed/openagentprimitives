@@ -3018,6 +3018,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				CatalogFingerprint: catalogFingerprint,
 				IdentityName:       identityName,
 				GatePort:           browserGatePort,
+				// Who marked each unattended site, from the record the operator's
+				// admission webhook keeps on the toolbox. A pure function of the
+				// toolbox, so an unchanged toolbox rewrites nothing.
+				UnattendedSites: spiceboxv1alpha1.UnattendedSiteMarks(tbSpec, tb.Annotations),
 			}
 			// Read-before-mint: reuse an existing gate token so TokenHash — and the
 			// token the gate pod is injected from — stays byte-stable across

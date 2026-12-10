@@ -371,3 +371,41 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["agentsessions", "agentsessions/status"]
         scope: Namespaced
+---
+# Records who marked a BrowserToolbox site unattended, from the authenticated
+# requester on the admission request (pkg/controllers/webhooks/browsertoolbox).
+# The repo's one mutating webhook: the record must land on the object as the
+# marking is admitted, and admission cannot write status.
+#
+# failurePolicy Fail, narrowed by matchConditions to a request whose object has
+# an unattended site or already carries the record. Such a request either
+# reaches the handler, which replaces any client-supplied value, or is refused,
+# so the record cannot be forged by writing while the operator is down. Every
+# other BrowserToolbox write never dials the webhook and is unaffected by an
+# outage.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: spicebox-browsertoolbox-unattended
+webhooks:
+  - name: unattended.browsertoolbox.agentprimitives.authzed.com
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    reinvocationPolicy: IfNeeded
+    matchConditions:
+      - name: touches-unattended
+        expression: "(has(object.spec) && has(object.spec.access) && has(object.spec.access.sites) && object.spec.access.sites.exists(s, has(s.unattended) && s.unattended)) || (has(object.metadata.annotations) && 'agentprimitives.authzed.com/unattended-marked-by' in object.metadata.annotations)"
+    clientConfig:
+      caBundle: ""
+      service:
+        name: spicebox-webhook
+        namespace: agentprimitives-system
+        path: /mutate-browsertoolbox-unattended
+        port: 443
+    rules:
+      - apiGroups: ["agentprimitives.authzed.com"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["browsertoolboxes"]
+        scope: Namespaced

@@ -49,6 +49,12 @@ patches:
     patch: |-
       - op: remove
         path: /webhooks/0/clientConfig/caBundle
+  - target:
+      kind: MutatingWebhookConfiguration
+      name: spicebox-browsertoolbox-unattended
+    patch: |-
+      - op: remove
+        path: /webhooks/0/clientConfig/caBundle
   - path: patches/spicedb-tls.yaml
   - target:
       kind: Deployment

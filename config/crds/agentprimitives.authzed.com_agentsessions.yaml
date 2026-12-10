@@ -3126,7 +3126,11 @@ spec:
                                       AgentClass slot's occupancy, preconditions and expiry all apply to it,
                                       only the sites that set this field are covered, and the grant is recorded
                                       as an authorization decision naming this BrowserToolbox as what granted
-                                      it. A site that is not granted this way (the slot refused it, say) is
+                                      it, and the person who marked the site unattended. That person is
+                                      captured at admission by the operator's webhook, from the requester the
+                                      API server authenticated, and kept in the
+                                      agentprimitives.authzed.com/unattended-marked-by annotation, which a
+                                      client cannot set. A site that is not granted this way (the slot refused it, say) is
                                       asked about like any other. It covers access to the site only: a class
                                       that requires an approved plan still requires one, and its plan gate asks
                                       a person for a phase even when every site in it is unattended. The third
@@ -3191,6 +3195,37 @@ spec:
                         once per session and reused across reconciles and wakes, so this value
                         does not change for the life of the session.
                       type: string
+                    unattendedSites:
+                      description: |-
+                        UnattendedSites are the sites spec.access.sites declares unattended, each
+                        with who marked it so, as the operator's admission webhook recorded on
+                        the BrowserToolbox. The runner names that person on the audit record of
+                        the grant it makes for the site.
+                      items:
+                        description: |-
+                          BrowserUnattendedSiteMark is one unattended site on a resolved browser
+                          toolbox and who marked it, carried to the runner on the session's status so
+                          the grant's audit record can name them.
+                        properties:
+                          host:
+                            description: Host is the site, as spec.access.sites names
+                              it.
+                            type: string
+                          markedBy:
+                            description: |-
+                              MarkedBy is the requester who marked it unattended, or empty when not
+                              recorded.
+                            type: string
+                          markedByKind:
+                            description: |-
+                              MarkedByKind classifies MarkedBy: user, serviceaccount or system. Empty
+                              when not recorded.
+                            type: string
+                        required:
+                        - host
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
                   required:
                   - name
                   - ref

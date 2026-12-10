@@ -939,6 +939,14 @@ type ResolvedBrowserToolbox struct {
 	// +optional
 	TokenHash string `json:"tokenHash,omitempty"`
 
+	// UnattendedSites are the sites spec.access.sites declares unattended, each
+	// with who marked it so, as the operator's admission webhook recorded on
+	// the BrowserToolbox. The runner names that person on the audit record of
+	// the grant it makes for the site.
+	// +optional
+	// +listType=atomic
+	UnattendedSites []BrowserUnattendedSiteMark `json:"unattendedSites,omitempty"`
+
 	// PodFailure records a TERMINAL container state on the browser pod
 	// (CrashLoopBackOff, ImagePullBackOff) -- reuses SidecarPodFailure's shape
 	// exactly; see that type's doc comment for why it carries no timestamp.

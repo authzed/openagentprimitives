@@ -163,6 +163,13 @@ func TestIntegration_UnattendedBrowserGrant_RealSpiceDB(t *testing.T) {
 				Identity: "id1",
 			},
 		},
+		// As the session reconciler resolves it from the toolbox's admission
+		// record: one site marked by a person, one marked before the record
+		// existed.
+		UnattendedSites: []spiceboxv1alpha1.BrowserUnattendedSiteMark{
+			{Host: secondUnattended},
+			{Host: unattendedHost, MarkedBy: "alice@example.com", MarkedByKind: spiceboxv1alpha1.UnattendedMarkedByUser},
+		},
 		EffectiveSites: []spiceboxv1alpha1.BrowserEffectiveSite{
 			{Host: unattendedHost, Source: "explicit"},
 			{Host: secondUnattended, Source: "explicit"},
@@ -215,6 +222,16 @@ func TestIntegration_UnattendedBrowserGrant_RealSpiceDB(t *testing.T) {
 	assert.Equal(t, runner.UnattendedGrantedBy(ns, "web"), d.GrantedBy)
 	assert.Contains(t, d.Message, "without a prompt")
 	assert.Contains(t, d.Message, unattendedHost)
+	assert.Equal(t, "alice@example.com", d.ConfiguredBy, "the record names the person who marked the site")
+	assert.Equal(t, spiceboxv1alpha1.UnattendedMarkedByUser, d.ConfiguredByKind)
+
+	// A site marked before the record existed says so, rather than guessing.
+	unrecorded, ok := recorded["billing=2Eexample=2Ecom"]
+	require.True(t, ok, "the grant on %s is recorded", secondUnattended)
+	assert.Equal(t, spiceboxv1alpha1.UnattendedMarkNotRecorded, unrecorded.ConfiguredBy)
+	assert.Empty(t, unrecorded.ConfiguredByKind)
+	assert.Contains(t, unrecorded.Message, "who marked it is not recorded")
+	assert.Contains(t, d.Message, "marked by user alice@example.com")
 
 	// Revocation works as it does for an approved grant: the same teardown
 	// removes it, and the site is denied again.

@@ -66,6 +66,13 @@ type Decision struct {
 	// of a Check, and on every grant a person approved: those are recorded with
 	// their approver. Its presence is how an audit finds what no person decided.
 	GrantedBy string `json:"grantedBy,omitempty"`
+	// ConfiguredBy is who set that standing configuration, when a record of it
+	// exists: an authenticated Kubernetes username captured at admission, or
+	// "not recorded" when the configuration predates the record or nothing
+	// captured it. ConfiguredByKind classifies it (user, serviceaccount,
+	// system). Both empty when GrantedBy is.
+	ConfiguredBy     string `json:"configuredBy,omitempty"`
+	ConfiguredByKind string `json:"configuredByKind,omitempty"`
 
 	// Pin provenance, filled by the runner from the tool's ProvenanceRecord.
 
