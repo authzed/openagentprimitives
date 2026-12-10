@@ -602,7 +602,11 @@ func testIntegration() error {
 	// sufficiency+minimality harness (TestRBACSufficiency) runs under a real
 	// RBAC-enforcing apiserver in CI — it proves every component role grants
 	// exactly what its code needs and no more, catching an over- or
-	// under-tightened cluster role here instead of at deploy time.
+	// under-tightened cluster role here instead of at deploy time. So is
+	// cmd/oap/internal/publicendpoint, whose rollback test is only worth having
+	// against a real apiserver with the real PublicEndpoint controller: the
+	// controller's own writes to the endpoint and its credential Secret are what
+	// the rollback has to survive, and a fake client performs none of them.
 	root, err := suitepatterns.ModuleRoot(".")
 	if err != nil {
 		return fmt.Errorf("test:integration: %w", err)

@@ -189,18 +189,33 @@ func TestBuildParallelRich_AllTargetsBuiltAndCaptured(t *testing.T) {
 
 // TestBuildParallelRich_RunsConcurrently observes more than one build in flight
 // at once (the old loop was strictly sequential).
+//
+// Every build holds its slot until a second one is in flight alongside it, so
+// the overlap is something the test waits for rather than something a sleep
+// hopes for. A sequential implementation never produces that second build: the
+// first one gives up on the wait and the assertion reports it.
 func TestBuildParallelRich_RunsConcurrently(t *testing.T) {
 	var inFlight, maxInFlight int32
+	overlapped := make(chan struct{})
+	var overlapOnce sync.Once
 	run := func(_ context.Context, _ buildTarget, _ string, _, _ io.Writer) (string, error) {
 		n := atomic.AddInt32(&inFlight, 1)
+		defer atomic.AddInt32(&inFlight, -1)
 		for {
 			m := atomic.LoadInt32(&maxInFlight)
 			if n <= m || atomic.CompareAndSwapInt32(&maxInFlight, m, n) {
 				break
 			}
 		}
-		time.Sleep(40 * time.Millisecond) // hold the slot so peers overlap
-		atomic.AddInt32(&inFlight, -1)
+		if n >= 2 {
+			overlapOnce.Do(func() { close(overlapped) })
+		}
+		select {
+		case <-overlapped:
+		case <-time.After(30 * time.Second):
+			// No peer ever joined this build. Return rather than hang; the
+			// assertion below reports the missing overlap.
+		}
 		return "", nil
 	}
 	jobs := []buildJob{job("a"), job("b"), job("c"), job("d")}
@@ -213,18 +228,42 @@ func TestBuildParallelRich_RunsConcurrently(t *testing.T) {
 // TestBuildParallelRich_FirstErrorAbortsAndSurfacesOutput: a failing image fails
 // the whole build, cancels (aborts) its in-flight peers, and prints the failing
 // image's captured docker output so the error stays debuggable.
+//
+// "In-flight" is the operative word. A build that has not started when the
+// failure lands is deliberately never started (runPhase skips it), so the
+// failing build here holds its failure until both peers are running. Failing
+// at once instead leaves it to the scheduler whether a peer got as far as
+// starting before the cancellation, and the assertions below would then be
+// about goroutine timing rather than about the abort.
 func TestBuildParallelRich_FirstErrorAbortsAndSurfacesOutput(t *testing.T) {
 	var mu sync.Mutex
 	started := map[string]bool{}
 	var alphaAborted, gammaAborted atomic.Bool
+
+	var peers sync.WaitGroup
+	peers.Add(2) // alpha and gamma
+	peersInFlight := make(chan struct{})
+	go func() {
+		peers.Wait()
+		close(peersInFlight)
+	}()
+
 	run := func(ctx context.Context, tg buildTarget, _ string, stdout, stderr io.Writer) (string, error) {
 		mu.Lock()
 		started[tg.name] = true
 		mu.Unlock()
 		if tg.name == "beta" {
+			select {
+			case <-peersInFlight:
+			case <-time.After(30 * time.Second):
+				// The peers never started alongside beta. Fail anyway rather
+				// than hang; the started/aborted assertions report it.
+				t.Error("alpha and gamma did not start while beta was in flight")
+			}
 			fmt.Fprintln(stderr, "FAILMARKER: beta build blew up")
 			return "", fmt.Errorf("docker build beta: exit status 1")
 		}
+		peers.Done()
 		// Peers block until the failure cancels the shared context.
 		<-ctx.Done()
 		if tg.name == "alpha" {
