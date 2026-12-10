@@ -215,100 +215,29 @@ func (h *runnerHost) pending() *pendingApprovals {
 func (h *runnerHost) PublishApproval(ctx context.Context, ask pipeline.ApprovalAsk) (string, error) {
 	reqID := newRequestID()
 
-	switch ask.Kind {
-	case "tool_call":
-		pa, err := h.buildToolCallPending(ctx, reqID, ask)
-		if err != nil {
-			return "", fmt.Errorf("host: build tool_call approval: %w", err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	case "leakage_share":
-		pa, err := h.buildLeakagePending(ctx, reqID, ask)
-		if err != nil {
-			return "", fmt.Errorf("host: build leakage_share approval: %w", err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	case "content_inspection":
-		pa, err := h.buildContentInspectionPending(ctx, reqID, ask)
-		if err != nil {
-			return "", fmt.Errorf("host: build content_inspection approval: %w", err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	case "plan_phase", "plan_amendment":
-		pa, err := h.buildPlanGatePending(ctx, reqID, ask, ask.Kind)
-		if err != nil {
-			return "", fmt.Errorf("host: build %s approval: %w", ask.Kind, err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	// The Kind is the SHARED categories.PreconditionWaiver constant (RULING
-	// P3-1), the same symbol the raise-time ask and the payload Category use. A
-	// re-typed literal here would compile and then fall through to the default's
-	// fail-closed "unknown approval kind" — a waiver that never raises.
-	case categories.PreconditionWaiver:
-		pa, err := h.buildPreconditionWaiverPending(ctx, reqID, ask)
-		if err != nil {
-			return "", fmt.Errorf("host: build precondition_waiver approval: %w", err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	case "preference_save":
-		pa, err := h.buildPreferenceSavePending(ctx, reqID, ask)
-		if err != nil {
-			return "", fmt.Errorf("host: build preference_save approval: %w", err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	case "login_human_step":
-		pa, err := h.buildLoginHumanStepPending(ctx, reqID, ask)
-		if err != nil {
-			return "", fmt.Errorf("host: build login_human_step approval: %w", err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	case categories.BrowserAction:
-		pa, err := h.buildBrowserActionPending(ctx, reqID, ask)
-		if err != nil {
-			return "", fmt.Errorf("host: build browser_action approval: %w", err)
-		}
-		h.pending().store(reqID, pa)
-		h.recordDecisionAsked(ctx, reqID, ask.Kind)
-		return reqID, nil
-
-	default:
+	// Each kind the host can publish is registered (approval_kinds.go); an
+	// unregistered kind is refused, never published as something else.
+	kind, ok := approvalKindFor(ask.Kind)
+	if !ok {
 		return "", fmt.Errorf("host: unknown approval kind %q", ask.Kind)
 	}
+	pa, err := kind.build(ctx, h, reqID, ask)
+	if err != nil {
+		return "", fmt.Errorf("host: build %s approval: %w", ask.Kind, err)
+	}
+	h.pending().store(reqID, pa)
+	h.recordDecisionAsked(ctx, reqID, ask.Kind)
+	return reqID, nil
 }
 
 // decisionKindFor maps a pipeline ApprovalAsk kind string to the lifecycle
 // core's DecisionKind. The three host-published kinds map directly; scope_review
 // and join are driven elsewhere (cold start / operator join gate).
 func decisionKindFor(askKind string) lifecyclecore.DecisionKind {
-	switch askKind {
-	case "leakage_share":
-		return lifecyclecore.DecisionLeakageShare
-	case "content_inspection":
-		return lifecyclecore.DecisionContentInspect
-	default:
-		return lifecyclecore.DecisionToolCall
+	if k, ok := approvalKindFor(askKind); ok {
+		return k.decisionKind()
 	}
+	return lifecyclecore.DecisionToolCall
 }
 
 // timeoutPolicyFor maps an approval-ask kind to the pipeline TimeoutPolicy,
@@ -424,119 +353,13 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 		return false, "", false, awaitErr
 	}
 
-	// Run post-approval effect.
-	switch pa.kind {
-	case "tool_call":
-		toolName := ""
-		if pa.toolCallPayload != nil {
-			toolName = pa.toolCallPayload.toolName
+	// Run the kind's post-approval effect. A kind that overrides the outcome
+	// (its grant could not be written or re-checked) turns the decision into a
+	// denial.
+	if k, ok := approvalKindFor(pa.kind); ok {
+		if deny := k.afterDecision(ctx, h, pa, d, awaitErr, timedOut); deny {
+			return false, d.ApproverID, false, nil
 		}
-		if d.Approved && pa.toolCallPayload != nil {
-			if effectErr := h.toolCallPostApprove(ctx, pa.toolCallPayload); effectErr != nil {
-				// Grant check failed: surface as approved=false so the executor
-				// Denies. Capture the underlying re-check message so dispatch can
-				// surface it (the generic executor would otherwise show
-				// "approval denied or timed out").
-				slog.Default().Info("host: post-approve grant check failed",
-					"session", h.sess.Namespace+"/"+h.sess.Name, "err", effectErr.Error())
-				h.setApprovalDenyReason(effectErr.Error())
-				// The ledger must state what HAPPENED, not what was clicked. The
-				// human approved, but the tool call was denied — record "denied"
-				// with the re-check's reason. Without this the append-only,
-				// signed approval log ends at the request entry with no outcome,
-				// while DecisionResolved above says Approved=true: an audit that
-				// reads as an allowed call that was never allowed.
-				denied := d
-				denied.Reason = "post-approval authorization re-check denied: " + effectErr.Error()
-				h.recordApprovalOutcome(ctx, pa.toolCallPayload, denied, "denied")
-				return false, d.ApproverID, false, nil
-			}
-		}
-		if !d.Approved {
-			// Anti-confabulation deny framing (timeout vs explicit deny vs
-			// publish error). awaitErr is nil for a delivered deny or a remote
-			// timeout — a real await/publish error returned earlier as a Halt —
-			// and the ctx-deadline for a local timeout that fell through above.
-			// Passing it is what frames a local timeout as SYSTEM_TIMEOUT rather
-			// than SYSTEM_DECISION_DENIED: nobody rejected the request.
-			h.setApprovalDenyReason(approvalFailureContent(toolName, d, awaitErr))
-			h.recordApprovalOutcome(ctx, pa.toolCallPayload, d, "denied")
-		} else {
-			h.recordApprovalOutcome(ctx, pa.toolCallPayload, d, "approved")
-		}
-
-	case "leakage_share":
-		if d.Approved && pa.leakagePayload != nil {
-			if effectErr := h.leakagePostApprove(ctx, pa.leakagePayload); effectErr != nil {
-				slog.Default().Info("host: leakage grant write failed",
-					"session", h.sess.Namespace+"/"+h.sess.Name, "err", effectErr.Error())
-				// Grant write failed: treat as denial.
-				return false, d.ApproverID, false, nil
-			}
-			// Audit the leakage-specific approve outcome; the executor's
-			// generic approval_resolved record is a different kind.
-			h.auditLeakageDecision(ctx, "leakage_approved", pa.leakagePayload, d.ApproverID)
-			// Record approval so the respond-time (PreResponse) gate does NOT
-			// re-prompt the approver for a resource the pre-feed gate cleared.
-			if pa.leakagePayload.onApproved != nil {
-				for _, t := range pa.leakagePayload.taint {
-					pa.leakagePayload.onApproved(t.ResourceType, t.ResourceID)
-				}
-			}
-		}
-		if !d.Approved && pa.leakagePayload != nil {
-			// Audit the leakage-specific denial.
-			h.auditLeakageDecision(ctx, "leakage_denied", pa.leakagePayload, d.ApproverID)
-			// Record denial so the audience hook knows not to re-prompt.
-			if pa.leakagePayload.onDenied != nil {
-				for _, t := range pa.leakagePayload.taint {
-					pa.leakagePayload.onDenied(t.ResourceType, t.ResourceID)
-				}
-			}
-		}
-
-	case "content_inspection":
-		// No grant-write effect: the executor uses `approved` to allow or
-		// withhold the flagged tool I/O. Audit is handled by the contentguard
-		// adapter's emit hook. The approved bool flows back to the executor
-		// unchanged.
-
-	case "plan_phase", "plan_amendment":
-		// No grant write: the plan gate's authority is the folded log, not a
-		// SpiceDB relationship. Recording the decision IS the effect.
-		h.recordPlanGateDecision(ctx, pa.planGatePayload, d.Approved, timedOut, d.Approver)
-
-	case "preference_save":
-		// No post-approval effect runner-side, deliberately: the commit is
-		// channelsd's (BindPreferenceCommitHandler / preferenceCommitHandler,
-		// pkg/channels/channelsd/pipeline/preference_commit.go), keyed off the
-		// Details this host published in buildPreferenceSavePending and the
-		// verified decider — never anything the runner could supply
-		// post-publish. approved/timedOut flow back to preferencesSaver.Save
-		// unchanged, which is the whole of what this case needs to do.
-
-	case "login_human_step":
-		// No grant-write effect: the approved bool alone tells request_human_step
-		// whether the person completed the sign-in step (pure confirm, like
-		// content_inspection). approved/timedOut flow back to
-		// humanStepRequester.Confirm/RequestCode unchanged.
-		//
-		// The kind:code half additionally captures the human's typed code onto
-		// this host, where RequestCode reads it back (same host, one round-trip).
-		// It is a SECRET: captured only so the runner can type it into the page —
-		// never returned to the model. The decision says whether a code was
-		// supplied; the code itself came on its own live message and the
-		// Orchestrator attached it. Supplied-but-absent means that message never
-		// reached this process (it restarted, and this decision is a replay of
-		// the retained resolution), and RequestCode reports the code lost.
-		if d.Approved && d.ResponseSupplied {
-			h.setHumanStepCode(d.Response, d.Response == "")
-		}
-
-	case categories.BrowserAction:
-		// No grant write and nothing remembered: the approved bool lets the
-		// executor run this one reviewed call, and the next action is
-		// reviewed afresh.
 	}
 
 	return d.Approved, d.ApproverID, timedOut, nil
@@ -570,45 +393,12 @@ func (h *runnerHost) publishTimeoutApplied(ctx context.Context, reqID, kind stri
 	// an expired deadline publishes interaction_applied(expired) so
 	// HandleInteractionApplied clears the durable pending entry and the generic
 	// surface edits the prompt to "expired".
-	var category string
-	switch kind {
-	case "tool_call":
-		category = categories.ToolApproval
-	case "leakage_share":
-		category = categories.InfoLeakage
-	case "content_inspection":
-		category = categories.ContentInspection
-	case categories.PreconditionWaiver:
-		// A lapsed waiver must clear the channelsd surface too, else its pending
-		// queue + condition strand. Deny-only, like every other kind here: a
-		// lapsed deadline never waives a fact-gated refusal.
-		category = categories.PreconditionWaiver
-	case "preference_save":
-		// Same reason as PreconditionWaiver above: without this, a lapsed
-		// preference_save confirm strands channelsd's pending queue + the
-		// PreferenceConfirmPending condition forever, since nothing else ever
-		// tells it the deadline passed. Deny-only: a lapsed deadline never
-		// commits a preference.
-		category = categories.UserPreferenceConfirm
-	case "login_human_step":
-		// Same reason again: a lapsed login_human_step confirm must clear
-		// channelsd's pending queue + the LoginHumanStepPending condition, else
-		// the browser session's card strands with live buttons. Deny-only: a
-		// lapsed deadline never completes a sign-in step — request_human_step
-		// returns fail-closed.
-		category = categories.LoginHumanStep
-	case categories.BrowserAction:
-		// A lapsed browser_action ask must clear channelsd's pending queue and
-		// condition too. Deny-only: a lapsed deadline never runs the action.
-		category = categories.BrowserAction
-	case categories.PlanPhase, categories.PlanAmendment:
-		// Both park (Category.Park) and carry an ExpiresAt, so a lapsed plan
-		// gate strands channelsd's pending queue + AwaitingDecision surface the
-		// same way. That used to be recoverable only by a click on the expired
-		// card, which the outbound relay now never delivers once its deadline
-		// passes in transit. Deny-only: a lapsed deadline never clears a phase.
-		category = kind
-	default:
+	k, ok := approvalKindFor(kind)
+	if !ok {
+		return
+	}
+	category := k.expiredCategory(kind)
+	if category == "" {
 		return
 	}
 	appliedKind = channelevents.KindInteractionApplied
