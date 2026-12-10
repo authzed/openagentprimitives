@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/handoff"
@@ -468,8 +469,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.deny(ctx, &sr, "ParentMissing",
 			fmt.Sprintf("the delegating session %q no longer exists", sr.Spec.Parent.Name))
 	}
-	if parent.Spec.GoalExecution != nil {
-		return r.deny(ctx, &sr, "GoalExecutionDelegationDenied", "A bounded goal session cannot delegate; request a separately reviewed execution instead.")
+	// A goal run delegates as its agent does anywhere else, with the goal's
+	// own rules on top. Attended mode is refused outright: it hands the child
+	// to a person, and a scheduled run has nobody there. The child's gates are
+	// checked once its class is loaded (below).
+	goalRun := parent.Spec.GoalExecution != nil
+	if goalRun && sr.EffectiveMode() == v1.SubagentModeAttended {
+		return r.deny(ctx, &sr, "GoalRunAttendedRefused",
+			"a goal run cannot delegate in attended mode: it hands the agent to a person, and a scheduled run has nobody to hand it to")
 	}
 	if parentClass == nil {
 		return r.deny(ctx, &sr, "ParentClassMissing",
@@ -703,6 +710,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if err := agentclass.ValidateRoster(parentClass.Name, rosters, r.MaxDelegationDepth); err != nil {
 		return r.deny(ctx, &sr, v1.ReasonRosterInvalid, err.Error())
+	}
+
+	// 3a. A goal run's child must be gated as strictly as the goal's own class.
+	// The child inherits the run's approved plan phase; these are the rules
+	// that make that inheritance a bound rather than a suggestion — an agent
+	// with a logging plan gate, auto-approve, or a skill on a moving branch
+	// could act past what the goal's managers reviewed.
+	if goalRun {
+		if err := goals.CheckExecutionGuards(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
+		if err := goals.CheckSkillsCommitPinned(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
 	}
 
 	// 4. An ask/dynamic child class is refused delegation IN EVERY MODE,
