@@ -146,6 +146,11 @@ type sessionEntry struct {
 	// is safe for test entries that never hit those paths.
 	logger logr.Logger
 
+	// screenshotStanding answers whether a tab's viewer may see a request's
+	// screenshot link (Deps.ScreenshotStanding). Set by wireSessionEntry; nil
+	// shows nobody a link.
+	screenshotStanding standingFunc
+
 	// mu guards sinks/lastActivity/torndown together so attach-vs-teardown
 	// (and detach-vs-teardown) can never race: a session that has already
 	// been marked torndown can never gain a new sink, and a sink can never
@@ -187,6 +192,14 @@ func (e *sessionEntry) Emit(msg any) {
 		targets = append(targets, s)
 	}
 	e.mu.Unlock()
+
+	// A request's screenshot link is offered to each viewer who may see it,
+	// after the stripped request itself is on its way (toFrame strips it).
+	if m, ok := msg.(browser.MsgInteractionRequest); ok && m.Payload.ScreenshotURL != "" {
+		defer e.offerScreenshot(targets, m.Payload, m.Session)
+		m.Payload.ScreenshotURL = ""
+		msg = m
+	}
 
 	// Marshal the wire frame once for all sinks. A drop (unrecognized type or
 	// a marshal failure) is logged, never silently swallowed; production
@@ -411,6 +424,7 @@ func wireSessionEntry(
 	// below, once the pieces producing them exist.
 	entry := newSessionEntry(ns, sessionName, owner)
 	entry.logger = d.Logger()
+	entry.screenshotStanding = d.ScreenshotStanding
 
 	host, err := newBrowserHost(d, ns, ch, entry, ext, principal, sessionName, chatVia)
 	if err != nil {

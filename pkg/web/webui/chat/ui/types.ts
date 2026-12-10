@@ -456,6 +456,15 @@ export interface InteractionRequestInner {
   screenshotUrl?: string;
 }
 
+// InteractionScreenshotPayload is the server's per-viewer offer of a request's
+// screenshot link (chat's interactionScreenshotMsg). It is sent only to a tab
+// whose viewer could decide the request; the shared interaction_request frame
+// never carries the link.
+export interface InteractionScreenshotPayload {
+  requestRef: string;
+  url: string;
+}
+
 // InteractionRequestPayload mirrors builtin.MsgInteractionRequest
 // (events.go): the wsFrame payload wraps the inner InteractionRequestInner
 // under `payload`, same double-nesting as TurnProgressPayload/
@@ -549,6 +558,7 @@ export type ChatFrame =
   | { type: "interaction_request"; session: SessionRef; payload: InteractionRequestPayload }
   | { type: "interaction_applied"; session: SessionRef; payload: InteractionAppliedPayload }
   | { type: "interaction_decision_rejected"; session: SessionRef; payload: InteractionDecisionRejectedPayload }
+  | { type: "interaction_screenshot"; session: SessionRef; payload: InteractionScreenshotPayload }
   | { type: "tool_session_event"; session: SessionRef; payload: ToolSessionEventPayload }
   | { type: "tool_session_delta"; session: SessionRef; payload: ToolSessionDeltaPayload }
   | { type: string; session: SessionRef; payload?: unknown };

@@ -1217,6 +1217,30 @@ describe("ChatView — websocket frame rendering", () => {
     expect(link.getAttribute("href")).toBe("https://link.example.com/x");
   });
 
+  it("shows the screenshot link only once this tab is offered it, and keeps it across a re-published request", async () => {
+    await sendFirstMessage();
+    const S = { namespace: NS, name: NAME };
+    const url = "https://webd.example/interaction-screenshot?request=req-shot&session=ns%2Fs";
+    const request = {
+      type: "interaction_request" as const,
+      session: S,
+      payload: {
+        session: S,
+        payload: { agentSessionRef: S, category: "plan_phase", requestRef: "req-shot", lead: "Approve acting on example.com", audience: { scope: "approvers" } },
+      },
+    };
+    capturedOnFrame!(request);
+    await waitFor(() => expect(screen.getByText("Approve acting on example.com")).toBeTruthy());
+    expect(screen.queryByText("View the page screenshot")).toBeNull();
+
+    capturedOnFrame!({ type: "interaction_screenshot", session: S, payload: { requestRef: "req-shot", url } });
+    await waitFor(() => expect(screen.getByText("View the page screenshot")).toBeTruthy());
+    expect(screen.getByText("View the page screenshot").closest("a")!.getAttribute("href")).toBe(url);
+
+    capturedOnFrame!(request);
+    await waitFor(() => expect(screen.getByText("View the page screenshot")).toBeTruthy());
+  });
+
   it("resolves the matching card in place on interaction_applied, keyed by requestRef", async () => {
     await sendFirstMessage();
     const S = { namespace: NS, name: NAME };

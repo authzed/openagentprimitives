@@ -154,3 +154,10 @@ func ownedByUID(cr *spiceboxv1alpha1.ArtifactRender, uid types.UID) bool {
 	}
 	return false
 }
+
+// ScreenshotStanding implements chat.Deps: whether subject may see req's
+// screenshot link in the web chat. The same question, and the same answer, as
+// the route that serves the image.
+func (d *artifactViewDeps) ScreenshotStanding(ctx context.Context, req channelevents.InteractionRequestPayload, subject string) (string, error) {
+	return d.Standing(ctx, req.AgentSessionRef, interactionscreenshot.Request{Payload: req}, subject)
+}
