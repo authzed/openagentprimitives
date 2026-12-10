@@ -192,3 +192,32 @@ func TestProviderFor_EveryBuiltInIDIsUnambiguous(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultModel_FastTier(t *testing.T) {
+	cases := []struct {
+		provider string
+		want     string
+	}{
+		{provider: "anthropic", want: "claude-haiku-5-5"},
+		{provider: "", want: "claude-haiku-5-5"}, // unset means the default provider
+		{provider: "openai", want: "gpt-5.4-mini"},
+		{provider: "openrouter", want: ""}, // its table has no small model
+		{provider: "no-such-provider", want: ""},
+	}
+	for _, tc := range cases {
+		m, ok := models.DefaultModel(tc.provider, models.TierFast)
+		if m != tc.want || ok != (tc.want != "") {
+			t.Errorf("DefaultModel(%q, fast) = %q, %v; want %q", tc.provider, m, ok, tc.want)
+		}
+		if tc.want == "" {
+			continue
+		}
+		p := tc.provider
+		if p == "" {
+			p = "anthropic"
+		}
+		if got, known := models.ProviderFor(m); !known || got != p {
+			t.Errorf("fast model %q of %q is not listed in %q's table", m, p, p)
+		}
+	}
+}

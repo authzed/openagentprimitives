@@ -242,6 +242,14 @@ type Bundle struct {
 	// the approval path, which is itself worth a scenario.
 	AutoApproveAs string `json:"autoApproveAs,omitempty"`
 
+	// BrowserActionReview scripts the model that reviews browser actions
+	// (pkg/agent/tool/browser/actionreview): "proceed" and "ask" are its
+	// answer to every action put to it; "unparseable" answers out of form;
+	// "unavailable" fails every call. Empty means no review model at all. Each
+	// of the last three asks a person, which is the point of scenarios that set
+	// them; the review's deterministic half runs first either way.
+	BrowserActionReview string `json:"browserActionReview,omitempty"`
+
 	// MintedIDs are the ids the SYSTEM minted during the run, keyed by family
 	// and in mint order. The replay hands them back from the same components
 	// that minted them, so the tool arguments recorded below keep their literal
@@ -822,6 +830,11 @@ type Assertions struct {
 	// planGate.approvalPrompts sibling requires plan-gate audit records a
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
+
+	// BrowserActionPrompts, when set, is the EXACT number of browser_action
+	// approval prompts the run published: the actions the review put to a
+	// person.
+	BrowserActionPrompts *int `json:"browserActionPrompts,omitempty"`
 
 	// ApprovalScreenshotAttached asserts that at least one published
 	// interaction approval prompt carries a screenshot link

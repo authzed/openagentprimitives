@@ -108,6 +108,10 @@ var Anthropic = map[string]ModelInfo{
 	"claude-haiku-4-5":          {Pricing: WithCacheRatios(1, 5), Capabilities: llm.NewCapabilitySet(), NativeInputMIMEs: anthropicNativeInput()},
 	"claude-haiku-4-5-20251001": {Pricing: WithCacheRatios(1, 5), Capabilities: llm.NewCapabilitySet(), NativeInputMIMEs: anthropicNativeInput()},
 	"claude-fable-5":            {Pricing: WithCacheRatios(10, 50), Capabilities: nativeFiles(), NativeInputMIMEs: anthropicNativeInput()},
+	// Haiku 5.5 is listed without a price: none is recorded here yet, and an
+	// entry with no price takes the unknown-price path (llmpricing drops it)
+	// rather than billing at $0.
+	"claude-haiku-5-5": {Capabilities: llm.NewCapabilitySet(), NativeInputMIMEs: anthropicNativeInput()},
 }
 
 // OpenAI is the canonical built-in model table for OpenAI models (gpt-5.3-codex
@@ -144,9 +148,16 @@ var OpenRouter = map[string]ModelInfo{
 var byProvider = []struct {
 	provider string
 	models   map[string]ModelInfo
+	// tiers names the provider's model for each Tier. A provider whose table
+	// has no current model of a tier leaves it unset; DefaultModel then reports
+	// none, and a caller that needs one fails closed.
+	tiers map[Tier]string
 }{
-	{provider: "anthropic", models: Anthropic},
-	{provider: "openai", models: OpenAI},
+	{provider: "anthropic", models: Anthropic, tiers: map[Tier]string{TierFast: "claude-haiku-5-5"}},
+	// gpt-5.4-mini is this table's small model, and the one the repo already
+	// pairs with Anthropic's fast model (pkg/agent/preview/markup).
+	{provider: "openai", models: OpenAI, tiers: map[Tier]string{TierFast: "gpt-5.4-mini"}},
+	// OpenRouter's table lists no small model, so it has no fast tier.
 	{provider: "openrouter", models: OpenRouter},
 }
 
@@ -208,4 +219,28 @@ func ProviderFor(id string) (string, bool) {
 		found = t.provider
 	}
 	return found, found != ""
+}
+
+// Tier names a class of model by what it is for rather than by id, so a
+// feature that needs "a small, quick model" can ask each provider for its own.
+type Tier string
+
+// TierFast is a small, quick, inexpensive model: right for a short classifying
+// question asked often, such as whether a browser action needs approval.
+const TierFast Tier = "fast"
+
+// DefaultModel returns provider's model for tier. ok is false for a provider
+// with no built-in table or no model of that tier; the caller decides what
+// that means, and a gate fails closed.
+func DefaultModel(provider string, tier Tier) (string, bool) {
+	if provider == "" {
+		provider = "anthropic"
+	}
+	for _, t := range byProvider {
+		if t.provider == provider {
+			m, ok := t.tiers[tier]
+			return m, ok && m != ""
+		}
+	}
+	return "", false
 }

@@ -48,6 +48,9 @@ type Session struct {
 	gateURL string
 	token   string
 
+	// review records the acting calls reviewed before they run (review.go).
+	review reviewState
+
 	// pressHosts records, per press call's arguments, the hosts NamedArgs
 	// read when those presses were authorized, most recent last. A press takes
 	// the most recent one when it lands. Guarded by pressMu.
@@ -247,6 +250,13 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 	// into the chromedp run, which is parented on the long-lived browser ctx.
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
+	// A reviewed acting call re-checks, inside this same critical section and
+	// before acting, that the page still shows what was reviewed (review.go).
+	if check := actionCheckFrom(ctx); check != nil {
+		if err := check(runCtx); err != nil {
+			return err
+		}
+	}
 	return fn(runCtx)
 }
 

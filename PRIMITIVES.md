@@ -177,7 +177,23 @@ MCP servers, validated against a toolspec.
   (`artifacts.StoreInteractionScreenshot`); the runner holds no store credential
   and cannot read back what it stored. Without a store the ask goes out with a
   note that no screenshot is available. The render is owned by the AgentSession,
-  and its finalizer deletes the stored bytes with it. Trust model, by design:
+  and its finalizer deletes the stored bytes with it. Every acting browser call
+  (click, type, press, select, submit) is reviewed before it runs, by a pipeline
+  hook ordered after every authorization gate
+  (`pkg/agent/tool/browser/actionreview`). A deterministic judge
+  (`pkg/agent/tool/browser/judge`) clears what plainly changes nothing —
+  following a link, typing into a field of a form with its own submit button,
+  switching a tab; everything else goes to a model through the provider registry
+  (the session's own provider; `BrowserToolbox.spec.actionReview.model`, else
+  that provider's fast model), asked one question with the action passed as
+  escaped, capped data, and accepted only as a single JSON object deciding
+  `proceed` or `ask`. `ask`, an unreachable or unconfigured model, and any
+  answer out of form put the call to a person as a `browser_action` approval:
+  the session approve-set decides, through the decision pipe's standing check,
+  and an approval lets that one call run and leaves no grant. The hook records
+  what it judged against the call's id, and the browser tool re-reads the target
+  inside the same session lock as the action and refuses if the page changed in
+  between. Trust model, by design:
   - a compromised runner can read the bound identities' website logins: its Role
     grants `get` on exactly those credential Secrets, by name, and nothing
     wider;

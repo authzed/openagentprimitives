@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -98,4 +99,28 @@ func TestBrowserToolboxStateCEL(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, apierrors.IsInvalid(err), "expected an Invalid API error, got: %v", err)
 	})
+}
+
+// TestBrowserToolboxEmptyIdentityRejected: an EXPLICIT identity: "" is
+// rejected at admission, not read by CEL's has() as an identity bound. The
+// typed client cannot send it (omitempty drops ""), so this goes through
+// unstructured to put a literal "" in the JSON the API server validates.
+func TestBrowserToolboxEmptyIdentityRejected(t *testing.T) {
+	env := testenv.Start(t)
+	ctx := context.Background()
+
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(v1alpha1.SchemeGroupVersion.WithKind("BrowserToolbox"))
+	obj.SetName("btb-empty-identity")
+	obj.SetNamespace("default")
+	require.NoError(t, unstructured.SetNestedField(obj.Object, "allowlist", "spec", "access", "mode"))
+	require.NoError(t, unstructured.SetNestedField(obj.Object, "", "spec", "access", "identity"))
+	require.NoError(t, unstructured.SetNestedSlice(obj.Object, []interface{}{
+		map[string]interface{}{"host": "example.com"},
+	}, "spec", "access", "sites"))
+	require.NoError(t, unstructured.SetNestedField(obj.Object, "act", "spec", "interaction"))
+
+	err := env.Client.Create(ctx, obj)
+	require.Error(t, err, "an explicit empty identity must be rejected at admission")
+	assert.True(t, apierrors.IsInvalid(err), "expected an Invalid API error, got: %v", err)
 }

@@ -429,6 +429,16 @@ export interface InteractionAction {
   url?: string;
 }
 
+// InteractionResponseInput mirrors channelevents.InteractionResponseInput: when
+// present on a request, the card renders a free-text input and sends the typed
+// value as the decision's responseText. Today only a login_human_step kind:code
+// ask carries it (the human types an emailed/SMS login code the runner enters
+// into the page for them).
+export interface InteractionResponseInput {
+  placeholder?: string;
+  required?: boolean;
+}
+
 // InteractionRequestInner mirrors channelevents.InteractionRequestPayload —
 // the semantic request body (Lead/Body/Fields/Excerpt/Actions/Audience) that
 // replaced the per-prompt-type kind families (tool approval, credential
@@ -448,6 +458,10 @@ export interface InteractionRequestInner {
   audience: { scope: string };
   expiresAt?: string;
   interruptible?: boolean;
+  // responseInput, when set, asks the card to render a free-text input and send
+  // the typed value as the decision's responseText (a login_human_step kind:code
+  // login code). Absent for button-only interactions.
+  responseInput?: InteractionResponseInput;
   // screenshotUrl, when set, links to the redacted page screenshot taken when
   // a browser action raised this request (channelevents.
   // InteractionRequestPayload.ScreenshotURL). It names the request, not the
