@@ -192,3 +192,22 @@ func TestProviderFor_EveryBuiltInIDIsUnambiguous(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultModel_FastTierIsAKnownModelOfEachProvider(t *testing.T) {
+	for _, p := range models.Providers() {
+		m, ok := models.DefaultModel(p, models.TierFast)
+		if !ok {
+			t.Errorf("provider %q has no fast model", p)
+			continue
+		}
+		if got, known := models.ProviderFor(m); !known || got != p {
+			t.Errorf("fast model %q of %q is not listed in %q's table", m, p, p)
+		}
+	}
+	if _, ok := models.DefaultModel("no-such-provider", models.TierFast); ok {
+		t.Error("an unknown provider has no default")
+	}
+	if m, ok := models.DefaultModel("", models.TierFast); !ok || m != "claude-haiku-4-5" {
+		t.Errorf("an unset provider means the default provider, got %q %v", m, ok)
+	}
+}

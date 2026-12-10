@@ -136,6 +136,7 @@ var OpenRouter = map[string]ModelInfo{
 	"openrouter/auto":             {Capabilities: llm.NewCapabilitySet()},
 	"anthropic/claude-3.5-sonnet": {Pricing: WithoutCacheRatios(3.00, 15.00), Capabilities: llm.NewCapabilitySet()},
 	"openai/gpt-5.4":              {Pricing: WithoutCacheRatios(2.50, 15.00), Capabilities: llm.NewCapabilitySet()},
+	"anthropic/claude-haiku-4.5":  {Capabilities: llm.NewCapabilitySet()},
 }
 
 // byProvider is the ordered provider-name → built-in-table mapping, and the
@@ -144,10 +145,12 @@ var OpenRouter = map[string]ModelInfo{
 var byProvider = []struct {
 	provider string
 	models   map[string]ModelInfo
+	// tiers names the provider's model for each Tier.
+	tiers map[Tier]string
 }{
-	{provider: "anthropic", models: Anthropic},
-	{provider: "openai", models: OpenAI},
-	{provider: "openrouter", models: OpenRouter},
+	{provider: "anthropic", models: Anthropic, tiers: map[Tier]string{TierFast: "claude-haiku-4-5"}},
+	{provider: "openai", models: OpenAI, tiers: map[Tier]string{TierFast: "gpt-5.4-mini"}},
+	{provider: "openrouter", models: OpenRouter, tiers: map[Tier]string{TierFast: "anthropic/claude-haiku-4.5"}},
 }
 
 // Tables returns every built-in per-provider model table. It is the seam for
@@ -208,4 +211,28 @@ func ProviderFor(id string) (string, bool) {
 		found = t.provider
 	}
 	return found, found != ""
+}
+
+// Tier names a class of model by what it is for rather than by id, so a
+// feature that needs "a small, quick model" can ask each provider for its own.
+type Tier string
+
+// TierFast is a small, quick, inexpensive model: right for a short classifying
+// question asked often, such as whether a browser action needs approval.
+const TierFast Tier = "fast"
+
+// DefaultModel returns provider's model for tier. ok is false for a provider
+// with no built-in table or no model of that tier; the caller decides what
+// that means, and a gate fails closed.
+func DefaultModel(provider string, tier Tier) (string, bool) {
+	if provider == "" {
+		provider = "anthropic"
+	}
+	for _, t := range byProvider {
+		if t.provider == provider {
+			m, ok := t.tiers[tier]
+			return m, ok && m != ""
+		}
+	}
+	return "", false
 }
