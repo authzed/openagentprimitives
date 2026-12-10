@@ -152,8 +152,16 @@ const subagentUnavailableFallback = "delegation to it is currently refused"
 
 // subagentUnavailableNote is added to the section's instructions only when a
 // member is marked, so a roster with nothing refused reads as it always did.
-const subagentUnavailableNote = "A member marked unavailable is refused if you delegate to it: do not try, " +
-	"and if someone asks for it, tell them why it is unavailable so the agent's owner can fix the roster.\n"
+//
+// Advisory, not a prohibition. The mark is the published roster as it stood
+// when the session started, and the runner does not re-read it; delegation
+// is checked against live state on every call. A member fixed mid-session (a
+// pin added, the member installed) is callable at once, so the agent is told
+// it may try one when asked rather than refusing on the snapshot's word.
+const subagentUnavailableNote = "A member marked unavailable was refused when this session started, for the reason shown, " +
+	"and may have been fixed since. Don't pick it on your own; if someone asks for it or says it has been fixed, " +
+	"you may delegate to it, since every delegation is checked again, and if it is still refused, " +
+	"tell them why so its owner can fix it.\n"
 
 // subagentsSections renders the class's published roster. Nothing when the
 // roster is empty: the delegate tool's own refusal explains a miss, and an
@@ -182,7 +190,7 @@ func subagentsSections(members []v1.ResolvedSubagent) []PromptSection {
 			if !ok {
 				why = subagentUnavailableFallback
 			}
-			fmt.Fprintf(&b, " — unavailable: %s\n", why)
+			fmt.Fprintf(&b, " — unavailable when this session started: %s\n", why)
 			continue
 		}
 		fmt.Fprintf(&b, " — modes: %s\n", strings.Join(m.Modes, ", "))

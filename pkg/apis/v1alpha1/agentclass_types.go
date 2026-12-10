@@ -232,7 +232,8 @@ type AgentClassSpec struct {
 	// SubagentsPinned=False naming each such entry and why. Unlike a selector
 	// match, the entry is not hidden from status.resolvedSubagents: it is
 	// published whenever it is otherwise eligible, with its refusal recorded
-	// beside it, and the agent is told it is unavailable.
+	// beside it, and the agent is told it was unavailable when its session
+	// started.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$`
@@ -864,7 +865,9 @@ type ResolvedSubagent struct {
 	// (pinned, but the member has no recorded install digest) or
 	// DigestPinMismatch (installed at a different digest than the pin). Empty
 	// when the check passes. The delegating agent's instructions mark such a
-	// member unavailable so it is not asked to do work it will be refused.
+	// member as unavailable when its session started, so it does not pick the
+	// member on its own; delegation is still checked live, so the agent may
+	// try it if someone says it has been fixed.
 	// Only a member named in spec.subagents can carry one.
 	// +optional
 	Refusal SubagentPinRefusal `json:"refusal,omitempty"`
