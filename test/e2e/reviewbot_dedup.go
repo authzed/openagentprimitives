@@ -126,6 +126,10 @@ type FakeGitHub struct {
 	// reads back to decide whether the delivery's claims are true. Nil until
 	// SeedWorkflowRun.
 	workflow *fakeWorkflowRun
+	// workflowPR is the number of the pull request the seeded run tested.
+	// Held apart from the run because GitHub leaves a fork pull request's run
+	// naming none, and the fixture must still be able to serve it when asked.
+	workflowPR int
 
 	installCalls        int
 	prReadCalls         int
@@ -157,6 +161,7 @@ func newFakeGitHub(t *testing.T) *FakeGitHub {
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", g.handlePRRead)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", g.handleListCheckRuns)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/pulls", g.handleCommitPulls)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls", g.handleListPulls)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{id}/attempts/{attempt}", g.handleWorkflowRunAttempt)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/workflows/{file}/runs", g.handleWorkflowRuns)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/check-runs", g.handleCreateCheckRun)
@@ -210,9 +215,12 @@ func (g *FakeGitHub) handlePRRead(w http.ResponseWriter, r *http.Request) {
 	// A seeded workflow run's pull request is served with the rest of what
 	// workflow admission checks it against: the base commit the run tested
 	// on, and the author the session will be owned by.
-	if wf := g.seededWorkflow(); wf != nil && len(wf.PullRequests) == 1 &&
-		strconv.Itoa(wf.PullRequests[0].Number) == r.PathValue("number") {
-		resp["base"] = map[string]any{"sha": wf.PullRequests[0].Base.SHA}
+	if wf, number := g.seededWorkflowPR(); wf != nil && strconv.Itoa(number) == r.PathValue("number") {
+		base := fakeWorkflowBaseSHA
+		if len(wf.PullRequests) == 1 {
+			base = wf.PullRequests[0].Base.SHA
+		}
+		resp["base"] = map[string]any{"sha": base}
 		resp["html_url"] = fmt.Sprintf("https://github.example.invalid/%s/%s/pull/%s", r.PathValue("owner"), r.PathValue("repo"), r.PathValue("number"))
 		resp["user"] = map[string]any{"login": "demo-contributor", "id": 4242}
 		resp["author_association"] = "MEMBER"
@@ -245,7 +253,11 @@ type fakeWorkflowRun struct {
 	HeadRepository struct {
 		FullName string `json:"full_name"`
 		Fork     bool   `json:"fork"`
+		Owner    struct {
+			Login string `json:"login"`
+		} `json:"owner"`
 	} `json:"head_repository"`
+	HeadBranch   string `json:"head_branch"`
 	PullRequests []struct {
 		Number int `json:"number"`
 		Head   struct {
@@ -263,7 +275,11 @@ type fakeWorkflowRun struct {
 // from the delivery rather than from a second description of the same run so
 // a scenario cannot state the two differently by accident; a scenario about a
 // delivery the provider CONTRADICTS would seed something else on purpose.
-func (g *FakeGitHub) SeedWorkflowRun(t *testing.T, delivery []byte) {
+//
+// prNumber is the pull request the run tested. A run on a fork names none, as
+// GitHub's do; the fixture then serves that pull request only to a lookup by
+// head branch, which is how admission has to find it.
+func (g *FakeGitHub) SeedWorkflowRun(t *testing.T, delivery []byte, prNumber int) {
 	t.Helper()
 	var ev struct {
 		Repository struct {
@@ -281,6 +297,29 @@ func (g *FakeGitHub) SeedWorkflowRun(t *testing.T, delivery []byte) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.workflow = &ev.Run
+	g.workflowPR = prNumber
+}
+
+// fakeWorkflowBaseSHA is the base commit served for a seeded pull request
+// whose run did not name one.
+const fakeWorkflowBaseSHA = "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e"
+
+func (g *FakeGitHub) seededWorkflowPR() (*fakeWorkflowRun, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.workflow, g.workflowPR
+}
+
+// handleListPulls serves GET .../pulls?head=owner:branch: the open pull
+// requests from one head branch, by number.
+func (g *FakeGitHub) handleListPulls(w http.ResponseWriter, r *http.Request) {
+	pulls := []map[string]any{}
+	if wf, number := g.seededWorkflowPR(); wf != nil && number > 0 && r.URL.Query().Get("state") == "open" &&
+		r.URL.Query().Get("head") == wf.HeadRepository.Owner.Login+":"+wf.HeadBranch {
+		pulls = append(pulls, map[string]any{"number": number})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(pulls)
 }
 
 func (g *FakeGitHub) seededWorkflow() *fakeWorkflowRun {

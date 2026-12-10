@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/stretchr/testify/require"
 )
 
@@ -16,6 +18,9 @@ type gateFixture struct {
 }
 
 func (f *gateFixture) Pulls(context.Context, string, string) ([]prEvent, error) { return f.prs, nil }
+func (f *gateFixture) PullsByHead(context.Context, string, string) ([]prEvent, error) {
+	return nil, nil
+}
 func (f *gateFixture) Runs(_ context.Context, _ string, path, _ string) ([]workflowRun, error) {
 	return f.runs[path], nil
 }
@@ -185,6 +190,125 @@ func TestWorkflowGateAdmitsIneligibleForkSoItIsDeclinedVisibly(t *testing.T) {
 			}
 			require.Contains(t, ready.MessageText, "Fork review eligibility: denied")
 			require.Contains(t, result.Reason, "fork", "the admission record says why the session it started only declines")
+		})
+	}
+}
+
+// unassociatedFixture is GitHub as it answers for a fork pull request's CI:
+// the run, and every run of the selected workflow, name no pull request.
+// byCommit and byHead are what the two lookups return; heads records which
+// head branch was asked for.
+type unassociatedFixture struct {
+	run      workflowRun
+	byCommit []prEvent
+	byHead   []prEvent
+	heads    []string
+}
+
+func (f *unassociatedFixture) Run(context.Context, string, int64, int) (workflowRun, error) {
+	return f.run, nil
+}
+func (f *unassociatedFixture) Runs(context.Context, string, string, string) ([]workflowRun, error) {
+	return []workflowRun{f.run}, nil
+}
+func (f *unassociatedFixture) Pulls(context.Context, string, string) ([]prEvent, error) {
+	return f.byCommit, nil
+}
+func (f *unassociatedFixture) PullsByHead(_ context.Context, _ string, head string) ([]prEvent, error) {
+	f.heads = append(f.heads, head)
+	return f.byHead, nil
+}
+
+// forkPR is an open pull request into acme/widget from a fork, by an author
+// GitHub reports with the given association.
+func forkPR(t *testing.T, number int, headSHA, association string) prEvent {
+	t.Helper()
+	var pr prEvent
+	require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{"state":"open","author_association":%q,"head":{"sha":%q,"repo":{"fork":true,"full_name":"outsider/widget"}},"base":{"sha":"base"},"user":{"id":19}}`, association, headSHA)), &pr.PullRequest))
+	pr.Number = number
+	pr.Repository.FullName = "acme/widget"
+	return pr
+}
+
+// A fork pull request's run arrives with no pull request attached, so the
+// admission finds it by the run's head commit, then by its head branch. An
+// ineligible fork found that way is admitted and declined visibly, the same as
+// one whose run named it; a run nothing matches unambiguously is finished
+// with the reason, since a completed run will not gain a pull request by
+// waiting.
+func TestWorkflowGateFindsThePullRequestARunArrivesWithout(t *testing.T) {
+	const head = "abc"
+	cases := []struct {
+		name     string
+		byCommit []prEvent
+		byHead   []prEvent
+		check    func(t *testing.T, f *unassociatedFixture, result channelkinds.WebhookAdmission)
+	}{
+		{
+			name:   "found by head branch, ineligible fork: admitted, told to decline",
+			byHead: []prEvent{forkPR(t, 7, head, "CONTRIBUTOR")},
+			check: func(t *testing.T, f *unassociatedFixture, result channelkinds.WebhookAdmission) {
+				require.True(t, result.Done)
+				require.Len(t, result.Ready, 1)
+				require.Equal(t, "pr:acme/widget#7", strings.Split(result.Ready[0].ChannelKey, "@")[0])
+				require.Contains(t, result.Ready[0].MessageText, "Fork review eligibility: denied")
+				require.Contains(t, result.Reason, "fork")
+				require.Equal(t, []string{"outsider:patch-1"}, f.heads, "the head branch is asked for as owner:branch, off the authenticated run")
+			},
+		},
+		{
+			name:     "found by commit, eligible fork: admitted, nothing to decline",
+			byCommit: []prEvent{forkPR(t, 7, head, "MEMBER")},
+			check: func(t *testing.T, f *unassociatedFixture, result channelkinds.WebhookAdmission) {
+				require.Len(t, result.Ready, 1)
+				require.Contains(t, result.Ready[0].MessageText, "Fork review eligibility: allowed")
+				require.Empty(t, f.heads, "a match by commit needs no head-branch lookup")
+			},
+		},
+		{
+			name:   "nothing found: finished without a session, reason names the run and repository",
+			byHead: nil,
+			check: func(t *testing.T, _ *unassociatedFixture, result channelkinds.WebhookAdmission) {
+				require.True(t, result.Done, "a completed run with no pull request must not wait")
+				require.Empty(t, result.Ready)
+				require.Contains(t, result.Reason, "workflow run 1 in acme/widget")
+				require.Contains(t, result.Reason, "no open pull request")
+			},
+		},
+		{
+			name:   "two open pull requests share the head commit: ambiguous, finished without a session",
+			byHead: []prEvent{forkPR(t, 7, head, "CONTRIBUTOR"), forkPR(t, 8, head, "CONTRIBUTOR")},
+			check: func(t *testing.T, _ *unassociatedFixture, result channelkinds.WebhookAdmission) {
+				require.True(t, result.Done)
+				require.Empty(t, result.Ready)
+				require.Contains(t, result.Reason, "2 open pull requests")
+			},
+		},
+		{
+			name: "only a closed pull request, or one whose head moved on: no match",
+			byHead: func() []prEvent {
+				closed := forkPR(t, 7, head, "CONTRIBUTOR")
+				closed.PullRequest.State = "closed"
+				return []prEvent{closed, forkPR(t, 8, "newer", "CONTRIBUTOR")}
+			}(),
+			check: func(t *testing.T, _ *unassociatedFixture, result channelkinds.WebhookAdmission) {
+				require.True(t, result.Done)
+				require.Empty(t, result.Ready)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := &api.Channel{Spec: api.ChannelSpec{GitHub: &api.GitHubChannelConfig{Trigger: &api.GitHubTriggerConfig{Event: "workflow_run", Actions: []string{"completed"}, Readiness: "all_completed", Workflows: map[string][]string{"acme/widget": {".github/workflows/test.yml"}}}}}}
+			run := workflowRun{ID: 1, RunAttempt: 1, HeadSHA: head, Status: "completed", Conclusion: "success", Event: "pull_request", Path: ".github/workflows/test.yml", HeadBranch: "patch-1"}
+			run.Repository.FullName = "acme/widget"
+			run.HeadRepository.FullName = "outsider/widget"
+			run.HeadRepository.Owner.Login = "outsider"
+			f := &unassociatedFixture{run: run, byCommit: tc.byCommit, byHead: tc.byHead}
+			body := []byte(`{"action":"completed","repository":{"full_name":"acme/widget"},"workflow_run":{"id":1,"head_sha":"abc","run_attempt":1,"path":".github/workflows/test.yml","pull_requests":[]}}`)
+			result, err := admitWorkflow(context.Background(), ch, body, f)
+			require.NoError(t, err)
+			tc.check(t, f, result)
 		})
 	}
 }

@@ -22,6 +22,7 @@ and Channel incarnation are immutable evidence.
 | `spec.body` | `string` | Body is the authenticated webhook payload, never an installation token. Keep the wire encoding as a plain base64 string: Kubernetes 1.30 CEL byte conversion rejects the standard +/ alphabet in immutable-spec checks. The Go JSON decoder still enforces base64 and preserves exact bytes. MaxLength bounds the base64 representation of a 512 KiB delivery. |
 | `spec.channelName` \* | `string` | ChannelName names the input Channel in this namespace. |
 | `spec.channelUID` \* | `string` | ChannelUID pins the Channel incarnation across deletion and recreation. |
+| `spec.deliveryID` | `string` | DeliveryID is the provider's identifier for the delivery (github's X-GitHub-Delivery), so a log line can be matched to the provider's own delivery log. Not authenticated: it is a header, not covered by the signature, and nothing decides anything on it. |
 | `spec.enqueuedAt` \* | `string (date-time)` | EnqueuedAt starts the bounded retention period independently of retries. |
 | `spec.event` | `string` | Event is the verified provider event name. |
 | `spec.recordType` \* | `string` | RecordType separates raw deliveries from deduplicated CI-cohort claims. _(enum: delivery \| cohort)_ |

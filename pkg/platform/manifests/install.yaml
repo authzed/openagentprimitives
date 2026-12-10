@@ -25063,6 +25063,14 @@ spec:
                 maxLength: 128
                 minLength: 1
                 type: string
+              deliveryID:
+                description: |-
+                  DeliveryID is the provider's identifier for the delivery (github's
+                  X-GitHub-Delivery), so a log line can be matched to the provider's own
+                  delivery log. Not authenticated: it is a header, not covered by the
+                  signature, and nothing decides anything on it.
+                maxLength: 128
+                type: string
               enqueuedAt:
                 description: EnqueuedAt starts the bounded retention period independently
                   of retries.

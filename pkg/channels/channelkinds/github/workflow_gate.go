@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
+
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/githubapp"
@@ -40,6 +42,16 @@ type workflowRun struct {
 	ID         int64  `json:"id"`
 	RunAttempt int    `json:"run_attempt"`
 	HeadSHA    string `json:"head_sha"`
+	// HeadBranch and HeadRepository name where the tested commit lives. They
+	// are read ONLY off the authenticated run, never off a delivery, and only
+	// to find the pull request a run arrived without (findPullRequest).
+	HeadBranch     string `json:"head_branch"`
+	HeadRepository struct {
+		FullName string `json:"full_name"`
+		Owner    struct {
+			Login string `json:"login"`
+		} `json:"owner"`
+	} `json:"head_repository"`
 	Path       string `json:"path"`
 	Event      string `json:"event"`
 	Status     string `json:"status"`
@@ -57,7 +69,11 @@ type workflowEvent struct {
 }
 type workflowProvider interface {
 	Run(context.Context, string, int64, int) (workflowRun, error)
+	// Pulls lists the pull requests of repo associated with commit sha.
 	Pulls(context.Context, string, string) ([]prEvent, error)
+	// PullsByHead lists repo's open pull requests whose head is the branch
+	// named "owner:branch".
+	PullsByHead(context.Context, string, string) ([]prEvent, error)
 	Runs(context.Context, string, string, string) ([]workflowRun, error)
 }
 
@@ -134,22 +150,49 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	if pathErr != nil || authenticated.ID != ev.Run.ID || authenticated.RunAttempt != ev.Run.RunAttempt || authenticated.HeadSHA != ev.Run.HeadSHA || authenticatedPath != eventPath || authenticated.Event != "pull_request" || authenticated.Status != "completed" || authenticated.Conclusion == "" || authenticated.Repository.FullName != ev.Repository.FullName {
 		return channelkinds.WebhookAdmission{Done: true, Reason: "workflow event does not match authenticated run attempt"}, nil
 	}
-	if len(authenticated.PullRequests) == 0 {
-		return channelkinds.WebhookAdmission{Reason: "waiting for authenticated run pull-request association"}, nil
+	// The run names its pull request, or it does not: GitHub leaves
+	// pull_requests empty for a run whose head is on a fork, which is the
+	// ordinary shape of a fork pull request's CI. Such a run is matched to a
+	// pull request by looking it up (findPullRequest); without one there is
+	// nothing to report on, and the run is complete, so waiting would only
+	// ask the same question again. It is finished, with the reason recorded.
+	var association workflowPR
+	var prs []prEvent
+	lookedUp := false
+	switch len(authenticated.PullRequests) {
+	case 0:
+		found, why, err := findPullRequest(ctx, provider, ev.Repository.FullName, authenticated)
+		if err != nil {
+			return channelkinds.WebhookAdmission{}, err
+		}
+		if found == nil {
+			reason := fmt.Sprintf("workflow run %d in %s names no pull request and none was found for its head commit %s: %s",
+				authenticated.ID, ev.Repository.FullName, authenticated.HeadSHA, why)
+			logr.FromContextOrDiscard(ctx).Info("github: workflow run admission rejected; no pull request to report on",
+				"repository", ev.Repository.FullName, "runID", authenticated.ID, "runAttempt", authenticated.RunAttempt, "reason", reason)
+			return channelkinds.WebhookAdmission{Done: true, Reason: reason}, nil
+		}
+		association.Number = found.Number
+		association.Head.SHA = found.PullRequest.Head.SHA
+		association.Base.SHA = found.PullRequest.Base.SHA
+		prs, lookedUp = []prEvent{*found}, true
+	case 1:
+		association = authenticated.PullRequests[0]
+	default:
+		return channelkinds.WebhookAdmission{Done: true, Reason: "run has ambiguous pull-request association"}, nil
 	}
-	if len(authenticated.PullRequests) != 1 {
-		return channelkinds.WebhookAdmission{Done: true, Reason: "run has absent or ambiguous pull-request association"}, nil
-	}
-	association := authenticated.PullRequests[0]
 	if association.Number <= 0 || association.Head.SHA == "" || association.Base.SHA == "" {
 		return channelkinds.WebhookAdmission{Done: true, Reason: "run has incomplete pull-request revision association"}, nil
 	}
-	prs, err := provider.Pulls(ctx, ev.Repository.FullName, authenticated.HeadSHA)
-	if err != nil {
-		return channelkinds.WebhookAdmission{}, err
-	}
-	if len(prs) == 0 {
-		return channelkinds.WebhookAdmission{Reason: "waiting for provider pull-request association"}, nil
+	if !lookedUp {
+		var err error
+		prs, err = provider.Pulls(ctx, ev.Repository.FullName, authenticated.HeadSHA)
+		if err != nil {
+			return channelkinds.WebhookAdmission{}, err
+		}
+		if len(prs) == 0 {
+			return channelkinds.WebhookAdmission{Reason: "waiting for provider pull-request association"}, nil
+		}
 	}
 	var current []prEvent
 	for _, pr := range prs {
@@ -181,6 +224,16 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 			runPath, pathErr := normalizeWorkflowPath(run.Path)
 			if pathErr != nil || runPath != path || run.Event != "pull_request" || run.ID <= 0 || run.RunAttempt <= 0 || run.HeadSHA != authenticated.HeadSHA {
 				return channelkinds.WebhookAdmission{}, fmt.Errorf("invalid provider evidence for selected workflow %s", path)
+			}
+			// A run of a looked-up pull request names no pull request either,
+			// for the same reason the delivered run did not; it is filed under
+			// that pull request because it tested the same commit, which the
+			// listing already filtered on.
+			if lookedUp && len(run.PullRequests) == 0 {
+				if run.ID > latest.ID || (run.ID == latest.ID && run.RunAttempt > latest.RunAttempt) {
+					latest = run
+				}
+				continue
 			}
 			if len(run.PullRequests) != 1 || run.PullRequests[0].Number <= 0 || run.PullRequests[0].Head.SHA == "" || run.PullRequests[0].Base.SHA == "" {
 				if run.ID > unknown.ID || (run.ID == unknown.ID && run.RunAttempt > unknown.RunAttempt) {
@@ -242,6 +295,58 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	return result, nil
 }
 
+// findPullRequest finds the pull request a completed workflow run tested when
+// the run itself names none.
+//
+// Everything it asks with comes off the AUTHENTICATED run, never off the
+// delivery: the head commit, and the head repository's owner and branch. It
+// asks only about repo, the repository the run belongs to, which is one the
+// Channel selected, so a fork's branch can only ever name a pull request INTO
+// that repository and cannot widen what the session reaches.
+//
+// A match is accepted only when it is unambiguous: exactly one OPEN pull
+// request in repo whose head commit is the run's head commit. Pull requests
+// associated with the commit are asked for first; when there are none, the
+// head branch is. Zero or several matches is no match, and why is returned
+// for the record.
+func findPullRequest(ctx context.Context, provider workflowProvider, repo string, run workflowRun) (*prEvent, string, error) {
+	matching := func(prs []prEvent) []prEvent {
+		var out []prEvent
+		for _, pr := range prs {
+			if pr.Number > 0 && pr.PullRequest.State == "open" && pr.PullRequest.Head.SHA == run.HeadSHA &&
+				!slices.ContainsFunc(out, func(seen prEvent) bool { return seen.Number == pr.Number }) {
+				pr.Repository.FullName = repo
+				out = append(out, pr)
+			}
+		}
+		return out
+	}
+	byCommit, err := provider.Pulls(ctx, repo, run.HeadSHA)
+	if err != nil {
+		return nil, "", err
+	}
+	found := matching(byCommit)
+	if len(found) == 0 {
+		owner, branch := run.HeadRepository.Owner.Login, run.HeadBranch
+		if owner == "" || branch == "" {
+			return nil, "the run names no head branch to look up", nil
+		}
+		byHead, err := provider.PullsByHead(ctx, repo, owner+":"+branch)
+		if err != nil {
+			return nil, "", err
+		}
+		found = matching(byHead)
+	}
+	switch len(found) {
+	case 1:
+		return &found[0], "", nil
+	case 0:
+		return nil, "no open pull request has that head commit", nil
+	default:
+		return nil, fmt.Sprintf("%d open pull requests have that head commit", len(found)), nil
+	}
+}
+
 type httpWorkflowProvider struct {
 	token, baseURL string
 	client         *http.Client
@@ -287,8 +392,17 @@ func (p *httpWorkflowProvider) Pulls(ctx context.Context, repo, sha string) ([]p
 	if len(associated) >= 100 {
 		return nil, fmt.Errorf("too many associated pull requests to establish readiness")
 	}
+	return p.readPulls(ctx, repo, associated)
+}
+
+// readPulls reads each listed pull request of repo in full, from repo's own
+// pulls endpoint, so whatever a listing returned, what is used is that
+// repository's record of it.
+func (p *httpWorkflowProvider) readPulls(ctx context.Context, repo string, listed []struct {
+	Number int `json:"number"`
+}) ([]prEvent, error) {
 	var prs []prEvent
-	for _, candidate := range associated {
+	for _, candidate := range listed {
 		var pr prEvent
 		pr.Number = candidate.Number
 		pr.Repository.FullName = repo
@@ -299,6 +413,19 @@ func (p *httpWorkflowProvider) Pulls(ctx context.Context, repo, sha string) ([]p
 	}
 	return prs, nil
 }
+func (p *httpWorkflowProvider) PullsByHead(ctx context.Context, repo, head string) ([]prEvent, error) {
+	var listed []struct {
+		Number int `json:"number"`
+	}
+	if err := p.get(ctx, "/repos/"+repo+"/pulls?state=open&per_page=100&head="+url.QueryEscape(head), &listed); err != nil {
+		return nil, err
+	}
+	if len(listed) >= 100 {
+		return nil, fmt.Errorf("too many pull requests for one head branch to establish readiness")
+	}
+	return p.readPulls(ctx, repo, listed)
+}
+
 func (p *httpWorkflowProvider) Runs(ctx context.Context, repo, path, sha string) ([]workflowRun, error) {
 	var runs []workflowRun
 	for page := 1; page <= 10; page++ {

@@ -265,7 +265,7 @@ func (u *UI) handle(w http.ResponseWriter, r *http.Request) {
 	// take longer than any process stays up. This is not the deferral
 	// reported above — that delivery starts nothing; this one may.
 	if adm, ok := rcv.(channelkinds.WebhookAdmissionReceiver); ok && adm.RequiresAdmission(&ch, inb.Event) {
-		if err := webhookqueue.Enqueue(ctx, u.k8s, &ch, inb.Event, body); err != nil {
+		if err := webhookqueue.Enqueue(ctx, u.k8s, &ch, inb.Event, deliveryID, body); err != nil {
 			logger.Info("webhook: durable admission failed", "kind", kindName, "ns", ns, "channel", chName, "deliveryID", deliveryID, "err", err.Error())
 			http.Error(w, "durable admission unavailable", http.StatusServiceUnavailable)
 			return

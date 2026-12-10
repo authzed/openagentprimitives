@@ -215,3 +215,33 @@ func TestWorkflowGateDefersUnknownNewerRunAssociation(t *testing.T) {
 		})
 	}
 }
+
+// The head-branch lookup asks the base repository for its open pull requests
+// from owner:branch, then reads each one from that repository's own pulls
+// endpoint, so what the admission uses is the base repository's record.
+func TestWorkflowGateHTTPPullsByHeadAsksTheBaseRepository(t *testing.T) {
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path+"?"+r.URL.RawQuery)
+		switch r.URL.Path {
+		case "/repos/synthetic/unit/pulls":
+			require.Equal(t, "open", r.URL.Query().Get("state"))
+			require.Equal(t, "outsider:feature/x", r.URL.Query().Get("head"))
+			fmt.Fprint(w, `[{"number":9}]`)
+		case "/repos/synthetic/unit/pulls/9":
+			fmt.Fprint(w, `{"state":"open","head":{"sha":"abc","repo":{"fork":true}},"base":{"sha":"base"}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	p := &httpWorkflowProvider{token: "unused", baseURL: server.URL, client: server.Client()}
+	prs, err := p.PullsByHead(context.Background(), "synthetic/unit", "outsider:feature/x")
+	require.NoError(t, err)
+	require.Len(t, prs, 1)
+	require.Equal(t, 9, prs[0].Number)
+	require.Equal(t, "synthetic/unit", prs[0].Repository.FullName)
+	require.Equal(t, "abc", prs[0].PullRequest.Head.SHA)
+	require.Len(t, asked, 2)
+}

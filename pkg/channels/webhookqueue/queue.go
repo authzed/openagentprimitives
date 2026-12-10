@@ -27,14 +27,50 @@ const queueLabel = "agentprimitives.authzed.com/webhook-queue"
 const channelUIDAnnotation = "agentprimitives.authzed.com/webhook-channel-uid"
 const retention = 14 * 24 * time.Hour
 
+// maxPending is how long a delivery may stay undecided — waiting on the
+// provider, or failing to reach it — before it is finished without starting a
+// session. Much shorter than retention, which only says how long the record is
+// kept to be inspected.
+//
+// A day, from what a CI run plausibly takes: a GitHub-hosted job is stopped at
+// six hours, so a day covers the slowest job, a queue ahead of it, and a rerun.
+// Giving up loses nothing a later event would not repair: the run that
+// finishes LAST delivers its own completion, and its admission re-reads every
+// prerequisite from the provider. Waiting here only covers a final
+// completion that was never delivered.
+const maxPending = 24 * time.Hour
+
+// Retry spacing for a delivery that is not decided yet, whether because the
+// provider said "not yet" or because asking it failed. It doubles from the
+// first value to the second and stays there, so a delivery is asked about a
+// few times in its first minutes and every quarter hour after that: about a
+// hundred times over maxPending, rather than every tick of the poll.
+const (
+	firstRetryDelay = 30 * time.Second
+	maxRetryDelay   = 15 * time.Minute
+)
+
+// retryDelay is the wait before the nth consecutive undecided attempt (n >= 1).
+func retryDelay(n int32) time.Duration {
+	delay := firstRetryDelay
+	for i := int32(1); i < n && delay < maxRetryDelay; i++ {
+		delay *= 2
+	}
+	return min(delay, maxRetryDelay)
+}
+
 // Enqueue must be called only after provider authentication and translation.
 // Success means the raw delivery is durable before the HTTP endpoint accepts it.
-func Enqueue(ctx context.Context, cli client.Client, ch *api.Channel, event string, body []byte) error {
+//
+// deliveryID is the provider's own identifier for this delivery (github's
+// X-GitHub-Delivery), recorded so a log line can be matched to the provider's
+// delivery log. Optional; a redelivery of the same body keeps the first.
+func Enqueue(ctx context.Context, cli client.Client, ch *api.Channel, event, deliveryID string, body []byte) error {
 	if len(body) > 512<<10 {
 		return fmt.Errorf("deferred webhook exceeds 512 KiB durable limit")
 	}
 	identity := string(ch.UID) + "\x00" + event + "\x00" + string(body)
-	record := &api.WebhookAdmission{ObjectMeta: meta.ObjectMeta{Namespace: ch.Namespace, Name: objectName("delivery", identity), Labels: map[string]string{queueLabel: "delivery"}, OwnerReferences: []meta.OwnerReference{{APIVersion: api.SchemeGroupVersion.String(), Kind: "Channel", Name: ch.Name, UID: ch.UID}}}, Spec: api.WebhookAdmissionSpec{RecordType: "delivery", ChannelName: ch.Name, ChannelUID: ch.UID, Event: event, Body: body, EnqueuedAt: meta.Now()}}
+	record := &api.WebhookAdmission{ObjectMeta: meta.ObjectMeta{Namespace: ch.Namespace, Name: objectName("delivery", identity), Labels: map[string]string{queueLabel: "delivery"}, OwnerReferences: []meta.OwnerReference{{APIVersion: api.SchemeGroupVersion.String(), Kind: "Channel", Name: ch.Name, UID: ch.UID}}}, Spec: api.WebhookAdmissionSpec{RecordType: "delivery", ChannelName: ch.Name, ChannelUID: ch.UID, Event: event, DeliveryID: deliveryID, Body: body, EnqueuedAt: meta.Now()}}
 	if err := cli.Create(ctx, record); err != nil && !kerrors.IsAlreadyExists(err) {
 		return fmt.Errorf("persist deferred webhook: %w", err)
 	}
@@ -117,30 +153,40 @@ func (q *Queue) Process(ctx context.Context) error {
 			continue
 		}
 		previousReason := record.Status.Reason
-		workCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		logger := q.Logger.WithValues("namespace", record.Namespace, "record", record.Name, "deliveryID", record.Spec.DeliveryID)
+		record.Status.LeaseUntil = meta.Time{}
+		if pending := q.now().Sub(record.Spec.EnqueuedAt.Time); pending > maxPending {
+			// Decided without asking the provider again: it has had a day.
+			record.Status.Phase = "done"
+			record.Status.Reason = fmt.Sprintf("undecided after %s, so finished without starting a session; last reason: %s", maxPending, previousReason)
+			logger.Info("webhook admission gave up", "pending", pending.Round(time.Second).String(), "reason", record.Status.Reason)
+			if updateErr := q.Client.Status().Update(ctx, record); updateErr != nil {
+				errs = append(errs, updateErr)
+			}
+			continue
+		}
+		workCtx, cancel := context.WithTimeout(logr.NewContext(ctx, logger), 2*time.Minute)
 		err = q.processRecord(workCtx, record)
 		cancel()
-		record.Status.LeaseUntil = meta.Time{}
 		if err != nil {
-			if record.Status.RetryCount < 32 {
-				record.Status.RetryCount++
-			}
-			delay := 30 * time.Second
-			for n := int32(1); n < record.Status.RetryCount && delay < 15*time.Minute; n++ {
-				delay *= 2
-			}
-			if delay > 15*time.Minute {
-				delay = 15 * time.Minute
-			}
-			record.Status.LeaseUntil = meta.NewTime(q.now().Add(delay))
 			record.Status.Reason = err.Error()
 			errs = append(errs, fmt.Errorf("webhook %s/%s: %w", record.Namespace, record.Name, err))
 		}
-		if err == nil {
+		// Undecided either way — the provider said "not yet", or could not be
+		// asked — so the next attempt waits longer than this one did. A "not
+		// yet" does NOT reset the count: only a decision ends the backoff,
+		// which is what keeps a delivery the provider never settles from being
+		// re-admitted, and a token re-minted, on every poll.
+		if record.Status.Phase == "done" {
 			record.Status.RetryCount = 0
+		} else {
+			if record.Status.RetryCount < 32 {
+				record.Status.RetryCount++
+			}
+			record.Status.LeaseUntil = meta.NewTime(q.now().Add(retryDelay(record.Status.RetryCount)))
 		}
-		if previousReason != record.Status.Reason {
-			q.Logger.Info("deferred webhook admission", "namespace", record.Namespace, "record", record.Name, "phase", record.Status.Phase, "reason", record.Status.Reason)
+		if previousReason != record.Status.Reason || record.Status.Phase == "done" {
+			logger.Info("webhook admission", "phase", record.Status.Phase, "retryCount", record.Status.RetryCount, "reason", record.Status.Reason)
 		}
 		if updateErr := q.Client.Status().Update(ctx, record); updateErr != nil {
 			errs = append(errs, updateErr)

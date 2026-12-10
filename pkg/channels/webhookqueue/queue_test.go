@@ -10,6 +10,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,7 +26,7 @@ func TestDeferredAdmissionSurvivesRestartAndDeduplicatesCohort(t *testing.T) {
 	require.NoError(t, core.AddToScheme(scheme))
 	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
-	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", []byte(`{"id":1}`)))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
 	ready := false
 	delivered := 0
 	admit := func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
@@ -35,15 +36,19 @@ func TestDeferredAdmissionSurvivesRestartAndDeduplicatesCohort(t *testing.T) {
 		return channelkinds.WebhookAdmission{Done: true, Ready: []channelkinds.AdmittedWebhook{{ChannelKey: "revision-attempt-cohort", MessageText: "ready"}}}, nil
 	}
 	deliver := func(context.Context, channelkinds.InboundEvent) error { delivered++; return nil }
-	q := &Queue{Client: cli, Logger: logr.Discard(), Admit: admit, Deliver: deliver}
+	now := time.Now()
+	clock := func() time.Time { return now }
+	q := &Queue{Client: cli, Logger: logr.Discard(), Admit: admit, Deliver: deliver, Now: clock}
 	require.NoError(t, q.Process(ctx))
 	require.Zero(t, delivered)
-	// Another process can pick up durable pending state after restart.
+	// Another process can pick up durable pending state after restart, once
+	// the backoff a "not yet" earned has passed.
 	ready = true
-	q = &Queue{Client: cli, Logger: logr.Discard(), Admit: admit, Deliver: deliver}
+	now = now.Add(firstRetryDelay)
+	q = &Queue{Client: cli, Logger: logr.Discard(), Admit: admit, Deliver: deliver, Now: clock}
 	require.NoError(t, q.Process(ctx))
 	require.Equal(t, 1, delivered)
-	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", []byte(`{"id":2}`)))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":2}`)))
 	require.NoError(t, q.Process(ctx))
 	require.Equal(t, 1, delivered)
 }
@@ -56,7 +61,7 @@ func TestCohortRecoveryDoesNotAdoptPredecessorChannelSession(t *testing.T) {
 	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "replacement-uid"}}
 	old := &api.AgentSession{ObjectMeta: meta.ObjectMeta{Name: "old-session", Namespace: "test", Labels: map[string]string{api.LabelChannelName: ch.Name, api.LabelChannelKey: channelkey.LabelValue("same-cohort")}, Annotations: map[string]string{channelUIDAnnotation: "predecessor-uid"}}}
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch, old).Build()
-	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", []byte(`{"id":1}`)))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
 	delivered := 0
 	q := &Queue{Client: cli, Logger: logr.Discard(), Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
 		return channelkinds.WebhookAdmission{Done: true, Ready: []channelkinds.AdmittedWebhook{{ChannelKey: "same-cohort", PreTurnAnnotations: map[string]string{channelUIDAnnotation: "provider-cannot-overwrite"}}}}, nil
@@ -76,7 +81,7 @@ func TestPendingDeliveryRetriesProviderAndDeliveryFailures(t *testing.T) {
 	require.NoError(t, core.AddToScheme(scheme))
 	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "synthetic-ci", Namespace: "test", UID: "uid1"}}
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
-	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", []byte(`{"id":1}`)))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
 	now := time.Now().UTC().Truncate(time.Second)
 	clock := func() time.Time { return now }
 	providerFails, deliveryFails := true, true
@@ -140,7 +145,7 @@ func TestReplacedChannelDeliveryExpiresWithoutProviderCalls(t *testing.T) {
 	require.NoError(t, core.AddToScheme(scheme))
 	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "synthetic-ci", Namespace: "test", UID: "old-uid"}}
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
-	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", []byte(`{"id":1}`)))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
 	require.NoError(t, cli.Delete(ctx, ch))
 	replacement := ch.DeepCopy()
 	replacement.ResourceVersion = ""
@@ -184,7 +189,7 @@ func TestWorkerRestartRecoversExpiredLease(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "synthetic-ci", Namespace: "test", UID: "uid1"}}
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
-	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", []byte(`{"id":1}`)))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
 	var records api.WebhookAdmissionList
 	require.NoError(t, cli.List(ctx, &records))
 	require.Len(t, records.Items, 1)
@@ -268,7 +273,7 @@ func TestAdmittedDeliveryDerivesTriggerOwnerAndOriginFromItsContext(t *testing.T
 			require.NoError(t, core.AddToScheme(scheme))
 			ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
-			require.NoError(t, Enqueue(ctx, cli, ch, "completion", []byte(`{"id":1}`)))
+			require.NoError(t, Enqueue(ctx, cli, ch, "completion", "", []byte(`{"id":1}`)))
 
 			recv := &provenanceReceiver{ownerErr: tc.ownerErr}
 			var delivered []channelkinds.InboundEvent
@@ -297,4 +302,108 @@ func TestAdmittedDeliveryDerivesTriggerOwnerAndOriginFromItsContext(t *testing.T
 			tc.check(t, ev)
 		})
 	}
+}
+
+// A delivery the provider never settles is asked about less and less often,
+// and then not at all. Before backoff applied to "not yet", every poll of the
+// queue re-admitted it — and admission mints a provider token each time — for
+// the whole retention period.
+func TestUndecidedDeliveryBacksOffAndStops(t *testing.T) {
+	cases := []struct {
+		name   string
+		answer func() (channelkinds.WebhookAdmission, error)
+	}{
+		{name: "provider keeps saying not yet: backs off, then finishes undecided",
+			answer: func() (channelkinds.WebhookAdmission, error) {
+				return channelkinds.WebhookAdmission{Reason: "waiting for .github/workflows/test.yml"}, nil
+			}},
+		{name: "provider keeps failing: backs off, then finishes undecided",
+			answer: func() (channelkinds.WebhookAdmission, error) {
+				return channelkinds.WebhookAdmission{}, fmt.Errorf("provider unavailable")
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, api.AddToScheme(scheme))
+			require.NoError(t, core.AddToScheme(scheme))
+			ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
+			require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "delivery-1", []byte(`{"id":1}`)))
+
+			start := time.Now()
+			now := start
+			var attempts []time.Time
+			q := &Queue{Client: cli, Logger: logr.Discard(), Now: func() time.Time { return now },
+				Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
+					attempts = append(attempts, now)
+					return tc.answer()
+				},
+				Deliver: func(context.Context, channelkinds.InboundEvent) error {
+					t.Fatal("an undecided delivery must not start a session")
+					return nil
+				}}
+
+			// Poll at the production tick for three days: well past the cap,
+			// well short of retention.
+			const tick = 15 * time.Second
+			for now.Before(start.Add(72 * time.Hour)) {
+				_ = q.Process(ctx) // the failing case reports its error every attempt; the attempts are the claim
+				now = now.Add(tick)
+			}
+
+			require.NotEmpty(t, attempts)
+			assert.Less(t, len(attempts), 120,
+				"a day of attempts at a quarter-hour ceiling is about a hundred; every poll would be %d", int(72*time.Hour/tick))
+			for i := 2; i < len(attempts); i++ {
+				assert.GreaterOrEqual(t, attempts[i].Sub(attempts[i-1]), attempts[i-1].Sub(attempts[i-2]),
+					"attempt %d came sooner after the last than that one did after its predecessor", i)
+			}
+			assert.GreaterOrEqual(t, attempts[len(attempts)-1].Sub(attempts[len(attempts)-2]), maxRetryDelay)
+			assert.LessOrEqual(t, attempts[len(attempts)-1].Sub(start), maxPending+maxRetryDelay+tick,
+				"attempts must stop once the delivery has been pending for maxPending")
+
+			var records api.WebhookAdmissionList
+			require.NoError(t, cli.List(ctx, &records))
+			require.Len(t, records.Items, 1)
+			status := records.Items[0].Status
+			assert.Equal(t, "done", status.Phase)
+			assert.Contains(t, status.Reason, "undecided after", "the record says why it finished")
+			assert.Equal(t, "delivery-1", records.Items[0].Spec.DeliveryID)
+		})
+	}
+}
+
+// A "not yet" is a step in the backoff, not a reset of it.
+func TestWaitingResultDoesNotResetRetryCount(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, core.AddToScheme(scheme))
+	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(ch).Build()
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
+	now := time.Now()
+	fail := true
+	q := &Queue{Client: cli, Logger: logr.Discard(), Now: func() time.Time { return now },
+		Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
+			if fail {
+				return channelkinds.WebhookAdmission{}, fmt.Errorf("provider unavailable")
+			}
+			return channelkinds.WebhookAdmission{Reason: "waiting"}, nil
+		}}
+	status := func() api.WebhookAdmissionStatus {
+		var records api.WebhookAdmissionList
+		require.NoError(t, cli.List(ctx, &records))
+		return records.Items[0].Status
+	}
+	require.Error(t, q.Process(ctx))
+	require.EqualValues(t, 1, status().RetryCount)
+	fail = false
+	now = now.Add(retryDelay(1))
+	require.NoError(t, q.Process(ctx))
+	st := status()
+	assert.EqualValues(t, 2, st.RetryCount)
+	assert.WithinDuration(t, now.Add(retryDelay(2)), st.LeaseUntil.Time, time.Second)
 }
