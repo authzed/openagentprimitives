@@ -65,10 +65,32 @@ const interactionReviewCheckTimeout = 2 * time.Second
 type interactionReviewMetadata struct {
 	// ResponseURL is the response_url of the Review click, which addresses the
 	// public note. A button inside a modal has no response_url of its own, so
-	// a decision made there borrows this one: it is how a refused decision
-	// reaches the clicker privately, and how the outcome reaches the note
-	// even when this process has forgotten where the note is.
+	// a decision made there borrows this one: it is how the outcome reaches
+	// the note even when this process has forgotten where the note is, and
+	// the fallback for a private reply.
 	ResponseURL string `json:"u,omitempty"`
+	// Note is where the Review click was made — the note's conversation and
+	// thread — so a private reply to a decision made in the modal is posted
+	// in that thread, where the person is looking.
+	Note clickTarget `json:"n,omitempty"`
+}
+
+// clickReplyTarget is where a private reply to cb belongs: where it was made,
+// or, for a click inside the review modal, where the note that opened it is.
+func clickReplyTarget(ctx context.Context, cb slackapi.InteractionCallback) clickTarget {
+	if t := clickTargetOf(cb); t.ChannelID != "" {
+		return t
+	}
+	if cb.View.CallbackID != interactionReviewModalCallbackID || cb.View.PrivateMetadata == "" {
+		return clickTarget{}
+	}
+	var md interactionReviewMetadata
+	if err := json.Unmarshal([]byte(cb.View.PrivateMetadata), &md); err != nil {
+		log.FromContext(ctx).Info("interaction review: modal metadata is unreadable; replying without its conversation",
+			"callbackID", cb.View.CallbackID, "viewID", cb.View.ID, "clicker", cb.User.ID, "err", err.Error())
+		return clickTarget{}
+	}
+	return md.Note
 }
 
 // decisionResponseRef returns the response_url a decision click should carry:
@@ -123,13 +145,11 @@ func (l *slackListener) handleInteractionReviewClick(ctx context.Context, cb sla
 		}
 		logger := log.FromContext(ctx).WithValues(
 			"session", v.S, "category", v.C, "requestRef", v.R, "clicker", cb.User.ID)
-		tell := func(msg string) {
-			l.surfaceClickFailure(ctx, cb.ResponseURL, cb.Container.ChannelID, cb.User.ID, msg)
-		}
+		tell := func(reply clickReply) { l.replyToClick(ctx, cb, reply, v.R) }
 
 		if l.deps.InteractionReviewer == nil {
 			logger.Info("interaction review: no reviewer wired; refusing to show the request")
-			tell("⚠️ This request can't be opened here right now. Please ask an approver who received it directly.")
+			tell(replyReviewUnavailable)
 			return true, nil
 		}
 
@@ -148,17 +168,13 @@ func (l *slackListener) handleInteractionReviewClick(ctx context.Context, cb sla
 		})
 		cancel()
 		if err != nil {
-			tell("⚠️ Couldn't check whether you can review this request. Please click Review again.")
+			tell(replyReviewCheckFailed)
 			return true, fmt.Errorf("interaction review: eligibility check (requestRef=%s, clicker=%s): %w", v.R, cb.User.ID, err)
 		}
 		if !answer.Allowed {
 			logger.Info("interaction review: clicker may not review this request; refused",
 				"class", answer.Class, "reason", answer.Reason)
-			tell(interactionRejectionText(channelevents.InteractionDecisionRejectedPayload{
-				RequestRef: v.R, Category: v.C,
-				Class: answer.Class, Reason: answer.Reason,
-				OriginalDecider: answer.OriginalDecider, OriginalOutcome: answer.OriginalOutcome,
-			}))
+			tell(rejectionReply(answer.Class, answer.Reason, answer.OriginalDecider, answer.OriginalOutcome, true))
 			return true, nil
 		}
 
@@ -177,23 +193,23 @@ func (l *slackListener) handleInteractionReviewClick(ctx context.Context, cb sla
 		}
 		if req == nil {
 			logger.Info("interaction review: request is no longer available to show (no cached or durable copy)")
-			tell("⚠️ This request is no longer available to review here. Ask the requester to send it again.")
+			tell(replyNoLongerAvailable)
 			return true, nil
 		}
 		if req.Category != v.C || req.RequestRef != v.R {
 			logger.Info("interaction review: recorded request does not match the button; refusing",
 				"recordedCategory", req.Category, "recordedRequestRef", req.RequestRef)
-			tell("⚠️ This request is no longer available to review here.")
+			tell(replyNoLongerAvailable)
 			return true, nil
 		}
 
-		view, err := buildInteractionReviewModal(*req, v.S, cb.ResponseURL)
+		view, err := buildInteractionReviewModal(*req, v.S, cb.ResponseURL, clickTargetOf(cb))
 		if err != nil {
-			tell("⚠️ This request couldn't be displayed. Please click Review again.")
+			tell(replyOpenFailed)
 			return true, fmt.Errorf("interaction review: build modal (requestRef=%s, clicker=%s): %w", v.R, cb.User.ID, err)
 		}
 		if _, err := l.api.OpenViewContext(ctx, cb.TriggerID, view); err != nil {
-			tell("⚠️ Couldn't open the request. Please click Review again.")
+			tell(replyOpenFailed)
 			return true, fmt.Errorf("interaction review: views.open (requestRef=%s, clicker=%s): %w", v.R, cb.User.ID, err)
 		}
 		logger.Info("interaction review: modal opened")
@@ -217,7 +233,7 @@ func (l *slackListener) handleInteractionReviewClick(ctx context.Context, cb sla
 // Details are inlined rather than left behind a Show-Details button: this
 // modal IS the private view, and it has already established that its reader
 // may decide the request.
-func buildInteractionReviewModal(req channelevents.InteractionRequestPayload, sessRef, responseURL string) (slackapi.ModalViewRequest, error) {
+func buildInteractionReviewModal(req channelevents.InteractionRequestPayload, sessRef, responseURL string, note clickTarget) (slackapi.ModalViewRequest, error) {
 	cat, ok := channelinteractions.Get(req.Category)
 	if !ok {
 		cat = channelinteractions.Category{Tone: channelinteractions.ToneRoutine}
@@ -289,7 +305,7 @@ func buildInteractionReviewModal(req channelevents.InteractionRequestPayload, se
 	}
 	blocks := fitReviewModalBlocks(cardBlocks, detailBlocks, actionBlocks)
 
-	md, err := json.Marshal(interactionReviewMetadata{ResponseURL: responseURL})
+	md, err := json.Marshal(interactionReviewMetadata{ResponseURL: responseURL, Note: note})
 	if err != nil {
 		return slackapi.ModalViewRequest{}, fmt.Errorf("encode metadata: %w", err)
 	}

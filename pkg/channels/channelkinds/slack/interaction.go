@@ -165,16 +165,12 @@ func (s *interactionSender) Send(ctx context.Context, sess channelkinds.SessionI
 // sendRejected renders a per-clicker decision rejection: the decision pipe
 // refused this click (lacked standing, was a spectator on an already-resolved
 // prompt, a category mismatch, or a bound-handler failure), so the clicker is
-// told why their click did nothing. It posts to the click's own response_url
-// with replace_original:false and response_type:ephemeral — a NEW message only
-// that clicker sees, WITHOUT touching the message that was clicked. That
-// message may be the public note every approver in the conversation acts
-// from, so replacing it would take the request away from all of them; and a
-// rejected click never resolves the card, so the real approver's must survive. Mirrors the listener's surfaceClickFailure
-// response_url shape (replace_original:false). Best-effort like the applied edit:
-// an empty/expired response_url leaves the clicker without inline feedback (there
-// is no other surface to fall back to on a reject, since the prompt is intact) —
-// logged, not fatal.
+// told why their click did nothing, privately and in the thread they clicked
+// in (deliverClickReply, click_reply.go) — never by touching the message that
+// was clicked. That message may be the public note every approver in the
+// conversation acts from, so replacing it would take the request away from
+// all of them; and a rejected click never resolves the card, so the real
+// approver's must survive.
 func (s *interactionSender) sendRejected(ctx context.Context, sess channelkinds.SessionInfo, env channelevents.Envelope) error {
 	logger := log.FromContext(ctx).WithValues("session", sess.Namespace+"/"+sess.Name, "kind", "interaction_decision_rejected")
 
@@ -183,52 +179,25 @@ func (s *interactionSender) sendRejected(ctx context.Context, sess channelkinds.
 		return fmt.Errorf("interaction sender: parse rejected payload: %w", err)
 	}
 
-	text := interactionRejectionText(p)
-	if p.ResponseRef == "" {
-		logger.Info("interaction sender: decision rejected has no response_url; clicker left without inline feedback",
-			"requestRef", p.RequestRef, "category", p.Category, "class", p.Class)
-		return nil
+	// Where the refused click was made, as the listener remembered it. A miss
+	// (another process, a restart, an expired entry) leaves only the
+	// response_url, which Slack shows at channel level for a threaded click.
+	var target clickTarget
+	if s.delivery != nil && p.ResponseRef != "" {
+		target, _ = s.delivery.clicks.take(p.ResponseRef, time.Now())
 	}
-	// response_type is stated rather than left to Slack's default: a click may
-	// now come from the PUBLIC note, and this reply must reach only the
-	// clicker and must leave the note exactly as it is for everybody else.
-	if err := postToResponseURL(ctx, s.httpCli(), p.ResponseRef, map[string]any{
-		"replace_original": false, "response_type": "ephemeral", "text": text,
-	}); err != nil {
-		return fmt.Errorf("interaction sender: post rejection response_url (requestRef=%s, class=%s): %w", p.RequestRef, p.Class, err)
+	clicker := ""
+	if p.Clicker.Kind == identity.KindSlack {
+		clicker = string(p.Clicker.ExternalID)
+	}
+	reply := rejectionReply(p.Class, p.Reason, p.OriginalDecider, p.OriginalOutcome, false)
+	post := func(ctx context.Context, url string, body any) error {
+		return postToResponseURL(ctx, s.httpCli(), url, body)
+	}
+	if err := deliverClickReply(ctx, s.client, post, target, clicker, p.ResponseRef, reply, logger, p.RequestRef); err != nil {
+		return fmt.Errorf("interaction sender: reply to a refused decision (class=%s): %w", p.Class, err)
 	}
 	return nil
-}
-
-// interactionRejectionText renders the one-line reason shown to a clicker whose
-// decision was refused. The already_resolved spectator class names the original
-// decider (a Slack <@mention> when the decider is a Slack identity, else their
-// email) and the outcome they applied, so a late clicker sees who resolved it;
-// every other class renders the pipe-supplied Reason at the degraded tone.
-func interactionRejectionText(p channelevents.InteractionDecisionRejectedPayload) string {
-	if p.Class == "already_resolved" {
-		who := "someone else"
-		if p.OriginalDecider != nil {
-			switch {
-			case p.OriginalDecider.Kind == "slack" && p.OriginalDecider.ExternalID != "":
-				who = "<@" + string(p.OriginalDecider.ExternalID) + ">"
-			case p.OriginalDecider.Email != "":
-				who = string(p.OriginalDecider.Email)
-			}
-		}
-		msg := ":" + toneChip(channelinteractions.ToneHousekeeping, true) + ": This request was already resolved by " + who
-		if p.OriginalOutcome != "" {
-			msg += " (" + p.OriginalOutcome + ")"
-		}
-		return msg + "."
-	}
-	reason := strings.TrimSpace(p.Reason)
-	if reason == "" {
-		reason = "your click could not be applied"
-	}
-	// Degraded: the click did not land, but the request itself is unaffected
-	// and clicking again usually works.
-	return ":" + toneChip(channelinteractions.ToneDegraded, false) + ": " + reason + "."
 }
 
 // sendRequest renders an InteractionRequestPayload and delivers it to every
@@ -494,6 +463,10 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 			if body == "" {
 				body = "Approval pending."
 			}
+			// A publisher that described its request as a fact (who asked,
+			// what for) gets the line composed from it, which can later be
+			// restated as an outcome; see InteractionAudience.PublicNoteAction.
+			requestLine, structured := pendingNoteLine(p.Audience)
 			// publicNoteText makes the publisher's sentence inert and THEN
 			// names who the channel is waiting on: without the mentions a
 			// reader cannot tell whether the answer is coming from them, a
@@ -504,8 +477,13 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 			// Read p.Audience.PublicNoteBody exactly once, here: the composed
 			// value below is what BOTH sinks get — postPublicNote and, further
 			// down, launchExpiryTicker's re-render.
-			publicNoteBody = publicNoteText(body,
-				approverMentions(ctx, s.client, noteApprovers, resolvedIDs, logger, p.RequestRef))
+			mentions := approverMentions(ctx, s.client, noteApprovers, resolvedIDs, logger, p.RequestRef)
+			if structured {
+				// Already inert, with its requester mention composed live.
+				publicNoteBody = withApproverClause(requestLine, mentions)
+			} else {
+				publicNoteBody = publicNoteText(body, mentions)
+			}
 			nref, err := s.postPublicNote(ctx, sess, p.RequestRef, publicNoteBody, noteActions...)
 			if err != nil {
 				return fmt.Errorf("interaction sender: %w", err)

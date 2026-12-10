@@ -72,6 +72,7 @@ func newReviewListener(t *testing.T, reviewer channelkinds.InteractionReviewer) 
 	replies := &[]privateReply{}
 	l := &slackListener{
 		api:                 api,
+		ephemeralClient:     &fakeSlackClient{},
 		idents:              NewIdentityCache(8),
 		interactionDelivery: newInteractionDeliveryStore(),
 		deps:                channelkinds.Deps{InteractionReviewer: reviewer},
@@ -140,7 +141,7 @@ func TestReviewClick(t *testing.T) {
 				Class: "not_authorized", Reason: "you can't review this request",
 			}},
 			cached: &request,
-			clicks: 1, wantReply: "you can't review this request", wantNoRequestState: true,
+			clicks: 1, wantReply: "You can't review this request", wantNoRequestState: true,
 		},
 		{
 			name: "clicker with standing, request already resolved: told who resolved it, no modal",
@@ -149,14 +150,14 @@ func TestReviewClick(t *testing.T) {
 				OriginalDecider: &channelevents.ExternalIdentity{Kind: identity.KindSlack, ExternalID: "U_EARLIER"},
 			}},
 			cached: &request,
-			clicks: 1, wantReply: "already resolved by <@U_EARLIER>",
+			clicks: 1, wantReply: "already approved by <@U_EARLIER>",
 		},
 		{
 			name: "stale button on a superseded note, nothing remembered, request since resolved: told it is resolved, nothing opens or changes",
 			reviewer: &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{
 				Class: "already_resolved", Reason: "already resolved",
 			}},
-			clicks: 1, wantReply: "already resolved",
+			clicks: 1, wantReply: "Already decided",
 		},
 		{
 			name:     "eligibility check fails: told to try again, no modal, error returned",
@@ -166,7 +167,7 @@ func TestReviewClick(t *testing.T) {
 		{
 			name:   "no reviewer wired: refused, no modal",
 			cached: &request,
-			clicks: 1, wantReply: "can't be opened here",
+			clicks: 1, wantReply: "can't be opened from this message",
 		},
 		{
 			name:     "cached request is a different one from the button's: refused, no modal",
@@ -223,12 +224,13 @@ func TestReviewClick(t *testing.T) {
 				return
 			}
 
-			require.Len(t, *replies, tc.clicks, "a refused clicker is always answered")
-			reply := (*replies)[0]
-			assert.Equal(t, testResponseURL, reply.url, "the answer goes to the click's own response_url")
-			assert.Equal(t, false, reply.body["replace_original"], "the public note is left as it is")
-			assert.Equal(t, "ephemeral", reply.body["response_type"], "the answer is visible to the clicker only")
-			text, _ := reply.body["text"].(string)
+			assert.Empty(t, *replies, "the answer is not sent through the response_url when its conversation is known")
+			ephemerals := l.ephemeralClient.(*fakeSlackClient).snapshotEphemeralCalls()
+			require.Len(t, ephemerals, tc.clicks, "a refused clicker is always answered, privately")
+			reply := ephemerals[0]
+			assert.Equal(t, "CHAN", reply.channelID, "in the conversation the note is in")
+			assert.Equal(t, "U_CLICKER", reply.userID, "to the clicker only")
+			text := msgOptionText(t, reply.channelID, reply.options) + unescapedBlocksJSON(t, reply.options)
 			assert.Contains(t, text, tc.wantReply)
 			for _, private := range privateCardStrings {
 				assert.NotContains(t, text, private, "a refusal reveals none of the card")
@@ -373,7 +375,7 @@ func TestReviewModalSplitsAnOversizedCard(t *testing.T) {
 			request := noteCarryingRequest(t, categories.ToolApproval, "U_APPROVER")
 			request.Body = wordsOf(tc.bodyRunes)
 
-			view, err := buildInteractionReviewModal(request, "default/sess-1", testResponseURL)
+			view, err := buildInteractionReviewModal(request, "default/sess-1", testResponseURL, clickTarget{})
 			require.NoError(t, err)
 			blocks := view.Blocks.BlockSet
 
@@ -522,7 +524,7 @@ func TestNonApproverClickOnANoteDecisionButton(t *testing.T) {
 	require.Len(t, replies, 1, "one reply, to the clicker")
 	assert.Contains(t, replies[0], `"response_type":"ephemeral"`, "visible to them only")
 	assert.Contains(t, replies[0], `"replace_original":false`, "the note is not replaced")
-	assert.Contains(t, replies[0], "only a platform admin can decide this request")
+	assert.Contains(t, replies[0], "You can't decide this request")
 	assert.Empty(t, fc.updatedRefs, "the note is not edited")
 	_, noteRef, ok := sender.delivery.get(request.RequestRef)
 	require.True(t, ok, "the request is still pending")

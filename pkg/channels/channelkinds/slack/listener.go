@@ -336,6 +336,15 @@ func (l *slackListener) surfaceClickFailure(ctx context.Context, responseURL, ch
 	}
 }
 
+// replyToClick answers a click privately in the conversation and thread it
+// came from (see click_reply.go), falling back to its response_url.
+func (l *slackListener) replyToClick(ctx context.Context, cb slackapi.InteractionCallback, reply clickReply, requestRef string) {
+	if err := deliverClickReply(ctx, l.ephemeralSurface(), l.postResponseURL, clickReplyTarget(ctx, cb),
+		cb.User.ID, decisionResponseRef(ctx, cb), reply, log.FromContext(ctx), requestRef); err != nil {
+		log.FromContext(ctx).Info("slack: a clicker was left without an answer", "requestRef", requestRef, "err", err.Error())
+	}
+}
+
 // Compile-time interface assertions.
 var (
 	_ channelkinds.Listener       = (*slackListener)(nil)
@@ -881,13 +890,18 @@ func (l *slackListener) handleInteractionDecisionClick(ctx context.Context, cb s
 		// the one its Review click arrived with (decisionResponseRef).
 		ResponseRef: decisionResponseRef(ctx, cb),
 	}
+	// Remember where this click was made, so a refusal of it — rendered
+	// later by the sender — can be answered in this thread rather than at
+	// channel level.
+	if l.interactionDelivery != nil {
+		l.interactionDelivery.clicks.remember(pl.ResponseRef, clickReplyTarget(ctx, cb), time.Now())
+	}
 	if err := channelevents.PublishIn(l.deps.NATSPublish, ns, name,
 		channelevents.KindInteractionDecision, pl); err != nil {
 		// The publish failed: the runner's awaited interaction decision never
 		// arrives and the paused session hangs. Tell the clicker their choice
 		// didn't register so they can retry.
-		l.surfaceClickFailure(ctx, decisionResponseRef(ctx, cb), cb.Container.ChannelID, cb.User.ID,
-			"⚠️ Couldn't record your choice — the agent wasn't reachable. Please try clicking again.")
+		l.replyToClick(ctx, cb, replyNotRecorded, v.R)
 		return true, fmt.Errorf("interaction decision: publish: %w", err)
 	}
 	// A decision made inside the review modal: take its buttons away now that

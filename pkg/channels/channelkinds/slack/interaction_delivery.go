@@ -109,6 +109,11 @@ type deliveryEntry struct {
 type interactionDeliveryStore struct {
 	mu      sync.Mutex
 	entries map[string]deliveryEntry
+	// clicks remembers where decision clicks were made, so a refusal can be
+	// answered in the clicked thread (click_reply.go). Shared for the same
+	// reason the rest of the store is: the listener sees the click and the
+	// sender renders the refusal.
+	clicks clickTargets
 }
 
 func newInteractionDeliveryStore() *interactionDeliveryStore {

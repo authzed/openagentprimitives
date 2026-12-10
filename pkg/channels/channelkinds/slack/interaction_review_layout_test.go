@@ -84,7 +84,7 @@ func reviewModalText(t *testing.T, view slackapi.ModalViewRequest) string {
 // labelled as coming from MCP — it may be a sandbox toolspec, as here.
 func TestReviewModalStatesEachFactOnceInDecisionOrder(t *testing.T) {
 	withRealCategories(t)
-	view, err := buildInteractionReviewModal(payrollApproval(t), "default/"+layoutSession, testResponseURL)
+	view, err := buildInteractionReviewModal(payrollApproval(t), "default/"+layoutSession, testResponseURL, clickTarget{})
 	require.NoError(t, err)
 	text := reviewModalText(t, view)
 	t.Logf("modal:\n%s", text)
