@@ -1247,6 +1247,31 @@ func TestPinRefusalDetermination_CoversEveryRefusal(t *testing.T) {
 		"spec.subagentSelector", "a class reached only through the selector is told so")
 }
 
+// enforceSessionNameCapOnCreate makes r's client refuse an AgentSession
+// Create whose name is past v1.AgentSessionNameMaxLength with Invalid, as the
+// CRD's create-time rule does on a real apiserver. The fake client does not
+// run CRD validation, and the apiserver validates BEFORE it checks for an
+// existing object, so an over-long Create is Invalid even when a session of
+// that name already exists, never AlreadyExists. Without this, a test of a
+// session an older operator created past today's limit passes against a
+// client no cluster behaves like.
+func enforceSessionNameCapOnCreate(t *testing.T, r *Reconciler) {
+	t.Helper()
+	base, ok := r.Client.(client.WithWatch)
+	require.True(t, ok, "the reconciler's client must be a fake client.WithWatch")
+	r.Client = interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, isSession := obj.(*v1.AgentSession); isSession && len(obj.GetName()) > v1.AgentSessionNameMaxLength {
+				return apierrors.NewInvalid(
+					schema.GroupKind{Group: v1.SchemeGroupVersion.Group, Kind: "AgentSession"}, obj.GetName(),
+					field.ErrorList{field.Invalid(field.NewPath("metadata", "name"), obj.GetName(),
+						fmt.Sprintf("metadata.name must be at most %d characters", v1.AgentSessionNameMaxLength))})
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+}
+
 // A shortened child name (an older runner's long request) is itself the plain
 // child name of a shorter request, so a session already under the name is
 // not proof that it is this request's child. The controller adopts it only
@@ -1309,6 +1334,7 @@ func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 				tc.existing,
 			)
 			r.Authz = fa
+			enforceSessionNameCapOnCreate(t, r)
 			var planRoots []string
 			r.DeriveChildPlanRoot = func(_ context.Context, _, child authz.SessionRef) error {
 				planRoots = append(planRoots, child.Name)

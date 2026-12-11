@@ -1012,7 +1012,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return res, err
 	}
 
-	childSessionName, conflict, err := r.resolveChildName(ctx, &sr)
+	childSessionName, childExists, conflict, err := r.resolveChildName(ctx, &sr)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1059,7 +1059,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
-	createErr := r.Create(ctx, child)
+	// A child sr already controls (found by resolveChildName) is resumed, not
+	// created again: for one an older operator named past today's limit, a
+	// Create is Invalid rather than AlreadyExists (resolveChildName's doc).
+	var createErr error
+	if !childExists {
+		createErr = r.Create(ctx, child)
+	}
 	if apierrors.IsAlreadyExists(createErr) {
 		// Normally this request's own child, from a retry after a pass that
 		// created it and then failed. But the name is a function of the
@@ -1400,7 +1406,9 @@ func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name s
 	return false, "no controller", nil
 }
 
-// resolveChildName is the name sr's child is created, or found again, under.
+// resolveChildName is the name sr's child is created, or found again, under,
+// and whether a session sr controls already exists under it (exists), in
+// which case Reconcile resumes that session and does not Create it again.
 //
 // Normally childName(sr). Two cases need a read first, and both are about the
 // child's name no longer being simply "<request>-child":
@@ -1409,27 +1417,31 @@ func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name s
 //     an operator on that release created "<request>-child" past today's
 //     session-name limit, then failed before recording it in ChildRef. That
 //     child is resumed under its own name when sr controls it, rather than a
-//     second child being created under the shortened one.
+//     second child being created under the shortened one. It MUST NOT be
+//     re-Created: the apiserver validates a Create before it looks for an
+//     existing object, so the CRD's name limit makes that Create Invalid,
+//     never AlreadyExists, and Reconcile would fail the request whose child
+//     is already running.
 //   - The shortened name (v1.DelegatedChildName) is a prefix and a hash, which
 //     can be the plain child name of a different, shorter request. A session
 //     already under the name that sr does not control is never adopted: the
 //     returned conflict names its controller, and the request is refused
 //     before anything (plan root, lineage, ChildRef) is written for it.
-func (r *Reconciler) resolveChildName(ctx context.Context, sr *v1.SubagentRequest) (name, conflict string, err error) {
+func (r *Reconciler) resolveChildName(ctx context.Context, sr *v1.SubagentRequest) (name string, exists bool, conflict string, err error) {
 	name = childName(sr)
 	if legacy := sr.Name + v1.DelegatedChildNameSuffix; legacy != name {
 		owned, _, err := r.childAt(ctx, sr, legacy)
 		if err != nil {
-			return "", "", err
+			return "", false, "", err
 		}
 		if owned {
-			return legacy, "", nil
+			return legacy, true, "", nil
 		}
 	}
-	if _, conflict, err = r.childAt(ctx, sr, name); err != nil {
-		return "", "", err
+	if exists, conflict, err = r.childAt(ctx, sr, name); err != nil {
+		return "", false, "", err
 	}
-	return name, conflict, nil
+	return name, exists, conflict, nil
 }
 
 // refuseChildNameConflict fails sr because a session it does not control
