@@ -1,0 +1,58 @@
+page: security/security-limits
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: cni-required
+    claim: "NetworkPolicies are only as good as the CNI: flannel without an add-on and kindnet accept them and enforce nothing."
+    file: config/networkpolicy/README.md
+    lines: 30-33
+  - id: allowlist-mode-coarse
+    claim: "Allowlist network mode yields DNS plus TCP 443/80 to 0.0.0.0/0; hostnames are not expressible in stock NetworkPolicy."
+    symbol: pkg/controllers/agentsession/cosidecar/cosidecar.go#AllowlistEgressRules
+  - id: allowed-hosts-recorded
+    claim: "effectiveAllowedHosts is recorded on AgentSession status, not enforced; it is the input for a DNS-aware policy controller."
+    file: pkg/apis/v1alpha1/agentsession_types.go
+    lines: 780-786
+  - id: runner-egress
+    claim: "The runner's policy allows DNS, the control-plane peers, its own separate-pod sidecars, and external TCP 443/6443 only; in-pod sidecars share the runner's network namespace and ride the same rule."
+    symbol: pkg/controllers/agentsession/netpol.go#BuildRunnerNetworkPolicy
+  - id: namespace-default-deny-off
+    claim: "The session-namespace default-deny is off by default because an empty podSelector would cover workloads OAP does not own."
+    file: pkg/controllers/agentsession/netpol.go
+    lines: 104-122
+  - id: mcp-port-limitation
+    claim: "An MCP server on a port other than 443/6443 is blocked by runner egress on an enforcing CNI until per-MCPServer egress rules exist."
+    file: config/networkpolicy/README.md
+    lines: 67-72
+  - id: sidecar-cred-frozen
+    claim: "Sidecar upstream credentials are resolved controller-side once and frozen at pod-create; no OAuth refresh, revocation is pod-recreate."
+    file: pkg/controllers/agentsession/controller.go
+    lines: 3869-3884
+  - id: sidecar-isolation
+    claim: "Isolation: isolated runs a SidecarToolbox in its own pod with its own NetworkPolicy instead of inheriting the runner's."
+    file: pkg/apis/v1alpha1/sidecartoolbox_types.go
+    lines: 122-141
+  - id: operator-secrets-clusterrole
+    claim: "The operator's access to secrets is granted by a cluster-wide ClusterRole."
+    file: config/manager/role.yaml
+    lines: 1-19
+  - id: nats-not-rotated
+    claim: "The NATS identity and TLS Secrets are generated once and never rotated by a re-install."
+    file: pkg/platform/bootstrap/nats.go
+    lines: 114-170
+  - id: dev-profile-memory-spicedb
+    claim: "The local and desktop kinds' dev profile uses sqlite memory and an in-memory SpiceDB datastore."
+    symbol: pkg/platform/cloud/profile.go#devProfile
+  - id: local-refuses-managed
+    claim: "The local kind refuses a managed-cloud cluster unconditionally; --allow-non-local-cluster relaxes only the kubeconfig-host heuristic."
+    symbol: pkg/platform/cloud/local/validate.go#Strategy.Validate
+  - id: local-not-detectable
+    claim: "local reports no ProviderIDPrefix, so cluster-kind detection can never select it."
+    symbol: pkg/platform/cloud/local/local.go#Strategy.ProviderIDPrefix
+  - id: desktop-embeds-dev
+    claim: "The desktop kind's profile embeds the dev profile, so it gets the same in-memory SpiceDB datastore."
+    file: pkg/platform/cloud/profile.go
+    lines: 227-233
+  - id: nats-cert-ten-years
+    claim: "The NATS CA and server certificate are generated with ten-year validity."
+    file: pkg/platform/nats/tls.go
+    lines: 25-60

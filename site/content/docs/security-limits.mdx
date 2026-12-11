@@ -1,0 +1,133 @@
+export const meta = {
+  title: 'Limits & shared responsibility',
+  section: 'Security',
+  group: '',
+  order: 370,
+  description:
+    'What OAP enforces on its own, what the cluster operator has to enforce around it, and the gaps that remain open today.',
+}
+
+# Limits & shared responsibility
+
+<div className="doc-lede">
+  OAP decides what an agent may do: every tool call is authorized, gated and logged inside the platform. It
+  runs on a Kubernetes cluster it does not own, though, and some protections only exist if that cluster
+  provides them. This page lists what the cluster operator is responsible for, and the gaps OAP has not
+  closed yet. Each item says why it is that way and what to do about it.
+</div>
+
+## Where the line sits
+
+OAP enforces the controls that need to know about agents: authorization of each action, plan and approval
+gates, credential brokering, content inspection, and the signed audit log. It also writes Kubernetes objects
+that the cluster then has to honor, chiefly per-session NetworkPolicies. A NetworkPolicy is a request. Whether
+anything enforces it depends on the cluster. Where OAP depends on the cluster like this, the cluster
+operator owns that part.
+
+<h2 id="operator">What the cluster operator owns</h2>
+
+### A CNI that enforces NetworkPolicy
+
+The operator stamps a NetworkPolicy for each session's runner, sandbox and separate-pod sidecar
+(`--session-network-policies`, on by default), and the install bundle adds a default-deny for the platform
+namespace. Calico, Cilium, Antrea and the AWS VPC CNI policy add-on enforce these. Flannel without an add-on
+and kindnet accept the objects and enforce nothing. **Check that your CNI enforces NetworkPolicy before you
+count on any egress control described in these docs.**
+
+### Hostname-level egress
+
+A sandbox or sidecar running in `allowlist` network mode gets DNS plus TCP 443 and 80 to any address. Stock
+NetworkPolicy cannot express hostnames, so the merged host list is written to the session's status as
+`effectiveAllowedHosts` and is not enforced by OAP. The runner pod's own policy is similar: TCP 443 and 6443
+to any address, so it can reach the model provider, remote MCP servers and the API server. To restrict egress
+to named hosts, run a DNS-aware policy controller (Cilium or Calico) and have it consume
+`effectiveAllowedHosts`.
+
+### Pods in session namespaces that OAP did not create
+
+Sessions run in their Channel's namespace, not the platform namespace, and the per-session policies select
+only the pods OAP labels. NetworkPolicy only restricts pods that some policy selects. Any other pod in that
+namespace, including a Job an agent managed to create, has no restriction in either direction.
+`--session-namespace-default-deny` adds a namespace-wide default-deny. It is off by default because in a
+shared namespace it would also cut off workloads that have nothing to do with agents. **If sessions run in a
+namespace dedicated to them, turn it on.**
+
+### Secrets and etcd encryption
+
+Credentials live in Kubernetes Secrets: identity credentials, the per-session Secret that holds the audit
+signing key and sidecar credentials, and the NATS bus's signing seed and TLS key. OAP limits which Secrets its
+own components read. It does not encrypt Secrets at rest. Turn on etcd encryption at rest, or use your cloud's
+KMS integration. Restrict `get` on Secrets in the platform and session namespaces. If you use an external
+secret manager, connect it through External Secrets Operator or the Secrets Store CSI driver; OAP reads plain
+Secrets and does not need to change. The operator's own `secrets` access is a cluster-wide ClusterRole by
+default (see [ASI08](/docs/owasp-top10#asi08)).
+
+### The NATS bus
+
+The control plane runs over NATS with TLS and per-component JWT credentials limited to specific subjects. The
+bus is deliberately not pluggable: OAP treats it as fixed infrastructure, like the API server. `oap install`
+generates the bus's CA and identity once and leaves existing ones alone when you run it again, so nothing
+rotates them on a schedule. The server certificate is valid for ten years. To rotate, delete the
+`spicebox-nats-identity` and `spicebox-nats-tls` Secrets and re-install. Treat both as root credentials for
+the control plane.
+
+### `local` and `desktop` are single-machine kinds
+
+The `local` and `desktop` cluster kinds install sqlite memory and an in-memory SpiceDB datastore, so
+relationships and approvals are lost when SpiceDB restarts. Both are opt-in only. Neither can be
+auto-detected, and `local` refuses to install onto a managed cloud cluster. `--allow-non-local-cluster`
+relaxes only the check that the kubeconfig points at a local cluster, which exists for a dev cluster reached
+over VPN. **Do not use either kind for anything shared or long-lived.** Use the `default` kind or your
+cloud's kind instead; they run SpiceDB and memory on Postgres.
+
+<h2 id="gaps">Known gaps</h2>
+
+These are open in the current code. None of them is hidden by a setting. Each has a workaround or an
+explicit risk you can choose to accept.
+
+- **Sidecar credentials are frozen at pod creation.** The operator resolves a SidecarToolbox's upstream
+  credential once and writes it into a per-session Secret that the sidecar loads as environment variables.
+  OAuth refresh does not apply, and revoking the credential takes effect only when the pod is recreated. Give
+  sidecars short sessions or credentials that you can revoke at the upstream.
+- **In-pod sidecars share the runner's network policy.** A sidecar running in the agent pod uses the runner's
+  network namespace, so its `none` or `allowlist` network mode is not enforced separately. It gets the
+  runner's 443 and 6443 egress. Set `isolation: isolated` on the SidecarToolbox to run it in its own pod with
+  its own policy.
+- **MCP servers on ports other than 443 are blocked.** Runner egress allows only the control plane and
+  external 443 and 6443. An MCP server on another port, including an in-cluster `http://*.svc:<port>` URL,
+  times out at session start on a CNI that enforces policy. Per-MCPServer egress rules are not built yet.
+  NetworkPolicies add together, so you can write a policy that selects the runner pod's
+  `agentprimitives.authzed.com/agentsession` label and allows that one port. That is narrower than turning
+  `--session-network-policies` off.
+- **No goal-lock or plan-divergence detection.** Authorization and the plan gate limit what the agent can do,
+  but nothing checks that the agent is still pursuing the task it was given. An approved plan bounds
+  authority. It does not bound intent. See [ASI01](/docs/owasp-top10#asi01) and
+  [ASI09](/docs/owasp-top10#asi09).
+
+The OWASP coverage page names the rest, each under its threat:
+
+- Egress control is L3/L4 only, and the data-volume budget is per call rather than cumulative:
+  [ASI02](/docs/owasp-top10#asi02).
+- Revocation is delivered at most once: [ASI03](/docs/owasp-top10#asi03).
+- Tool and MCP descriptors are pinned by hash but not signed, and there is no SBOM:
+  [ASI04](/docs/owasp-top10#asi04).
+- Tool calls within one session share a UID and filesystem: [ASI05](/docs/owasp-top10#asi05).
+- Memory writes are not validated for content, and assistant turns feed the knowledge graph:
+  [ASI06](/docs/owasp-top10#asi06).
+- Delegation stops at the cluster boundary: [ASI07](/docs/owasp-top10#asi07).
+- Circuit breakers are per tool and origin, not across the whole session: [ASI08](/docs/owasp-top10#asi08).
+- The audit log shows tampering but cannot prevent it, and there is no self-replication guard:
+  [ASI10](/docs/owasp-top10#asi10).
+
+<Callout kind="note" title="The full threat map">
+  For each threat in the [OWASP Agentic Top 10](/docs/owasp-top10), that page lists what OAP does and what is
+  still missing. This page groups the same gaps by who has to act on them.
+</Callout>
+
+## Go deeper
+
+- [Content guards & egress](/docs/content-guards-egress) — what is inspected, and the egress model.
+- [Sandboxed execution](/docs/sandboxed-execution) — the pods tools run in.
+- [SidecarToolbox](/docs/crd-sidecartoolbox) — run modes, isolation and upstream credentials.
+- [Revocation](/docs/revocation) — how revoking a credential or tool reaches a running session.
+- [Install on a cluster](/docs/install-cluster) — choosing a cluster kind.
