@@ -29,7 +29,7 @@ refs:
     file: pkg/agent/runner/loop_dispatch.go
     lines: 942-963
   - id: fail-closed-errors
-    claim: "A SpiceDB error on any subject, a nil client, an unknown stateImpact, a missing check, or an unresolvable or empty resource id all return Denied."
+    claim: "An unknown stateImpact, a missing check, an unresolvable or empty resource id, or a nil SpiceDB client all return Denied."
     file: pkg/authz/spicedb/toolcheck/check_tool_call.go
     lines: 98-147
   - id: fail-closed-rpc-error
@@ -95,7 +95,7 @@ refs:
     file: pkg/apis/v1alpha1/agentclass_types.go
     lines: 1882-1894
   - id: permissive-disabled
-    claim: "disabled skips the positive check; permissive lets denied readonly and readwrite calls proceed with a log line, except external and EnforceAlways."
+    claim: "Under toolCalls.mode disabled, the tool_call_authz hook returns no verdict, so the positive check is skipped (the Scope hook still runs)."
     file: pkg/authz/hooks/toolcallauthz.go
     lines: 153-155
   - id: permissive-branch

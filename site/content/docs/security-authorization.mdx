@@ -4,7 +4,7 @@ export const meta = {
   group: 'Layers',
   order: 320,
   description:
-    'Each tool call that reaches a resource is checked against one SpiceDB graph as it happens, an error denies, and approval for a resource comes from its owners.',
+    'Each tool call that reaches a resource is checked against one SpiceDB graph as it happens, an error denies by default, and approval for a resource comes from its owners.',
 }
 
 # Authorization: may they do this
@@ -12,7 +12,7 @@ export const meta = {
 <div className="doc-lede">
   An agent that holds a working token can do anything the token allows, whoever asked and whatever the resource.
   In OAP each tool call that reaches a resource is checked against one <strong>SpiceDB graph</strong> at the moment
-  it runs, a check that cannot answer counts as a no, and the people who may approve an exception are the
+  it runs, by default a check that cannot answer counts as a no, and the people who may approve an exception are the
   resource’s owners, not whoever is in the conversation.
 </div>
 
@@ -34,8 +34,8 @@ arguments. **Before the call runs, the runner asks SpiceDB whether the subject h
 resource.** By default the subject is the person whose message the agent is acting on
 (`toolCalls.subject: currentRequester`). An `external` tool, whose effects leave the session, passes only if a
 human approved this session for that exact resource. Allows are not cached, so each call is a new check.
-`stateless` and `passthrough` tools are not checked against
-SpiceDB, and meta tools that declare one of those permissions skip the authorization pipeline entirely.
+`stateless` and `passthrough` tools are not checked against SpiceDB, and meta tools that declare one of those
+permissions skip the authorization pipeline entirely.
 
 ### A check that cannot answer is a denial
 
@@ -69,13 +69,13 @@ may start a session at all with `allowedStarters`, which the operator enforces b
 
 The memory store does not trust its callers to have checked. **Queries, writes and deletes through the memory
 facade require a `memory.Approval` in the request context, naming that permission and that scope.** The type’s
-fields and its context key are unexported, so another package cannot build one with arbitrary contents. The
-memory API mints approvals only after it validates a bearer token, and only for scopes that token may reach: its
-own session, scopes registered with it for reading, and resource pools the session holds a SpiceDB grant on.
-Writes to the append-only audit kinds need a separate approval that only `pkg/memory` can mint, and only after
-the entry’s signature verifies. Code elsewhere in the module can still call the exported
-constructors, including a system-wide one used by the operator and the component tokens. That those calls
-follow a successful check is a convention outside the audit tier, not something the type system enforces.
+fields and its context key are unexported, so another package can build one only through its exported
+constructors, and none of them can produce the audit-tier approval. The memory API mints approvals only after
+it validates a bearer token, and only for scopes that token may reach: its own session, scopes registered with
+it for reading, and resource pools the session holds a SpiceDB grant on. Writes to the append-only audit kinds
+need that separate approval, which only `pkg/memory` mints, after the entry’s signature verifies. Elsewhere,
+the exported constructors include a system-wide one used by the operator and the component tokens, and that
+each call follows a successful check is a convention, not something the type system enforces.
 
 <Diagram name="security-authz-graph" />
 
@@ -85,7 +85,7 @@ follow a successful check is a convention outside the audit tier, not something 
   is never checked against SpiceDB, and a `passthrough` tool may change state. Review the permissions in a
   toolspec the same way you review its code.
 - **A class can turn enforcement down.** `toolCalls.mode: permissive` logs `readonly` and `readwrite` denials
-  and lets the call run. External tools and checks marked `enforceMode: always` are still enforced. `disabled`
+  and lets the call run, including a denial caused by a SpiceDB error or outage. External tools and checks marked `enforceMode: always` are still enforced. `disabled`
   skips the positive check entirely. A disabled class reports a `ToolAuthDisabled` condition and warns the
   person in the session, but nothing prevents setting it.
 - **A check may read a recent snapshot.** Routine checks ask SpiceDB for low latency, bounded by the last

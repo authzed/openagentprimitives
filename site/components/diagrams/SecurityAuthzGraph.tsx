@@ -3,11 +3,12 @@
 // from the dg-* classes in docs.css. The marker id is local to this drawing so
 // two diagrams on one page never share a definition.
 
-// Graph nodes: the requester on top, the session and the resource below.
-const USER = { x: 270, y: 12, w: 180, h: 56 };
+// Graph nodes: the requester (alice) above the session, the owner (bob)
+// above the resource.
+const USER = { x: 40, y: 12, w: 200, h: 56 };
+const OWNER = { x: 480, y: 12, w: 200, h: 56 };
 const SESSION = { x: 40, y: 132, w: 200, h: 56 };
 const REPO = { x: 480, y: 132, w: 200, h: 56 };
-const EDGE_Y = USER.y + 28; // where the user's edges leave its side edges
 const GRANT_Y = SESSION.y + SESSION.h / 2; // 160, mid-height of both lower nodes
 
 // Per-call flow.
@@ -75,41 +76,43 @@ export function SecurityAuthzGraph() {
         </marker>
       </defs>
 
-      <text className="dg-text dg-text--muted" x="6" y="24">
+      <text
+        className="dg-text dg-text--muted"
+        x="360"
+        y={USER.y + 32}
+        textAnchor="middle"
+      >
         The graph
       </text>
 
       <Node box={USER} title="user:alice" sub="the requester" />
+      <Node box={OWNER} title="user:bob" sub="owns the repo" />
       <Node box={SESSION} title="agentsession" sub="this conversation" />
       <Node box={REPO} title="repo:acme/api" sub="the resource" />
 
       {/* alice may interact with the session */}
-      <path
+      <line
         className="dg-edge"
-        d={`M${USER.x} ${EDGE_Y} H${cx(SESSION)} V${SESSION.y}`}
+        x1={cx(USER)}
+        y1={USER.y + USER.h}
+        x2={cx(SESSION)}
+        y2={SESSION.y}
         markerEnd="url(#dg-arrow-authz)"
       />
-      <text
-        className="dg-text"
-        x={(USER.x + cx(SESSION)) / 2}
-        y={EDGE_Y - 8}
-        textAnchor="middle"
-      >
+      <text className="dg-text" x={cx(USER) + 10} y={104}>
         interact
       </text>
 
-      {/* alice owns the repo */}
-      <path
+      {/* bob owns the repo */}
+      <line
         className="dg-edge"
-        d={`M${USER.x + USER.w} ${EDGE_Y} H${cx(REPO)} V${REPO.y}`}
+        x1={cx(OWNER)}
+        y1={OWNER.y + OWNER.h}
+        x2={cx(REPO)}
+        y2={REPO.y}
         markerEnd="url(#dg-arrow-authz)"
       />
-      <text
-        className="dg-text"
-        x={(USER.x + USER.w + cx(REPO)) / 2}
-        y={EDGE_Y - 8}
-        textAnchor="middle"
-      >
+      <text className="dg-text" x={cx(OWNER) + 10} y={104}>
         owner
       </text>
 
@@ -136,7 +139,7 @@ export function SecurityAuthzGraph() {
         y={GRANT_Y + 20}
         textAnchor="middle"
       >
-        written when an owner approves
+        written when bob approves
       </text>
 
       <text className="dg-text dg-text--muted" x="6" y="228">
@@ -274,7 +277,7 @@ export function SecurityAuthzGraph() {
         y={DENY.y + 42}
         textAnchor="middle"
       >
-        an owner may approve,
+        bob may approve,
       </text>
       <text
         className="dg-text dg-text--muted"
@@ -282,7 +285,7 @@ export function SecurityAuthzGraph() {
         y={DENY.y + 60}
         textAnchor="middle"
       >
-        else the call is refused
+        otherwise refused
       </text>
     </svg>
   );

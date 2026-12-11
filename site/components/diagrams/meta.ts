@@ -16,7 +16,7 @@ export const DIAGRAM_META = {
   "security-authz-graph": {
     title: "One check per call, against one graph",
     description:
-      "Top, a few relationships in the SpiceDB graph: user alice can interact with an agent session, and alice is an owner of the repository acme/api. A dashed edge shows the slot grant an owner's approval writes on the repository, pointing at the session, so the session's members pass that check afterward. Bottom, one tool call: a git push to acme/api becomes a SpiceDB check of the write permission on repo:acme/api for user alice. If the graph says yes, the call runs. If it says no, or the check errors, the call does not run; an owner of the repository may approve it, and otherwise it is refused.",
+      "Top, a few relationships in the SpiceDB graph: user alice, the requester, can interact with an agent session, and user bob is an owner of the repository acme/api. A dashed edge shows the slot grant bob's approval writes on the repository, pointing at the session, so the session's members, alice included, pass that check afterward. Bottom, one tool call: a git push to acme/api becomes a SpiceDB check of the write permission on repo:acme/api for user alice. If the graph says yes, the call runs. Under the default enforcing mode, if it says no or the check errors, the call does not run; bob, as an owner of the repository, may approve it, and otherwise it is refused.",
   },
 } as const satisfies Record<string, { title: string; description: string }>;
 
