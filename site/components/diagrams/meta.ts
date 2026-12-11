@@ -18,6 +18,11 @@ export const DIAGRAM_META = {
     description:
       "Top, a few relationships in the SpiceDB graph: user alice, the requester, can interact with an agent session, and user bob is an owner of the repository acme/api. A dashed edge shows the slot grant bob's approval writes on the repository, pointing at the session, so the session's members, alice included, pass that check afterward. Bottom, one tool call: a git push to acme/api becomes a SpiceDB check of the write permission on repo:acme/api for user alice. If the graph says yes, the call runs. Under the default enforcing mode, if it says no or the check errors, the call does not run; bob, as an owner of the repository, may approve it, and otherwise it is refused.",
   },
+  "security-plan-approval": {
+    title: "A plan approved once, for the repository it named",
+    description:
+      "Top, left to right: the agent proposes a plan of phases, each naming the permissions it needs and the repository it will touch. The plan is frozen and identified by a digest of its authority, not its wording. A person with standing on repository X approves it, and the approval writes a slot grant for repo X that points at this session and expires. Below, later calls are held to the frozen plan: each call must be within the active phase's permissions and allowed on the repository it names. A call on repo X runs with no new prompt. A call with the same permission on repo Y finds no grant there and stops for a person again, unless the requester already holds that permission on Y in their own right, which never counts for an external action. Re-wording the plan keeps its digest; adding a permission, a repository or a larger budget asks again.",
+  },
 } as const satisfies Record<string, { title: string; description: string }>;
 
 export type DiagramName = keyof typeof DIAGRAM_META;

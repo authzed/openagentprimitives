@@ -1,0 +1,100 @@
+export const meta = {
+  title: 'Plans & gates: when a human decides',
+  section: 'Security',
+  group: 'Layers',
+  order: 330,
+  description:
+    'A tool’s stateImpact sets whether a person is asked, and under the plan gate an agent’s plan is frozen, approved once by its authority, and holds later calls to the permissions and resources it named.',
+}
+
+# Plans & gates: when a human decides
+
+<div className="doc-lede">
+  An agent that asks before every call teaches people to click yes, and one that asks once for everything gets a
+  blank check. In OAP a tool’s <code>stateImpact</code> decides when a person is asked at all. With the plan gate
+  on, the agent declares a <strong>plan that is frozen before anyone approves it</strong>, one approval covers
+  the permissions and resources the plan named, and anything wider asks again.
+</div>
+
+## The threat
+
+Approval prompts fail in two directions. Too many, and the person approving stops reading. Too broad, and one
+click hands over reach nobody looked at. Two more problems sit under both. The text of the prompt is often
+written by the agent, so a prompt-injected agent can describe a push as a read. And an approval that is
+remembered loosely, by tool name or by session, can be spent on a target the approver never saw.
+
+## How OAP answers it
+
+### stateImpact decides who stops for a person
+
+Every tool declares a `stateImpact`. Without a plan, the per-call check in
+[Authorization](/docs/security-authorization) decides: a `readonly` or `readwrite` call asks a person only when
+the check says no, and an `external` call asks unless this session already holds a grant for that exact
+resource. The single-call card puts the agent’s stated reason under **Why**. Its **What** line comes from a
+separate model call that sees the tool’s schema and the call’s arguments, but not the conversation or the
+agent’s reason. If that call is unavailable or fails, the card states the permission and resource instead.
+An unanswered card is refused after the class’s `authz.approvalTimeout`, 10 minutes by default.
+
+With the plan gate on, the same tiers price a whole phase. **A phase whose permissions are all `readonly`
+approves itself, inside a session-wide budget of 8 permissions by default, unless it asks for a resource.**
+Approving a resource request writes a grant, so it always costs a person. A `readwrite` phase needs one
+approval. An `external` phase needs one too, and the card marks its lines as the ones that cannot be undone.
+An unrecognized `stateImpact` is priced as `external`, and a phase that declares no permissions is never
+free.
+
+### A plan is frozen before anyone approves it
+
+The agent declares its plan with `update_plan`: phases, the permissions each one needs, the resource it will
+touch, how many times it runs, an optional call budget, and which phases must come first. Freezing checks each
+permission against the tools the session actually has and each resource type against those the AgentClass
+declares, and drops the agent’s own phase ids. **An approval is keyed to the phase’s authority: its
+permissions, the resources it names, its entry count, budget and prerequisites.** The labels and the agent’s
+reasons are left out. Re-wording a plan does not ask again. Adding a permission, naming another repository
+or raising a budget does, and the card then shows only what is new. A re-plan that only narrows keeps the
+earlier approval. The approval is recorded against the authority shown on the card, so a plan the agent
+rewrites while the card is open does not inherit it. After a no, the agent has to propose a different plan.
+
+### Later calls are held to the plan
+
+**The plan gate runs before the per-call check, and both must pass.** A call’s permission must be in the
+active phase, that phase must be approved, and its call budget must not be spent. A permission outside the
+active phase is refused, with a pointer to `select_phase` when another phase holds it. If the agent gives a
+reason, it raises an amendment card for that one permission instead. Then the per-call check asks about the
+resource. An approved phase writes slot grants only for the instances it named, and for a resource type whose
+approvals need standing, only for the permissions the approver holds on that instance. So a call on a
+repository the plan did not name finds no grant there, and unless the person asking holds that permission on
+it themselves, it stops for a person. A grant lasts for the session’s `budget.sessionExpiration` from when it
+is written, or 24 hours when that is unset.
+
+<Diagram name="security-plan-approval" />
+
+### The card says what is asked, apart from why
+
+**A plan card shows the system’s account under What and the agent’s under “Why (the agent’s words)”.** What is
+built from the frozen plan and the permission list: each phase is titled by its number, not the agent’s label,
+and each line is marked read, write or external. The headline names the strongest tier anywhere on the card,
+so a plan that ends in a push cannot read as one that only reads. The agent’s reason is capped at 2,000
+characters and shown as its claim. Who may approve a resource is covered under
+[Authorization](/docs/security-authorization).
+
+## What it doesn't cover
+
+- **The plan gate is off by default.** `authz.planGate.mode` defaults to `disabled`. A settings tier can set
+  `minPlanGateMode` as a floor that a class cannot go below. `enforcing` is rejected unless `toolCalls.mode`
+  is also `enforcing`. In `logging`, calls outside the plan are recorded but run, and no card is published.
+- **A plan does not narrow what the requester already holds.** A `readonly` or `readwrite` call on a resource
+  the plan never named still runs if the person asking holds that permission there in their own right. An
+  `external` call does not: it needs the grant.
+- **Read-only phases run with no one asked**, within the auto-approve budget.
+- **The single-call What is a model’s summary.** It does not see the agent’s reasoning, but it summarizes
+  arguments the agent wrote, and a summary can be wrong.
+- **A phase approval does not expire.** Only the grants it wrote do.
+- **Authority, not intent.** An approved plan bounds what the agent may do. Nothing checks that the work still
+  serves the task. See [Known gaps](/docs/security-limits#gaps).
+
+## Go deeper
+
+- [Plan gating & approvals](/docs/plan-gating) — a plan approved once, scoped to the repo it named.
+- [Safe tools](/docs/safe-tools) — `stateImpact` and the toolspec it is declared in.
+- [Authorization: may they do this](/docs/security-authorization) — the per-call check and who may approve.
+- [Multiplayer sessions](/docs/multiplayer-sessions) — approvals when several people share a session.
