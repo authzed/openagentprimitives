@@ -329,7 +329,11 @@ func TestIntegration_SchemaIOAdapterRoundTrip(t *testing.T) {
 	t.Cleanup(func() { _ = cli.Close() })
 
 	adapter := spicedb.SchemaIOFor(cli)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// The harness's schema deadline, not its writer: what this test exists to
+	// exercise is the production adapter's own read and write, so routing them
+	// through testspicedb.WriteSchemaText would test the harness instead. The
+	// container is just as loaded either way, so the bound is the same.
+	ctx, cancel := context.WithTimeout(context.Background(), testspicedb.SchemaOpTimeout)
 	defer cancel()
 
 	got, err := adapter.ReadSchema(ctx)
