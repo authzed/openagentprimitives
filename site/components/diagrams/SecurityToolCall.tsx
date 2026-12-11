@@ -125,7 +125,7 @@ export function SecurityToolCall() {
       </defs>
 
       <text className="dg-text dg-text--muted" x={COLS[0]} y="28">
-        Before the tool runs
+        Main checks before the tool runs
       </text>
 
       {/* the model spans both rows: the call leaves on row one, the result returns on row two */}
@@ -158,13 +158,13 @@ export function SecurityToolCall() {
       <Node
         box={ORIGIN}
         title="Origin checks"
-        lines={["MCP spec, revoked,", "circuit breaker"]}
+        lines={["MCP spec,", "revoked, breaker"]}
         tone="accent"
       />
       <Node
         box={GUARD_ARGS}
         title="Content guard"
-        lines={["on the arguments,", "if configured"]}
+        lines={["on arguments,", "if configured"]}
         tone="accent"
       />
       <Node
@@ -176,7 +176,7 @@ export function SecurityToolCall() {
       <Node
         box={AUTHZ}
         title="Authorization"
-        lines={["SpiceDB check;", "an error is a no"]}
+        lines={["SpiceDB; errors", "deny by default"]}
         tone="accent"
       />
 
@@ -200,7 +200,7 @@ export function SecurityToolCall() {
       <Node
         box={MARKED}
         title="Marked as data"
-        lines={["fresh nonce, kept", "in signed log"]}
+        lines={["fresh nonce,", "signed log"]}
       />
 
       {/* refusal */}
@@ -253,14 +253,14 @@ export function SecurityToolCall() {
         y2={REFUSED.y + REFUSED.h}
       />
 
-      {/* meta tools with a trivial permission skip the gates */}
+      {/* most meta tools (trivial permission) skip the gates */}
       <path
         className="dg-edge dg-edge--dashed"
         d={`M${MODEL.x + MODEL.w} ${META_Y} H${META_X} V${ROW2}`}
         markerEnd={ARROW}
       />
       <text className="dg-text" x={META_X + 12} y={META_Y + 5}>
-        meta tools with a trivial permission skip the gates
+        most meta tools skip the gates
       </text>
 
       <text
@@ -269,8 +269,7 @@ export function SecurityToolCall() {
         y="352"
         textAnchor="middle"
       >
-        Configured content guards still inspect a meta tool’s arguments, and
-        every result is marked as data.
+        Content guards, if configured, still inspect meta tools.
       </text>
     </svg>
   );

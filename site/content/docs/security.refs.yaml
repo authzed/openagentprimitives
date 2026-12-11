@@ -4,8 +4,9 @@ refs:
   - id: gate-order
     claim:
       "The pre-call hooks run in a code-owned order operators cannot change: MCP
-      trust (10), revoked origin (12), toolguard breaker (15), content guard
-      (18), plan gate (19), tool-call authorization (20)."
+      trust (10), revoked origin (12), toolguard breaker (15), content guard and
+      the undispatchable-call refusal (18), plan gate and trifecta (19),
+      tool-call authorization (20), scope (30)."
     file: pkg/authz/hooks/order.go
     lines: 6-72
   - id: hook-registration
@@ -48,8 +49,9 @@ refs:
   - id: meta-tools-bypass
     claim:
       "Meta tools whose resolved permission is stateless or passthrough skip the
-      pipeline; the dispatcher runs them with content inspection and marks their
-      results as untrusted."
+      pipeline, except plan-gate-governed and pipeline-routed ones; the
+      dispatcher runs them with content inspection and marks their results as
+      untrusted."
     file: pkg/agent/runner/loop_dispatch.go
     lines: 942-1070
   - id: meta-tools-inspected
@@ -98,3 +100,16 @@ refs:
   - id: default-pin-drift-observe
     claim: "With no pinning rule, a changed pin is only observed."
     symbol: internal/cmd/runner/pindrift.go#pinDriftAction
+  - id: undispatchable-call
+    claim:
+      "A sandbox call whose subcommand the toolspec excludes is refused right
+      after the content guards, ahead of the plan gate and authorization, in
+      every mode."
+    file: pkg/authz/hooks/undispatchable.go
+    lines: 12-40
+  - id: trifecta-gate
+    claim:
+      "The opt-in trifecta gate refuses a readwrite or external call from a
+      session that already holds untrusted input and sensitive access."
+    file: pkg/authz/hooks/trifecta.go
+    lines: 13-44

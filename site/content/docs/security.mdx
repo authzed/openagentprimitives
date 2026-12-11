@@ -54,19 +54,26 @@ the session, and audit and response record what happened and cut access off.
 Two facts are settled before the first call. The session has resolved to one identity mode, `agent` or
 `userPassthrough`, which decides whose credentials its tools use. And by default the subject of each per-call
 check is the person whose message the agent is acting on. Then the model proposes a call, and the runner puts it
-through its pre-call gates in a fixed order that operators cannot rearrange:
+through its main pre-call gates in a fixed order that operators cannot rearrange:
 
 1. **Origin checks.** For an MCP tool, the call is checked against the server’s spec. A call to a revoked MCP
    server, SidecarToolbox or toolkit is refused, and an open circuit breaker refuses a tool or server that
    keeps failing. See [Tool containment](/docs/security-tool-containment) and
    [Audit & response](/docs/security-audit-response).
-2. **Content guard on the arguments**, if a settings tier configures one. See
+2. **Content guard on the arguments**, if a settings tier configures one. It can block the call or ask a
+   person. Right after it, a sandbox call whose subcommand the toolspec excludes is refused. See
    [Tool containment](/docs/security-tool-containment).
-3. **Plan gate**, if the class turns it on. The call’s permission must be in the active, approved phase. See
+3. **Plan gate**, if the class turns it on. The call’s permission must be in the active, approved phase. A call outside it is
+   refused or, if the agent gives a reason, raises a card for a person. See
    [Plans & gates](/docs/security-plans-gates).
 4. **Authorization.** SpiceDB is asked whether the subject holds the tool’s permission on the resource the
-   arguments name. Under the default `enforcing` mode, an error is a denial. See
+   arguments name. Under the default `enforcing` mode, an error is a denial, and a denial of a
+   `readonly` or `readwrite` call can ask a person to approve. See
    [Authorization](/docs/security-authorization).
+
+The same pipeline runs two more gates when a class turns them on. The trifecta gate refuses a call that
+changes state when the session already holds untrusted input and sensitive access. Session scope runs after
+authorization and enforces a narrowed scope for the session.
 
 A CLI tool then becomes a ToolCall. The operator validates it against the toolspec, resolves only the
 credentials it names, and runs it in a sandbox pod as an argv array. An MCP call goes to its server over HTTP.
@@ -74,8 +81,8 @@ Configured content guards inspect the result. The result is wrapped in a marker 
 model reads it as data, and the call and result are kept in the session’s signed, append-only transcript.
 See [Tool containment](/docs/security-tool-containment) and [Audit & response](/docs/security-audit-response).
 
-A refusal at any gate comes back to the model as an error, and the tool never ran. Meta tools whose permission
-is `stateless` or `passthrough`, such as `respond_to_user` and `update_plan`, skip the gates. Configured
+A refusal at any gate comes back to the model as an error, and the tool never ran. Most meta tools, those whose
+permission is `stateless` or `passthrough` such as `respond_to_user` and `update_plan`, skip the gates. Configured
 content guards still inspect their arguments, and their results are marked as data like any other.
 
 <h2 id="map">What each layer stops</h2>
@@ -84,7 +91,7 @@ Several controls are off until someone turns them on. The Default column says wh
 
 | Layer | Stops | Default | Page |
 | --- | --- | --- | --- |
-| Identity | A tool using credentials it never declared; a session acting under an identity nobody chose | On. `identityMode` defaults to `agent`, and every mode resolves credentials by name per tool. | [Identity](/docs/security-identity) |
+| Identity | A tool using credentials it never declared; a session acting as the agent or the person without anyone deciding which | On. `identityMode` defaults to `agent`, and every mode resolves credentials by name per tool. | [Identity](/docs/security-identity) |
 | Authorization | A call on a resource the subject cannot reach; a requester approving their own access to someone else’s data on a single-call card | On. `toolCalls.mode` defaults to `enforcing`. A class can set `permissive` or `disabled`. | [Authorization](/docs/security-authorization) |
 | Plans & gates | An external call nobody approved; with the plan gate, a call outside the approved plan | Approval cards for single calls are on. The plan gate is off: `authz.planGate.mode` defaults to `disabled`. | [Plans & gates](/docs/security-plans-gates) |
 | Tool containment | Subcommands and arguments the spec does not allow; shell injection; a tool that keeps failing | On: closed specs, argv execution, hardened sandbox pods, circuit breakers, session NetworkPolicies (which need a CNI that enforces them). Off until configured: content guards, rate limits and byte budgets, and pin-drift enforcement (a changed pin is only recorded). | [Tool containment](/docs/security-tool-containment) |
