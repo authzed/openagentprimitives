@@ -11,9 +11,9 @@ export const meta = {
 
 <div className="doc-lede">
   An agent that authenticates with whatever secrets its process inherits holds the whole keyring, and nothing
-  records whose name its actions carry. In OAP every session resolves to exactly one identity, the agent's own
-  or the person's who started it, and a token broker resolves <strong>named credentials by need</strong> for the
-  tool that asks for them.
+  records whose name its actions carry. In OAP every session resolves to one identity mode, acting as the agent
+  or as the person who started it, and a token broker resolves <strong>named credentials by need</strong> for
+  the tool that asks for them.
 </div>
 
 ## The threat
@@ -44,15 +44,17 @@ recorded in the session's signed lifecycle log with who made it. Cancelling, or 
 
 A `userPassthrough` session narrows the person's own credential catalog to the names this agent needs. If one
 is missing, the session waits in `AwaitingCredentials` for them to link it, and fails after
-`credentialLinkTimeout`. It never falls back to the agent's keys.
+`credentialLinkTimeout`. Sandbox tools and MCP servers then resolve only against the person's credentials,
+never falling back to the agent's. SidecarToolboxes are the exception: their credential always comes from an
+AgentIdentity.
 
 ### Credentials are resolved by name, for the tool that needs them
 
-Tools, MCP servers and sidecars declare the credentials they need by name. OAP looks each name up in the
-resolved identity and produces a descriptor: where the credential lives and where to inject it, never the
-token bytes. A
-name the identity does not hold is an error, not a fallback. **For a sandbox tool, the runner stamps only that
-tool's descriptors onto the ToolCall, and the operator has the token broker resolve them for that one call.**
+Tools and MCP servers declare the credentials they need by name. OAP looks each name up in the resolved
+identity and produces a descriptor: where the credential lives and where to inject it, never the token bytes.
+In `agent` mode a tool bundle may name its own AgentIdentity instead of the class's. A name the identity does
+not hold is an error, not a fallback. **For a sandbox tool, the runner stamps only that tool's descriptors onto
+the ToolCall, and the operator has the token broker resolve them for that one call.**
 Before resolving, the operator re-checks that every source sits in the ToolCall's namespace and that no
 per-session passthrough Secret belongs to a different session. It then checks in SpiceDB that this session may
 still use the credential, and injects the value as environment variables into that exec. An MCP server's
@@ -69,7 +71,8 @@ identity, minting a short-lived installation token from a stored App key.
 ### Sidecars get a per-session Secret
 
 A SidecarToolbox is a long-running container, so it cannot receive a credential per call. The operator
-resolves its upstream credential, checks once that the session may use it, and writes it into a per-session
+resolves its upstream credential from an AgentIdentity (the session's override, else the class's) whatever the
+`identityMode`, checks once that the session may use it, and writes it into a per-session
 Secret that the sidecar loads as environment variables. Only that one credential goes into the Secret.
 
 <Diagram name="security-identity-resolution" />
@@ -78,6 +81,8 @@ Secret that the sidecar loads as environment variables. Only that one credential
 
 - **Sidecar credentials are frozen at pod creation.** OAuth refresh does not apply, and revoking the
   credential takes effect only when the pod is recreated. See [Known gaps](/docs/security-limits#gaps).
+- **Sidecars act as the agent, even in a `userPassthrough` session.** A SidecarToolbox's upstream credential
+  always comes from an AgentIdentity, so what it does downstream carries the agent's name, not the person's.
 - **Revocation is delivered at most once.** The bus message that drops a running session's cached credential
   is not redelivered if it is missed. See [Known gaps](/docs/security-limits#gaps).
 - **Tool calls in one session share a UID and filesystem.** A credential one call writes to disk is readable

@@ -30,9 +30,19 @@ refs:
     claim: "A userPassthrough session narrows the user's UserIdentity catalog to the credential names the agent needs, and reports the ones not linked."
     symbol: pkg/controllers/agentsession/passthrough.go#BuildSessionUserIdentity
   - id: passthrough-no-fallback
-    claim: "In userPassthrough mode the runner builds its runtime identity only from the SessionUserIdentity and fails the session if it is absent; it never reads the AgentIdentity."
+    claim: "In userPassthrough mode the runner builds the runtime identity for sandbox tools and MCP servers only from the SessionUserIdentity and fails the session if it is absent."
     file: internal/cmd/runner/main.go
     lines: 829-853
+  - id: bundle-identity
+    claim: "In agent mode a ToolBundle may name its own AgentIdentity, overriding the class's; in userPassthrough every bundle uses the session user's identity."
+    symbol: pkg/agent/runner/bundleidentity.go#BundleRuntimeIdentity
+  - id: sidecar-agent-identity
+    claim: "A SidecarToolbox's upstream credential is always resolved from an AgentIdentity (session override, else class default), in every identityMode."
+    symbol: pkg/controllers/agentsession/credential_grants.go#resolveSidecarCredential
+  - id: sidecar-every-mode
+    claim: "SidecarToolboxes draw from the class identity in every identityMode; MCP servers and bundles do not under userPassthrough."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 2023-2032
   - id: descriptors-by-name
     claim: "A tool's declared credential names are looked up in the resolved identity and turned into reference-only descriptors; a missing name is an error."
     symbol: pkg/platform/identity/credresolve/descriptors.go#Descriptors
