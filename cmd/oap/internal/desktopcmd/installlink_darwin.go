@@ -386,7 +386,14 @@ func linkFailureMessage(ref string, err error) (msg string, show bool) {
 	case errors.Is(err, linkinstall.ErrUnreadableBundle):
 		return fmt.Sprintf("Couldn't read what %s would install, so it wasn't installed — see logs.", ref), true
 	case errors.Is(err, linkinstall.ErrNotAllowed):
-		return fmt.Sprintf("OAP Desktop only installs agents from sources in Settings → Install links. %s isn't one of them.", ref), true
+		// Flattened because nothing has parsed ref on this path when install
+		// links are off: with no source configured, the allowlist check
+		// matches nothing without ever looking at it, so it is whatever the
+		// page put in the link. The messages below are built only after the
+		// ref has passed that check, which refuses anything that is not a
+		// valid OCI reference.
+		return fmt.Sprintf("OAP Desktop only installs agents from sources in Settings → Install links. %s isn't one of them.",
+			desktop.FlattenDialogText(ref, maxDialogTitleRunes)), true
 	case errors.As(err, &verr):
 		return fmt.Sprintf("Couldn't verify %s was signed by the OAP project, so it wasn't installed.", ref), true
 	default:

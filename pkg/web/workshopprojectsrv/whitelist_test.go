@@ -30,9 +30,10 @@ var projectedFields = map[string]bool{
 	// preference entry IDs than the source's, so a rehearsal save can never
 	// collide with the real class's own values.
 	"UserPreferences": true,
-	// Docs is a public https link with no query string and no credentials
-	// (ValidateAgentClassDocs), and it adds a section to the agent's prompt —
-	// the same parity argument as UserPreferences.
+	// Docs is an https link to a dotted host name — IP literals and bare
+	// names refused, internal dotted names allowed — with no query string and
+	// no credentials (ValidateAgentClassDocs), and it adds a section to the
+	// agent's prompt: the same parity argument as UserPreferences.
 	"Docs": true,
 }
 
