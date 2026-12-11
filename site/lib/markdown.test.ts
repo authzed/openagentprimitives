@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { DIAGRAM_META } from "@/components/diagrams/meta";
 import { getAsset, type MediaAsset } from "./manifest";
 import { guideToMarkdown, llmsTxt, type MarkdownContext } from "./markdown";
 import { buildNav, normalizeGuide, sortGuides } from "./nav";
@@ -88,6 +89,11 @@ describe("guideToMarkdown", () => {
       "install-in-desktop: oap:// link with the image url-encoded, plus the CLI command",
       '<InstallInDesktop image="ghcr.io/acme/agents/demo-agent:1.0" />',
       "[Install in OAP Desktop](oap://install/agent?v=1&ref=ghcr.io%2Facme%2Fagents%2Fdemo-agent%3A1.0) or `oap agent install ghcr.io/acme/agents/demo-agent:1.0`",
+    ],
+    [
+      "diagram: its title and text description",
+      '<Diagram name="security-layers" />',
+      `*Diagram — ${DIAGRAM_META["security-layers"].title}.* ${DIAGRAM_META["security-layers"].description}`,
     ],
     [
       "markdown docs link: made absolute",

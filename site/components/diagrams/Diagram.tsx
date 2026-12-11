@@ -1,0 +1,28 @@
+import type { JSX } from "react";
+import { DIAGRAM_META, type DiagramName } from "./meta";
+import { SecurityLayers } from "./SecurityLayers";
+
+// Typed over DiagramName so a meta entry with no drawing fails typecheck.
+export const SVGS: Record<DiagramName, () => JSX.Element> = {
+  "security-layers": SecurityLayers,
+};
+
+function isDiagram(name: string): name is DiagramName {
+  return Object.hasOwn(DIAGRAM_META, name);
+}
+
+// An inline-SVG figure for guides: <Diagram name="security-layers" />. The
+// wrapper carries the accessible name; the drawing scales to the column.
+export function Diagram({ name }: { name: string }) {
+  if (!isDiagram(name)) return null;
+  const { title, description } = DIAGRAM_META[name];
+  const Svg = SVGS[name];
+  return (
+    <figure className="doc-diagram">
+      <div role="img" aria-label={description}>
+        <Svg />
+      </div>
+      <figcaption>{title}</figcaption>
+    </figure>
+  );
+}

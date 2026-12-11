@@ -8,6 +8,7 @@
 // Markdown equivalent. lib/markdown.test.ts fails if a guide uses a tag this
 // file does not translate, so a new component cannot silently leak JSX into
 // the Markdown.
+import { DIAGRAM_META } from "@/components/diagrams/meta";
 import { COVERAGE_LABELS } from "@/components/Coverage";
 import type { Guide, NavSection } from "./nav";
 import type { MediaAsset } from "./manifest";
@@ -112,6 +113,13 @@ function prose(text: string, ctx: MarkdownContext): string {
       .replace(/<InstallInDesktop\b([^>]*?)\/>/g, (_, attrs: string) => {
         const image = attr(attrs, "image") ?? "";
         return `[Install in OAP Desktop](oap://install/agent?v=1&ref=${encodeURIComponent(image)}) or \`oap agent install ${image}\``;
+      })
+      .replace(/<Diagram\b([^>]*?)\/>/g, (_, attrs: string) => {
+        const name = attr(attrs, "name") ?? "";
+        if (!Object.hasOwn(DIAGRAM_META, name)) return "";
+        const { title, description } =
+          DIAGRAM_META[name as keyof typeof DIAGRAM_META];
+        return `*Diagram — ${title}.* ${description}`;
       })
       .replace(
         /<Coverage level="([^"]*)" \/>/g,

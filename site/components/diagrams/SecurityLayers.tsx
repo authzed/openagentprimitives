@@ -1,0 +1,140 @@
+// The six-layer defense stack. Colors come only from the dg-* classes in
+// docs.css, so the picture follows the light/dark theme. The arrowhead marker
+// below is the pattern for every diagram that draws a directed edge.
+const LAYERS = [
+  ["Identity", "ambient keyrings, impersonation by shared secret"],
+  ["Authorization", "acting on resources the subject can't reach"],
+  ["Plans & gates", "irreversible effects nobody approved"],
+  ["Tool containment", "shell injection, unbounded egress, runaway tools"],
+  ["Data & output", "cross-subject leaks, active content in artifacts"],
+  ["Audit", "silent tampering, unexplained actions"],
+] as const;
+
+const TOP = 16;
+const BAND_H = 54;
+const GAP = 10;
+const STACK_X = 160;
+const STACK_W = 432;
+const MID_Y = TOP + (LAYERS.length * (BAND_H + GAP) - GAP) / 2;
+
+export function SecurityLayers() {
+  return (
+    <svg viewBox="0 0 720 420" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker
+          id="dg-arrow"
+          viewBox="0 0 10 10"
+          refX="9"
+          refY="5"
+          markerWidth="8"
+          markerHeight="8"
+          orient="auto-start-reverse"
+        >
+          <path className="dg-arrowhead" d="M0 0 L10 5 L0 10 z" />
+        </marker>
+      </defs>
+
+      <rect
+        className="dg-box dg-box--bad"
+        x="8"
+        y={MID_Y - 52}
+        width="112"
+        height="104"
+        rx="10"
+      />
+      <text
+        className="dg-text dg-text--strong"
+        x="64"
+        y={MID_Y - 18}
+        textAnchor="middle"
+      >
+        Model
+      </text>
+      <text
+        className="dg-text dg-text--muted"
+        x="64"
+        y={MID_Y + 2}
+        textAnchor="middle"
+      >
+        (untrusted)
+      </text>
+      <text
+        className="dg-text dg-text--muted"
+        x="64"
+        y={MID_Y + 28}
+        textAnchor="middle"
+      >
+        proposes
+      </text>
+
+      <line
+        className="dg-edge"
+        x1="122"
+        y1={MID_Y}
+        x2={STACK_X - 4}
+        y2={MID_Y}
+        markerEnd="url(#dg-arrow)"
+      />
+
+      {LAYERS.map(([name, stops], i) => {
+        const y = TOP + i * (BAND_H + GAP);
+        return (
+          <g key={name}>
+            <rect
+              className={i === 0 ? "dg-box dg-box--accent" : "dg-box"}
+              x={STACK_X}
+              y={y}
+              width={STACK_W}
+              height={BAND_H}
+              rx="8"
+            />
+            <text
+              className="dg-text dg-text--strong"
+              x={STACK_X + 18}
+              y={y + 23}
+            >{`${i + 1}. ${name}`}</text>
+            <text
+              className="dg-text dg-text--muted"
+              x={STACK_X + 18}
+              y={y + 43}
+            >{`stops: ${stops}`}</text>
+          </g>
+        );
+      })}
+
+      <line
+        className="dg-edge"
+        x1={STACK_X + STACK_W + 2}
+        y1={MID_Y}
+        x2="606"
+        y2={MID_Y}
+        markerEnd="url(#dg-arrow)"
+      />
+
+      <rect
+        className="dg-box"
+        x="608"
+        y={MID_Y - 40}
+        width="104"
+        height="80"
+        rx="10"
+      />
+      <text
+        className="dg-text dg-text--strong"
+        x="660"
+        y={MID_Y - 4}
+        textAnchor="middle"
+      >
+        External
+      </text>
+      <text
+        className="dg-text dg-text--strong"
+        x="660"
+        y={MID_Y + 16}
+        textAnchor="middle"
+      >
+        systems
+      </text>
+    </svg>
+  );
+}
