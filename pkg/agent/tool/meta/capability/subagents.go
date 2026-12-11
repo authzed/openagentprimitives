@@ -185,15 +185,18 @@ func subagentsSections(members []v1.ResolvedSubagent) []PromptSection {
 		if d := oneLine(m.Description, maxSubagentDescription); d != "" {
 			fmt.Fprintf(&b, ": %s", d)
 		}
+		fmt.Fprintf(&b, " — modes: %s", strings.Join(m.Modes, ", "))
+		// A marked member keeps its modes: the note above lets the agent
+		// delegate to it when asked, and without them it would have to guess
+		// a mode and could be refused for one the class does not permit.
 		if m.Refusal != "" {
 			why, ok := subagentUnavailable[m.Refusal]
 			if !ok {
 				why = subagentUnavailableFallback
 			}
-			fmt.Fprintf(&b, " — unavailable when this session started: %s\n", why)
-			continue
+			fmt.Fprintf(&b, "; unavailable when this session started: %s", why)
 		}
-		fmt.Fprintf(&b, " — modes: %s\n", strings.Join(m.Modes, ", "))
+		b.WriteString("\n")
 	}
 	return []PromptSection{{Title: subagentsSectionTitle, Body: strings.TrimRight(b.String(), "\n")}}
 }

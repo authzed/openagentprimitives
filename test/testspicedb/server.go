@@ -361,6 +361,18 @@ func WriteSchemaWithExtra(t *testing.T, endpoint, token, extra string) {
 	WriteSchemaText(t, endpoint, token, Schema+"\n"+extra)
 }
 
+// SchemaOpTimeout bounds one schema read or write against the shared SpiceDB
+// container.
+//
+// 30s, not 5s: under the full -race integration suite the container is
+// CPU-starved, and a single-shot schema write (dozens of object definitions)
+// can exceed a tight deadline — flaking unrelated tests at fixture setup.
+// Generous headroom; in isolation the write is sub-second. A schema call is
+// not retried, so the deadline must absorb the load. Exported for the tests
+// that make schema calls through a production client rather than through
+// WriteSchemaText, so every schema call against the container has one bound.
+const SchemaOpTimeout = 30 * time.Second
+
 // WriteSchemaText writes arbitrary schema text to the given token's datastore.
 func WriteSchemaText(t *testing.T, endpoint, token, schema string) {
 	t.Helper()
@@ -372,12 +384,7 @@ func WriteSchemaText(t *testing.T, endpoint, token, schema string) {
 		t.Fatalf("dial spicedb: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	// 30s (not 5s): under the full -race integration suite the SpiceDB
-	// container is CPU-starved, and a single-shot schema write (dozens of
-	// object definitions) can exceed a tight deadline — flaking unrelated
-	// tests at fixture setup. Generous headroom; in isolation the write is
-	// sub-second. This call is not retried, so the deadline must absorb load.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), SchemaOpTimeout)
 	defer cancel()
 	if _, err := v1.NewSchemaServiceClient(conn).WriteSchema(ctx, &v1.WriteSchemaRequest{
 		Schema: schema,

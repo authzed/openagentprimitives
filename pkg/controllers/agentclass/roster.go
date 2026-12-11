@@ -107,10 +107,13 @@ const maxSubagentsNamedPerPinProblem = 5
 // named in spec.subagents, how the SubagentsPinned condition reports it, in the
 // order the message lists them. reason is the condition Reason when it is the
 // only kind present; label is how the message introduces its members; remedy
-// is what fixes them, worded as the SubagentRequest controller's denial for the
-// same refusal. Each kind gets its own remedy because the fixes differ: an
-// unrecorded class has no install digest to copy into a pin, and a mismatch
-// can be fixed from either end.
+// is what fixes them. Where the SubagentRequest controller's denial for the
+// same refusal names a fix — for an unrecorded class, and for a pin-required
+// member reached only through spec.subagentSelector — the remedy agrees with
+// it; the other denials say only what is wrong, and the remedy here is the
+// one place the fix is spelled out. Each kind gets its own remedy because the
+// fixes differ: an unrecorded class has no install digest to copy into a pin,
+// and a mismatch can be fixed from either end.
 //
 // One row per spiceboxv1alpha1.SubagentPinRefusal, which a test holds this to.
 // A missing class has a row for that reason only: ValidateRoster has already

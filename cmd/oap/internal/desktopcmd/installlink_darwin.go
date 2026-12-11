@@ -303,9 +303,26 @@ func (s *desktopState) runLinkInstall(l links.Link) {
 	s.installApproved(data, ref, installDisplayName(p.Bundle, ref), bundleSource{Ref: ref, Digest: p.Digest})
 }
 
+// maxDialogRefRunes caps a link's ref where a notification names it. It is
+// wider than maxDialogTitleRunes because a ref is the one thing in these
+// messages a reader may need to compare character by character, and a
+// digest-pinned ref (registry host, repository path, "@sha256:" and 64 hex
+// digits) runs past 80 runes routinely. 256 keeps every ordinary ref whole
+// while still bounding run-on text a hostile page put in the link. The full
+// ref is always in the log, quoted.
+const maxDialogRefRunes = 256
+
 // linkFailureMessage is the notification for a Prepare failure; show is
 // false for a user cancel, which is logged only.
+//
+// Every message that names the ref names it flattened. The ref arrives from a
+// web page, and the notification is titled as the app's own, so a newline in
+// it could forge a line of the app's message and a direction override could
+// reorder it. Prepare happens to parse the ref as an OCI reference before it
+// can verify or download, which would refuse such text, but that is an
+// ordering inside another package; this function does not rely on it.
 func linkFailureMessage(ref string, err error) (msg string, show bool) {
+	shownRef := desktop.FlattenDialogText(ref, maxDialogRefRunes)
 	var verr *linkVerifyError
 	var badSource *linkinstall.InvalidSourceError
 	switch {
@@ -326,20 +343,17 @@ func linkFailureMessage(ref string, err error) (msg string, show bool) {
 	case errors.Is(err, linkinstall.ErrTrustedKey):
 		return "Couldn't load OAP's signing key — see logs.", true
 	case errors.Is(err, linkinstall.ErrNotAllowed):
-		// Flattened because nothing has parsed ref on this path when install
-		// links are off: with no source configured, the allowlist check
-		// matches nothing without ever looking at it, so it is whatever the
-		// page put in the link. The messages below are built only after the
-		// ref has passed that check, which refuses anything that is not a
-		// valid OCI reference.
+		// With install links off, nothing has parsed ref on this path at all:
+		// with no source configured, the allowlist check matches nothing
+		// without ever looking at it.
 		return fmt.Sprintf("OAP Desktop only installs agents from sources in Settings → Install links. %s isn't one of them.",
-			desktop.FlattenDialogText(ref, maxDialogTitleRunes)), true
+			shownRef), true
 	case errors.As(err, &verr):
-		return fmt.Sprintf("Couldn't verify %s was signed by the OAP project, so it wasn't installed.", ref), true
+		return fmt.Sprintf("Couldn't verify %s was signed by the OAP project, so it wasn't installed.", shownRef), true
 	default:
 		// The raw error (registry host, response body) stays in the log;
 		// runLinkInstall has already written it there.
-		return fmt.Sprintf("Couldn't download %s. See logs for details.", ref), true
+		return fmt.Sprintf("Couldn't download %s. See logs for details.", shownRef), true
 	}
 }
 
