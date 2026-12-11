@@ -1,0 +1,115 @@
+page: security/security
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: gate-order
+    claim:
+      "The pre-call hooks run in a code-owned order operators cannot change: MCP
+      trust (10), revoked origin (12), toolguard breaker (15), content guard and
+      the undispatchable-call refusal (18), plan gate and trifecta (19),
+      tool-call authorization (20), scope (30)."
+    file: pkg/authz/hooks/order.go
+    lines: 6-72
+  - id: hook-registration
+    claim:
+      "The runner registers each data-plane hook with its order and its own
+      activation condition: MCP trust only with MCP tools, content guards only
+      for configured inspectors, the plan gate only when its mode is not
+      disabled."
+    file: pkg/agent/runner/hooks_dataplane.go
+    lines: 21-75
+  - id: mcp-spec-check
+    claim:
+      "For an MCP tool, the first pre-call hook checks the call against the
+      server's static spec and denies on the first failed rule."
+    symbol: pkg/authz/hooks/mcptrust.go#McpTrust.Eval
+  - id: revoked-origin
+    claim:
+      "A call whose tool origin is in the live revoked-origin set is denied."
+    symbol: pkg/authz/hooks/revocation_guard.go#RevocationGuard.Eval
+  - id: breaker-default-on
+    claim:
+      "The built-in toolguard rule turns the circuit breaker on, with rate
+      limits off."
+    symbol: pkg/authz/toolguard/policy.go#Builtin
+  - id: content-guard-points
+    claim:
+      "Content guards may inspect a call's arguments before it runs and its
+      result after."
+    symbol: pkg/authz/contentguard/contentguard.go#InspectionPoints
+  - id: plan-gate-hook
+    claim:
+      "The plan gate is a pre-call hook that evaluates a governed call against
+      the approved plan."
+    symbol: pkg/authz/hooks/plangate.go#PlanGate.Eval
+  - id: per-call-authz
+    claim:
+      "The tool-call authorization hook checks the subject's permission on the
+      resource and records the decision."
+    symbol: pkg/authz/hooks/toolcallauthz.go#ToolCallAuthz.Eval
+  - id: meta-tools-bypass
+    claim:
+      "Meta tools whose resolved permission is stateless or passthrough skip the
+      pipeline, except plan-gate-governed and pipeline-routed ones; the
+      dispatcher runs them with content inspection and marks their results as
+      untrusted."
+    file: pkg/agent/runner/loop_dispatch.go
+    lines: 942-1070
+  - id: meta-tools-inspected
+    claim:
+      "An ungated meta tool's arguments are inspected before it runs, and its
+      result after unless the result is framework-owned."
+    symbol: pkg/agent/runner/loop_metainspect.go#Loop.inspectMetaToolCall
+  - id: toolspec-validation
+    claim:
+      "Before exec, the ToolCall controller validates the call against each
+      candidate toolspec, and only Valid specs are candidates."
+    file: pkg/controllers/toolcall/toolspec.go
+    lines: 54-231
+  - id: nonce-wrap
+    claim:
+      "Every tool result, sandbox, MCP or meta, is wrapped in a nonce'd
+      untrusted-data marker before the model reads it."
+    file: pkg/agent/runner/loop.go
+    lines: 1088-1131
+  - id: default-identity-mode
+    claim: "identityMode defaults to agent."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 101-123
+  - id: default-tool-calls-mode
+    claim:
+      "toolCalls.mode defaults to enforcing, and the runner treats an unknown
+      mode as enforcing."
+    symbol: pkg/agent/runner/loop_dispatch.go#Loop.toolAuthMode
+  - id: default-plan-gate-off
+    claim: "authz.planGate.mode defaults to disabled."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 1677-1697
+  - id: default-leakage-off
+    claim:
+      "The information-leakage gate is disabled when the class sets no
+      informationLeakage block."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#InformationLeakagePolicy.ResolvedMode
+  - id: default-guards-off
+    claim: "Content inspectors are off unless a settings tier lists one."
+    file: pkg/apis/v1alpha1/settings_common_types.go
+    lines: 117-121
+  - id: default-netpol-on
+    claim: "Session NetworkPolicies are on by default."
+    file: internal/cmd/operator/main.go
+    lines: 905-906
+  - id: default-pin-drift-observe
+    claim: "With no pinning rule, a changed pin is only observed."
+    symbol: internal/cmd/runner/pindrift.go#pinDriftAction
+  - id: undispatchable-call
+    claim:
+      "A sandbox call whose subcommand the toolspec excludes is refused right
+      after the content guards, ahead of the plan gate and authorization, in
+      every mode."
+    file: pkg/authz/hooks/undispatchable.go
+    lines: 12-40
+  - id: trifecta-gate
+    claim:
+      "The opt-in trifecta gate refuses a readwrite or external call from a
+      session that already holds untrusted input and sensitive access."
+    file: pkg/authz/hooks/trifecta.go
+    lines: 13-44

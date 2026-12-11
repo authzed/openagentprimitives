@@ -1,0 +1,157 @@
+page: security/security-limits
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: cni-required
+    claim: "NetworkPolicies are only as good as the CNI: flannel without an add-on and kindnet accept them and enforce nothing."
+    file: config/networkpolicy/README.md
+    lines: 30-33
+  - id: allowlist-mode-coarse
+    claim: "Allowlist network mode yields DNS plus TCP 443/80 to 0.0.0.0/0; hostnames are not expressible in stock NetworkPolicy."
+    symbol: pkg/controllers/agentsession/cosidecar/cosidecar.go#AllowlistEgressRules
+  - id: allowed-hosts-recorded
+    claim: "effectiveAllowedHosts is recorded on AgentSession status, not enforced; it is the input for a DNS-aware policy controller."
+    file: pkg/apis/v1alpha1/agentsession_types.go
+    lines: 780-786
+  - id: runner-egress
+    claim: "The runner's policy allows DNS, the control-plane peers, its own separate-pod sidecars, and external TCP 443/6443 only; in-pod sidecars share the runner's network namespace and ride the same rule."
+    symbol: pkg/controllers/agentsession/netpol.go#BuildRunnerNetworkPolicy
+  - id: namespace-default-deny-off
+    claim: "The session-namespace default-deny is off by default because an empty podSelector would cover workloads OAP does not own."
+    file: pkg/controllers/agentsession/netpol.go
+    lines: 104-122
+  - id: mcp-port-limitation
+    claim: "An MCP server on a port other than 443/6443 is blocked by runner egress on an enforcing CNI until per-MCPServer egress rules exist."
+    file: config/networkpolicy/README.md
+    lines: 67-72
+  - id: sidecar-cred-frozen
+    claim: "Sidecar upstream credentials are resolved controller-side once and frozen at pod-create; no OAuth refresh, revocation is pod-recreate."
+    file: pkg/controllers/agentsession/controller.go
+    lines: 3869-3884
+  - id: sidecar-isolation
+    claim: "Isolation: isolated runs a SidecarToolbox in its own pod with its own NetworkPolicy instead of inheriting the runner's."
+    file: pkg/apis/v1alpha1/sidecartoolbox_types.go
+    lines: 122-141
+  - id: operator-secrets-clusterrole
+    claim: "The operator's access to secrets is granted by a cluster-wide ClusterRole."
+    file: config/manager/role.yaml
+    lines: 1-19
+  - id: nats-not-rotated
+    claim: "The NATS identity and TLS Secrets are generated once and never rotated by a re-install."
+    file: pkg/platform/bootstrap/nats.go
+    lines: 114-170
+  - id: dev-profile-memory-spicedb
+    claim: "The local and desktop kinds' dev profile uses sqlite memory and an in-memory SpiceDB datastore."
+    symbol: pkg/platform/cloud/profile.go#devProfile
+  - id: local-refuses-managed
+    claim: "The local kind refuses a managed-cloud cluster unconditionally; --allow-non-local-cluster relaxes only the kubeconfig-host heuristic."
+    symbol: pkg/platform/cloud/local/validate.go#Strategy.Validate
+  - id: local-not-detectable
+    claim: "local reports no ProviderIDPrefix, so cluster-kind detection can never select it."
+    symbol: pkg/platform/cloud/local/local.go#Strategy.ProviderIDPrefix
+  - id: desktop-embeds-dev
+    claim: "The desktop kind's profile embeds the dev profile, so it gets the same in-memory SpiceDB datastore."
+    file: pkg/platform/cloud/profile.go
+    lines: 227-233
+  - id: nats-cert-ten-years
+    claim: "The NATS CA and server certificate are generated with ten-year validity."
+    file: pkg/platform/nats/tls.go
+    lines: 25-60
+  - id: meta-tools-bypass-pipeline
+    claim: "Meta tools with a trivial (Stateless/Passthrough) permission bypass the authz pipeline; tools that reach a resource, or need approval or the plan gate, flow through it."
+    file: pkg/agent/runner/loop_dispatch.go
+    lines: 942-960
+  - id: transcript-append-only
+    claim: "The transcript is an append-only Kind whose turns persist their content blocks, tool calls and results included, verbatim."
+    file: pkg/memory/kinds/turn/kind.go
+    lines: 1-30
+  - id: sidecar-cred-secret-per-sidecar
+    claim: "Each sidecar's upstream credential gets its own per-session Secret."
+    symbol: pkg/controllers/agentsession/cosidecar/cosidecar.go#CredentialSecretName
+  - id: channelsd-secret-get
+    claim: "channelsd holds a ClusterRole with cluster-wide get on Secrets, to read a Channel's credentials by name."
+    file: pkg/platform/manifests/channelsd/clusterrole.yaml
+    lines: 84-87
+  - id: operator-adoptguard
+    claim: "The operator confines its Secret reads in code to adopted objects plus a fixed infrastructure allowlist, panicking on any other read in the default panic mode."
+    file: internal/cmd/operator/main.go
+    lines: 1350-1362
+  - id: secret-guard-mode-default
+    claim: "--secret-guard-mode defaults to panic."
+    file: internal/cmd/operator/main.go
+    lines: 948-949
+  - id: separate-pod-sidecar-label
+    claim: "Separate-pod sidecar pods carry the same agentsession label as the runner plus a sidecartoolbox label."
+    file: pkg/controllers/agentsession/sidecarpod.go
+    lines: 271-279
+  - id: shared-sandbox-environ
+    claim: "Every pods/exec lands in the one sandbox container as uid 1000 with a shared process namespace, so a same-session call can read another call's credential from /proc/<pid>/environ; closing it needs a per-call UID or container."
+    file: pkg/tools/exec/remote/env.go
+    lines: 72-101
+  - id: sandbox-share-process-namespace
+    claim: "The sandbox podspec sets ShareProcessNamespace."
+    file: pkg/platform/podspec/builder.go
+    lines: 91-91
+  - id: content-guards-default-off
+    claim: "Content inspectors are default-off (nil means no inspection); lower tiers add inspectors but cannot remove or weaken a higher tier's."
+    file: pkg/apis/v1alpha1/settings_common_types.go
+    lines: 117-121
+  - id: promptinjection-onerror-default
+    claim: "The prompt-injection inspector's onError defaults to warn; block is opt-in."
+    file: pkg/authz/contentguard/kinds/promptinjection/promptinjection.go
+    lines: 102-109
+  - id: promptinjection-fail-open
+    claim: "In warn mode a detector error returns a Pass finding recording that the call was not scanned; in block mode the error blocks."
+    file: pkg/authz/contentguard/kinds/promptinjection/promptinjection.go
+    lines: 172-189
+  - id: memory-entry-filter-needs-caller
+    claim: "The search path's per-entry SpiceDB filter runs only when the request carries a caller."
+    file: pkg/memory/search/searcher.go
+    lines: 149-150
+  - id: memory-authorizer-skips-system
+    claim: "AuthorizeQuery returns entries unfiltered when there is no caller or a system caller."
+    symbol: pkg/memory/spicedbauthorizer/authorizer.go#Authorizer.AuthorizeQuery
+  - id: session-token-no-caller
+    claim: "A session's memory token is registered with an empty caller."
+    file: pkg/controllers/agentsession/memorytoken.go
+    lines: 105-105
+  - id: component-tokens-system-callers
+    claim: "The channelsd, authzd and webd tokens act as system: callers."
+    file: pkg/memory/httpsrv/httpsrv.go
+    lines: 96-98
+  - id: leakage-default-disabled
+    claim: "With no informationLeakage block the gate is disabled."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#InformationLeakagePolicy.ResolvedMode
+  - id: leakage-relaxations
+    claim: "onUnsupportedChannel accepts blockBinding, logOnly or bypass; singleUserBypass lets single-user channels skip the gate."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 2164-2174
+  - id: single-user-bypass-default
+    claim: "singleUserBypass resolves to true when unset."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#InformationLeakagePolicy.ResolvedSingleUserBypass
+  - id: tool-call-egress-finegrained
+    claim: "Tool-call egress is measured per datum only when the fine_grained_info_leakage capability is on."
+    symbol: pkg/authz/hooks/infoleakaudience_finegrained.go#InfoLeakAudience.evalPreToolCall
+  - id: live-view-ungated
+    claim: "artifact_offer_view publishes the live-view offer without consulting the leakage gate."
+    file: pkg/agent/tool/meta/artifact_offer_view.go
+    lines: 97-165
+  - id: secret-output-handle
+    claim: "Only a result carrying a declared SecretOutput is diverted to a handle."
+    symbol: pkg/agent/runner/loop_secretout.go#applySecretOutput
+  - id: secret-value-in-artifact-store
+    claim: "A declared secret is read from the ToolCall's captured stdout or output artifact, so the value is already stored there."
+    symbol: pkg/agent/tool/sandbox/sandbox_tool.go#composeResult
+  - id: chain-heads-at-completion
+    claim: "Chain heads are recorded only once a session reaches a terminal phase."
+    symbol: pkg/controllers/agentsession/controller.go#Reconciler.recordAuditChainHeads
+  - id: component-key-endpoint
+    claim: "A holder of the channelsd or authzd system token may register a key for that component."
+    symbol: pkg/memory/httpsrv/httpsrv.go#handler.handlePublisherKey
+  - id: authz-decision-best-effort
+    claim: "A failed authorization-decision write is logged and the call is not stopped."
+    file: pkg/agent/runner/pipeline_wiring.go
+    lines: 567-570
+  - id: verify-needs-agentsession
+    claim: "oap audit verify fails if it cannot get the AgentSession, whose status holds the trust anchors."
+    file: cmd/oap/internal/auditcmd/verify.go
+    lines: 88-93

@@ -34,8 +34,11 @@ and `go test ./pkg/gen/<pkg>/` from the repo root.
 1. Create `content/docs/<slug>.mdx` with a `meta` block. Pick `section` +
    `group` + `order` so it lands where you want — the nav orders sections and
    groups by their lowest child `order`. Existing bands: Guides `10–290` (Get
-   started, Concepts, Admin console, Operations, Security), Reference
-   `2010–3320` (the 7 primitives, then CLI, then CRD reference).
+   started, Agent builder, Example agents, Concepts, Admin console,
+   Operations), Security `295–380` (the overview at 295 sorts it ahead of Case
+   studies), Case studies `300`, Reference `2010–3340` (the 7 primitives, then
+   CLI, then CRD reference). Keep section minimums distinct: two sections
+   tied on their lowest `order` have no defined order between them.
 2. Cross-link with `[text](/docs/other-slug)`, or
    `[text](/docs/other-slug#anchor)` for a specific section — `pnpm check`
    enforces that every link resolves.

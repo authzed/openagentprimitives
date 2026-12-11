@@ -1,0 +1,115 @@
+page: security/security-authorization
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: permission-check-shape
+    claim: "A readonly or readwrite tool's check names a SpiceDB resource type, a permission, and how the resource id is read from the call's arguments."
+    symbol: pkg/authz/authz.go#PermissionCheck
+  - id: state-impact
+    claim: "stateImpact is stateless, passthrough, readonly, readwrite or external; stateless and passthrough carry no SpiceDB check, and passthrough may touch state."
+    file: pkg/authz/authz.go
+    lines: 35-54
+  - id: per-call-check
+    claim: "Before a gated tool call dispatches, the tool_call_authz PreToolCall hook resolves the call's permission and asks the checker, which issues a SpiceDB CheckPermission for the resolved resource and subject."
+    symbol: pkg/authz/hooks/toolcallauthz.go#ToolCallAuthz.Eval
+  - id: check-body
+    claim: "Stateless and passthrough return Allowed without SpiceDB; external goes to the slot-grant leg; readonly and readwrite run a CheckPermission per subject; allows are not cached, only the last ZedToken."
+    symbol: pkg/authz/spicedb/toolcheck/check_tool_call.go#Checker.check
+  - id: zedtoken-cache
+    claim: "The per-session cache holds ZedTokens used as a freshness floor, not check results."
+    symbol: pkg/authz/spicedb/toolcheck/zedtoken_cache.go#ZedTokenCache
+  - id: external-slot-grant
+    claim: "An external tool passes only on a slot grant this session holds for that exact instance and permission; ambient ownership does not satisfy it, and any error or missing grant denies."
+    symbol: pkg/authz/spicedb/toolcheck/check_tool_call.go#Checker.checkExternalSlotGrant
+  - id: default-subject
+    claim: "toolCalls.subject defaults to currentRequester, the canonical id of the person whose inbound the session is handling."
+    file: pkg/agent/runner/loop_subjects.go
+    lines: 46-75
+  - id: meta-tools-bypass
+    claim: "Meta tools whose resolved permission is stateless or passthrough bypass the authorization pipeline entirely."
+    file: pkg/agent/runner/loop_dispatch.go
+    lines: 942-963
+  - id: fail-closed-errors
+    claim: "An unknown stateImpact, a missing check, an unresolvable or empty resource id, or a nil SpiceDB client all return Denied."
+    file: pkg/authz/spicedb/toolcheck/check_tool_call.go
+    lines: 98-147
+  - id: fail-closed-rpc-error
+    claim: "Every subject must hold the permission; an RPC error on any subject denies."
+    file: pkg/authz/spicedb/toolcheck/check_tool_call.go
+    lines: 265-276
+  - id: engine-contract
+    claim: "Every Checker method fails closed: Result shapes report Denied, (bool, error) shapes return false with the error and callers deny."
+    symbol: pkg/authz/engine/engine.go#Checker
+  - id: post-approve-recheck
+    claim: "After a readonly or readwrite approval, the runner re-runs the check with RequireFreshest (full consistency) and refuses the call if the grant does not satisfy it."
+    symbol: pkg/agent/runner/host_approval.go#runnerHost.toolCallPostApprove
+  - id: approver-gate
+    claim: "With source resources, the clicker must hold each resource's declared approver permission (owner by default) on at least one; session approve standing is not consulted. With none, agentsession#approve decides. Errors never produce approval."
+    symbol: pkg/authz/approve.go#CheckApproverAuthorized
+  - id: approver-resolve
+    claim: "Raise-time eligible approvers are the union of the resource owner sets, else the session approve set."
+    symbol: pkg/authz/lookup.go#ResolveApprovers
+  - id: click-time-standing
+    claim: "channelsd re-checks the clicker's standing at decision time, fully consistent, and refuses rather than folding to the session gate when the resource set cannot be recovered."
+    file: pkg/channels/channelsd/pipeline/interaction_decision.go
+    lines: 176-260
+  - id: tool-approval-decider
+    claim: "Tool approvals are decided by resource owners; the grant handler writes the grant on approve, so this policy is what stops a session owner self-approving someone else's resource."
+    file: pkg/channels/channelinteractions/categories/categories.go
+    lines: 300-325
+  - id: slot-grant
+    claim: "An approval writes a per-permission slot grant on the resource pointing at the session."
+    symbol: pkg/authz/slot_grant.go#SlotGrantRelation
+  - id: slot-grant-ttl
+    claim: "Slot grants always expire; with no session lifetime cap, a bounded default applies."
+    symbol: pkg/authz/slot_grant.go#DefaultSlotGrantTTL
+  - id: session-schema
+    claim: "agentsession#interact is owner + started_by + participant - denied; approve is owner + parent->approve - denied."
+    file: pkg/authz/spicedb/schema/schema.zed
+    lines: 327-398
+  - id: interact-hook
+    claim: "channelsd checks the inbound actor on every message; a definitive no is a deny routed to a join request, a check error is a transient deny."
+    symbol: pkg/authz/hooks/interact.go#Interact.Eval
+  - id: join-request
+    claim: "A join request (permission_request) is decided by the session owner and delivered by DM only."
+    file: pkg/channels/channelinteractions/categories/categories.go
+    lines: 229-235
+  - id: start-gate
+    claim: "allowedStarters is enforced by the AgentSession reconciler on every entry path, before a pod is created; failures to answer are recorded and requeued, never admitted."
+    symbol: pkg/controllers/agentsession/start_gate.go#Reconciler.EnforceStartGate
+  - id: memory-approval
+    claim: "memory.Approval has unexported fields and an unexported context key; EnsureApproval requires an approval matching the permission and scope, and internal-tier permissions accept only an internally minted approval."
+    symbol: pkg/memory/approval.go#EnsureApproval
+  - id: memory-facade-door
+    claim: "The facade's query, put, delete and signal paths call ensureApproval before touching the backend."
+    symbol: pkg/memory/facade.go#Local.ensureApproval
+  - id: memory-token-mint
+    claim: "The memory HTTP API mints bearer approvals only after the token is validated, for the session it is authorized for and the resource pools that session holds grants on."
+    file: pkg/memory/httpsrv/httpsrv.go
+    lines: 567-602
+  - id: append-only-mint
+    claim: "An append-only write gets its AppendAudit approval from the unexported mintInternal, only after provenance verification."
+    file: pkg/memory/facade.go
+    lines: 345-362
+  - id: tool-auth-mode
+    claim: "toolCalls.mode is permissive, enforcing (default) or disabled."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 1882-1894
+  - id: permissive-disabled
+    claim: "Under toolCalls.mode disabled, the tool_call_authz hook returns no verdict, so the positive check is skipped (the Scope hook still runs)."
+    file: pkg/authz/hooks/toolcallauthz.go
+    lines: 153-155
+  - id: permissive-branch
+    claim: "Under permissive, a denied call whose PermissiveProceeds is true returns no verdict and runs, logged as 'would deny in enforcing mode'."
+    file: pkg/authz/hooks/toolcallauthz.go
+    lines: 257-264
+  - id: permissive-proceeds
+    claim: "Permissive never lets an external tool or an EnforceAlways denial through."
+    symbol: pkg/authz/denial.go#Permission.PermissiveProceeds
+  - id: disabled-notify
+    claim: "A disabled class warns the session once and logs it."
+    file: pkg/agent/runner/loop_dispatch.go
+    lines: 925-940
+  - id: tool-auth-disabled-condition
+    claim: "AgentClass reports ToolAuthDisabled when toolCalls.mode is disabled."
+    file: pkg/apis/v1alpha1/conditions.go
+    lines: 280-284
