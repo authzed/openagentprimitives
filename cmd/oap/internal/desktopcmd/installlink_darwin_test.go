@@ -15,9 +15,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/apcmd"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/linkinstall"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/links"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/settingsui"
+	"github.com/authzed/openagentprimitives/pkg/platform/oap"
+	"github.com/authzed/openagentprimitives/pkg/platform/oap/install"
 )
 
 const testLinkRef = "ghcr.io/acme/agents/demo-agent:1.0"
@@ -39,7 +42,9 @@ func stubPrepareLink(t *testing.T, fn func(ctx context.Context, supportDir, ref 
 	t.Helper()
 	calls := 0
 	orig := prepareLink
-	prepareLink = func(ctx context.Context, supportDir, ref string) ([]byte, linkinstall.Prompt, error) {
+	prepareLink = func(ctx context.Context, supportDir, ref string, _ func(context.Context, *oap.Bundle) (linkinstall.Installed, error),
+		_ func(context.Context, *oap.Bundle, string) (linkinstall.Planned, error),
+	) ([]byte, linkinstall.Prompt, error) {
 		calls++
 		return fn(ctx, supportDir, ref)
 	}
@@ -114,6 +119,24 @@ func TestLinkFailureMessage(t *testing.T) {
 			want: `Install links are off because the source "ghcr.io/acme Signature: ok ` + strings.Repeat("x", 53) + `…" in Settings → Install links isn't valid. Fix or remove it there.`, wantShow: true},
 		{name: "unusable ref: invalid-link message", err: fmt.Errorf("x: %w: %w", linkinstall.ErrInvalidRef, errors.New("bad ref")), want: "That isn't a valid OAP Desktop link.", wantShow: true},
 		{name: "signing key unavailable: key message", err: fmt.Errorf("x: %w: %w", linkinstall.ErrTrustedKey, errors.New("no PEM")), want: "Couldn't load OAP's signing key — see logs.", wantShow: true},
+		{name: "downgrade: says why and how to roll back on purpose", err: fmt.Errorf("x: %w", linkinstall.ErrDowngrade), want: testLinkRef + " is older than the agent already installed, so it wasn't installed. To roll back on purpose, use Install agent from .oap….", wantShow: true},
+		{name: "installed lookup failed: see logs", err: fmt.Errorf("x: %w: %w", linkinstall.ErrInstalledLookup, errors.New("apiserver down")), want: "Couldn't check which version of this agent is installed, so it wasn't installed — see logs.", wantShow: true},
+		{name: "bundle unreadable: see logs", err: fmt.Errorf("x: %w: %w", linkinstall.ErrUnreadableBundle, errors.New("bad CR")), want: "Couldn't read what " + testLinkRef + " would install, so it wasn't installed — see logs.", wantShow: true},
+		{name: "cluster stopped during the version lookup: says to start the cluster, not a lookup failure",
+			err:  fmt.Errorf("x: %w: %w", linkinstall.ErrInstalledLookup, errClusterNotRunning),
+			want: "Start OAP Desktop's cluster from the menu bar, then click the link again.", wantShow: true},
+		{name: "bundle without an AgentClass at the version lookup: reported as an unreadable bundle",
+			err:  fmt.Errorf("x: %w: %w", linkinstall.ErrInstalledLookup, fmt.Errorf("%w: no AgentClass", linkinstall.ErrUnreadableBundle)),
+			want: "Couldn't read what " + testLinkRef + " would install, so it wasn't installed — see logs.", wantShow: true},
+		{name: "plan needs answers: says so and where to install instead",
+			err:  fmt.Errorf("x: %w: %w", linkinstall.ErrPlan, errNeedsConfig),
+			want: testLinkRef + " needs settings answered before it can be installed, so it wasn't installed. Install it from the dashboard instead.", wantShow: true},
+		{name: "plan failed otherwise: see logs",
+			err:  fmt.Errorf("x: %w: %w", linkinstall.ErrPlan, errors.New("conflict read failed")),
+			want: "Couldn't work out the install of " + testLinkRef + ", so it wasn't installed — see logs.", wantShow: true},
+		{name: "cluster stopped before planning: says to start the cluster",
+			err:  fmt.Errorf("x: %w: %w", linkinstall.ErrPlan, errClusterNotRunning),
+			want: "Start OAP Desktop's cluster from the menu bar, then click the link again.", wantShow: true},
 		{name: "dialog failed: shown, not treated as a cancel", err: fmt.Errorf("x: %w: %w", linkinstall.ErrConfirmFailed, errors.New("no display")), want: "Couldn't show the install dialog — see logs.", wantShow: true},
 		{name: "digest mismatch: download message without the raw error", err: linkinstall.ErrDigestMismatch, want: "Couldn't download " + testLinkRef + ". See logs for details.", wantShow: true},
 		{name: "registry error: download message without the raw error", err: errors.New("pull: GET https://registry.internal.example/v2/: 401 body"), want: "Couldn't download " + testLinkRef + ". See logs for details.", wantShow: true},
@@ -489,4 +512,49 @@ func TestThrottledNotifyDropsBannersPastTheBurst(t *testing.T) {
 	}
 	assert.Equal(t, []string{"a", "b"}, posted, "the burst posts")
 	assert.Equal(t, []string{"c", "d"}, dropped, "everything past the burst is handed to dropped, not lost silently")
+}
+
+// The approval dialog summarizes a plan; the install must be that plan, not
+// a fresh one worked out after approval (which could differ from what was
+// shown).
+func TestApprovedLinkExecutesTheApprovedPlan(t *testing.T) {
+	cases := []struct {
+		name         string
+		plan         any
+		wantExecuted bool
+		wantNotes    []string
+	}{
+		{name: "approved with a plan: exactly that plan is executed, nothing re-planned", plan: &desktopPlan{}, wantExecuted: true},
+		{name: "approved without an executable plan: refused with a notice, nothing executed or re-planned",
+			plan: "not a plan", wantNotes: []string{"Couldn't install " + testLinkRef + " — see logs."}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			notes := captureLinkNotify(t)
+			stubInstallUI(t)
+			run := stubInstallRun(t)
+			var executed *desktopPlan
+			origExec := executeLinkPlan
+			t.Cleanup(func() { executeLinkPlan = origExec })
+			executeLinkPlan = func(_ *desktopState, dp *desktopPlan) (*install.Result, error) {
+				executed = dp
+				return &install.Result{Name: "demo-agent"}, nil
+			}
+			stubPrepareLink(t, func(context.Context, string, string) ([]byte, linkinstall.Prompt, error) {
+				return []byte("bundle"), linkinstall.Prompt{Ref: testLinkRef, Plan: linkinstall.Planned{Install: tc.plan}}, nil
+			})
+			s := linkStateForTest(t)
+			s.running = true
+			s.dg = &apcmd.Globals{Kubeconfig: "unused"}
+			s.handleLink(testInstallLink(testLinkRef))
+
+			assert.Zero(t, run.installs, "an approved link never installs from bytes, which would plan again")
+			if tc.wantExecuted {
+				assert.Same(t, tc.plan, executed)
+			} else {
+				assert.Nil(t, executed)
+			}
+			assert.Equal(t, tc.wantNotes, *notes)
+		})
+	}
 }

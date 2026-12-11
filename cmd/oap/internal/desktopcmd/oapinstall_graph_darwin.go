@@ -21,7 +21,7 @@ import (
 // newDesktopOapWorkflow builds the non-interactive desktop workflow. source
 // carries only the provenance fields (SourceKind/SourceRef/SourceDigest); the
 // rest of the options are fixed here.
-func newDesktopOapWorkflow(ctx context.Context, kb *kube.Bundle, out io.Writer, root *oap.Bundle, namespace string, source install.InstallOpts) *install.Workflow {
+func newDesktopOapWorkflow(ctx context.Context, kb *kube.Bundle, out io.Writer, root *oap.Bundle, namespace string, source install.InstallOpts, adopt adoptHook) *install.Workflow {
 	capacity := agentcmd.NewCapacityQuestions(ctx, kb)
 	rootName := root.Manifest.Agent.Name
 	return &install.Workflow{
@@ -42,20 +42,52 @@ func newDesktopOapWorkflow(ctx context.Context, kb *kube.Bundle, out io.Writer, 
 				}
 				return questions, notices, err
 			},
-			AdoptDecision: func(_ context.Context, node install.NodeContext, conflicts []install.Conflict) ([]string, error) {
-				title, message := adoptDialogText(conflicts)
-				message = fmt.Sprintf("Agent path: %s\n\n%s", desktopGraphPath(rootName, node.Path), message)
-				if !desktopAdoptDialog(title, message) {
-					return nil, nil
-				}
-				keys := make([]string, 0, len(conflicts))
-				for _, conflict := range conflicts {
-					keys = append(keys, conflict.Key())
-				}
-				return keys, nil
-			},
+			AdoptDecision: adopt,
 		},
 	}
+}
+
+// adoptHook decides, during planning, which existing objects an install
+// takes over. Planning changes nothing; the decision takes effect only if
+// the plan is executed.
+type adoptHook = func(context.Context, install.NodeContext, []install.Conflict) ([]string, error)
+
+// dialogAdoptDecision asks with the native, Cancel-default adopt dialog, for
+// the file picker, where nothing else has shown the person these objects.
+func dialogAdoptDecision(rootName string) adoptHook {
+	return func(_ context.Context, node install.NodeContext, conflicts []install.Conflict) ([]string, error) {
+		title, message := adoptDialogText(conflicts)
+		message = fmt.Sprintf("Agent path: %s\n\n%s", desktopGraphPath(rootName, node.Path), message)
+		if !desktopAdoptDialog(title, message) {
+			return nil, nil
+		}
+		return conflictKeys(conflicts), nil
+	}
+}
+
+// recordedAdoptDecision accepts every conflict while recording each in
+// takesOver, for an install link: the approval dialog that follows lists
+// them, so approving it is approving the takeover, and declining it executes
+// nothing. One dialog, not an adopt prompt for an install not yet approved.
+func recordedAdoptDecision(rootName string, takesOver *[]string) adoptHook {
+	return func(_ context.Context, node install.NodeContext, conflicts []install.Conflict) ([]string, error) {
+		for _, c := range conflicts {
+			entry := c.String()
+			if len(node.Path) > 0 {
+				entry = node.Path.String() + ": " + entry
+			}
+			*takesOver = append(*takesOver, entry)
+		}
+		return conflictKeys(conflicts), nil
+	}
+}
+
+func conflictKeys(conflicts []install.Conflict) []string {
+	keys := make([]string, 0, len(conflicts))
+	for _, c := range conflicts {
+		keys = append(keys, c.Key())
+	}
+	return keys
 }
 
 func desktopGraphPath(root string, path oap.DependencyPath) string {

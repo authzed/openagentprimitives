@@ -6,12 +6,14 @@
 package linkinstall
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/Masterminds/semver/v3"
 	"oras.land/oras-go/v2/registry"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
@@ -40,6 +42,20 @@ var (
 	// ErrConfirmFailed means the approval dialog could not be shown; nothing
 	// was approved, but the user did not decline either.
 	ErrConfirmFailed = errors.New("install approval dialog failed")
+	// ErrDowngrade means the link's bundle is an older version of an agent
+	// already installed. A link never downgrades: a signed old release with a
+	// known flaw is still signed, so a rollback has to be deliberate.
+	ErrDowngrade = errors.New("link would downgrade an installed agent")
+	// ErrInstalledLookup means the installed version could not be read, so
+	// the downgrade check could not run.
+	ErrInstalledLookup = errors.New("read the installed agent version")
+	// ErrUnreadableBundle means the bundle's contents could not be summarized
+	// for the approval dialog.
+	ErrUnreadableBundle = errors.New("summarize the agent bundle")
+	// ErrPlan means the install could not be worked out ahead of the dialog
+	// (a required question without a default, a conflict, a cluster read
+	// that failed). Nothing is shown and nothing is installed.
+	ErrPlan = errors.New("plan the install")
 )
 
 // InvalidSourceError is a malformed install-source entry, by prefix as
@@ -60,6 +76,52 @@ type Prompt struct {
 	Ref, Digest string
 	Verified    bool
 	Bundle      *oap.Bundle
+	// Capabilities is what the planned install would grant its agents,
+	// summarized from Plan's CRs: the ones Execute applies.
+	Capabilities oap.Capabilities
+	// Replaces describes the installed agent this would replace; nil when
+	// none is installed.
+	Replaces *Replacement
+	// Plan is the install the user approves. The caller executes exactly
+	// this plan, so what was shown is what is installed.
+	Plan Planned
+}
+
+// Replacement is the installed agent an install link would replace.
+type Replacement struct {
+	// Version is its recorded agent.version, or "" when none is recorded or
+	// the recorded one is not a semantic version (so it cannot be ordered).
+	Version string
+	// Source is the repository it was installed from, or "" when none is
+	// recorded (a file install, or an agent applied by hand).
+	Source string
+	// SameSource is true when Source is the link's own repository. Only then
+	// is it the same agent, and only then is a downgrade refused.
+	SameSource bool
+}
+
+// Installed is what Deps.Installed reports about an agent already installed.
+type Installed struct {
+	// Found is false when no agent of that name is installed.
+	Found bool
+	// Version is the installed bundle's agent.version; may be empty.
+	Version string
+	// Source is the OCI reference it was installed from; empty when it was
+	// installed from a file or by hand.
+	Source string
+}
+
+// Planned is an install worked out, without changing the cluster, before the
+// approval dialog: the CRs each agent will get, after every question default
+// and suggestion, and the objects it would take over.
+type Planned struct {
+	// Nodes are the planned CRs, as oap.SummarizeCapabilities reads them.
+	Nodes []oap.SummaryNode
+	// TakesOver names objects already on the cluster the install would adopt
+	// (overwrite now, delete on uninstall), as "Kind/name".
+	TakesOver []string
+	// Install is the caller's executable plan, handed back untouched.
+	Install any
 }
 
 // Deps are the side-effecting collaborators, injected so Prepare is testable
@@ -69,6 +131,13 @@ type Deps struct {
 	Resolve func(ctx context.Context, ref string) (string, error)
 	Verify  func(ctx context.Context, ref string, pub crypto.PublicKey) (string, error)
 	Pull    func(ctx context.Context, pinnedRef string) ([]byte, string, error)
+	// Installed reports the already-installed copy of the bundle's agent, if
+	// any. An error refuses the link: the downgrade check could not run.
+	Installed func(ctx context.Context, b *oap.Bundle) (Installed, error)
+	// Plan works out the install of b (from ref at digest) without changing
+	// the cluster. The dialog summarizes its CRs, and the approved Planned is
+	// returned for the caller to execute, so the two cannot drift.
+	Plan func(ctx context.Context, b *oap.Bundle, digest string) (Planned, error)
 	// Confirm asks the user to approve p. A non-nil error means the dialog
 	// itself failed (approved is then ignored); it is not a decline.
 	Confirm func(Prompt) (approved bool, err error)
@@ -77,8 +146,8 @@ type Deps struct {
 // Prepare fetches and gets approval for ref, returning the approved bundle
 // bytes. Every refusal wraps a sentinel or the underlying error and names ref.
 func Prepare(ctx context.Context, ref string, d Deps) ([]byte, Prompt, error) {
-	if d.Resolve == nil || d.Verify == nil || d.Pull == nil || d.Confirm == nil {
-		return nil, Prompt{}, fmt.Errorf("install %q: misconfigured dependencies (nil Resolve/Verify/Pull/Confirm)", ref)
+	if d.Resolve == nil || d.Verify == nil || d.Pull == nil || d.Installed == nil || d.Plan == nil || d.Confirm == nil {
+		return nil, Prompt{}, fmt.Errorf("install %q: misconfigured dependencies (nil Resolve/Verify/Pull/Installed/Plan/Confirm)", ref)
 	}
 	// Validate every source first, so a remaining AllowedSource error is
 	// about the ref and each failure can be reported as what it is.
@@ -136,7 +205,39 @@ func Prepare(ctx context.Context, ref string, d Deps) ([]byte, Prompt, error) {
 		return nil, Prompt{}, fmt.Errorf("unpack %q: %w", ref, err)
 	}
 
-	p := Prompt{Ref: ref, Digest: digest, Verified: pinned, Bundle: bundle}
+	if bundle.Manifest == nil {
+		return nil, Prompt{}, fmt.Errorf("unpack %q: bundle has no manifest", ref)
+	}
+	// Validated here, before anything is looked up or worked out: among
+	// other things it requires agent.version to be a semantic version, which
+	// the downgrade check below depends on.
+	if err := bundle.Validate(); err != nil {
+		return nil, Prompt{}, fmt.Errorf("%q: %w: %w", ref, ErrUnreadableBundle, err)
+	}
+	agent := bundle.Manifest.Agent
+	inst, err := d.Installed(ctx, bundle)
+	if err != nil {
+		return nil, Prompt{}, fmt.Errorf("%q: %w: %w", ref, ErrInstalledLookup, err)
+	}
+	var replaces *Replacement
+	if inst.Found {
+		replaces = replacementFor(ref, inst)
+		if replaces.SameSource && replaces.Version != "" && isDowngrade(agent.Version, replaces.Version) {
+			return nil, Prompt{}, fmt.Errorf("%q: %s %s is older than the installed %s: %w",
+				ref, agent.Name, oap.DisplayVersion(agent.Version), oap.DisplayVersion(replaces.Version), ErrDowngrade)
+		}
+	}
+
+	plan, err := d.Plan(ctx, bundle, digest)
+	if err != nil {
+		return nil, Prompt{}, fmt.Errorf("%q: %w: %w", ref, ErrPlan, err)
+	}
+	caps, err := oap.SummarizeCapabilities(plan.Nodes)
+	if err != nil {
+		return nil, Prompt{}, fmt.Errorf("%q: %w: %w", ref, ErrUnreadableBundle, err)
+	}
+
+	p := Prompt{Ref: ref, Digest: digest, Verified: pinned, Bundle: bundle, Capabilities: caps, Replaces: replaces, Plan: plan}
 	approved, err := d.Confirm(p)
 	if err != nil {
 		return nil, Prompt{}, fmt.Errorf("%q: %w: %w", ref, ErrConfirmFailed, err)
@@ -145,6 +246,43 @@ func Prepare(ctx context.Context, ref string, d Deps) ([]byte, Prompt, error) {
 		return nil, Prompt{}, fmt.Errorf("%q: %w", ref, ErrCancelled)
 	}
 	return raw, p, nil
+}
+
+// replacementFor describes the installed agent inst for the dialog. Its
+// version counts only if it is a semantic version, and its source only if it
+// parses as a reference; anything else is unknown, which skips the downgrade
+// check and says so in the dialog rather than guessing.
+func replacementFor(ref string, inst Installed) *Replacement {
+	r := &Replacement{}
+	if oap.ValidateAgentVersion(inst.Version) == nil {
+		r.Version = inst.Version
+	}
+	if inst.Source == "" {
+		return r
+	}
+	installed, err := oci.RepositoryOf(inst.Source)
+	if err != nil {
+		return r
+	}
+	r.Source = installed
+	linked, err := oci.RepositoryOf(ref)
+	r.SameSource = err == nil && linked == installed
+	return r
+}
+
+// isDowngrade reports whether offered is an older version than installed.
+// Both are semantic versions by the time it is called (Manifest.Validate and
+// replacementFor see to it); a pair that still fails to parse is not ordered.
+func isDowngrade(offered, installed string) bool {
+	o, err := semver.NewVersion(offered)
+	if err != nil {
+		return false
+	}
+	i, err := semver.NewVersion(installed)
+	if err != nil {
+		return false
+	}
+	return o.LessThan(i)
 }
 
 // namedDigest returns the digest ref is addressed by, if it is addressed by
@@ -161,8 +299,10 @@ func namedDigest(ref string) (string, bool) {
 	return d.String(), true
 }
 
-// DialogText renders the confirmation dialog. Source, digest and signature
-// status come first; bundle-supplied text strictly follows them.
+// DialogText renders the confirmation dialog. Source, digest, signature
+// status and any installed version come first, then what the agent would be
+// granted, then the bundle's own name and description. Every bundle-supplied
+// string is flattened by desktop.FlattenDialogText, so none can forge a line.
 func DialogText(p Prompt) (title, message string) {
 	sig := "not verified"
 	if p.Verified {
@@ -173,14 +313,23 @@ func DialogText(p Prompt) (title, message string) {
 		short = short[:12]
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Source: %s\nDigest: %s\nSignature: %s\n\n", p.Ref, short, sig)
+	fmt.Fprintf(&b, "Source: %s\nDigest: %s\nSignature: %s\n", p.Ref, short, sig)
+	if p.Replaces != nil {
+		fmt.Fprintf(&b, "Replaces installed: %s\n", replacementText(*p.Replaces))
+	}
+	if len(p.Plan.TakesOver) > 0 {
+		fmt.Fprintf(&b, "Takes over, overwriting now and deleting on uninstall: %s\n", itemList(p.Plan.TakesOver, maxCapabilityRunes))
+	}
+	b.WriteString("\n")
+	writeCapabilities(&b, p.Capabilities)
+	b.WriteString("\n")
 	if p.Bundle != nil && p.Bundle.Manifest != nil {
 		a := p.Bundle.Manifest.Agent
 		name := a.DisplayName
 		if name == "" {
 			name = a.Name
 		}
-		fmt.Fprintf(&b, "Agent: %s v%s", desktop.FlattenDialogText(name, maxNameRunes), desktop.FlattenDialogText(a.Version, maxNameRunes))
+		fmt.Fprintf(&b, "Agent: %s %s", desktop.FlattenDialogText(name, maxNameRunes), desktop.FlattenDialogText(oap.DisplayVersion(a.Version), maxNameRunes))
 		if d := desktop.FlattenDialogText(a.Description, maxDescRunes); d != "" {
 			fmt.Fprintf(&b, "\nDescription: %s", d)
 		}
@@ -192,3 +341,183 @@ const (
 	maxNameRunes = 80
 	maxDescRunes = 300
 )
+
+const (
+	// maxCapabilityItems caps each capability line, so a bundle that bundles
+	// fifty MCP servers cannot push the rest of the dialog off screen.
+	maxCapabilityItems = 5
+	maxCapabilityRunes = 120
+)
+
+// replacementText says which installed agent is replaced. Only one from the
+// link's own repository is the same agent (and only then was a downgrade
+// checked); any other is named by where it came from, or said to have no
+// recorded source, so the person approving knows a different agent goes.
+func replacementText(r Replacement) string {
+	version := "unknown version"
+	if r.Version != "" {
+		version = desktop.FlattenDialogText(oap.DisplayVersion(r.Version), maxNameRunes)
+	}
+	switch {
+	case r.SameSource && r.Version != "":
+		return version
+	case r.SameSource:
+		return "this agent, at an " + version
+	case r.Source != "":
+		return fmt.Sprintf("an agent of the same name from %s, %s", desktop.FlattenDialogText(r.Source, maxCapabilityRunes), version)
+	default:
+		return "an agent of the same name with no recorded source, " + version
+	}
+}
+
+// itemList renders items for one dialog line: each flattened and capped at
+// maxRunes, at most maxCapabilityItems of them, then "; and N more". An item
+// that itself contains the separator or a quote is quoted, with its own
+// quotes and backslashes escaped, so no item can read as two items or as
+// the count that ends the list.
+func itemList(items []string, maxRunes int) string {
+	shown := items
+	if len(shown) > maxCapabilityItems {
+		shown = shown[:maxCapabilityItems]
+	}
+	parts := make([]string, len(shown))
+	for i, item := range shown {
+		parts[i] = quoteItem(desktop.FlattenDialogText(item, maxRunes))
+	}
+	out := strings.Join(parts, "; ")
+	if more := len(items) - len(shown); more > 0 {
+		out += fmt.Sprintf("; and %d more", more)
+	}
+	return out
+}
+
+func quoteItem(s string) string {
+	if !strings.ContainsAny(s, `;"`) {
+		return s
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// writeCapabilities renders c as one bullet line per kind of grant, in a
+// fixed order. A graph that grants nothing says so, so the absence of the
+// section is never ambiguous.
+func writeCapabilities(b *strings.Builder, c oap.Capabilities) {
+	if c.Empty() {
+		b.WriteString("This agent bundles no tools, servers, credentials, network access or skills from git, uses nothing already on your cluster, and hands work to no other agent.\n")
+		return
+	}
+	b.WriteString("This agent gets:\n")
+	for _, line := range []struct {
+		label string
+		items []string
+		// max overrides maxCapabilityRunes for this line's items.
+		max int
+	}{
+		{label: "MCP servers", items: c.MCPServers},
+		{label: "Sidecar toolboxes", items: c.SidecarToolboxes},
+		{label: "Sandbox tools", items: c.Toolspecs},
+		{label: "Network access", items: c.Network},
+		{label: "Credentials", items: c.Credentials},
+		{label: "Secrets you'll be asked for", items: c.Secrets},
+		{label: "Shared cluster resources", items: c.ClusterDeps},
+		{label: "Bundled agents", items: c.Agents},
+		// What the agent uses without the bundle bringing it: invisible
+		// otherwise, so it gets its own line.
+		{label: "Uses these already on your cluster", items: c.Existing},
+		{label: "Skills fetched from git", items: c.SkillSources},
+		{label: "Channels set up for it", items: c.Channels},
+		// Delegation reaches agents the bundle does not contain, which the
+		// person approving has no other way to see, so both lines say where
+		// those agents are.
+		{label: "Can hand work to these agents already on your cluster", items: c.Subagents},
+		// A label rule is longer than a name and subagentRuleText has
+		// already bounded it clause by clause; cutting it again at the item
+		// cap would hide the end of a rule without saying so.
+		{label: "Can also hand work to any agent already on your cluster", items: subagentRuleTexts(c.SubagentRules), max: maxRuleRunes},
+	} {
+		if len(line.items) == 0 {
+			continue
+		}
+		fmt.Fprintf(b, "\u2022 %s: %s\n", line.label, itemList(line.items, cmp.Or(line.max, maxCapabilityRunes)))
+	}
+}
+
+const (
+	// maxRuleRunes caps one label rule in the dialog.
+	maxRuleRunes = 300
+	// ruleContinues ends a rule some of whose clauses did not fit, so a rule
+	// is never shown looking complete when it is not.
+	ruleContinues = " (the rule continues with more conditions not shown here)"
+	// ruleTooLong stands in for a rule whose first clause does not fit.
+	ruleTooLong = "by a label rule too long to show here (see the bundle)"
+)
+
+func subagentRuleTexts(rules []oap.SubagentRule) []string {
+	out := make([]string, len(rules))
+	for i, r := range rules {
+		out[i] = subagentRuleText(r)
+	}
+	return out
+}
+
+// subagentRuleText renders r as the end of the sentence "can also hand work
+// to any agent already on your cluster ...": the required clauses joined by
+// "and", then "unless" and the exclusions joined by "or" (any one excludes).
+// Clauses are added whole, in order, while the text stays within
+// maxRuleRunes; when one does not fit, the rest are left out and the text
+// ends with ruleContinues. Exclusions come last, so they are what a long
+// rule loses first; a rule shown without one would read as reaching more
+// agents than it does, and one shown without a requirement likewise, hence
+// the marker. A clause is never cut part-way: a label name or value shown
+// truncated would be a different label.
+func subagentRuleText(r oap.SubagentRule) string {
+	// The modes are what the rule's agents may be asked to do; they are
+	// never cut, so their room is reserved first.
+	modes := ""
+	if len(r.Modes) > 0 {
+		modes = " (each " + desktop.FlattenDialogText(strings.Join(r.Modes, ", "), maxCapabilityRunes) + ")"
+	}
+	budget := maxRuleRunes - len([]rune(ruleContinues)) - len([]rune(modes))
+	var b strings.Builder
+	used, shown := 0, 0
+	add := func(sep, clause string) bool {
+		clause = desktop.FlattenDialogText(clause, maxRuleRunes)
+		n := len([]rune(sep)) + len([]rune(clause))
+		if used+n > budget {
+			return false
+		}
+		b.WriteString(sep)
+		b.WriteString(clause)
+		used += n
+		shown++
+		return true
+	}
+	total := len(r.Required) + len(r.Excluded)
+	fits := true
+	for i, clause := range r.Required {
+		sep := ""
+		if i > 0 {
+			sep = ", and "
+		}
+		if fits = add(sep, clause); !fits {
+			break
+		}
+	}
+	for i, clause := range r.Excluded {
+		if !fits {
+			break
+		}
+		sep := ", unless "
+		if i > 0 {
+			sep = ", or "
+		}
+		fits = add(sep, clause)
+	}
+	switch {
+	case shown == 0:
+		return ruleTooLong + modes
+	case shown < total:
+		return b.String() + ruleContinues + modes
+	}
+	return b.String() + modes
+}
