@@ -60,12 +60,11 @@ signing key and each sidecar's upstream credential, and the NATS bus's signing s
 components hold cluster-wide Secret access: the operator, through a ClusterRole, and channelsd, which may
 `get` any Secret by name to read a Channel's credentials. The operator confines its own reads in code to
 Secrets it has adopted plus a fixed list of its own infrastructure Secrets, and by default
-(`--secret-guard-mode=panic`) refuses, by panicking, any other read. RBAC does not enforce that limit. OAP does not
-encrypt Secrets at rest. Turn on etcd encryption at rest, or use your cloud's
-KMS integration. Restrict `get` on Secrets in the platform and session namespaces. If you use an external
-secret manager, connect it through External Secrets Operator or the Secrets Store CSI driver; OAP reads plain
-Secrets and does not need to change. The operator's cluster-wide grant is also listed under
-[ASI08](/docs/owasp-top10#asi08).
+(`--secret-guard-mode=panic`) refuses, by panicking, any other read. RBAC does not enforce that limit. OAP
+does not encrypt Secrets at rest. Turn on etcd encryption at rest, or use your cloud's KMS integration.
+Restrict `get` on Secrets in the platform and session namespaces. If you use an external secret manager,
+connect it through External Secrets Operator or the Secrets Store CSI driver; OAP reads plain Secrets and does
+not need to change. The operator's cluster-wide grant is also listed under [ASI08](/docs/owasp-top10#asi08).
 
 ### The NATS bus
 
@@ -184,7 +183,7 @@ The OWASP coverage page names the rest, each under its threat:
 - Revocation is delivered at most once: [ASI03](/docs/owasp-top10#asi03).
 - Tool and MCP descriptors are pinned by hash but not signed, and there is no SBOM:
   [ASI04](/docs/owasp-top10#asi04).
-- Memory writes are not validated for content, and assistant turns feed the knowledge graph:
+- Memory writes are not validated for content, and the agent's own turns feed the knowledge graph:
   [ASI06](/docs/owasp-top10#asi06).
 - Delegation stops at the cluster boundary: [ASI07](/docs/owasp-top10#asi07).
 - Circuit breakers are per tool and origin, not across the whole session: [ASI08](/docs/owasp-top10#asi08).
