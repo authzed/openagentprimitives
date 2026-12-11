@@ -1402,10 +1402,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	}
 
 	env := capability.RunnerEnv{
-		// Mirrors internal/cmd/runner: a goal run's children are charged to it.
-		// loop is the factory's own variable, assigned before Run.
-		ChargeDelegatedUsage: runner.GoalRunChargeHook(sess, &loop),
-		NATSPublish:          publish,
+		NATSPublish: publish,
 		// EnvelopeSigner signs every envelope a meta tool publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field. Set here (not backfilled after Assemble) because
@@ -1925,6 +1922,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		Provider: f.LLM,
 		Memory:   runner.LocalMemoryAdapter(memSigned, memKey),
 		Status:   status,
+		// Mirrors internal/cmd/runner: a goal run reads what its children
+		// were charged before every budget check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(sess, status),
 		// EnvelopeSigner signs every envelope this Loop publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field.

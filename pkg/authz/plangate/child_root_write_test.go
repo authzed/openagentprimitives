@@ -167,11 +167,38 @@ func TestWriteChildRoot_GoalStandingClearsForChild(t *testing.T) {
 			require.NoError(t, plangateaudit.Record(ctx, mem, memory.Scope{Kind: "session", ID: "demo/run"}, rec))
 		}
 	}
+	cleared := func(t *testing.T, mem memory.Memory) {
+		ctx := memory.WithSystemApproval(context.Background(), "test")
+		require.NoError(t, plangateaudit.Record(ctx, mem, memory.Scope{Kind: "session", ID: "demo/run"}, plangateaudit.Content{
+			Event: plangateaudit.EventApprovalsCleared, PlanDigest: plan.Digest(), Mode: "released",
+		}))
+	}
+	personApproved := func(t *testing.T, mem memory.Memory) {
+		ctx := memory.WithSystemApproval(context.Background(), "test")
+		rec := PhaseAuthorityRecord(plan, 0, nil)
+		rec.Event = plangateaudit.EventPhaseApproved
+		rec.PlanDigest = plan.Digest()
+		require.NoError(t, plangateaudit.Record(ctx, mem, memory.Scope{Kind: "session", ID: "demo/run"}, rec))
+	}
+	then := func(steps ...func(t *testing.T, mem memory.Memory)) func(t *testing.T, mem memory.Memory) {
+		return func(t *testing.T, mem memory.Memory) {
+			for _, step := range steps {
+				step(t, mem)
+			}
+		}
+	}
 	cases := []struct {
 		name        string
 		approve     func(t *testing.T, mem memory.Memory)
 		wantCleared bool
 	}{
+		{"standing approval then approvals_cleared (a released hold): not inherited",
+			then(standing(plangateaudit.AuthorityGoalGroupStanding, plan.Digest(), 0), cleared), false},
+		{"standing approval, cleared, then standing again: inherited",
+			then(standing(plangateaudit.AuthorityGoalGroupStanding, plan.Digest(), 0), cleared,
+				standing(plangateaudit.AuthorityGoalGroupStanding, plan.Digest(), 0)), true},
+		{"standing approval, cleared, then a person's approval in the run: not inherited, the child asks",
+			then(standing(plangateaudit.AuthorityGoalGroupStanding, plan.Digest(), 0), cleared, personApproved), false},
 		{"cleared by the goal's standing approval: the child inherits it cleared",
 			standing(plangateaudit.AuthorityGoalGroupStanding, plan.Digest(), 0), true},
 		{"a standing record for another plan: not inherited",

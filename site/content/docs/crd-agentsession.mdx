@@ -110,6 +110,15 @@ Status is controller-owned (observed state).
 | `status.credentialAuthFailures[].count` | `integer (int32)` | Count is how many consecutive auth-shaped failures the runner had seen at this origin when the observation was recorded. It is NOT kept live: later failures increment only the runner's in-memory counter, so this stays at its transition-time value until a success clears the entry and a fresh failure records a new one. |
 | `status.credentialAuthFailures[].observedAt` | `string (date-time)` | ObservedAt is when the runner recorded this observation. |
 | `status.credentialAuthFailures[].origin` \* | `string` | Origin is the failing tool's tool.OriginTool.Origin() value, e.g. "mcpserver/github" — the same vocabulary CredentialUpdateRequestSpec.Origin uses, so the reconciler can match an observation to a request without a second resolution step. |
+| `status.delegatedUsage` | `[]object` | DelegatedUsage is what this goal run's finished children spent, one entry per SubagentRequest, written by the SubagentRequest controller when the child finishes (whether or not the run was still waiting on it). The runner counts the sum against the run's approved limits on every budget check; status.progress stays the run's own usage. Keyed by request, so writing a charge again is a no-op rather than a second charge. Empty for an ordinary session. |
+| `status.delegatedUsage[].request` \* | `string` | Request is the SubagentRequest that started the child. |
+| `status.delegatedUsage[].usage` \* | `object` | Usage is the child's turns and tokens when it finished. |
+| `status.delegatedUsage[].usage.cacheCreationTokens` | `integer (int64)` | CacheCreationTokens is cumulative cache-write tokens (priced ~1.25x input). |
+| `status.delegatedUsage[].usage.cacheReadTokens` | `integer (int64)` | CacheReadTokens is cumulative cache-read tokens (priced ~0.1x input). |
+| `status.delegatedUsage[].usage.inputTokens` | `integer (int64)` | InputTokens is cumulative prompt tokens sent to the provider. |
+| `status.delegatedUsage[].usage.outputTokens` | `integer (int64)` | OutputTokens is cumulative completion tokens returned by the provider. |
+| `status.delegatedUsage[].usage.toolCallCount` | `integer (int32)` | ToolCallCount is how many tool calls the agent has issued. |
+| `status.delegatedUsage[].usage.turnCount` | `integer (int32)` | TurnCount is how many agent turns have completed. |
 | `status.effectiveIdentityMode` | `string` | EffectiveIdentityMode is the RESOLVED identity mode (agent\|userPassthrough). For static modes it mirrors spec.identityMode. For ask\|dynamic it is unset until the initiating user chooses, then set from the signed choice event. All runtime identity logic reads THIS, not spec.identityMode. |
 | `status.effectiveSettings` | `object` | EffectiveSettings is the resolved 4-tier settings snapshot (cluster → namespace → class → session). Stamped by the AgentSession reconciler before the runner pod is created; the runner reads it. |
 | `status.effectiveSettings.allowedMCP` | `[]object` | AllowedMCP is the effective MCPServer ceiling; nil is unconstrained. |

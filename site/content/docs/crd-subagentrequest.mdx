@@ -57,10 +57,11 @@ Status is controller-owned (observed state).
 | `status.boundDataSlots` | `[]object` | BoundDataSlots are the slots actually bound onto the child — the subset of spec.dataSlots the parent had standing to delegate. |
 | `status.boundDataSlots[].slot` \* | `string` | Slot is the slot name the child's class declared ("diff", "logs"). The child's vocabulary: the same tag in two slots is two entries. |
 | `status.boundDataSlots[].tagID` \* | `string` | TagID is the pt_tag object id whose content the child may read. The WHOLE payload. A field here able to carry the datum itself would defeat the by-reference property, so this deliberately names a tag and nothing more. |
+| `status.chargedToParent` | `boolean` | ChargedToParent is set once the child's usage has been charged to the goal run that delegated it (an entry in the run's status.delegatedUsage). Set once and never cleared; false for an ordinary session's child, which is never charged. |
 | `status.childRef` | `object` | ChildRef names the created child session, empty until it exists. |
 | `status.childRef.name` \* | `string` | Name is the object's name. |
 | `status.childRef.namespace` \* | `string` | Namespace is the object's namespace. |
-| `status.childUsage` | `object` | ChildUsage is what the child had used (turns and tokens) when the request resolved, copied from its status.progress. The delegating runner charges it to a goal run's own budget; for an ordinary session it is a record. |
+| `status.childUsage` | `object` | ChildUsage is what the child had used (turns and tokens) when the request resolved, copied from its status.progress. For a goal run's child the controller charges it to the run (ChargedToParent); for an ordinary session it is a record. |
 | `status.childUsage.cacheCreationTokens` | `integer (int64)` | CacheCreationTokens is cumulative cache-write tokens (priced ~1.25x input). |
 | `status.childUsage.cacheReadTokens` | `integer (int64)` | CacheReadTokens is cumulative cache-read tokens (priced ~0.1x input). |
 | `status.childUsage.inputTokens` | `integer (int64)` | InputTokens is cumulative prompt tokens sent to the provider. |

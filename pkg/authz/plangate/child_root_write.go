@@ -139,6 +139,16 @@ func WriteChildRoot(ctx context.Context, mem memory.Memory, parent, child string
 // Anything else (another tier, a person's approval, no record) means the child
 // does not auto-clear.
 //
+// A standing approval counts only while it is still in force. A forensic
+// hold's release writes EventApprovalsCleared so the released session does not
+// get its old ceiling back (Fold clears every approval on it), and a child must
+// not get it back either. So the records are walked in log order, as Fold
+// walks them, and a standing record counts only when no clear comes after it.
+// Fold's folded state is not asked directly: it keys approvals on the phase's
+// authority key as recomputed from the rebuilt plan, which the normalization
+// below can change, so it can answer "not approved" for a phase the log did
+// approve.
+//
 // The in-force plan's digest is read from the records themselves (the latest
 // EventPlanApproved), NOT recomputed from a rebuilt plan: PlanForDigest
 // normalizes fields like MaxCount (0 becomes 1), so a plan rebuilt from the log
@@ -156,7 +166,15 @@ func parentAutoClearedPhase(records []plangateaudit.Content, phase int) bool {
 	if inForce == "" {
 		return false
 	}
+	standing := false
 	for _, r := range records {
+		if r.Event == plangateaudit.EventApprovalsCleared {
+			// Any clear, whatever plan it names: Fold applies one only to the
+			// plan it was written for, and treating every clear as reaching
+			// this phase can only make the child ask, never skip asking.
+			standing = false
+			continue
+		}
 		if r.PlanDigest != inForce || r.PhaseIndex == nil || int(*r.PhaseIndex) != phase {
 			continue
 		}
@@ -170,9 +188,9 @@ func parentAutoClearedPhase(records []plangateaudit.Content, phase int) bool {
 			// managers approved what each run does, and the child does part of
 			// that run's work inside the same phase.
 			if r.ApprovalAuthority != nil && r.ApprovalAuthority.Kind == plangateaudit.AuthorityGoalGroupStanding {
-				return true
+				standing = true
 			}
 		}
 	}
-	return false
+	return standing
 }

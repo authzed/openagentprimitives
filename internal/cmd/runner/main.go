@@ -1620,12 +1620,7 @@ func run(cfg *config) error {
 		bypassPublish = func(subject string, b []byte) error { return pubFn(rootCtx, subject, b) }
 	}
 
-	// chargeLoop is the Loop a goal run's children are charged to, set once it
-	// is built below (see runner.GoalRunChargeHook).
-	var chargeLoop *runner.Loop
-
 	env := capability.RunnerEnv{
-		ChargeDelegatedUsage: runner.GoalRunChargeHook(&sess, &chargeLoop),
 		GoalsCaller: func(ctx context.Context, req goalmodel.Request) (goalmodel.Response, error) {
 			// Stamped here, never by the tool: the turn's originating inbound
 			// is runner state, not something the model may choose. Before the
@@ -2282,7 +2277,11 @@ func run(cfg *config) error {
 		LifecycleMemory: memSigned,
 		KG:              httpclient.NewKGClient(memHTTP, scope),
 		Status:          statusPatcher,
-		Tools:           mergedTools,
+		// A goal run's children are charged to it by the SubagentRequest
+		// controller; the loop reads the charged total before every budget
+		// check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(&sess, statusPatcher),
+		Tools:          mergedTools,
 		// AppTools is the separate MCP-UI app-visible-only registry — NEVER
 		// merged into mergedTools/l.Tools, so buildToolDefs (which iterates
 		// l.Tools only) structurally never offers these to the LLM. See appTools
@@ -2472,7 +2471,6 @@ func run(cfg *config) error {
 		// startup; startup fails closed if absent or empty.
 		ArgsHashKey: []byte(argsHashKey),
 	}
-	chargeLoop = loop
 	// AttachUIView wires the late-bound ToolOptions collaborator now that the
 	// Loop exists; it cannot happen earlier, because Loop.AppTools is not
 	// materialized until capability.Assemble has run.

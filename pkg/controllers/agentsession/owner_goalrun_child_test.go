@@ -51,4 +51,22 @@ func TestResolveAndWriteOwners_GoalRunChild(t *testing.T) {
 		require.Error(t, r.ResolveAndWriteOwners(context.Background(), child("plain"), nil, ac))
 		assert.Empty(t, g.owners)
 	})
+	t.Run("a starterless child whose parent is missing, not marked as a goal run's: the channel owner is written", func(t *testing.T) {
+		g := &goalOwnerGranter{}
+		r := &Reconciler{Client: c, AuthzGranter: g,
+			GoalValidator: goalOwnersValidator{owners: GoalRunOwners{Owner: manage, Participant: members}}}
+		ch := &spiceboxv1alpha1.Channel{Spec: spiceboxv1alpha1.ChannelSpec{Owner: &spiceboxv1alpha1.ChannelOwnerPolicy{Explicit: "user:cron-owner"}}}
+		require.NoError(t, r.ResolveAndWriteOwners(context.Background(), child("gone"), ch, ac))
+		assert.Equal(t, []string{"user:cron-owner"}, g.owners)
+	})
+	t.Run("a goal run's marked child whose run cannot be read: fails closed, no owner written", func(t *testing.T) {
+		g := &goalOwnerGranter{}
+		r := &Reconciler{Client: c, AuthzGranter: g,
+			GoalValidator: goalOwnersValidator{owners: GoalRunOwners{Owner: manage, Participant: members}}}
+		ch := &spiceboxv1alpha1.Channel{Spec: spiceboxv1alpha1.ChannelSpec{Owner: &spiceboxv1alpha1.ChannelOwnerPolicy{Explicit: "user:cron-owner"}}}
+		marked := child("gone")
+		marked.Annotations = map[string]string{spiceboxv1alpha1.AnnotationGoalRunChild: "gone"}
+		require.Error(t, r.ResolveAndWriteOwners(context.Background(), marked, ch, ac))
+		assert.Empty(t, g.owners)
+	})
 }

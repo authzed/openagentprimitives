@@ -976,6 +976,21 @@ func isTerminal(phase string) bool {
 		phase == spiceboxv1alpha1.AgentSessionPhaseFailed
 }
 
+// DelegatedUsage returns the total charged to this session for its finished
+// children (status.delegatedUsage), read through the direct reader: a budget
+// check right after a delegate call returns must see the charge the
+// controller wrote before resolving the request. Zero in local mode.
+func (s *StatusPatcher) DelegatedUsage(ctx context.Context) (spiceboxv1alpha1.AgentSessionProgress, error) {
+	if s.local {
+		return spiceboxv1alpha1.AgentSessionProgress{}, nil
+	}
+	var sess spiceboxv1alpha1.AgentSession
+	if err := s.reader.Get(ctx, s.key, &sess); err != nil {
+		return spiceboxv1alpha1.AgentSessionProgress{}, err
+	}
+	return sess.Status.DelegatedTotal(), nil
+}
+
 // Get returns the current AgentSession (used in tests).
 func (s *StatusPatcher) Get(ctx context.Context, into *spiceboxv1alpha1.AgentSession) error {
 	if s.local {

@@ -70,8 +70,8 @@ func (s *Server) groupQualifies(ctx context.Context, class *v1.AgentClass, ch *v
 	if mode := class.Spec.IdentityMode; mode != "" && mode != v1.IdentityModeAgent {
 		return fmt.Errorf("%w: group goals act as the agent, but this agent's identityMode is %q; group goals need identityMode agent", domain.ErrDenied, mode)
 	}
-	if err := runsOwnedByManagers(class); err != nil {
-		return err
+	if err := domain.CheckRunsOwnedByManagers(class); err != nil {
+		return fmt.Errorf("%w: group goals: %w", domain.ErrGroupNotHostable, err)
 	}
 	host, ok := registry.GroupGoalHostFor(ch.Spec.Kind)
 	if !ok {
@@ -86,28 +86,6 @@ func (s *Server) groupQualifies(ctx context.Context, class *v1.AgentClass, ch *v
 		return fmt.Errorf("%w: this conversation's %w: %v", domain.ErrDenied, domain.ErrMembershipNotCurrent, err)
 	}
 	return nil
-}
-
-// runsOwnedByManagers refuses a class whose session-owner policy would be
-// applied ahead of the goal's managers as a group run's owner. It asks the
-// same resolver the operator writes run owners with
-// (v1alpha1.ResolveGoalRunOwner), so any ceiling mode that outranks the goal
-// there is refused here, not only the ones named today.
-func runsOwnedByManagers(class *v1.AgentClass) error {
-	ceiling := class.Spec.GetOwnerCeiling()
-	const probe = GoalResourceType + ":probe#manage"
-	if owner, src, err := v1.ResolveGoalRunOwner(v1.IdentityModeAgent, probe, ceiling); err == nil && src == v1.OwnerSourceGoal && owner == probe {
-		return nil
-	}
-	mode := "ownerCeiling"
-	switch {
-	case ceiling == nil:
-	case ceiling.Fixed != "":
-		mode = "fixed"
-	case ceiling.StarterOnly:
-		mode = "starterOnly"
-	}
-	return fmt.Errorf("%w: %w: group goals need runs owned by the goal's managers; this agent's session-owner policy (%s) would override them", domain.ErrDenied, domain.ErrGroupNotHostable, mode)
 }
 
 // groupConversation returns the binding and Channel of the conversation the

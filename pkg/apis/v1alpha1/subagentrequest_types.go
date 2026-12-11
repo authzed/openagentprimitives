@@ -234,10 +234,18 @@ type SubagentRequestStatus struct {
 	AllottedBudget *BudgetConfig `json:"allottedBudget,omitempty"`
 
 	// ChildUsage is what the child had used (turns and tokens) when the request
-	// resolved, copied from its status.progress. The delegating runner charges
-	// it to a goal run's own budget; for an ordinary session it is a record.
+	// resolved, copied from its status.progress. For a goal run's child the
+	// controller charges it to the run (ChargedToParent); for an ordinary
+	// session it is a record.
 	// +optional
 	ChildUsage *AgentSessionProgress `json:"childUsage,omitempty"`
+
+	// ChargedToParent is set once the child's usage has been charged to the
+	// goal run that delegated it (an entry in the run's
+	// status.delegatedUsage). Set once and never cleared; false for an
+	// ordinary session's child, which is never charged.
+	// +optional
+	ChargedToParent bool `json:"chargedToParent,omitempty"`
 
 	// BoundDataSlots are the slots actually bound onto the child — the subset
 	// of spec.dataSlots the parent had standing to delegate.
@@ -597,3 +605,12 @@ type SubagentRequestList struct {
 }
 
 func init() { SchemeBuilder.Register(&SubagentRequest{}, &SubagentRequestList{}) }
+
+// AnnotationGoalRunChild marks an AgentSession the SubagentRequest controller
+// created for a goal run; the value names the run. Owner resolution reads it
+// only to decide what to do when the child's delegation root cannot be read:
+// a marked child fails closed (its approvals belong to the goal's managers and
+// must not fall to another owner source meanwhile), any other child goes on to
+// the ordinary owner sources. The marker grants nothing on its own; a session
+// that carries it without being a goal run's child can only fail closed.
+const AnnotationGoalRunChild = "agentprimitives.authzed.com/goal-run-child"

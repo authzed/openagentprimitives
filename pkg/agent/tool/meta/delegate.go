@@ -109,14 +109,6 @@ type DelegateConfig struct {
 	// reasoning DataSlots' own CRD contract gives.
 	ResolveDataTag func(ctx context.Context, toolUseID string) (tagID string, err error)
 
-	// ChargeUsage, when set, is handed a finished child's usage (turns and
-	// tokens) so the delegating session can count it against its own budget.
-	// Wired only for a goal run, whose approved limits must cover what its
-	// children spend. It names the request because a resolved request can be
-	// read more than once (delegate, then reply_to_subagent): the receiver
-	// charges each request once.
-	ChargeUsage func(request string, usage v1.AgentSessionProgress)
-
 	// PollInterval paces Poll calls while the request is non-terminal.
 	PollInterval time.Duration
 	// Timeout bounds ONE call's wait -- delegate's wait for the first
@@ -430,11 +422,6 @@ func (cfg DelegateConfig) waitForNext(ctx context.Context, toolName, name string
 				"tool", toolName, "namespace", cfg.Namespace, "name", name, "err", err.Error())
 			time.Sleep(cfg.PollInterval)
 			continue
-		}
-		if (sr.Status.Phase == v1.SubagentRequestPhaseSucceeded || sr.Status.Phase == v1.SubagentRequestPhaseFailed) &&
-			cfg.ChargeUsage != nil && sr.Status.ChildUsage != nil {
-			// A failed child's usage is charged too: the work was spent either way.
-			cfg.ChargeUsage(name, *sr.Status.ChildUsage)
 		}
 		switch sr.Status.Phase {
 		case v1.SubagentRequestPhaseSucceeded:

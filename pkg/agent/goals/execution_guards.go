@@ -36,3 +36,30 @@ func CheckSkillsCommitPinned(class *v1.AgentClass) error {
 	}
 	return nil
 }
+
+// CheckRunsOwnedByManagers refuses a class whose session-owner policy would be
+// applied ahead of the goal's managers as the owner of a goal run, or of a
+// goal run's child. It asks the same resolver the operator writes those owners
+// with (v1alpha1.ResolveGoalRunOwner), so any ceiling mode that outranks the
+// goal there is refused here, not only the ones named today. It asks about the
+// ceiling alone: identity mode is refused by its own checks (a group goal's
+// class must act as the agent; a delegation that would act as a person is
+// refused as widening identity). A group goal's class must pass it, and so
+// must the class of any agent a goal run delegates to: a child the managers
+// cannot own has no owner at all, and its approvals reach nobody.
+func CheckRunsOwnedByManagers(class *v1.AgentClass) error {
+	ceiling := class.Spec.GetOwnerCeiling()
+	const probe = "goal:probe#manage"
+	if owner, src, err := v1.ResolveGoalRunOwner(v1.IdentityModeAgent, probe, ceiling); err == nil && src == v1.OwnerSourceGoal && owner == probe {
+		return nil
+	}
+	mode := "ownerCeiling"
+	switch {
+	case ceiling == nil:
+	case ceiling.Fixed != "":
+		mode = "fixed"
+	case ceiling.StarterOnly:
+		mode = "starterOnly"
+	}
+	return fmt.Errorf("%w: runs must be owned by the goal's managers; this agent's session-owner policy (%s) would override them", ErrDenied, mode)
+}

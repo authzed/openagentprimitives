@@ -713,6 +713,65 @@ spec:
                   - origin
                   type: object
                 type: array
+              delegatedUsage:
+                description: |-
+                  DelegatedUsage is what this goal run's finished children spent, one
+                  entry per SubagentRequest, written by the SubagentRequest controller
+                  when the child finishes (whether or not the run was still waiting on
+                  it). The runner counts the sum against the run's approved limits on
+                  every budget check; status.progress stays the run's own usage. Keyed
+                  by request, so writing a charge again is a no-op rather than a second
+                  charge. Empty for an ordinary session.
+                items:
+                  description: |-
+                    DelegatedUsageCharge is one finished child's usage, charged to the goal
+                    run that delegated to it.
+                  properties:
+                    request:
+                      description: Request is the SubagentRequest that started the
+                        child.
+                      type: string
+                    usage:
+                      description: Usage is the child's turns and tokens when it finished.
+                      properties:
+                        cacheCreationTokens:
+                          description: CacheCreationTokens is cumulative cache-write
+                            tokens (priced ~1.25x input).
+                          format: int64
+                          type: integer
+                        cacheReadTokens:
+                          description: CacheReadTokens is cumulative cache-read tokens
+                            (priced ~0.1x input).
+                          format: int64
+                          type: integer
+                        inputTokens:
+                          description: InputTokens is cumulative prompt tokens sent
+                            to the provider.
+                          format: int64
+                          type: integer
+                        outputTokens:
+                          description: OutputTokens is cumulative completion tokens
+                            returned by the provider.
+                          format: int64
+                          type: integer
+                        toolCallCount:
+                          description: ToolCallCount is how many tool calls the agent
+                            has issued.
+                          format: int32
+                          type: integer
+                        turnCount:
+                          description: TurnCount is how many agent turns have completed.
+                          format: int32
+                          type: integer
+                      type: object
+                  required:
+                  - request
+                  - usage
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - request
+                x-kubernetes-list-type: map
               effectiveIdentityMode:
                 description: |-
                   EffectiveIdentityMode is the RESOLVED identity mode (agent|userPassthrough).

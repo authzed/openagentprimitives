@@ -412,6 +412,13 @@ spec:
                   - tagID
                   type: object
                 type: array
+              chargedToParent:
+                description: |-
+                  ChargedToParent is set once the child's usage has been charged to the
+                  goal run that delegated it (an entry in the run's
+                  status.delegatedUsage). Set once and never cleared; false for an
+                  ordinary session's child, which is never charged.
+                type: boolean
               childRef:
                 description: ChildRef names the created child session, empty until
                   it exists.
@@ -429,8 +436,9 @@ spec:
               childUsage:
                 description: |-
                   ChildUsage is what the child had used (turns and tokens) when the request
-                  resolved, copied from its status.progress. The delegating runner charges
-                  it to a goal run's own budget; for an ordinary session it is a record.
+                  resolved, copied from its status.progress. For a goal run's child the
+                  controller charges it to the run (ChargedToParent); for an ordinary
+                  session it is a record.
                 properties:
                   cacheCreationTokens:
                     description: CacheCreationTokens is cumulative cache-write tokens

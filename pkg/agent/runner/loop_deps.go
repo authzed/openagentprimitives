@@ -405,8 +405,12 @@ type Loop struct {
 	// own mutex (see interruptRegistry), so it needs no additional lock here.
 	interrupts interruptRegistry
 
-	// delegated is what this session's finished children spent, charged by
-	// ChargeDelegatedUsage. See delegated_usage.go.
+	// DelegatedUsage reads what this session's finished children have been
+	// charged to it (status.delegatedUsage, written by the SubagentRequest
+	// controller). Set only on a goal run (GoalRunDelegatedUsage); nil
+	// elsewhere, where children are not charged to their parent.
+	DelegatedUsage func(ctx context.Context) (spiceboxv1alpha1.AgentSessionProgress, error)
+	// delegated caches the last DelegatedUsage total. See delegated_usage.go.
 	delegated delegatedUsage
 
 	// budgetStatefulDrain overrides the package BudgetStatefulDrain when

@@ -76,7 +76,6 @@ func (subagentsCapability) OfferWithSections(o OfferContext) ([]tool.Tool, []Pro
 		Poll:           o.Env.SubagentPoll,
 		Send:           o.Env.SubagentSend,
 		ResolveDataTag: o.Env.SubagentResolveDataTag,
-		ChargeUsage:    o.Env.ChargeDelegatedUsage,
 		PollInterval:   2 * time.Second,
 		Timeout:        o.Env.SubagentTimeout,
 	}

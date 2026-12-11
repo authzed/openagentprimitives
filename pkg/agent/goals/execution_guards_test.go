@@ -79,3 +79,29 @@ func TestCheckSkillsCommitPinned(t *testing.T) {
 	}
 	assert.NoError(t, goals.CheckSkillsCommitPinned(&v1.AgentClass{}), "a class with no skills has nothing to pin")
 }
+
+func TestCheckRunsOwnedByManagers(t *testing.T) {
+	cases := []struct {
+		name     string
+		ceiling  *v1.OwnerCeiling
+		wantMode string // "" when the managers own the runs
+	}{
+		{name: "no ceiling: the managers own the runs"},
+		{name: "empty ceiling: the managers own the runs", ceiling: &v1.OwnerCeiling{}},
+		{name: "fixed ceiling: refused, it would own the runs instead", ceiling: &v1.OwnerCeiling{Fixed: "group:admins#member"}, wantMode: "fixed"},
+		{name: "starterOnly ceiling: refused, a run has no starter", ceiling: &v1.OwnerCeiling{StarterOnly: true}, wantMode: "starterOnly"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			class := guardedClass()
+			class.Spec.Authz.OwnerCeiling = tc.ceiling
+			err := goals.CheckRunsOwnedByManagers(class)
+			if tc.wantMode == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, goals.ErrDenied)
+			assert.ErrorContains(t, err, "("+tc.wantMode+") would override")
+		})
+	}
+}

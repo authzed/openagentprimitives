@@ -131,6 +131,36 @@ func TestReconcile_GoalRunDelegation(t *testing.T) {
 			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "IdentityWidens",
 		},
 		{
+			name:   "goal run, child whose ownerCeiling is fixed: Denied/GoalRunChildNotGated (the managers could not own it)",
+			parent: func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
+			child: func(t *testing.T) *v1.AgentClass {
+				ac := gatedChildClass(t, "demo-researcher")
+				ac.Spec.Authz.OwnerCeiling = &v1.OwnerCeiling{Fixed: "group:admins#member"}
+				return ac
+			},
+			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunChildNotGated", wantDeterm: "(fixed) would override",
+		},
+		{
+			name:   "goal run, child whose ownerCeiling is starterOnly: Denied/GoalRunChildNotGated (a run has no starter)",
+			parent: func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
+			child: func(t *testing.T) *v1.AgentClass {
+				ac := gatedChildClass(t, "demo-researcher")
+				ac.Spec.Authz.OwnerCeiling = &v1.OwnerCeiling{StarterOnly: true}
+				return ac
+			},
+			wantPhase: v1.SubagentRequestPhaseDenied, wantReason: "GoalRunChildNotGated", wantDeterm: "(starterOnly) would override",
+		},
+		{
+			name:   "goal run, child with an empty ownerCeiling: Running",
+			parent: func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
+			child: func(t *testing.T) *v1.AgentClass {
+				ac := gatedChildClass(t, "demo-researcher")
+				ac.Spec.Authz.OwnerCeiling = &v1.OwnerCeiling{}
+				return ac
+			},
+			wantPhase: v1.SubagentRequestPhaseRunning,
+		},
+		{
 			name:      "control: an ordinary session still delegates to an ungated child",
 			parent:    func(t *testing.T) *v1.AgentSession { return parentSession(t, "run-1", "demo-lead") },
 			child:     func(t *testing.T) *v1.AgentClass { return childClass(t, "demo-researcher") },
@@ -156,15 +186,22 @@ func TestReconcile_GoalRunDelegation(t *testing.T) {
 			if tc.wantDeterm != "" {
 				assert.Contains(t, got.Status.Determination, tc.wantDeterm)
 			}
+			var sessions v1.AgentSessionList
+			require.NoError(t, c.List(context.Background(), &sessions))
 			if tc.wantPhase == v1.SubagentRequestPhaseDenied {
 				assert.Nil(t, got.Status.ChildRef, "a denied delegation names no child")
+				for _, s := range sessions.Items {
+					assert.NotEqual(t, "req-run-child", s.Name, "a denied delegation creates no child session")
+				}
 			}
 		})
 	}
 }
 
 func TestReconcile_GoalRunChildBudget(t *testing.T) {
-	t.Run("the child starts with what the run has left, and the request records it", func(t *testing.T) {
+	t.Run("the child starts with what the run has left less the run's reserve, and the request records it", func(t *testing.T) {
+		// The reviewer's example: a 10-turn run delegating on its third turn.
+		// The child gets 6 turns, not 7: the run keeps one to report from.
 		run := goalRunSession(t, "run-1", "demo-lead")
 		run.Status.Progress = &v1.AgentSessionProgress{TurnCount: 3, InputTokens: 2000, OutputTokens: 1000}
 		r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"),
@@ -178,15 +215,16 @@ func TestReconcile_GoalRunChildBudget(t *testing.T) {
 		var child v1.AgentSession
 		require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-run-child"}, &child))
 		require.NotNil(t, child.Spec.Budget)
-		assert.Equal(t, int32(7), child.Spec.Budget.MaxTurns)
-		assert.Equal(t, int64(7000), child.Spec.Budget.MaxTokens)
-		assert.LessOrEqual(t, child.Spec.Budget.MaxDuration.Duration, 180*time.Second)
-		assert.Greater(t, child.Spec.Budget.MaxDuration.Duration, 170*time.Second)
+		assert.Equal(t, int32(10-3-1), child.Spec.Budget.MaxTurns, "remaining turns less the one the run keeps")
+		assert.Equal(t, int64(7000-2000), child.Spec.Budget.MaxTokens, "remaining tokens less the 2000-token floor")
+		assert.LessOrEqual(t, child.Spec.Budget.MaxDuration.Duration, 120*time.Second, "remaining run time less the one-minute floor")
+		assert.Greater(t, child.Spec.Budget.MaxDuration.Duration, 110*time.Second)
 		assert.Equal(t, child.Spec.Budget, got.Status.AllottedBudget, "the allotment is recorded for later siblings")
+		assert.Equal(t, "run-1", child.Annotations[v1.AnnotationGoalRunChild], "the child is marked as the run's")
 	})
 	t.Run("a run that has used its limits: Denied/GoalRunBudgetExhausted, no child", func(t *testing.T) {
 		run := goalRunSession(t, "run-1", "demo-lead")
-		run.Status.Progress = &v1.AgentSessionProgress{TurnCount: 10}
+		run.Status.Progress = &v1.AgentSessionProgress{TurnCount: 9} // one left: the run's own reserve
 		r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"),
 			run, request(t, "req-run", "run-1", "demo-researcher"))
 
@@ -196,6 +234,7 @@ func TestReconcile_GoalRunChildBudget(t *testing.T) {
 		require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-run"}, &got))
 		assert.Equal(t, v1.SubagentRequestPhaseDenied, got.Status.Phase)
 		assert.Equal(t, "GoalRunBudgetExhausted", got.Status.FailureReason)
+		assert.Contains(t, got.Status.Determination, "after the reserve the run keeps")
 		assert.Nil(t, got.Status.ChildRef)
 	})
 	t.Run("control: an ordinary session's child gets no budget from its parent", func(t *testing.T) {
@@ -260,6 +299,141 @@ func TestReconcile_GoalRunSiblingAllotmentReadUncached(t *testing.T) {
 	var child v1.AgentSession
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-second-child"}, &child))
 	require.NotNil(t, child.Spec.Budget)
-	assert.Equal(t, int32(4), child.Spec.Budget.MaxTurns, "the first delegation's 6 turns are held back")
-	assert.Equal(t, int64(4000), child.Spec.Budget.MaxTokens)
+	assert.Equal(t, int32(10-6-1), child.Spec.Budget.MaxTurns, "the first delegation's 6 turns are held back, and the run's reserve")
+	assert.Equal(t, int64(10000-6000-2000), child.Spec.Budget.MaxTokens)
+}
+
+// The controller charges a goal run for its finished child, once, whether or
+// not the run was still waiting on it. The runner never charges: it reads the
+// total back from the run's status.delegatedUsage.
+func TestReconcile_GoalRunChildIsChargedOnce(t *testing.T) {
+	usage := v1.AgentSessionProgress{TurnCount: 4, InputTokens: 3000, OutputTokens: 500}
+	succeeded := v1.AgentSessionStatus{Phase: v1.AgentSessionPhaseSucceeded, Result: &v1.AgentResult{Summary: "done"}, Progress: usage.DeepCopy()}
+	cases := []struct {
+		name        string
+		parent      func(t *testing.T) *v1.AgentSession // nil: the run is gone
+		child       v1.AgentSessionStatus
+		wantPhase   string
+		wantCharges []v1.DelegatedUsageCharge
+		wantMarker  bool
+	}{
+		{
+			name:        "a child that finishes after the run's delegate call timed out: charged once, the request marked",
+			parent:      func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
+			child:       succeeded,
+			wantPhase:   v1.SubagentRequestPhaseSucceeded,
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-u", Usage: usage}},
+			wantMarker:  true,
+		},
+		{
+			name:   "a failed child: charged too, the work was spent either way",
+			parent: func(t *testing.T) *v1.AgentSession { return goalRunSession(t, "run-1", "demo-lead") },
+			child: v1.AgentSessionStatus{Phase: v1.AgentSessionPhaseFailed, FailureReason: "provider timeout",
+				Progress: usage.DeepCopy()},
+			wantPhase:   v1.SubagentRequestPhaseFailed,
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-u", Usage: usage}},
+			wantMarker:  true,
+		},
+		{
+			name: "the operator restarted after charging the run but before marking the request: not charged again",
+			parent: func(t *testing.T) *v1.AgentSession {
+				s := goalRunSession(t, "run-1", "demo-lead")
+				s.Status.DelegatedUsage = []v1.DelegatedUsageCharge{{Request: "req-u", Usage: usage}}
+				return s
+			},
+			child:       succeeded,
+			wantPhase:   v1.SubagentRequestPhaseSucceeded,
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-u", Usage: usage}},
+			wantMarker:  true,
+		},
+		{
+			name: "another child already charged: this one is added beside it",
+			parent: func(t *testing.T) *v1.AgentSession {
+				s := goalRunSession(t, "run-1", "demo-lead")
+				s.Status.DelegatedUsage = []v1.DelegatedUsageCharge{{Request: "req-other", Usage: v1.AgentSessionProgress{TurnCount: 1}}}
+				return s
+			},
+			child:     succeeded,
+			wantPhase: v1.SubagentRequestPhaseSucceeded,
+			wantCharges: []v1.DelegatedUsageCharge{
+				{Request: "req-other", Usage: v1.AgentSessionProgress{TurnCount: 1}},
+				{Request: "req-u", Usage: usage},
+			},
+			wantMarker: true,
+		},
+		{
+			name:      "an ordinary session's child: not charged, not marked",
+			parent:    func(t *testing.T) *v1.AgentSession { return parentSession(t, "run-1", "demo-lead") },
+			child:     succeeded,
+			wantPhase: v1.SubagentRequestPhaseSucceeded,
+		},
+		{
+			name:      "the run is gone: nothing to charge, the request still resolves",
+			child:     succeeded,
+			wantPhase: v1.SubagentRequestPhaseSucceeded,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []client.Object{requestWithChild(t, "req-u", "run-1", "demo-researcher", "req-u-child"),
+				childSession(t, "req-u-child", "demo-researcher", tc.child)}
+			if tc.parent != nil {
+				objs = append(objs, tc.parent(t))
+			}
+			r, c := newReconciler(t, objs...)
+
+			// Twice: the second pass is a resolved request's reclaim path,
+			// and must not charge again.
+			reconcileOnce(t, r, "req-u")
+			reconcileOnce(t, r, "req-u")
+
+			var got v1.SubagentRequest
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-u"}, &got))
+			assert.Equal(t, tc.wantPhase, got.Status.Phase)
+			assert.Equal(t, tc.wantMarker, got.Status.ChargedToParent)
+			if tc.parent == nil {
+				return
+			}
+			var run v1.AgentSession
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "run-1"}, &run))
+			assert.Equal(t, tc.wantCharges, run.Status.DelegatedUsage)
+		})
+	}
+}
+
+// Two delegations made in one turn, where the first child finishes before the
+// second request is reconciled. The second child's share counts the first
+// child's real usage once (from the run's charge), not its allotment, and
+// not the whole remainder as though the first had spent nothing.
+func TestReconcile_GoalRunTwoDelegationsInOneTurn(t *testing.T) {
+	run := goalRunSession(t, "run-1", "demo-lead")
+	run.Status.Progress = &v1.AgentSessionProgress{TurnCount: 3}
+	r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"), run,
+		request(t, "req-a", "run-1", "demo-researcher"), request(t, "req-b", "run-1", "demo-researcher"))
+	ctx := context.Background()
+
+	reconcileOnce(t, r, "req-a")
+	var childA v1.AgentSession
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "req-a-child"}, &childA))
+	require.NotNil(t, childA.Spec.Budget)
+	require.Equal(t, int32(10-3-1), childA.Spec.Budget.MaxTurns)
+
+	// The first child finishes having used 2 turns and 1500 tokens, and its
+	// request is resolved (and the run charged) before the second is read.
+	childA.Status = v1.AgentSessionStatus{Phase: v1.AgentSessionPhaseSucceeded, Result: &v1.AgentResult{Summary: "done"},
+		Progress: &v1.AgentSessionProgress{TurnCount: 2, InputTokens: 1000, OutputTokens: 500}}
+	require.NoError(t, c.Status().Update(ctx, &childA))
+	reconcileOnce(t, r, "req-a")
+
+	reconcileOnce(t, r, "req-b")
+
+	var childB v1.AgentSession
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "req-b-child"}, &childB))
+	require.NotNil(t, childB.Spec.Budget)
+	assert.Equal(t, int32(10-3-2-1), childB.Spec.Budget.MaxTurns, "the first child's 2 turns counted once")
+	assert.Equal(t, int64(10000-1500-2000), childB.Spec.Budget.MaxTokens, "the first child's 1500 tokens counted once")
+	var got v1.AgentSession
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "run-1"}, &got))
+	assert.Len(t, got.Status.DelegatedUsage, 1, "the first child is charged once")
+	assert.Equal(t, int32(3), got.Status.Progress.TurnCount, "the run's own usage is left alone")
 }
