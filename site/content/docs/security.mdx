@@ -61,7 +61,8 @@ through its main pre-call gates in a fixed order that operators cannot rearrange
    keeps failing. See [Tool containment](/docs/security-tool-containment) and
    [Audit & response](/docs/security-audit-response).
 2. **Content guard on the arguments**, if a settings tier configures one. It can block the call or ask a
-   person. Right after it, a sandbox call whose subcommand the toolspec excludes is refused. See
+   person. Right after it, a sandbox call whose subcommand the toolspec excludes is always refused, whether or
+   not a guard is configured. See
    [Tool containment](/docs/security-tool-containment).
 3. **Plan gate**, if the class turns it on. The call’s permission must be in the active, approved phase. A call outside it is
    refused or, if the agent gives a reason, raises a card for a person. See
@@ -71,8 +72,9 @@ through its main pre-call gates in a fixed order that operators cannot rearrange
    `readonly` or `readwrite` call can ask a person to approve. See
    [Authorization](/docs/security-authorization).
 
-The same pipeline runs two more gates when a class turns them on. The trifecta gate refuses a call that
-changes state when the session already holds untrusted input and sensitive access. Session scope runs after
+The same pipeline runs two more gates when a class turns them on. The [trifecta gate](/docs/security-plans-gates#trifecta), in
+enforcing mode, refuses a call that changes state when the session already holds untrusted input and sensitive
+access. Session scope runs after
 authorization and enforces a narrowed scope for the session.
 
 A CLI tool then becomes a ToolCall. The operator validates it against the toolspec, resolves only the

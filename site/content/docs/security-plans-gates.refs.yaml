@@ -155,3 +155,54 @@ refs:
       authority, recorded and bound without a new card."
     file: pkg/authz/hooks/plangate.go
     lines: 376-420
+  - id: trifecta-legs
+    claim:
+      "Leg A: a bound input carries untrusted content. Leg B: a bound input's
+      readers are narrower than the child's audience. Leg C: readwrite or
+      external; readonly is excluded. Transcript content is not a leg."
+    file: pkg/authz/trifecta/legs.go
+    lines: 20-46
+  - id: trifecta-no-bound-inputs
+    claim:
+      "With nothing bound, legs A and B are false; leg B holds when someone in
+      the child's audience is not among a tag's readers."
+    symbol: pkg/authz/trifecta/legs.go#Derive
+  - id: trifecta-only-three
+    claim: "Only all three legs refuse; every pair is permitted."
+    symbol: pkg/authz/trifecta/evaluate.go#Evaluate
+  - id: trifecta-bound-tags
+    claim: "The standing legs are read from the data-slot grants bound onto this session."
+    file: internal/cmd/runner/main.go
+    lines: 2701-2711
+  - id: trifecta-call-impact
+    claim: "Leg C is decided from the call in front of the gate, readwrite or external; an unresolvable tool is an error."
+    symbol: pkg/agent/runner/trifecta_legs.go#Loop.trifectaCallImpact
+  - id: trifecta-hook
+    claim:
+      "The hook checks the closure-denied flag first and refuses on it in any
+      installed mode; otherwise logging records the verdict and allows, enforcing
+      refuses three legs, and an unresolvable leg refuses only when enforcing."
+    symbol: pkg/authz/hooks/trifecta.go#Trifecta.Eval
+  - id: trifecta-mode
+    claim:
+      "authz.trifecta.mode is its own setting (disabled, logging, enforcing),
+      not derived from toolCalls.mode, with no default."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#TrifectaConfig
+  - id: trifecta-mode-read
+    claim: "The runner reads the trifecta mode from the class, not from toolCalls.mode."
+    file: internal/cmd/runner/main.go
+    lines: 2693-2696
+  - id: trifecta-not-installed-disabled
+    claim: "With the mode empty or disabled the trifecta hook is not registered at all."
+    file: pkg/agent/runner/hooks_dataplane.go
+    lines: 136-142
+  - id: closure-denied-source
+    claim:
+      "The operator stamps closureDenied on every member of a delegation closure
+      when a session in it has a denied information-leakage decision."
+    file: internal/cmd/operator/closure_denial_stamp.go
+    lines: 16-28
+  - id: closure-denied-stamped-on-tree
+    claim: "The stamp is written to the root and every descendant."
+    file: pkg/authz/plangate/hold/closure_denial_stamp.go
+    lines: 95-110

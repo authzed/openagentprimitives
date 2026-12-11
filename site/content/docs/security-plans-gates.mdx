@@ -81,6 +81,18 @@ owners of the resources they name.** The approver’s own access matters only fo
 instance. For a `session-only` type, a git repository among them, any session approver’s yes writes the grant.
 Like the single-call card, a plan card is withdrawn and counts as a no after `authz.approvalTimeout`.
 
+<h3 id="trifecta">The trifecta gate refuses a delegation that has all three</h3>
+
+A child session can be handed data by the agent that delegated to it. **The trifecta gate refuses a
+`readwrite` or `external` call when the data bound into the session both carries untrusted content and
+includes something that someone who can read this session may not.** Any two of the three are allowed, and a
+`readonly` call never completes the set. The gate has its own mode, `authz.trifecta.mode`: `disabled` when
+unset, `logging` to record each verdict and let the call run, or `enforcing` to refuse. It does not follow
+`toolCalls.mode`, so turning per-call authorization off leaves it running. While the gate is on, in either
+mode, it also refuses every call from a delegation tree in which someone has had an information-leakage
+approval denied, so a parent cannot route around a refusal by delegating to another child. In `enforcing`
+mode, a leg it cannot establish refuses the call.
+
 ## What it doesn't cover
 
 - **The plan gate is off by default.** `authz.planGate.mode` defaults to `disabled`. A settings tier can set
@@ -97,6 +109,10 @@ Like the single-call card, a plan card is withdrawn and counts as a no after `au
 - **The single-call What is a model’s summary.** It does not see the agent’s reasoning, but it summarizes
   arguments the agent wrote, and a summary can be wrong.
 - **A phase approval does not expire.** Only the grants it wrote do.
+- **The trifecta gate is off by default, and sees only bound data.** Untrusted text in the session’s own
+  transcript is not a leg. With `authz.trifecta.mode` unset or `disabled`, the gate is not installed, so
+  nothing refuses calls from a delegation tree after a denied information-leakage approval: the operator
+  still marks the tree, but only the gate reads the mark.
 - **Authority, not intent.** An approved plan bounds what the agent may do. Nothing checks that the work still
   serves the task. See [Known gaps](/docs/security-limits#gaps).
 
