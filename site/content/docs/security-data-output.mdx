@@ -40,22 +40,22 @@ belongs to.
 
 ### A reply is measured against who will read it
 
-Information-leakage gating is set per class. **It is off unless the class sets `authz.informationLeakage`,
-whose mode then defaults to `enforcing`.** When it is on, a tool that declares what it reads gets a view check
-for the person asking and records the resource as read. A tool that declares nothing is recorded with the
-session’s own participants as its audience. Before `respond_to_user` publishes, the gate asks the channel kind who
-will see the message and asks SpiceDB who may view every resource the session has read. **If anyone in the
-audience is outside that set, the reply is held.** In `enforcing` mode the gate raises an approval card, sent
-privately to the data’s owners. An approval lets that audience see that resource for ten minutes by default, and
-a denial is remembered for the rest of the session. A gate in `enforcing` mode that cannot reach an answer blocks
-the reply. `logging` records the would-be leak and sends the reply.
+Information-leakage gating is set per class. **It is off unless the class sets `authz.informationLeakage`, whose
+mode then defaults to `enforcing`.** When it is on, a tool that declares what it reads gets a view check for the
+person asking and records the resource as read. A tool that declares nothing is recorded with the session’s own
+participants as its audience. Before `respond_to_user` publishes, the gate asks the channel kind who will see the
+message and asks SpiceDB who may view every resource the session has read. **If anyone in the audience is outside
+that set, the reply is held.** In `enforcing` mode the gate raises an approval card, sent privately to the data’s
+owners or, for data that belongs only to the session, its approvers. An approval lets that audience see that
+resource for ten minutes by default, and a denial is remembered for the rest of the session. A gate in `enforcing`
+mode that cannot reach an answer blocks the reply. `logging` records the would-be leak and sends the reply.
 
 Rich blocks in a reply are measured as text, and a reply with attachments is held to the session-wide check. In
-`enforcing` mode, a `record_observation` write into a memory pool whose readers go beyond what the session read is
-refused, with no card. With the class capability `fine_grained_info_leakage`, data carries per-datum tags, which
-can let through a reply the session-wide check would hold, and the gate also measures a state-changing tool call
-whose target resource it can resolve. Replies also pass the content inspectors described in
-[Tool containment](/docs/security-tool-containment).
+`enforcing` mode, a `record_observation` write into a memory pool whose readers include anyone who may not see what
+the session read is refused, with no card. With the class capability `fine_grained_info_leakage`, data carries
+per-datum tags, which can let through a reply the session-wide check would hold, and the gate also measures a
+state-changing tool call whose target resource it can resolve. Replies also pass any content inspectors a settings
+tier enables, described in [Tool containment](/docs/security-tool-containment).
 
 ### Artifacts render inert
 
@@ -63,8 +63,8 @@ The agent can choose four renderers: `html`, `css`, `svg` and `image`. **HTML is
 sanitizer and gets a Content-Security-Policy baked into the document**: scripts, event handlers, `iframe`,
 `object`, `embed` and inline `<svg>` are stripped, and the policy sets `default-src 'none'`, blocks form
 submission, and sandboxes the page without scripts. An SVG that fails its allowlist is replaced with an empty
-image, and SVG is never served as a page of its own. PNG, JPEG and GIF are decoded and re-encoded; other image
-formats are refused.
+image, and SVG is never a standalone artifact; it ships only inside another one. PNG, JPEG and GIF are decoded and
+re-encoded; other image formats are refused.
 
 A live view is served from a separate sandbox origin that never sees the session cookie, under a short-lived
 token, inside a frame that does not allow scripts. **If the sandbox origin is unset or is not an http(s) origin,
@@ -93,7 +93,10 @@ MCP tool’s arguments marked sensitive are redacted on approval cards.
 - **Leakage gating is off by default, and measures reads, not words.** Once the session has read a resource,
   every later reply is held to it, whether or not the reply repeats it. Without `fine_grained_info_leakage`, tool
   calls are not measured at all, and with it a call to a system OAP does not model as a resource is not measured
-  either. Network egress control is L3/L4 only: see [Known gaps](/docs/security-limits#gaps).
+  either. A class can also pass replies on a channel kind that cannot name its audience
+  (`onUnsupportedChannel: logOnly` or `bypass`), and a single-user channel skips the check unless
+  `singleUserBypass` is turned off. Network egress control is L3/L4 only: see
+  [Known gaps](/docs/security-limits#gaps).
 - **A live view bypasses the leakage gate.** Who may open an artifact is decided by the artifact’s own view
   permission, and a class that sets `authz.session.artifactVisibility: organization` opens every artifact its
   sessions make to any signed-in user.
