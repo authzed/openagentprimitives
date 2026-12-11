@@ -727,16 +727,32 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	// than only that it did not happen in time, and so its advice follows the
 	// reason the controller gave rather than a guess at the usual one.
 	lastSeen, lastReason := "the endpoint was never read", ""
+	// Each read gets the wait's deadline plus one poll interval, not the wait's
+	// own context. client-go's rate limiter refuses a request whose wait would
+	// run past its context's deadline, and does so BEFORE that deadline with a
+	// plain error rather than a context one; under the wait's own context, a
+	// read late in the wait came back as that error instead of as the timeout
+	// it was. The grace keeps the read bounded, so the hang the bound prevents
+	// stays prevented.
+	readDeadline := time.Now().Add(timeout + publicEndpointPollInterval)
 	pollErr := wait.PollUntilContextTimeout(ctx, publicEndpointPollInterval, timeout, true,
-		func(ctx context.Context) (bool, error) {
+		func(pollCtx context.Context) (bool, error) {
+			readCtx, cancel := context.WithDeadline(ctx, readDeadline)
+			defer cancel()
 			var pe v1alpha1.PublicEndpoint
-			if err := c.Get(ctx, types.NamespacedName{Name: WebdName}, &pe); err != nil {
+			if err := c.Get(readCtx, types.NamespacedName{Name: WebdName}, &pe); err != nil {
 				if apierrors.IsNotFound(err) {
 					// Deleted from under us between the create and this read.
 					// Keep polling and let the bound speak: something else is
 					// writing this cluster, and a hard failure here would name
 					// the wrong cause.
 					lastSeen, lastReason = "the endpoint is no longer on the cluster", ""
+					return false, nil
+				}
+				if pollCtx.Err() != nil {
+					// The wait ran out while this read was in flight, so it
+					// ended because of the bound: report the timeout, with what
+					// the last completed read saw.
 					return false, nil
 				}
 				return false, fmt.Errorf("get PublicEndpoint %s: %w", WebdName, err)

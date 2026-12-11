@@ -3,6 +3,7 @@ package publicendpoint
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -1150,6 +1151,87 @@ func TestAwaitWebdReady_TimesOutSayingWhatTheEndpointWasLeftDoing(t *testing.T) 
 			}
 			for _, unwanted := range tc.notContains {
 				assert.NotContains(t, err.Error(), unwanted)
+			}
+		})
+	}
+}
+
+// rateLimiterRefusal is the error client-go's request rate limiter returns
+// when its wait would run past the context's deadline: plain text, not a
+// context error, and returned BEFORE that deadline has passed.
+var rateLimiterRefusal = fmt.Errorf("client rate limiter Wait returned an error: %w",
+	errors.New("rate: Wait(n=1) would exceed context deadline"))
+
+// TestAwaitWebdReady_AReadCutShortByTheBoundIsATimeout. A read that fails only
+// because the wait is running out is the bound speaking, so the caller gets the
+// same refusal as an ordinary expiry — what the endpoint was left doing and what
+// to do next — not a client error about rate limiting. A read that fails for
+// any other reason is still reported as itself.
+func TestAwaitWebdReady_AReadCutShortByTheBoundIsATimeout(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	cases := []struct {
+		name        string
+		get         func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
+		wantTimeout bool
+		contains    []string
+	}{
+		{
+			name: "the rate limiter refuses a read near the end of the wait: timeout refusal naming the endpoint's state",
+			get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				// The limiter refuses whenever its wait would pass the
+				// deadline, however far off that deadline still is.
+				if dl, ok := ctx.Deadline(); ok && time.Until(dl) < time.Second {
+					return rateLimiterRefusal
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			wantTimeout: true,
+			contains:    []string{v1alpha1.ReasonPublicEndpointTunnelFailed, "fixture provider refusal"},
+		},
+		{
+			name: "a read is still in flight when the wait runs out: timeout refusal, not the read's error",
+			get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				<-ctx.Done()
+				return rateLimiterRefusal
+			},
+			wantTimeout: true,
+			contains:    []string{"the endpoint was never read"},
+		},
+		{
+			name: "the apiserver fails the read: that error, not a timeout",
+			get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return apierrors.NewInternalError(errors.New("fixture apiserver failure"))
+			},
+			contains: []string{"get PublicEndpoint " + WebdName, "fixture apiserver failure"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pe := &v1alpha1.PublicEndpoint{
+				ObjectMeta: metav1.ObjectMeta{Name: WebdName},
+				Status: v1alpha1.PublicEndpointStatus{
+					Phase: v1alpha1.PublicEndpointPhaseFailed,
+					Conditions: []metav1.Condition{{
+						Type: v1alpha1.PublicEndpointConditionReady, Status: metav1.ConditionFalse,
+						Reason:  v1alpha1.ReasonPublicEndpointTunnelFailed,
+						Message: "open ngrok tunnel to webd: fixture provider refusal",
+					}},
+				},
+			}
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(pe).
+				WithInterceptorFuncs(interceptor.Funcs{Get: tc.get}).Build()
+
+			err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, timeout, true)
+
+			require.Error(t, err)
+			if tc.wantTimeout {
+				assert.Contains(t, err.Error(), "did not publish a URL within")
+				assert.NotContains(t, err.Error(), "rate limiter")
+			} else {
+				assert.NotContains(t, err.Error(), "did not publish a URL within")
+			}
+			for _, want := range tc.contains {
+				assert.Contains(t, err.Error(), want)
 			}
 		})
 	}
