@@ -28,6 +28,11 @@ export const DIAGRAM_META = {
     description:
       "Left to right, one sandbox tool call. The model proposes a call. Inside the runner pod it passes the pre-call gates: the circuit breaker, content inspection of the arguments when a settings tier enables it, the plan gate and the authorization check. The operator then validates the call against the toolspec and sends it to the sandbox pod as an argv array, never a shell string. The sandbox pod runs the tool as a non-root user, with a read-only root filesystem and no Kubernetes API token. Anything the tool sends out leaves through the sandbox's NetworkPolicy, which allows nothing in mode none, or DNS plus ports 443 and 80 in mode allowlist. The result comes back into the runner pod, where a configured content guard inspects it, and is wrapped in a marker with a fresh random nonce before the model reads it. MCP and sidecar tools skip the operator and the sandbox: the runner validates their JSON arguments and calls the server directly.",
   },
+  "security-audit-chain": {
+    title: "A signed chain, checked against witnessed keys",
+    description:
+      "Top, three entries from one publisher in one session's scope, left to right: seq 1, seq 2 and seq 3. Each carries its sequence number, a prevHash that is the digest of the entry before it (none for seq 1), its content and header, and an Ed25519 signature over all of that, so each entry points back at the one before. Bottom left, the trust roots: the session's public key on AgentSession.status, the platform components' public keys in a ConfigMap, and the chain heads the operator writes to status when the session completes. Bottom right, oap audit verify reads the stored entries and the trust roots and names what each kind of tampering looks like: an edited entry fails its signature, an entry from an unregistered key is an unknown key, a deleted entry leaves a gap, two entries at one sequence number are a fork, and a tail cut after completion falls short of the recorded head. The session, channelsd, authzd and the operator each keep their own chain.",
+  },
 } as const satisfies Record<string, { title: string; description: string }>;
 
 export type DiagramName = keyof typeof DIAGRAM_META;
