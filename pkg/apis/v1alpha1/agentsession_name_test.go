@@ -164,6 +164,15 @@ func TestDelegatedChildName(t *testing.T) {
 	prefix := "subreq-" + strings.Repeat("p", 44)
 	assert.NotEqual(t, DelegatedChildName(prefix+"-aaaaa"), DelegatedChildName(prefix+"-bbbbb"),
 		"two requests sharing the kept prefix must not share a child")
+
+	// Not injective, and documented here so nobody relies on it being so: a
+	// shortened name is itself the plain child name of a shorter request. The
+	// SubagentRequest controller is what keeps one request from adopting the
+	// other's child (it checks the controller owner reference).
+	longRequest := "subreq-" + strings.Repeat("p", 44) + "-ab12c"
+	shortRequest := "subreq-pppppppppppppppppppppppppppppppp-31d2d8f7"
+	assert.Equal(t, shortRequest+"-child", DelegatedChildName(longRequest))
+	assert.Equal(t, shortRequest+"-child", DelegatedChildName(shortRequest))
 }
 
 // A restart marker written by a channelsd on an older release names its child

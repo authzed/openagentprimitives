@@ -776,3 +776,81 @@ func TestEnvtest_RestartMarkerFromAnOlderChannelsdGetsAFittingChild(t *testing.T
 	require.NoError(t, err)
 	assert.NotEmpty(t, childTurns, "the child's memory is seeded under its real name")
 }
+
+// TestEnvtest_RestartChildNameHeldByAnUnrelatedSessionIsRefused covers the
+// restart side of a shortened name not being unique: the name a parent's
+// continuation must have can already be held by a session that is not a fork
+// of that parent. Without a check, the restart would take that session as its
+// own child (the create's AlreadyExists reads as an earlier pass of the same
+// restart) and point the parent's supersededBy, grants and workspace restore
+// at it. It is refused instead, the unrelated session is left alone, and the
+// marker is cleared so the thread is not wedged.
+func TestEnvtest_RestartChildNameHeldByAnUnrelatedSessionIsRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(memory.WithSystemApproval(context.Background(), "test"), 60*time.Second)
+	defer cancel()
+
+	env := testenv.Shared(t)
+	ns := "default"
+	parentName := "held-parent-" + strings.Repeat("h", 38) // 50 bytes
+	const suffix = "-fkdef456"
+	target := spiceboxv1alpha1.RestartChildName(parentName, suffix)
+
+	unrelated := &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: target, Namespace: ns},
+		Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo-held", ForkedFrom: "some-other-session",
+			Prompt: spiceboxv1alpha1.PromptSource{Inline: "unrelated"}},
+	}
+	require.NoError(t, env.Client.Create(ctx, unrelated))
+
+	parent := &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: parentName, Namespace: ns,
+			Annotations: map[string]string{spiceboxv1alpha1.AnnotationStartedByCanonicalID: "user:alice"},
+		},
+		Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo-held", Prompt: spiceboxv1alpha1.PromptSource{Inline: "hi"}},
+	}
+	require.NoError(t, env.Client.Create(ctx, parent))
+	require.NoError(t, env.Client.Create(ctx, ungatedClass(ns, "demo-held")))
+	parent.Status = spiceboxv1alpha1.AgentSessionStatus{
+		Phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded,
+		PendingRestart: &spiceboxv1alpha1.PendingRestart{
+			CutTurnIndex: 1, NewUserText: "edited!", TriggeredBy: "user:alice",
+			RequestedAt: metav1.NewTime(time.Unix(1, 0)), TargetSessionName: target,
+		},
+	}
+	armSignedRestart(t, parent)
+	require.NoError(t, env.Client.Status().Update(ctx, parent))
+
+	mem := memory.NewLocal(inmem.NewBackend())
+	g := &fakeGranter{}
+	r := &agentsession.Reconciler{
+		Client:            env.Client,
+		RestartMemory:     mem,
+		Snapshotter:       &recordingSnap{},
+		AuthzGranter:      g,
+		ForkChecker:       fakeForkChecker{allow: true},
+		DeniedLister:      fakeDeniedLister{},
+		ForkNoticePublish: func(_ context.Context, _, _, _, _ string) error { return nil },
+		PublisherKeys:     testMarkerKeys,
+	}
+
+	_, _, err := r.ReconcileRestart(ctx, parent)
+	require.NoError(t, err, "a refusal is a verdict, not an error to retry forever")
+
+	var updatedParent spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: parentName}, &updatedParent))
+	assert.Empty(t, updatedParent.Status.SupersededBy, "the parent must not point at a session that is not its fork")
+	assert.Nil(t, updatedParent.Status.PendingRestart, "the marker is cleared so the thread is not wedged")
+	denied := false
+	for _, cond := range updatedParent.Status.Conditions {
+		if cond.Type == spiceboxv1alpha1.AgentSessionConditionRestartDenied {
+			denied = cond.Status == metav1.ConditionTrue && cond.Reason == spiceboxv1alpha1.ReasonRestartTargetConflict
+		}
+	}
+	assert.True(t, denied, "RestartDenied=True/RestartTargetConflict must be recorded")
+
+	var still spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: target}, &still))
+	assert.Equal(t, "some-other-session", still.Spec.ForkedFrom, "the unrelated session is left as it was")
+	assert.Empty(t, g.startedBy, "no grant may be written for the unrelated session")
+}

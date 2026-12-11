@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -238,7 +239,7 @@ func TestBuildChild_Closure_StampsChildWithParentsDelegationRoot(t *testing.T) {
 
 	// root is unused by buildChild for single_turn (sr carries no mode, so
 	// EffectiveMode() is single_turn); passing parent stands in for it.
-	child := r.buildChild(sr, parent, parent)
+	child := r.buildChild(sr, parent, parent, childName(sr))
 
 	require.NotNil(t, child.Labels, "buildChild must stamp the delegation-root label")
 	assert.Equal(t, "demo-root", child.Labels[v1.LabelDelegationRoot],
@@ -270,7 +271,7 @@ func TestBuildChild_StaysTiedToItsParentAtTheLongestNames(t *testing.T) {
 				sr.Spec.Mode = mode
 				parent := parentSession(t, tc.parentName, "demo-lead")
 
-				child := r.buildChild(sr, parent, parent)
+				child := r.buildChild(sr, parent, parent, childName(sr))
 
 				assert.LessOrEqual(t, len(child.Name), v1.AgentSessionNameMaxLength)
 				assert.Empty(t, validation.IsDNS1123Label(child.Name), "child name %q must be a DNS label", child.Name)
@@ -1244,4 +1245,103 @@ func TestPinRefusalDetermination_CoversEveryRefusal(t *testing.T) {
 	assert.Contains(t,
 		pinRefusalDetermination(v1.SubagentPinVerdict{Refusal: v1.SubagentPinRefusalRequired}, "demo-lead", "demo-coder", true),
 		"spec.subagentSelector", "a class reached only through the selector is told so")
+}
+
+// A shortened child name (an older runner's long request) is itself the plain
+// child name of a shorter request, so a session already under the name is
+// not proof that it is this request's child. The controller adopts it only
+// when this request is its controller owner: a child another request owns is
+// never linked, lineaged, given a plan root or rolled back, and the request
+// is refused saying why. The request's own child (a retry after a failed
+// status write), and one an older operator created under the full
+// "<request>-child" before the limit was lowered, are adopted as before.
+func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
+	longRequest := "subreq-" + strings.Repeat("p", 44) + "-ab12c"      // 57 bytes, an older runner's
+	shortRequest := "subreq-pppppppppppppppppppppppppppppppp-31d2d8f7" // 48 bytes, a current one
+	require.Equal(t, v1.DelegatedChildName(longRequest), shortRequest+"-child", "fixture: the two names collide")
+
+	controlledBy := func(name string, uid types.UID) []metav1.OwnerReference {
+		return []metav1.OwnerReference{{
+			APIVersion: v1.SchemeGroupVersion.String(), Kind: "SubagentRequest",
+			Name: name, UID: uid, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+		}}
+	}
+	existingChild := func(name string, owners []metav1.OwnerReference) *v1.AgentSession {
+		return &v1.AgentSession{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, OwnerReferences: owners},
+			Spec: v1.AgentSessionSpec{Class: "demo-coder", Parent: &v1.NamespacedRef{Namespace: "ns", Name: "victim-parent"},
+				Prompt: v1.PromptSource{Inline: "the victim's task"}},
+			Status: v1.AgentSessionStatus{Phase: v1.AgentSessionPhaseRunning},
+		}
+	}
+	cases := []struct {
+		name      string
+		existing  *v1.AgentSession
+		wantChild string // "" when the request must be refused
+	}{
+		{
+			name:     "child name held by a session another request controls: refused, nothing linked",
+			existing: existingChild(shortRequest+"-child", controlledBy(shortRequest, "uid-victim")),
+		},
+		{
+			name:     "child name held by a session with no controller: refused, nothing linked",
+			existing: existingChild(shortRequest+"-child", nil),
+		},
+		{
+			name:      "the request's own child from an earlier pass: adopted",
+			existing:  existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, "")),
+			wantChild: v1.DelegatedChildName(longRequest),
+		},
+		{
+			name:      "its own child an older operator created under the full <request>-child: resumed, not duplicated",
+			existing:  existingChild(longRequest+"-child", controlledBy(longRequest, "")),
+			wantChild: longRequest + "-child",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fa := &fakeAuthz{}
+			r, c := newReconciler(t,
+				parentClass(t, "demo-lead", "demo-coder"),
+				childClass(t, "demo-coder"),
+				parentSession(t, "demo-parent", "demo-lead"),
+				request(t, longRequest, "demo-parent", "demo-coder"),
+				tc.existing,
+			)
+			r.Authz = fa
+			var planRoots []string
+			r.DeriveChildPlanRoot = func(_ context.Context, _, child authz.SessionRef) error {
+				planRoots = append(planRoots, child.Name)
+				return nil
+			}
+
+			reconcileOnce(t, r, longRequest)
+
+			var got v1.SubagentRequest
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: longRequest}, &got))
+			var sessions v1.AgentSessionList
+			require.NoError(t, c.List(context.Background(), &sessions, client.InNamespace("ns")))
+
+			if tc.wantChild == "" {
+				assert.Equal(t, v1.SubagentRequestPhaseFailed, got.Status.Phase)
+				assert.Equal(t, "ChildNameConflict", got.Status.FailureReason)
+				assert.Nil(t, got.Status.ChildRef, "another request's child must not be linked")
+				assert.Empty(t, fa.lineageWrites, "no lineage may be written onto another request's child")
+				assert.Empty(t, planRoots, "no plan root may be written into another request's child")
+				var victim v1.AgentSession
+				require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(tc.existing), &victim),
+					"the other request's child must be left in place")
+				assert.Equal(t, tc.existing.OwnerReferences, victim.OwnerReferences)
+				assert.Equal(t, "the victim's task", victim.Spec.Prompt.Inline)
+				assert.Len(t, sessions.Items, 2, "no child may be created for the refused request")
+				return
+			}
+			require.Equal(t, v1.SubagentRequestPhaseRunning, got.Status.Phase, "%s", got.Status.FailureReason)
+			require.NotNil(t, got.Status.ChildRef)
+			assert.Equal(t, tc.wantChild, got.Status.ChildRef.Name)
+			require.Len(t, fa.lineageWrites, 1)
+			assert.Equal(t, tc.wantChild, fa.lineageWrites[0].childName)
+			assert.Len(t, sessions.Items, 2, "the parent and the one child; no second child")
+		})
+	}
 }

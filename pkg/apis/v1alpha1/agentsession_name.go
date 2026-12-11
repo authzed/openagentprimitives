@@ -122,8 +122,11 @@ const (
 	DelegatedChildNameSuffix = "-child"
 	// DelegatedInboxNameSuffix is appended to a SubagentRequest's name to name
 	// the `agent` Channel a conversational child talks over. That name is also
-	// stamped on the child as LabelChannelName, so it must fit a label value;
-	// it is the same length as the child's own name, which is held tighter.
+	// stamped on the child as LabelChannelName, so it must fit a label value
+	// (63 bytes). It is always "<request>-inbox", never shortened: for a
+	// request the delegate tool names today that is the length of the child's
+	// name, at most 54; for a request named by an older runner it can reach
+	// 63, while the child's own name is shortened to 54 (DelegatedChildName).
 	DelegatedInboxNameSuffix = "-inbox"
 
 	// subagentRequestNamePrefix starts every delegation's SubagentRequest name.
@@ -173,6 +176,12 @@ func SubagentRequestGenerateName(parentSession string) string {
 // the request's name, so every reconcile of the request computes the same
 // child; the request's status.childRef and the child's controller owner
 // reference are what tie the two together afterwards, never the name.
+//
+// A shortened name is not unique to one request: it is itself the plain child
+// name of some shorter request (a prefix and a hash is a valid request name).
+// So the name alone never makes a session a request's child. The
+// SubagentRequest controller adopts an existing session under this name only
+// when the request is its controller owner, and refuses the request otherwise.
 func DelegatedChildName(request string) string {
 	return boundedname.Shorten(request, AgentSessionNameMaxLength-len(DelegatedChildNameSuffix)) + DelegatedChildNameSuffix
 }

@@ -66,16 +66,48 @@ func EnsureChildSession(ctx context.Context, c client.Client, parent *spiceboxv1
 	if err := c.Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: pr.TargetSessionName}, &fetched); err != nil {
 		return nil, fmt.Errorf("EnsureChildSession: get after create: %w", err)
 	}
+	// An AlreadyExists above is normally this restart's own child from an
+	// earlier pass. It is used only if it is a fork of this parent: a child's
+	// name can be shortened, and a shortened name is not unique to one parent.
+	if !isForkOf(&fetched, parent) {
+		return nil, fmt.Errorf("EnsureChildSession: %w: %s/%s is forked from %q, not %q",
+			errRestartTargetHeld, fetched.Namespace, fetched.Name, fetched.Spec.ForkedFrom, parent.Name)
+	}
 	return &fetched, nil
+}
+
+// errRestartTargetHeld reports that the restart child's name is held by a
+// session that is not a fork of the restarting parent.
+var errRestartTargetHeld = errors.New("restart child name is held by a session that is not a fork of this one")
+
+// isForkOf reports whether child is a fork (restart, continuation or
+// takeover) of parent: BuildChildSession records the parent in
+// spec.forkedFrom on every child it makes, and that is the durable link a
+// child found by name is checked against before it is resumed or adopted.
+func isForkOf(child, parent *spiceboxv1alpha1.AgentSession) bool {
+	return child.Spec.ForkedFrom == parent.Name
+}
+
+// targetConflictBody is what the person who asked for the continuation is
+// told when its child's name is held by an unrelated session.
+const targetConflictBody = "This session couldn't be continued because the name its continuation needs is already in use. Please try again."
+
+// denyRestartTargetConflict refuses the restart because a session that is not
+// a fork of sess holds the child's name. Logged as well as recorded.
+func (r *Reconciler) denyRestartTargetConflict(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, target, heldBy string) (bool, ctrl.Result, error) {
+	log.FromContext(ctx).Info("ReconcileRestart: the child's name is held by a session that is not a fork of this one; refusing rather than adopting it",
+		"session", sess.Namespace+"/"+sess.Name, "child", target, "heldByForkOf", heldBy)
+	return r.denyRestart(ctx, sess, spiceboxv1alpha1.ReasonRestartTargetConflict, targetConflictBody)
 }
 
 // resolveRestartTarget is the name the child of pr is created and found
 // under. Normally the marker's own target (RestartChildNameFromMarker returns
 // a target that fits unchanged). For a marker naming a child past the limit,
-// one exception comes first: if a session already exists under that exact
-// name, an operator on the older release created it under the old limit
-// before it was upgraded mid-restart, and the restart resumes on that child
-// rather than seeding and creating a second one.
+// one exception comes first: if a fork of this parent already exists under
+// that exact name, an operator on the older release created it under the old
+// limit before it was upgraded mid-restart, and the restart resumes on that
+// child rather than seeding and creating a second one. A session under that
+// name that is NOT a fork of this parent is never resumed.
 func (r *Reconciler) resolveRestartTarget(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alpha1.PendingRestart) (string, error) {
 	target := spiceboxv1alpha1.RestartChildNameFromMarker(sess.Name, pr.TargetSessionName)
 	if target == pr.TargetSessionName {
@@ -89,7 +121,7 @@ func (r *Reconciler) resolveRestartTarget(ctx context.Context, sess *spiceboxv1a
 	if err != nil {
 		return "", fmt.Errorf("ReconcileRestart: look up a child under the marker's own name: %w", err)
 	}
-	if existing != nil {
+	if existing != nil && isForkOf(existing, sess) {
 		return pr.TargetSessionName, nil
 	}
 	return target, nil
@@ -634,6 +666,12 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	if err != nil {
 		return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: look up child: %w", err)
 	}
+	// A session already under the child's name is resumed only if it is a
+	// fork of this parent. Anything else would have this restart's grants,
+	// supersededBy link and workspace restore pointed at an unrelated session.
+	if child != nil && !isForkOf(child, sess) {
+		return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, child.Spec.ForkedFrom)
+	}
 	if child == nil {
 		// Step 3: copy memory prefix + new inbox turn into the child scope.
 		if err := CopyMemoryPrefix(ctx, r.RestartMemory, parentScope, childScope, effectiveCut, pr.NewUserText, forkModeFor(takeover)); err != nil {
@@ -672,6 +710,9 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 			if ferr != nil {
 				return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: confirm child absent before sweep: %w", ferr)
 			}
+			if existing != nil && !isForkOf(existing, sess) {
+				return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, existing.Spec.ForkedFrom)
+			}
 			if existing == nil {
 				if err := r.sweepStaleSlotTuples(ctx, sess.Namespace, pr.TargetSessionName); err != nil {
 					return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: sweep child name: %w", err)
@@ -682,6 +723,11 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 		// Step 5: ensure child session exists. Created AFTER its memory is
 		// seeded so a freshly-started runner cannot race the copy above.
 		child, err = EnsureChildSession(ctx, r.Client, sess, pr)
+		if errors.Is(err, errRestartTargetHeld) {
+			log.FromContext(ctx).Info("ReconcileRestart: child create collided with an unrelated session",
+				"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+			return r.denyRestart(ctx, sess, spiceboxv1alpha1.ReasonRestartTargetConflict, targetConflictBody)
+		}
 		if err != nil {
 			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: ensure child: %w", err)
 		}
