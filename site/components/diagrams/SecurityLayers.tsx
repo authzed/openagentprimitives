@@ -13,8 +13,11 @@ const LAYERS = [
 const TOP = 16;
 const BAND_H = 54;
 const GAP = 10;
-const STACK_X = 160;
-const STACK_W = 432;
+const OUTER_X = 140;
+const OUTER_W = 432;
+const PAD = 8;
+const STACK_X = OUTER_X + PAD;
+const STACK_W = OUTER_W - 2 * PAD;
 const MID_Y = TOP + (LAYERS.length * (BAND_H + GAP) - GAP) / 2;
 
 export function SecurityLayers() {
@@ -74,6 +77,15 @@ export function SecurityLayers() {
         x2={STACK_X - 4}
         y2={MID_Y}
         markerEnd="url(#dg-arrow)"
+      />
+
+      <rect
+        className="dg-box dg-box--outline"
+        x={OUTER_X}
+        y={TOP - PAD}
+        width={OUTER_W}
+        height={LAYERS.length * (BAND_H + GAP) - GAP + 2 * PAD}
+        rx="12"
       />
 
       {LAYERS.map(([name, stops], i) => {

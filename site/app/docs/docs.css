@@ -653,6 +653,10 @@ body:has(.doc-app) {
   stroke: var(--doc-border);
   stroke-width: 1.5;
 }
+.dg-box--outline {
+  fill: none;
+  stroke-dasharray: 6 4;
+}
 .dg-box--accent {
   fill: var(--doc-accent-soft);
   stroke: var(--doc-accent);

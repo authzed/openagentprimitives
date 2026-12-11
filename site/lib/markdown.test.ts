@@ -96,6 +96,11 @@ describe("guideToMarkdown", () => {
       `*Diagram — ${DIAGRAM_META["security-layers"].title}.* ${DIAGRAM_META["security-layers"].description}`,
     ],
     [
+      "diagram with an unknown name: dropped (pnpm check rejects it)",
+      'Before.\n\n<Diagram name="nope" />\n\nAfter.',
+      "Before.\n\nAfter.",
+    ],
+    [
       "markdown docs link: made absolute",
       "See [this](/docs/other).",
       `See [this](${SITE}/docs/other).`,
