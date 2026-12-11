@@ -6,7 +6,7 @@ export const DIAGRAM_META = {
   "security-layers": {
     title: "Six layers between the model and the world",
     description:
-      "A stack of six layers, outermost first. Identity decides who the agent acts as. Authorization checks every action against the permission graph. Plans and gates pause high-impact actions for a human. Tool containment limits what a tool can touch. Data and output controls govern what leaves the session. Audit records every decision in a tamper-evident log. The model sits outside the stack: it can only propose.",
+      "A stack of six layers, outermost first. Identity decides whose credentials a session uses, and gives each tool only the ones it names. Authorization checks each tool call that reaches a resource against the permission graph. Plans and gates decide when a person is asked: an external call needs an approval, and with the plan gate on, calls are held to a plan someone approved. Tool containment limits what a tool can run and reach. Data and output controls keep memory reads inside the session's scopes and render artifacts with their scripts disabled. Audit and response keep a signed, append-only record that shows tampering, and revoke a credential, tool or session while it runs. The model sits outside the stack: it can only propose.",
   },
   "security-identity-resolution": {
     title: "From session to tool: one named credential",

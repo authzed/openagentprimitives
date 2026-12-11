@@ -2,12 +2,12 @@
 // docs.css, so the picture follows the light/dark theme. The arrowhead marker
 // below is the pattern for every diagram that draws a directed edge.
 const LAYERS = [
-  ["Identity", "ambient keyrings, impersonation by shared secret"],
-  ["Authorization", "acting on resources the subject can't reach"],
-  ["Plans & gates", "irreversible effects nobody approved"],
-  ["Tool containment", "shell injection, unbounded egress, runaway tools"],
-  ["Data & output", "cross-subject leaks, active content in artifacts"],
-  ["Audit", "silent tampering, unexplained actions"],
+  ["Identity", "tools sharing every credential the process holds"],
+  ["Authorization", "calls on resources the subject can't reach"],
+  ["Plans & gates", "unapproved external calls; calls outside the plan"],
+  ["Tool containment", "unlisted subcommands, shell injection, runaway tools"],
+  ["Data & output", "reads of other sessions' memory, scripts in artifacts"],
+  ["Audit & response", "unnoticed edits to the record, revoked access in use"],
 ] as const;
 
 const TOP = 16;
