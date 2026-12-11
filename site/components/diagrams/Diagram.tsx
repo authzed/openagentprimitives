@@ -4,6 +4,7 @@ import { SecurityAuthzGraph } from "./SecurityAuthzGraph";
 import { SecurityIdentityResolution } from "./SecurityIdentityResolution";
 import { SecurityLayers } from "./SecurityLayers";
 import { SecurityPlanApproval } from "./SecurityPlanApproval";
+import { SecurityToolPod } from "./SecurityToolPod";
 
 // Typed over DiagramName so a meta entry with no drawing fails typecheck.
 export const SVGS: Record<DiagramName, () => JSX.Element> = {
@@ -11,6 +12,7 @@ export const SVGS: Record<DiagramName, () => JSX.Element> = {
   "security-identity-resolution": SecurityIdentityResolution,
   "security-authz-graph": SecurityAuthzGraph,
   "security-plan-approval": SecurityPlanApproval,
+  "security-tool-pod": SecurityToolPod,
 };
 
 function isDiagram(name: string): name is DiagramName {

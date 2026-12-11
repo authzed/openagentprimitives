@@ -23,6 +23,11 @@ export const DIAGRAM_META = {
     description:
       "Top, left to right: the agent proposes a plan of phases, each naming the permissions it needs and the repository it will touch. The plan is frozen and identified by a digest of its authority, not its wording. One of the session's approvers approves it; the plan card goes to the session's approvers, not to the repository's owners. The approval writes a slot grant for repo X that points at this session and expires. Below, later calls are held to the frozen plan: each call must be within the active phase's permissions and allowed on the repository it names. A call on repo X runs with no new prompt. A call with the same permission on repo Y finds no grant there and stops for a person again, unless the requester already holds that permission on Y in their own right, which never counts for an external action. Re-wording the plan keeps its digest; adding a permission, a repository or a larger budget is priced again and, unless it is a read-only phase within the auto-approve budget, asks again.",
   },
+  "security-tool-pod": {
+    title: "Where each check sits on a tool call",
+    description:
+      "Left to right, one sandbox tool call. The model proposes a call. Inside the runner pod it passes the pre-call gates: the circuit breaker, content inspection of the arguments, the plan gate and the authorization check. The operator then validates the call against the toolspec and sends it to the sandbox pod as an argv array, never a shell string. The sandbox pod runs the tool as a non-root user, with a read-only root filesystem and no Kubernetes API token. Anything the tool sends out leaves through the sandbox's NetworkPolicy, which allows nothing in mode none, or DNS plus ports 443 and 80 in mode allowlist. The result comes back into the runner pod, where a content guard inspects it, and is wrapped in a marker with a fresh random nonce before the model reads it. MCP and sidecar tools skip the operator and the sandbox: the runner validates their JSON arguments and calls the server directly.",
+  },
 } as const satisfies Record<string, { title: string; description: string }>;
 
 export type DiagramName = keyof typeof DIAGRAM_META;

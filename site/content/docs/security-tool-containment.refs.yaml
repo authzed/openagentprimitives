@@ -1,0 +1,155 @@
+page: security/security-tool-containment
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: allow-subcommands-closed
+    claim:
+      "allowSubcommands is matched exactly, and an empty list admits nothing;
+      the validator, the sandbox tool and the AgentClass controller all read it
+      through this one predicate."
+    symbol: pkg/tools/toolspec/spec/allow.go#AllowsSubcommand
+  - id: unknown-flag-refused
+    claim:
+      "The declarative parser refuses a subcommand or a long or short flag the
+      toolkit does not declare."
+    file: pkg/tools/toolspec/parser/declarative.go
+    lines: 26-39
+  - id: validator-phases
+    claim:
+      "A call is parsed, then checked for revision, binary version,
+      allowSubcommands, structured rules and CEL constraints, and is allowed
+      only if every phase passes."
+    symbol: pkg/tools/toolspec/validator/validator.go#Check
+  - id: mcp-tool-allowlist
+    claim:
+      "An MCP tool the spec does not list is refused, and any argument outside
+      allowedFields is refused unless the tool sets unconstrainedArgs; an empty
+      allowedFields denies every argument."
+    symbol: pkg/tools/mcp/validator/phases.go#checkAllowedFields
+  - id: toolspec-valid-at-apply
+    claim:
+      "The toolspec controller compiles every constraint, exception and observes
+      CEL expression and checks allowSubcommands against the toolkit before
+      setting Valid."
+    file: pkg/controllers/spiceboxtoolspec/controller.go
+    lines: 63-171
+  - id: toolcall-validates-valid-only
+    claim:
+      "Before exec, the ToolCall controller validates the call against each
+      candidate toolspec, and only Valid=True specs are candidates."
+    file: pkg/controllers/toolcall/toolspec.go
+    lines: 54-231
+  - id: mcp-validated-per-call
+    claim:
+      "The runner validates every MCP call against its spec before sending it."
+    symbol: pkg/agent/tool/mcp/dispatch.go#MCPTool.Execute
+  - id: argv-over-pods-exec
+    claim:
+      "The operator builds the command as the toolkit command plus default args
+      plus the call's args and execs it as an argv array."
+    file: pkg/controllers/toolcall/controller.go
+    lines: 425-447
+  - id: env-loader-no-shell-parse
+    claim:
+      "When a call carries env, a fixed sh -c loader sources a staged file and
+      execs the original argv as positional parameters; only the file path
+      appears in argv."
+    symbol: pkg/tools/exec/remote/env.go#envLoaderArgv
+  - id: sandbox-pod-hardening
+    claim:
+      "The sandbox pod sets no service-account token, no service links, the
+      hardened pod and container security contexts, memory-backed /work and
+      /tmp, an optional runtime class, and shares one process namespace."
+    file: pkg/platform/podspec/builder.go
+    lines: 80-148
+  - id: hardened-contexts
+    claim:
+      "Non-root UID 1000, RuntimeDefault seccomp, no privilege escalation,
+      read-only root filesystem, all capabilities dropped."
+    file: pkg/platform/podspec/security.go
+    lines: 8-33
+  - id: sidecar-no-token
+    claim:
+      "Sidecar containers run non-root and read-only and shadow the
+      service-account token mount, even inside the runner's pod."
+    file: pkg/controllers/agentsession/cosidecar/cosidecar.go
+    lines: 177-227
+  - id: sandbox-netpol-none-default
+    claim:
+      "A sandbox's NetworkPolicy follows its class's network mode, defaulting to
+      none (no egress); pods/exec does not traverse the pod network."
+    file: pkg/controllers/agentsession/netpol.go
+    lines: 268-330
+  - id: guards-off-by-default
+    claim:
+      "Content inspectors are a settings list with ceiling semantics: lower
+      tiers add but cannot remove; nil means no inspection."
+    file: pkg/apis/v1alpha1/settings_common_types.go
+    lines: 117-121
+  - id: meta-tools-inspected
+    claim:
+      "Meta tools that bypass the pipeline get the same args and result
+      inspection through the runner's meta path."
+    symbol: pkg/agent/runner/loop_metainspect.go#Loop.inspectMetaToolCall
+  - id: url-allowlist-default-deny
+    claim:
+      "The URL allowlist applies ordered rules with a default action of deny;
+      the strictest per-URL action wins."
+    file: pkg/authz/contentguard/kinds/urlallowlist/urlallowlist.go
+    lines: 1-31
+  - id: detector-zero-egress
+    claim:
+      "The detector pod's deny-all egress policy is applied even when
+      per-session network policies are disabled."
+    symbol: pkg/controllers/agentsession/netpol.go#Reconciler.ensureDetectorNetworkPolicy
+  - id: inspector-error-blocks
+    claim: "An inspector that returns an error blocks the content."
+    symbol: pkg/authz/contentguard/hook.go#adapter.Eval
+  - id: detector-onerror-warn
+    claim:
+      "When the classifier does not answer, the default onError=warn passes the
+      content and records it as not scanned; onError=block fails closed."
+    file: pkg/authz/contentguard/kinds/promptinjection/promptinjection.go
+    lines: 162-189
+  - id: inspect-cap
+    claim:
+      "Inspection sees at most 32 KiB per call unless the inspector declares it
+      reads whole content, and truncation is recorded."
+    symbol: pkg/authz/contentguard/cap.go#MaxInspectBytes
+  - id: nonce-wrap
+    claim:
+      "Every tool result is wrapped in an untrusted-tool-output (or, when
+      tagged, pt-untrusted) marker with a fresh crypto-random nonce before the
+      model sees it."
+    file: pkg/agent/runner/loop.go
+    lines: 1124-1131
+  - id: nonce-after-content
+    claim:
+      "The nonce is generated after the content is fixed, so the content cannot
+      contain a matching close marker."
+    symbol: pkg/agent/toolenvelope/envelope.go#NewNonce
+  - id: breaker-default-on
+    claim:
+      "The built-in rule turns the breaker on: 5 consecutive failures per tool,
+      10 per origin, a 30-second cool-off capped at 10 minutes, and two
+      consecutive auth failures halt the session."
+    symbol: pkg/authz/toolguard/policy.go#Builtin
+  - id: backoff-doubles
+    claim: "The cool-off doubles with each trip up to the maximum."
+    symbol: pkg/authz/toolguard/state.go#backoff
+  - id: ingress-budget
+    claim:
+      "A result larger than the ingress byte budget is denied and withheld."
+    file: pkg/authz/toolguard/hook_record.go
+    lines: 92-106
+  - id: mcp-manifest-hash
+    claim: "An MCP pin hashes each tool's name, description and input schema."
+    symbol: pkg/authz/pinning/kinds/mcp/manifest.go#CanonicalManifestHash
+  - id: pin-drift-modes
+    claim:
+      "On drift, block withholds the tools, approve escalates each call, warn
+      notes it, and no rule or off only observes."
+    symbol: internal/cmd/runner/pindrift.go#pinDriftAction
+  - id: pinning-mode-seed
+    claim: "oap install seeds a pinning rule only when --pinning-mode is set."
+    file: cmd/oap/internal/installcmd/pinning.go
+    lines: 20-25
