@@ -42,7 +42,7 @@ func (d *gateTestDeps) OperatorURL() string   { return d.operatorURL }
 // fullyConfiguredDeps returns a gateTestDeps that passes every gate.
 func fullyConfiguredDeps(t *testing.T) *gateTestDeps {
 	t.Helper()
-	srv := natstest.RunServer(&server.Options{Port: -1})
+	srv := natstest.RunServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	t.Cleanup(srv.Shutdown)
 	nc, err := nats.Connect(srv.ClientURL())
 	require.NoError(t, err)
