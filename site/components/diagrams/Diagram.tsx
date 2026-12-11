@@ -1,5 +1,6 @@
 import type { JSX } from "react";
 import { DIAGRAM_META, type DiagramName } from "./meta";
+import { SecurityAuthzGraph } from "./SecurityAuthzGraph";
 import { SecurityIdentityResolution } from "./SecurityIdentityResolution";
 import { SecurityLayers } from "./SecurityLayers";
 
@@ -7,6 +8,7 @@ import { SecurityLayers } from "./SecurityLayers";
 export const SVGS: Record<DiagramName, () => JSX.Element> = {
   "security-layers": SecurityLayers,
   "security-identity-resolution": SecurityIdentityResolution,
+  "security-authz-graph": SecurityAuthzGraph,
 };
 
 function isDiagram(name: string): name is DiagramName {

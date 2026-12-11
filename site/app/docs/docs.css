@@ -691,6 +691,9 @@ body:has(.doc-app) {
   stroke: var(--doc-bad);
   stroke-dasharray: 5 4;
 }
+.dg-edge--dashed {
+  stroke-dasharray: 6 4;
+}
 .dg-arrowhead {
   fill: var(--doc-muted);
   stroke: none;

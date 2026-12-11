@@ -13,6 +13,11 @@ export const DIAGRAM_META = {
     description:
       "Four steps, left to right. A session starts with its class's identityMode; the four modes resolve to two, agent or userPassthrough, and for ask and dynamic a human picks which. The token broker then resolves only the named credentials the tool declares, from that identity. The tool, a sandbox exec or an MCP server, receives them as an environment variable or an HTTP header. Below, the contrast: what OAP does not do is hand every secret to the process environment. No process gets the whole keyring; each tool gets only the credentials it names.",
   },
+  "security-authz-graph": {
+    title: "One check per call, against one graph",
+    description:
+      "Top, a few relationships in the SpiceDB graph: user alice can interact with an agent session, and alice is an owner of the repository acme/api. A dashed edge shows the slot grant an owner's approval writes on the repository, pointing at the session, so the session's members pass that check afterward. Bottom, one tool call: a git push to acme/api becomes a SpiceDB check of the write permission on repo:acme/api for user alice. If the graph says yes, the call runs. If it says no, or the check errors, the call does not run; an owner of the repository may approve it, and otherwise it is refused.",
+  },
 } as const satisfies Record<string, { title: string; description: string }>;
 
 export type DiagramName = keyof typeof DIAGRAM_META;
