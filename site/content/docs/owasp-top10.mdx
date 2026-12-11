@@ -1,8 +1,8 @@
 export const meta = {
   title: 'OWASP Agentic Top 10',
-  section: 'Guides',
-  group: 'Security',
-  order: 210,
+  section: 'Security',
+  group: '',
+  order: 380,
   description:
     "How Open Agent Primitives maps against the OWASP Top 10 for Agentic Applications (2026) — what each primitive addresses, and where the gaps are.",
 }
@@ -20,7 +20,8 @@ Across the ten: **4 substantially addressed · 6 partial.**
 
 <Callout kind="note" title="How to read this">
   Each item links back to the concept that addresses it, and each concept's overview links here. "Substantial"
-  means the threat is a design center of OAP; "Partial" means real defenses with named gaps.
+  means the threat is a design center of OAP; "Partial" means real defenses with named gaps. For how the layers
+  fit together, start with [the Security overview](/docs/security).
 </Callout>
 
 <h3 id="asi01">ASI01 — Agent Goal Hijack <Coverage level="partial" /></h3>
@@ -33,7 +34,7 @@ content-guard seam inspects tool I/O, and two inspectors ship: a prompt-injectio
 zero-egress pod) and a URL allowlist. — see [Safe tools](/docs/safe-tools),
 [Content guards & egress](/docs/content-guards-egress), and [Agent definition](/docs/agent-definition).
 
-**Gaps.** No goal-lock or plan-divergence detection; inspection covers tool I/O, not the agent's own replies.
+**Gaps.** No goal-lock or plan-divergence detection.
 
 <h3 id="asi02">ASI02 — Tool Misuse & Exploitation <Coverage level="substantial" /></h3>
 
