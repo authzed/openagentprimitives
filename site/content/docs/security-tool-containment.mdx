@@ -98,9 +98,9 @@ default unless the install set `--pinning-mode`, a change is only recorded.
 - **Tool calls in one session share a sandbox.** They run as one UID with one filesystem and one process
   namespace, so a credential injected into one tool call can be read from `/proc` by another call in the same
   session while that tool runs. In-pod sidecars ride the runner’s network policy. See
-  [Known gaps](/docs/security-limits#gaps).
+  [Known gaps](/docs/security-limits#shared-sandbox).
 - **Content guards are off by default, and the classifier fails open by default.** The classifier sees at most
-  32 KiB of a call, and records when it truncated.
+  32 KiB of a call, and records when it truncated. See [Known gaps](/docs/security-limits#content-guards).
 - **The nonce marks a boundary; it does not enforce one.** A model can still act on injected text. Authorization
   and the plan gate bound what that can reach.
 - **OAP checks what goes into an MCP server, not what the server does.** A tool opted out with

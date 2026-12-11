@@ -72,10 +72,86 @@ refs:
     file: pkg/platform/manifests/channelsd/clusterrole.yaml
     lines: 84-87
   - id: operator-adoptguard
-    claim: "The operator confines its Secret reads in code to adopted objects plus a fixed allowlist, panicking on any other read by default."
+    claim: "The operator confines its Secret reads in code to adopted objects plus a fixed infrastructure allowlist, panicking on any other read in the default panic mode."
     file: internal/cmd/operator/main.go
     lines: 1350-1362
+  - id: secret-guard-mode-default
+    claim: "--secret-guard-mode defaults to panic."
+    file: internal/cmd/operator/main.go
+    lines: 948-949
   - id: separate-pod-sidecar-label
     claim: "Separate-pod sidecar pods carry the same agentsession label as the runner plus a sidecartoolbox label."
     file: pkg/controllers/agentsession/sidecarpod.go
     lines: 271-279
+  - id: shared-sandbox-environ
+    claim: "Every pods/exec lands in the one sandbox container as uid 1000 with a shared process namespace, so a same-session call can read another call's credential from /proc/<pid>/environ; closing it needs a per-call UID or container."
+    file: pkg/tools/exec/remote/env.go
+    lines: 72-101
+  - id: sandbox-share-process-namespace
+    claim: "The sandbox podspec sets ShareProcessNamespace."
+    file: pkg/platform/podspec/builder.go
+    lines: 91-91
+  - id: content-guards-default-off
+    claim: "Content inspectors are default-off (nil means no inspection); lower tiers add inspectors but cannot remove or weaken a higher tier's."
+    file: pkg/apis/v1alpha1/settings_common_types.go
+    lines: 117-121
+  - id: promptinjection-onerror-default
+    claim: "The prompt-injection inspector's onError defaults to warn; block is opt-in."
+    file: pkg/authz/contentguard/kinds/promptinjection/promptinjection.go
+    lines: 102-109
+  - id: promptinjection-fail-open
+    claim: "In warn mode a detector error returns a Pass finding recording that the call was not scanned; in block mode the error blocks."
+    file: pkg/authz/contentguard/kinds/promptinjection/promptinjection.go
+    lines: 172-189
+  - id: memory-entry-filter-needs-caller
+    claim: "The search path's per-entry SpiceDB filter runs only when the request carries a caller."
+    file: pkg/memory/search/searcher.go
+    lines: 149-150
+  - id: memory-authorizer-skips-system
+    claim: "AuthorizeQuery returns entries unfiltered when there is no caller or a system caller."
+    symbol: pkg/memory/spicedbauthorizer/authorizer.go#Authorizer.AuthorizeQuery
+  - id: session-token-no-caller
+    claim: "A session's memory token is registered with an empty caller."
+    file: pkg/controllers/agentsession/memorytoken.go
+    lines: 105-105
+  - id: component-tokens-system-callers
+    claim: "The channelsd, authzd and webd tokens act as system: callers."
+    file: pkg/memory/httpsrv/httpsrv.go
+    lines: 96-98
+  - id: leakage-default-disabled
+    claim: "With no informationLeakage block the gate is disabled."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#InformationLeakagePolicy.ResolvedMode
+  - id: leakage-relaxations
+    claim: "onUnsupportedChannel accepts blockBinding, logOnly or bypass; singleUserBypass lets single-user channels skip the gate."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 2164-2174
+  - id: single-user-bypass-default
+    claim: "singleUserBypass resolves to true when unset."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#InformationLeakagePolicy.ResolvedSingleUserBypass
+  - id: tool-call-egress-finegrained
+    claim: "Tool-call egress is measured per datum only when the fine_grained_info_leakage capability is on."
+    symbol: pkg/authz/hooks/infoleakaudience_finegrained.go#InfoLeakAudience.evalPreToolCall
+  - id: live-view-ungated
+    claim: "artifact_offer_view publishes the live-view offer without consulting the leakage gate."
+    file: pkg/agent/tool/meta/artifact_offer_view.go
+    lines: 97-165
+  - id: secret-output-handle
+    claim: "Only a result carrying a declared SecretOutput is diverted to a handle."
+    symbol: pkg/agent/runner/loop_secretout.go#applySecretOutput
+  - id: secret-value-in-artifact-store
+    claim: "A declared secret is read from the ToolCall's captured stdout or output artifact, so the value is already stored there."
+    symbol: pkg/agent/tool/sandbox/sandbox_tool.go#composeResult
+  - id: chain-heads-at-completion
+    claim: "Chain heads are recorded only once a session reaches a terminal phase."
+    symbol: pkg/controllers/agentsession/controller.go#Reconciler.recordAuditChainHeads
+  - id: component-key-endpoint
+    claim: "A holder of the channelsd or authzd system token may register a key for that component."
+    symbol: pkg/memory/httpsrv/httpsrv.go#handler.handlePublisherKey
+  - id: authz-decision-best-effort
+    claim: "A failed authorization-decision write is logged and the call is not stopped."
+    file: pkg/agent/runner/pipeline_wiring.go
+    lines: 567-570
+  - id: verify-needs-agentsession
+    claim: "oap audit verify fails if it cannot get the AgentSession, whose status holds the trust anchors."
+    file: cmd/oap/internal/auditcmd/verify.go
+    lines: 88-93
