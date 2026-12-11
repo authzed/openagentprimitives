@@ -58,9 +58,10 @@ refs:
     claim:
       "The sandbox pod sets no service-account token, no service links, the
       hardened pod and container security contexts, memory-backed /work and
-      /tmp, an optional runtime class, and shares one process namespace."
+      /tmp, an optional runtime class, and shares one process namespace; private
+      volumes and a shared /workspace PVC are also writable."
     file: pkg/platform/podspec/builder.go
-    lines: 80-148
+    lines: 80-265
   - id: hardened-contexts
     claim:
       "Non-root UID 1000, RuntimeDefault seccomp, no privilege escalation,
@@ -79,6 +80,24 @@ refs:
       none (no egress); pods/exec does not traverse the pod network."
     file: pkg/controllers/agentsession/netpol.go
     lines: 268-330
+  - id: shared-uid-environ
+    claim:
+      "Every exec runs as uid 1000 in one container with a shared process
+      namespace, so a credential exported into one tool process can be read from
+      /proc/<pid>/environ by another call in the same session."
+    file: pkg/tools/exec/remote/env.go
+    lines: 72-97
+  - id: sidecar-image-drift-block
+    claim:
+      "Under a block pinning rule, a session refuses a SidecarToolbox whose
+      image has drifted from its pin."
+    file: pkg/controllers/agentsession/controller.go
+    lines: 4167-4174
+  - id: lint-compiles-cel
+    claim:
+      "oap tools lint on a toolspec compiles the constraint and exception CEL
+      offline."
+    symbol: pkg/tools/kinds/sandbox/kind.go#Kind.ValidateFile
   - id: guards-off-by-default
     claim:
       "Content inspectors are a settings list with ceiling semantics: lower
@@ -113,7 +132,7 @@ refs:
   - id: inspect-cap
     claim:
       "Inspection sees at most 32 KiB per call unless the inspector declares it
-      reads whole content, and truncation is recorded."
+      reads whole content (the URL allowlist does), and truncation is recorded."
     symbol: pkg/authz/contentguard/cap.go#MaxInspectBytes
   - id: nonce-wrap
     claim:

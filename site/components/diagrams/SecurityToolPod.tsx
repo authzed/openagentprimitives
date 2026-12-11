@@ -233,7 +233,7 @@ export function SecurityToolPod() {
       <Node
         box={GUARD}
         title="Result guard"
-        sub="inspects the output"
+        sub="inspects it, if configured"
         tone="accent"
       />
       <Node box={WRAP} title="Nonce wrap" sub="fresh nonce per result" />
