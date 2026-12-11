@@ -66,18 +66,10 @@ func permServiceClient(t *testing.T, endpoint, token string) v1.PermissionsServi
 // writeTestSchema writes schemaText to the SpiceDB datastore keyed by token.
 func writeTestSchema(t *testing.T, endpoint, token, schemaText string) {
 	t.Helper()
-	conn, err := grpc.NewClient(endpoint,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpcutil.WithInsecureBearerToken(token),
-	)
-	require.NoError(t, err, "dial spicedb for schema write")
-	t.Cleanup(func() { _ = conn.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = v1.NewSchemaServiceClient(conn).WriteSchema(ctx, &v1.WriteSchemaRequest{
-		Schema: schemaText,
-	})
-	require.NoError(t, err, "write schema")
+	// Through the harness, not a deadline of our own: a tight one fails the
+	// test at setup when the shared SpiceDB container is CPU-starved, and
+	// WriteSchemaText's deadline is sized for that.
+	testspicedb.WriteSchemaText(t, endpoint, token, schemaText)
 }
 
 func TestRunnerAuthz_ReadonlyAllow(t *testing.T) {

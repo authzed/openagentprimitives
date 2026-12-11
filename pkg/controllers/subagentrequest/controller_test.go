@@ -1129,3 +1129,17 @@ func childSession(t *testing.T, name, class string, status v1.AgentSessionStatus
 		Status:     status,
 	}
 }
+
+// Enforcement explains every way the shared pin check refuses, so a refusal
+// added to that check cannot reach a delegating agent as an empty denial.
+func TestPinRefusalDetermination_CoversEveryRefusal(t *testing.T) {
+	for _, refusal := range v1.SubagentPinRefusals() {
+		t.Run(string(refusal)+": names the refused class", func(t *testing.T) {
+			got := pinRefusalDetermination(v1.SubagentPinVerdict{Refusal: refusal, Pins: []string{"sha256:aa"}}, "demo-lead", "demo-coder", false)
+			assert.Contains(t, got, `"demo-coder"`)
+		})
+	}
+	assert.Contains(t,
+		pinRefusalDetermination(v1.SubagentPinVerdict{Refusal: v1.SubagentPinRefusalRequired}, "demo-lead", "demo-coder", true),
+		"spec.subagentSelector", "a class reached only through the selector is told so")
+}

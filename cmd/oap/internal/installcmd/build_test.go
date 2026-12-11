@@ -194,10 +194,21 @@ func TestBuildParallelRich_AllTargetsBuiltAndCaptured(t *testing.T) {
 // the overlap is something the test waits for rather than something a sleep
 // hopes for. A sequential implementation never produces that second build: the
 // first one gives up on the wait and the assertion reports it.
+//
+// The wait is bounded by ONE deadline shared by every build, not one per
+// build. A per-build bound let a sequential regression spend it four times
+// over, one build after another, before the assertion could report; shared,
+// the first build spends it and every later one finds it already gone. A
+// passing run never reaches the bound — the wait ends the instant a peer
+// arrives, and all four builds are started together — so its size is headroom
+// for a heavily loaded machine to schedule a second goroutine, and nothing
+// more.
 func TestBuildParallelRich_RunsConcurrently(t *testing.T) {
 	var inFlight, maxInFlight int32
 	overlapped := make(chan struct{})
 	var overlapOnce sync.Once
+	noPeer, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(stop)
 	run := func(_ context.Context, _ buildTarget, _ string, _, _ io.Writer) (string, error) {
 		n := atomic.AddInt32(&inFlight, 1)
 		defer atomic.AddInt32(&inFlight, -1)
@@ -212,9 +223,10 @@ func TestBuildParallelRich_RunsConcurrently(t *testing.T) {
 		}
 		select {
 		case <-overlapped:
-		case <-time.After(30 * time.Second):
-			// No peer ever joined this build. Return rather than hang; the
-			// assertion below reports the missing overlap.
+		case <-noPeer.Done():
+			// No peer joined any build before the shared deadline. Return
+			// rather than hang; the assertion below reports the missing
+			// overlap.
 		}
 		return "", nil
 	}
