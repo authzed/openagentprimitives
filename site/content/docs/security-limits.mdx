@@ -10,10 +10,11 @@ export const meta = {
 # Limits & shared responsibility
 
 <div className="doc-lede">
-  OAP decides what an agent may do: every tool call is authorized, gated and logged inside the platform. It
-  runs on a Kubernetes cluster it does not own, though, and some protections only exist if that cluster
-  provides them. This page lists what the cluster operator is responsible for, and the gaps OAP has not
-  closed yet. Each item says why it is that way and what to do about it.
+  OAP decides what an agent may do: tool calls that reach a resource are authorized and gated inside the
+  platform, and the session transcript, tool calls included, is kept as an append-only signed log. OAP runs
+  on a Kubernetes cluster it does not own, though, and some protections only exist if that cluster provides
+  them. This page lists what the cluster operator is responsible for, and the gaps OAP has not closed yet.
+  Each item described here says why it is that way and what to do about it.
 </div>
 
 ## Where the line sits
@@ -54,22 +55,25 @@ namespace dedicated to them, turn it on.**
 
 ### Secrets and etcd encryption
 
-Credentials live in Kubernetes Secrets: identity credentials, the per-session Secret that holds the audit
-signing key and sidecar credentials, and the NATS bus's signing seed and TLS key. OAP limits which Secrets its
-own components read. It does not encrypt Secrets at rest. Turn on etcd encryption at rest, or use your cloud's
+Credentials live in Kubernetes Secrets: identity credentials, the per-session Secrets that hold the audit
+signing key and each sidecar's upstream credential, and the NATS bus's signing seed and TLS key. Two OAP
+components hold cluster-wide Secret access: the operator, through a ClusterRole, and channelsd, which may
+`get` any Secret by name to read a Channel's credentials. The operator confines its own reads in code to
+Secrets it has adopted, and crashes on any other read, but RBAC does not enforce that limit. OAP does not
+encrypt Secrets at rest. Turn on etcd encryption at rest, or use your cloud's
 KMS integration. Restrict `get` on Secrets in the platform and session namespaces. If you use an external
 secret manager, connect it through External Secrets Operator or the Secrets Store CSI driver; OAP reads plain
-Secrets and does not need to change. The operator's own `secrets` access is a cluster-wide ClusterRole by
-default (see [ASI08](/docs/owasp-top10#asi08)).
+Secrets and does not need to change. The operator's cluster-wide grant is also listed under
+[ASI08](/docs/owasp-top10#asi08).
 
 ### The NATS bus
 
 The control plane runs over NATS with TLS and per-component JWT credentials limited to specific subjects. The
 bus is deliberately not pluggable: OAP treats it as fixed infrastructure, like the API server. `oap install`
-generates the bus's CA and identity once and leaves existing ones alone when you run it again, so nothing
-rotates them on a schedule. The server certificate is valid for ten years. To rotate, delete the
-`spicebox-nats-identity` and `spicebox-nats-tls` Secrets and re-install. Treat both as root credentials for
-the control plane.
+generates the bus's CA and identity once and leaves existing ones alone when you run it again. Nothing
+rotates them, and there is no rotation command. The server certificate is valid for ten years. Treat the
+`spicebox-nats-identity` and `spicebox-nats-tls` Secrets as root credentials for the control plane, and keep
+`get` on them to the operator and to cluster administrators.
 
 ### `local` and `desktop` are single-machine kinds
 
@@ -93,12 +97,14 @@ explicit risk you can choose to accept.
   network namespace, so its `none` or `allowlist` network mode is not enforced separately. It gets the
   runner's 443 and 6443 egress. Set `isolation: isolated` on the SidecarToolbox to run it in its own pod with
   its own policy.
-- **MCP servers on ports other than 443 are blocked.** Runner egress allows only the control plane and
+- **MCP servers on ports other than 443 and 6443 are blocked.** Runner egress allows only the control plane and
   external 443 and 6443. An MCP server on another port, including an in-cluster `http://*.svc:<port>` URL,
   times out at session start on a CNI that enforces policy. Per-MCPServer egress rules are not built yet.
-  NetworkPolicies add together, so you can write a policy that selects the runner pod's
-  `agentprimitives.authzed.com/agentsession` label and allows that one port. That is narrower than turning
-  `--session-network-policies` off.
+  NetworkPolicies add together, so you can write a standing egress policy that selects runner pods
+  (`agentprimitives.authzed.com/agentsession` Exists, `agentprimitives.authzed.com/sidecartoolbox`
+  DoesNotExist, since separate-pod sidecars carry the same session label) and allows that one port. If the
+  MCP server sits behind a default-deny, it also needs an ingress rule admitting the runners. That is
+  narrower than turning `--session-network-policies` off.
 - **No goal-lock or plan-divergence detection.** Authorization and the plan gate limit what the agent can do,
   but nothing checks that the agent is still pursuing the task it was given. An approved plan bounds
   authority. It does not bound intent. See [ASI01](/docs/owasp-top10#asi01) and

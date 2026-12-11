@@ -56,3 +56,26 @@ refs:
     claim: "The NATS CA and server certificate are generated with ten-year validity."
     file: pkg/platform/nats/tls.go
     lines: 25-60
+  - id: meta-tools-bypass-pipeline
+    claim: "Meta tools with a trivial (Stateless/Passthrough) permission bypass the authz pipeline; tools that reach a resource, or need approval or the plan gate, flow through it."
+    file: pkg/agent/runner/loop_dispatch.go
+    lines: 942-960
+  - id: transcript-append-only
+    claim: "The transcript is an append-only Kind whose turns persist their content blocks, tool calls and results included, verbatim."
+    file: pkg/memory/kinds/turn/kind.go
+    lines: 1-30
+  - id: sidecar-cred-secret-per-sidecar
+    claim: "Each sidecar's upstream credential gets its own per-session Secret."
+    symbol: pkg/controllers/agentsession/cosidecar/cosidecar.go#CredentialSecretName
+  - id: channelsd-secret-get
+    claim: "channelsd holds a ClusterRole with cluster-wide get on Secrets, to read a Channel's credentials by name."
+    file: pkg/platform/manifests/channelsd/clusterrole.yaml
+    lines: 84-87
+  - id: operator-adoptguard
+    claim: "The operator confines its Secret reads in code to adopted objects plus a fixed allowlist, panicking on any other read by default."
+    file: internal/cmd/operator/main.go
+    lines: 1350-1362
+  - id: separate-pod-sidecar-label
+    claim: "Separate-pod sidecar pods carry the same agentsession label as the runner plus a sidecartoolbox label."
+    file: pkg/controllers/agentsession/sidecarpod.go
+    lines: 271-279
