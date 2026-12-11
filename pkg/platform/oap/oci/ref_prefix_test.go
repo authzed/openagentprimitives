@@ -122,3 +122,26 @@ func TestCanonicalHost(t *testing.T) {
 		})
 	}
 }
+
+func TestRepositoryOf(t *testing.T) {
+	cases := []struct {
+		name, ref, want, wantErr string
+	}{
+		{name: "tagged ref: host and repository, tag dropped", ref: "ghcr.io/acme/agents/demo-agent:1.2.0", want: "ghcr.io/acme/agents/demo-agent"},
+		{name: "digest ref: digest dropped", ref: "ghcr.io/acme/agents/demo-agent@" + testDigest, want: "ghcr.io/acme/agents/demo-agent"},
+		{name: "host spelling folded: case, trailing dot and :443 are one repository", ref: "GHCR.IO.:443/acme/agents/demo-agent:1", want: "ghcr.io/acme/agents/demo-agent"},
+		{name: "not a reference: error", ref: "not a ref", wantErr: "parse oci ref"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := RepositoryOf(tc.ref)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

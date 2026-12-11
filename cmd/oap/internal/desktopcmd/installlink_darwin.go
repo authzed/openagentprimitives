@@ -107,9 +107,12 @@ func (e *linkVerifyError) Unwrap() error { return e.err }
 // prepareLink runs linkinstall.Prepare with the real collaborators: the
 // allowlist from config.json (re-read per link, so a Settings save applies to
 // the next link), anonymous oci.Options (never AllowHosts), the installed-
-// version lookup, and the native approval dialog. A package var so tests stub
-// the network and the dialog.
-var prepareLink = func(ctx context.Context, supportDir, ref string, installed func(context.Context, *oap.Bundle) (linkinstall.Installed, error)) ([]byte, linkinstall.Prompt, error) {
+// version lookup, the install plan, and the native approval dialog. A
+// package var so tests stub the network and the dialog.
+var prepareLink = func(ctx context.Context, supportDir, ref string,
+	installed func(context.Context, *oap.Bundle) (linkinstall.Installed, error),
+	plan func(context.Context, *oap.Bundle, string) (linkinstall.Planned, error),
+) ([]byte, linkinstall.Prompt, error) {
 	cfg, err := desktop.Load(supportDir)
 	if err != nil {
 		return nil, linkinstall.Prompt{}, fmt.Errorf("%w: %w", errLinkSettings, err)
@@ -127,6 +130,7 @@ var prepareLink = func(ctx context.Context, supportDir, ref string, installed fu
 		},
 		Pull:      func(ctx context.Context, ref string) ([]byte, string, error) { return oci.Pull(ctx, ref, opts) },
 		Installed: installed,
+		Plan:      plan,
 		Confirm:   linkConfirmDialog,
 	})
 }
@@ -296,7 +300,7 @@ func (s *desktopState) runLinkInstall(l links.Link) {
 	ctx, cancel := context.WithTimeout(s.ctx, linkFetchTimeout)
 	defer cancel()
 	s.logf("install link: %s ref=%q fetching", l.Key, ref)
-	data, p, err := prepareLink(ctx, s.support, ref, s.installedLinkAgent)
+	_, p, err := prepareLink(ctx, s.support, ref, s.installedLinkAgent, s.planLinkInstall(ref))
 	if err != nil {
 		s.logf("install link: %s ref=%q not installed: %v", l.Key, ref, err)
 		if errors.Is(err, linkinstall.ErrCancelled) {
@@ -308,7 +312,37 @@ func (s *desktopState) runLinkInstall(l links.Link) {
 		return
 	}
 	s.logf("install link: %s ref=%q approved digest=%s verified=%t", l.Key, ref, p.Digest, p.Verified)
-	s.installApproved(data, ref, installDisplayName(p.Bundle, ref), bundleSource{Ref: ref, Digest: p.Digest})
+	dp, ok := p.Plan.Install.(*desktopPlan)
+	if !ok || dp == nil {
+		// Unreachable: planLinkInstall is the only Plan. Refused rather than
+		// re-planned, because a new plan would not be the one approved.
+		s.logf("install link: %s ref=%q approved without an executable plan", l.Key, ref)
+		linkNotify(fmt.Sprintf("Couldn't install %s — see logs.", ref))
+		return
+	}
+	s.installPlanned(dp, ref, installDisplayName(p.Bundle, ref))
+}
+
+// planLinkInstall is linkinstall.Deps.Plan: it works out the whole install
+// against the running cluster, without changing it, so the approval dialog
+// can summarize the exact CRs that will be applied and runLinkInstall can
+// execute that same plan. Existing objects the install would take over are
+// accepted here but listed in the dialog; declining it executes nothing.
+func (s *desktopState) planLinkInstall(ref string) func(context.Context, *oap.Bundle, string) (linkinstall.Planned, error) {
+	return func(ctx context.Context, b *oap.Bundle, digest string) (linkinstall.Planned, error) {
+		kb, err := s.runningClusterBundle()
+		if err != nil {
+			return linkinstall.Planned{}, err
+		}
+		var takesOver []string
+		source := install.InstallOpts{SourceKind: "registry", SourceRef: ref, SourceDigest: digest}
+		dp, err := planDesktopBundle(ctx, kb, s.logWriter(), b, demoChatNamespace, source,
+			recordedAdoptDecision(b.Manifest.Agent.Name, &takesOver))
+		if err != nil {
+			return linkinstall.Planned{}, err
+		}
+		return linkinstall.Planned{Nodes: dp.plan.SummaryNodes(), TakesOver: takesOver, Install: dp}, nil
+	}
 }
 
 // installedLinkAgent is linkinstall.Deps.Installed: the live AgentClass the
@@ -318,24 +352,22 @@ func (s *desktopState) runLinkInstall(l links.Link) {
 func (s *desktopState) installedLinkAgent(ctx context.Context, b *oap.Bundle) (linkinstall.Installed, error) {
 	crs, err := b.CRs()
 	if err != nil {
-		return linkinstall.Installed{}, err
+		return linkinstall.Installed{}, fmt.Errorf("%w: %w", linkinstall.ErrUnreadableBundle, err)
 	}
 	root, err := install.FindAgentClass(crs)
 	if err != nil {
-		return linkinstall.Installed{}, err
+		return linkinstall.Installed{}, fmt.Errorf("%w: %w", linkinstall.ErrUnreadableBundle, err)
 	}
-	dg := s.runningCluster()
-	if dg == nil {
-		return linkinstall.Installed{}, errClusterNotRunning
-	}
-	kb, err := dg.Bundle()
+	kb, err := s.runningClusterBundle()
 	if err != nil {
-		return linkinstall.Installed{}, fmt.Errorf("connect to the local cluster: %w", err)
+		return linkinstall.Installed{}, err
 	}
 	return installedAgentClass(ctx, kb.Controller, client.ObjectKey{Namespace: demoChatNamespace, Name: root.GetName()})
 }
 
-// installedAgentClass reads the installed version of the AgentClass at key.
+// installedAgentClass reads the installed version of the AgentClass at key,
+// and the OCI reference it was installed from when it came from a registry
+// (a file install, or a class applied by hand, has no recorded source).
 func installedAgentClass(ctx context.Context, c client.Reader, key client.ObjectKey) (linkinstall.Installed, error) {
 	var live spiceboxv1alpha1.AgentClass
 	if err := c.Get(ctx, key, &live); err != nil {
@@ -349,10 +381,18 @@ func installedAgentClass(ctx context.Context, c client.Reader, key client.Object
 		if err != nil {
 			return linkinstall.Installed{}, fmt.Errorf("AgentClass %s: %w", key, err)
 		}
-		return linkinstall.Installed{Found: true, Version: src.Version}, nil
+		inst := linkinstall.Installed{Found: true, Version: src.Version}
+		if src.SourceKind == "registry" {
+			inst.Source = src.Ref
+		}
+		return inst, nil
 	}
-	if live.Status.OapInstall != nil {
-		return linkinstall.Installed{Found: true, Version: live.Status.OapInstall.Version}, nil
+	if st := live.Status.OapInstall; st != nil {
+		inst := linkinstall.Installed{Found: true, Version: st.Version}
+		if st.SourceKind == "registry" {
+			inst.Source = st.SourceRef
+		}
+		return inst, nil
 	}
 	return linkinstall.Installed{Found: true}, nil
 }
@@ -381,10 +421,17 @@ func linkFailureMessage(ref string, err error) (msg string, show bool) {
 		return "Couldn't load OAP's signing key — see logs.", true
 	case errors.Is(err, linkinstall.ErrDowngrade):
 		return fmt.Sprintf("%s is older than the agent already installed, so it wasn't installed. To roll back on purpose, use Install agent from .oap….", ref), true
-	case errors.Is(err, linkinstall.ErrInstalledLookup):
-		return "Couldn't check which version of this agent is installed, so it wasn't installed — see logs.", true
+	case errors.Is(err, errClusterNotRunning):
+		// Checked before the generic lookup and plan failures, which wrap it.
+		return "Start OAP Desktop's cluster from the menu bar, then click the link again.", true
 	case errors.Is(err, linkinstall.ErrUnreadableBundle):
 		return fmt.Sprintf("Couldn't read what %s would install, so it wasn't installed — see logs.", ref), true
+	case errors.Is(err, errNeedsConfig):
+		return fmt.Sprintf("%s needs settings answered before it can be installed, so it wasn't installed. Install it from the dashboard instead.", ref), true
+	case errors.Is(err, linkinstall.ErrPlan):
+		return fmt.Sprintf("Couldn't work out the install of %s, so it wasn't installed — see logs.", ref), true
+	case errors.Is(err, linkinstall.ErrInstalledLookup):
+		return "Couldn't check which version of this agent is installed, so it wasn't installed — see logs.", true
 	case errors.Is(err, linkinstall.ErrNotAllowed):
 		// Flattened because nothing has parsed ref on this path when install
 		// links are off: with no source configured, the allowlist check

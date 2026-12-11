@@ -411,3 +411,34 @@ func DependencyPathFromError(err error) (oap.DependencyPath, bool) {
 func graphError(operation, root string, path oap.DependencyPath, err error) error {
 	return &dependencyPathError{operation: operation, root: root, path: slices.Clone(path), err: err}
 }
+
+// SummaryNodes is the plan as oap.SummarizeCapabilities reads it: each
+// node's CRs exactly as this plan will apply them (after answers, capacity
+// suggestions and renames), parents first. Summarizing the plan rather than
+// the bundle is what keeps a consent prompt from showing anything other than
+// what Execute then installs.
+func (p *GraphPlan) SummaryNodes() []oap.SummaryNode {
+	if p == nil {
+		return nil
+	}
+	nodes := make([]oap.SummaryNode, 0, len(p.Nodes))
+	for _, n := range p.Nodes {
+		if n == nil || n.Prepared == nil {
+			continue
+		}
+		children := make(map[string]oap.DependencyPath, len(n.Input.DirectNames))
+		for logical, physical := range n.Input.DirectNames {
+			children[physical] = append(slices.Clone(n.Input.Path), logical)
+		}
+		nodes = append(nodes, oap.SummaryNode{
+			Path:     n.Input.Path,
+			Bundle:   n.Input.Bundle,
+			CRs:      n.Prepared.CRs,
+			Children: children,
+		})
+	}
+	// Execution order is leaves first; a summary reads parents first, so the
+	// root's own grants lead.
+	slices.SortStableFunc(nodes, func(a, b oap.SummaryNode) int { return len(a.Path) - len(b.Path) })
+	return nodes
+}

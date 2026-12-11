@@ -435,3 +435,19 @@ func canonicalHost(host string) (string, error) {
 	}
 	return net.JoinHostPort(name, port), nil
 }
+
+// RepositoryOf is the repository ref names, without its tag or digest and
+// with its host in canonical form, so two refs to different releases of one
+// agent ("…/demo-agent:1.0.0", "…/demo-agent@sha256:…") compare equal, and
+// two refs from different repositories never do.
+func RepositoryOf(ref string) (string, error) {
+	parsed, err := registry.ParseReference(ref)
+	if err != nil {
+		return "", fmt.Errorf("parse oci ref %q: %w", ref, err)
+	}
+	host, err := canonicalHost(parsed.Registry)
+	if err != nil {
+		return "", fmt.Errorf("oci ref %q: %w", ref, err)
+	}
+	return host + "/" + parsed.Repository, nil
+}

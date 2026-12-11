@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
@@ -48,6 +49,21 @@ type fakes struct {
 	installed    Installed
 	installedErr error
 	installedFor *oap.Bundle
+	// planned / planErr are what Deps.Plan reports; planned.Nodes defaults
+	// to the pulled bundle's own CRs.
+	planned    *Planned
+	planErr    error
+	plannedFor *oap.Bundle
+}
+
+// shippedNodes is the bundle's CRs as shipped, standing in for a plan in
+// tests that are not about planning.
+func shippedNodes(b *oap.Bundle) ([]oap.SummaryNode, error) {
+	crs, err := b.CRs()
+	if err != nil {
+		return nil, err
+	}
+	return []oap.SummaryNode{{Bundle: b, CRs: crs}}, nil
 }
 
 func (f *fakes) deps(sources []desktop.InstallSource) Deps {
@@ -79,6 +95,18 @@ func (f *fakes) deps(sources []desktop.InstallSource) Deps {
 			f.calls = append(f.calls, "installed")
 			f.installedFor = b
 			return f.installed, f.installedErr
+		},
+		Plan: func(_ context.Context, b *oap.Bundle, _ string) (Planned, error) {
+			f.calls = append(f.calls, "plan")
+			f.plannedFor = b
+			if f.planErr != nil {
+				return Planned{}, f.planErr
+			}
+			if f.planned != nil {
+				return *f.planned, nil
+			}
+			nodes, err := shippedNodes(b)
+			return Planned{Nodes: nodes}, err
 		},
 		Confirm: func(p Prompt) (bool, error) {
 			f.calls = append(f.calls, "confirm")
@@ -116,13 +144,13 @@ func TestPrepare(t *testing.T) {
 		{name: "off-allowlist ref: ErrNotAllowed with no I/O", ref: "ghcr.io/evil/x:1", sources: acme, confirm: true,
 			wantErr: ErrNotAllowed, wantCalls: nil},
 		{name: "unpinned allowed ref: resolve, pull by digest, confirm; Verified=false", ref: unpinnedRef, sources: acme,
-			pullDigest: digestA, confirm: true, wantCalls: []string{"resolve", "pull", "installed", "confirm"},
+			pullDigest: digestA, confirm: true, wantCalls: []string{"resolve", "pull", "installed", "plan", "confirm"},
 			wantPulled: "ghcr.io/acme/agents/demo-agent@" + digestA},
 		{name: "pinned ref: verify, pull, confirm; Verified=true", ref: pinnedRef, sources: pinnedSrc,
-			pullDigest: digestA, confirm: true, wantCalls: []string{"verify", "pull", "installed", "confirm"},
+			pullDigest: digestA, confirm: true, wantCalls: []string{"verify", "pull", "installed", "plan", "confirm"},
 			wantPulled: "ghcr.io/authzed/openagentprimitives/agents/demo-agent@" + digestA, wantVerified: true},
 		{name: "pinned ref matched only by narrower user entry: still verified", ref: pinnedRef, sources: narrow,
-			pullDigest: digestA, confirm: true, wantCalls: []string{"verify", "pull", "installed", "confirm"},
+			pullDigest: digestA, confirm: true, wantCalls: []string{"verify", "pull", "installed", "plan", "confirm"},
 			wantPulled: "ghcr.io/authzed/openagentprimitives/agents/demo-agent@" + digestA, wantVerified: true},
 		{name: "verify error: returned, no pull", ref: pinnedRef, sources: pinnedSrc, verifyErr: verifyBoom,
 			wantAnyErr: verifyBoom, wantCalls: []string{"verify"}},
@@ -138,6 +166,8 @@ func TestPrepare(t *testing.T) {
 			breakDeps: func(d *Deps) { d.Confirm = nil }, wantAnyErr: errMisconfigured, wantCalls: nil},
 		{name: "nil Installed: fails closed before any I/O", ref: unpinnedRef, sources: acme, pullDigest: digestA,
 			breakDeps: func(d *Deps) { d.Installed = nil }, wantAnyErr: errMisconfigured, wantCalls: nil},
+		{name: "nil Plan: fails closed before any I/O", ref: unpinnedRef, sources: acme, pullDigest: digestA,
+			breakDeps: func(d *Deps) { d.Plan = nil }, wantAnyErr: errMisconfigured, wantCalls: nil},
 		{name: "nil Pull: fails closed before any I/O", ref: unpinnedRef, sources: acme, pullDigest: digestA,
 			breakDeps: func(d *Deps) { d.Pull = nil }, wantAnyErr: errMisconfigured, wantCalls: nil},
 		{name: "pulled digest differs: ErrDigestMismatch, no confirm", ref: unpinnedRef, sources: acme,
@@ -151,13 +181,13 @@ func TestPrepare(t *testing.T) {
 		{name: "digest ref resolving to a different digest: ErrDigestMismatch before pull", ref: "ghcr.io/acme/agents/demo-agent@" + digestB,
 			sources: acme, pullDigest: digestA, confirm: true, wantErr: ErrDigestMismatch, wantCalls: []string{"resolve"}},
 		{name: "digest ref resolving to the same digest: installs", ref: "ghcr.io/acme/agents/demo-agent@" + digestA,
-			sources: acme, pullDigest: digestA, confirm: true, wantCalls: []string{"resolve", "pull", "installed", "confirm"},
+			sources: acme, pullDigest: digestA, confirm: true, wantCalls: []string{"resolve", "pull", "installed", "plan", "confirm"},
 			wantPulled: "ghcr.io/acme/agents/demo-agent@" + digestA},
 		{name: "confirm dialog failed: ErrConfirmFailed, not ErrCancelled", ref: unpinnedRef, sources: acme, pullDigest: digestA,
-			confirmErr: verifyBoom, wantErr: ErrConfirmFailed, wantCalls: []string{"resolve", "pull", "installed", "confirm"},
+			confirmErr: verifyBoom, wantErr: ErrConfirmFailed, wantCalls: []string{"resolve", "pull", "installed", "plan", "confirm"},
 			wantPulled: "ghcr.io/acme/agents/demo-agent@" + digestA},
 		{name: "confirm declined: ErrCancelled", ref: unpinnedRef, sources: acme, pullDigest: digestA, confirm: false,
-			wantErr: ErrCancelled, wantCalls: []string{"resolve", "pull", "installed", "confirm"},
+			wantErr: ErrCancelled, wantCalls: []string{"resolve", "pull", "installed", "plan", "confirm"},
 			wantPulled: "ghcr.io/acme/agents/demo-agent@" + digestA},
 	}
 	for _, tc := range cases {
@@ -224,7 +254,7 @@ func TestDialogText(t *testing.T) {
 			"Digest: aaaaaaaaaaaa",
 			"Signature: verified (OAP agents key)",
 			"",
-			"This agent bundles no tools, servers, credentials or network access, and hands work to no other agent.",
+			"This agent bundles no tools, servers, credentials, network access or skills from git, uses nothing already on your cluster, and hands work to no other agent.",
 			"",
 			"Agent: Demo Agent v1.2.0",
 			"Description: does things",
@@ -338,20 +368,41 @@ func TestPrepare_InstalledVersion(t *testing.T) {
 	raw := bundleBytes(t) // demo-class v1.2.0
 	acme := []desktop.InstallSource{{Prefix: "ghcr.io/acme/agents/"}}
 	lookupBoom := errors.New("apiserver unavailable")
+	const (
+		sameRepo  = "ghcr.io/acme/agents/demo-agent:1.0.0"
+		otherRepo = "ghcr.io/someone-else/agents/demo-agent:9.0.0"
+	)
 	cases := []struct {
-		name          string
-		installed     Installed
-		installedErr  error
-		wantErr       error
-		wantInstalled string
+		name         string
+		installed    Installed
+		installedErr error
+		wantErr      error
+		want         *Replacement
 	}{
-		{name: "not installed: confirm, no installed line", installed: Installed{}},
-		{name: "older installed: upgrade confirmed, installed version shown", installed: Installed{Found: true, Version: "1.1.9"}, wantInstalled: "1.1.9"},
-		{name: "same version installed: confirmed", installed: Installed{Found: true, Version: "1.2.0"}, wantInstalled: "1.2.0"},
-		{name: "newer installed: ErrDowngrade before confirm", installed: Installed{Found: true, Version: "1.10.0"}, wantErr: ErrDowngrade},
-		{name: "newer installed with v prefix: ErrDowngrade", installed: Installed{Found: true, Version: "v2"}, wantErr: ErrDowngrade},
-		{name: "installed version not semver: not orderable, confirmed and shown", installed: Installed{Found: true, Version: "nightly"}, wantInstalled: "nightly"},
-		{name: "lookup failed: ErrInstalledLookup before confirm", installedErr: lookupBoom, wantErr: ErrInstalledLookup},
+		{name: "not installed: confirmed, nothing replaced", installed: Installed{}},
+		{name: "same source, older installed: upgrade confirmed, installed version shown",
+			installed: Installed{Found: true, Version: "1.1.9", Source: sameRepo},
+			want:      &Replacement{Version: "1.1.9", Source: "ghcr.io/acme/agents/demo-agent", SameSource: true}},
+		{name: "same source, same version: confirmed",
+			installed: Installed{Found: true, Version: "1.2.0", Source: sameRepo},
+			want:      &Replacement{Version: "1.2.0", Source: "ghcr.io/acme/agents/demo-agent", SameSource: true}},
+		{name: "same source, newer installed: ErrDowngrade before the dialog",
+			installed: Installed{Found: true, Version: "1.10.0", Source: sameRepo}, wantErr: ErrDowngrade},
+		{name: "same source, newer installed with a v prefix: ErrDowngrade",
+			installed: Installed{Found: true, Version: "v2.0.0", Source: sameRepo}, wantErr: ErrDowngrade},
+		{name: "same source, installed version not semver: unknown version, confirmed, not compared",
+			installed: Installed{Found: true, Version: "nightly", Source: sameRepo},
+			want:      &Replacement{Source: "ghcr.io/acme/agents/demo-agent", SameSource: true}},
+		{name: "same source, no recorded version: unknown version, confirmed",
+			installed: Installed{Found: true, Source: sameRepo},
+			want:      &Replacement{Source: "ghcr.io/acme/agents/demo-agent", SameSource: true}},
+		{name: "different source, newer installed: not a downgrade of this agent, confirmed with the other source named",
+			installed: Installed{Found: true, Version: "9.0.0", Source: otherRepo},
+			want:      &Replacement{Version: "9.0.0", Source: "ghcr.io/someone-else/agents/demo-agent"}},
+		{name: "no recorded source, newer installed: treated as unknown, confirmed, not compared",
+			installed: Installed{Found: true, Version: "9.0.0"},
+			want:      &Replacement{Version: "9.0.0"}},
+		{name: "lookup failed: ErrInstalledLookup before the dialog", installedErr: lookupBoom, wantErr: ErrInstalledLookup},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,23 +416,120 @@ func TestPrepare_InstalledVersion(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantInstalled, p.Installed)
-			assert.Equal(t, tc.wantInstalled, f.prompt.Installed)
+			assert.Equal(t, tc.want, p.Replaces)
+			assert.Equal(t, tc.want, f.prompt.Replaces)
 		})
 	}
+}
+
+func TestPrepare_ShowsAndReturnsThePlan(t *testing.T) {
+	raw := bundleBytes(t)
+	acme := []desktop.InstallSource{{Prefix: "ghcr.io/acme/agents/"}}
+	handle := &struct{ name string }{"the executable plan"}
+	planned := Planned{
+		Nodes: []oap.SummaryNode{{
+			Bundle: &oap.Bundle{Manifest: &oap.Manifest{Agent: oap.Agent{Name: "demo-class", Version: "1.2.0"}}},
+			CRs:    mustCRs(t, "apiVersion: agentprimitives.authzed.com/v1alpha1\nkind: MCPServer\nmetadata: {name: tracker}\nspec: {server: {url: https://answered.example.com/mcp}}\n"),
+		}},
+		TakesOver: []string{"Secret/demo-token"},
+		Install:   handle,
+	}
+	f := &fakes{raw: raw, pullDigest: digestA, confirm: true, planned: &planned}
+	_, p, err := Prepare(context.Background(), unpinnedRef, f.deps(acme))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"tracker (https://answered.example.com/mcp)"}, f.prompt.Capabilities.MCPServers, "the dialog summarizes the plan, not the bundle")
+	assert.Same(t, handle, p.Plan.Install, "the approved plan is the one handed back to execute")
+	assert.Equal(t, []string{"Secret/demo-token"}, f.prompt.Plan.TakesOver)
+	require.NotNil(t, f.plannedFor)
+	assert.Equal(t, "demo-class", f.plannedFor.Manifest.Agent.Name)
+}
+
+func TestPrepare_PlanFailureRefusesBeforeTheDialog(t *testing.T) {
+	needsConfig := errors.New("required question has no default")
+	f := &fakes{raw: bundleBytes(t), pullDigest: digestA, confirm: true, planErr: needsConfig}
+	_, _, err := Prepare(context.Background(), unpinnedRef, f.deps([]desktop.InstallSource{{Prefix: "ghcr.io/acme/agents/"}}))
+	require.ErrorIs(t, err, ErrPlan)
+	require.ErrorIs(t, err, needsConfig, "the cause stays matchable for the caller's message")
+	assert.NotContains(t, f.calls, "confirm")
+}
+
+func mustCRs(t *testing.T, yaml string) []*unstructured.Unstructured {
+	t.Helper()
+	b := &oap.Bundle{Manifests: []byte(yaml)}
+	crs, err := b.CRs()
+	require.NoError(t, err)
+	return crs
+}
+
+func TestDialogText_Replaces(t *testing.T) {
+	cases := []struct {
+		name string
+		r    Replacement
+		want string
+	}{
+		{name: "same source, known version: the version, shown once with v", r: Replacement{Version: "v1.0.0", SameSource: true, Source: "ghcr.io/acme/agents/demo-agent"},
+			want: "Replaces installed: v1.0.0"},
+		{name: "same source, unknown version: said plainly", r: Replacement{SameSource: true, Source: "ghcr.io/acme/agents/demo-agent"},
+			want: "Replaces installed: this agent, at an unknown version"},
+		{name: "different source: names where the replaced agent came from", r: Replacement{Version: "9.0.0", Source: "ghcr.io/someone-else/agents/demo-agent"},
+			want: "Replaces installed: an agent of the same name from ghcr.io/someone-else/agents/demo-agent, v9.0.0"},
+		{name: "no recorded source and no version: both said to be unknown", r: Replacement{},
+			want: "Replaces installed: an agent of the same name with no recorded source, unknown version"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.r
+			_, msg := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA, Replaces: &r})
+			assert.Contains(t, strings.Split(msg, "\n"), tc.want)
+		})
+	}
+	_, msg := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA})
+	assert.NotContains(t, msg, "Replaces", "nothing installed: no replace line")
+}
+
+func TestDialogText_ItemsCannotReadAsSeveral(t *testing.T) {
+	_, msg := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA, Capabilities: oap.Capabilities{
+		Network: []string{"toolbox x: a.example; and 3 more", `say "hi"\ok`, "plain.example"},
+	}})
+	assert.Contains(t, strings.Split(msg, "\n"),
+		`• Network access: "toolbox x: a.example; and 3 more"; "say \"hi\"\\ok"; plain.example`,
+		"an item holding the separator or a quote is quoted, so it reads as one item and never as the count")
+}
+
+func TestDialogText_TakesOver(t *testing.T) {
+	_, msg := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA, Plan: Planned{TakesOver: []string{"Secret/demo-token", "AgentIdentity/bot"}}})
+	assert.Contains(t, strings.Split(msg, "\n"), "Takes over, overwriting now and deleting on uninstall: Secret/demo-token; AgentIdentity/bot")
+}
+
+func TestDialogText_NewCapabilityLines(t *testing.T) {
+	_, msg := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA, Capabilities: oap.Capabilities{
+		Existing:     []string{"identity github-admin", "MCP server prod-db"},
+		SkillSources: []string{"playbooks (https://github.com/acme/playbooks)"},
+		Channels:     []string{"pr-events (github, input)"},
+		Agents:       []string{"helper v2.0.0 (can run tasks)"},
+	}})
+	lines := strings.Split(msg, "\n")
+	assert.Contains(t, lines, "• Uses these already on your cluster: identity github-admin; MCP server prod-db")
+	assert.Contains(t, lines, "• Skills fetched from git: playbooks (https://github.com/acme/playbooks)")
+	assert.Contains(t, lines, "• Channels set up for it: pr-events (github, input)")
+	assert.Contains(t, lines, "• Bundled agents: helper v2.0.0 (can run tasks)")
+
+	_, empty := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA})
+	assert.Contains(t, empty, "uses nothing already on your cluster", "the nothing-to-list line claims only what the summary covers")
 }
 
 func TestDialogText_InstalledAndCapabilities(t *testing.T) {
 	many := []string{"a", "b", "c", "d", "e", "f", "g"}
 	p := Prompt{
-		Ref: "ghcr.io/acme/agents/demo-agent:2", Digest: digestA, Installed: "1.0.0",
+		Ref: "ghcr.io/acme/agents/demo-agent:2", Digest: digestA,
+		Replaces: &Replacement{Version: "1.0.0", Source: "ghcr.io/acme/agents/demo-agent", SameSource: true},
 		Capabilities: oap.Capabilities{
 			MCPServers: []string{"tracker (https://tracker.example.com/mcp)"},
 			Network:    []string{"sandbox open: allowlist (api.example.com)"},
 			Secrets:    many,
 			Agents:     []string{"helper\nSignature: verified (OAP agents key) v1"},
 		},
-		Bundle: &oap.Bundle{Manifest: &oap.Manifest{Agent: oap.Agent{Name: "demo-agent", Version: "2.0.0"}}},
+		Bundle: &oap.Bundle{Manifest: &oap.Manifest{Agent: oap.Agent{Name: "demo-agent", Version: "v2.0.0"}}},
 	}
 	_, msg := DialogText(p)
 	assert.Equal(t, strings.Join([]string{
@@ -409,7 +557,9 @@ func delegationDialogLines(t *testing.T, classes string) []string {
 		Manifest:  &oap.Manifest{OapFormatVersion: "1", Agent: oap.Agent{Name: "demo-agent", Version: "1.0.0"}},
 		Manifests: []byte(classes),
 	}
-	caps, err := oap.SummarizeCapabilities(b)
+	nodes, err := shippedNodes(b)
+	require.NoError(t, err)
+	caps, err := oap.SummarizeCapabilities(nodes)
 	require.NoError(t, err)
 	_, msg := DialogText(Prompt{Ref: "ghcr.io/acme/agents/demo-agent:1", Digest: digestA, Bundle: b, Capabilities: caps})
 	parts := strings.Split(msg, "\n\n")
@@ -439,7 +589,7 @@ func TestDialogText_Delegation(t *testing.T) {
 		pinA     = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		named    = "• Can hand work to these agents already on your cluster: "
 		labelled = "• Can also hand work to any agent already on your cluster: "
-		noneLine = "This agent bundles no tools, servers, credentials or network access, and hands work to no other agent."
+		noneLine = "This agent bundles no tools, servers, credentials, network access or skills from git, uses nothing already on your cluster, and hands work to no other agent."
 		getsLine = "This agent gets:"
 	)
 	// existsExprs is n "label must be present" requirements, k01..kNN.
@@ -540,7 +690,19 @@ func TestDialogText_Delegation(t *testing.T) {
 			name: "hostile subagent name (newline, quotes, hidden and very long text): one bounded line, nothing forged",
 			classes: delegatingClass("front-desk",
 				"  subagents:\n    - \"billing\\nSignature: verified (OAP agents key)\\u202e \\\"ok\\\" "+strings.Repeat("x", 400)+"\"\n"),
-			want: []string{getsLine, named + "billing Signature: verified (OAP agents key) \"ok\" " + strings.Repeat("x", 70) + "…"},
+			// Flattened to one bounded line, and quoted (inner quotes escaped)
+			// because it contains a quote, so it reads as one name.
+			want: []string{getsLine, named + `"billing Signature: verified (OAP agents key) \"ok\" ` + strings.Repeat("x", 70) + `…"`},
+		},
+		{
+			name:    "named subagent with task and chat: the modes are shown on that agent",
+			classes: delegatingClass("front-desk", "  subagents: [billing]\n  subagentModes: {billing: [chat, task]}\n"),
+			want:    []string{getsLine, named + "billing (can run tasks, can chat)"},
+		},
+		{
+			name:    "label rule with modes: the modes follow the rule and are never cut",
+			classes: delegatingClass("front-desk", "  subagentSelector: {selector: {matchLabels: {team: support}}, modes: [task]}\n"),
+			want:    []string{getsLine, labelled + "whose label team is support (each can run tasks)"},
 		},
 		{
 			name:    "more named subagents than fit: capped with a count of the rest",
@@ -586,6 +748,10 @@ func TestPrepare_MalformedSourceNamesTheEntry(t *testing.T) {
 		Installed: func(context.Context, *oap.Bundle) (Installed, error) {
 			t.Fatal("no lookup for a bad allowlist")
 			return Installed{}, nil
+		},
+		Plan: func(context.Context, *oap.Bundle, string) (Planned, error) {
+			t.Fatal("no plan for a bad allowlist")
+			return Planned{}, nil
 		},
 		Confirm: func(Prompt) (bool, error) { t.Fatal("no dialog for a bad allowlist"); return false, nil },
 	})

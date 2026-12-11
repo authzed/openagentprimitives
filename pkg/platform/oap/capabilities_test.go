@@ -83,7 +83,7 @@ func TestSummarizeCapabilities(t *testing.T) {
 	root.Manifest.Requires.Secrets = []RequiredSecret{{Name: "tracker-api"}}
 	root.Manifest.Requires.ClusterDeps = []RequiredClusterDep{{Kind: "SpiceboxClass", Name: "default"}}
 
-	c, err := SummarizeCapabilities(root)
+	c, err := summarizeBundle(t, root)
 	require.NoError(t, err)
 	assert.False(t, c.Empty())
 	assert.Equal(t, []string{"tracker (https://tracker.example.com/mcp)"}, c.MCPServers)
@@ -101,7 +101,7 @@ func TestSummarizeCapabilities(t *testing.T) {
 }
 
 func TestSummarizeCapabilities_BareAgentIsEmpty(t *testing.T) {
-	c, err := SummarizeCapabilities(dependencyBundle(t, "solo"))
+	c, err := summarizeBundle(t, dependencyBundle(t, "solo"))
 	require.NoError(t, err)
 	assert.True(t, c.Empty())
 }
@@ -109,7 +109,7 @@ func TestSummarizeCapabilities_BareAgentIsEmpty(t *testing.T) {
 func TestSummarizeCapabilities_UndecodableCRIsAnError(t *testing.T) {
 	b := dependencyBundle(t, "root")
 	b.Manifests = append(b.Manifests, []byte("---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: SpiceboxClass\nmetadata:\n  name: odd\nspec:\n  network: 7\n")...)
-	_, err := SummarizeCapabilities(b)
+	_, err := summarizeBundle(t, b)
 	require.Error(t, err, "a CR the summary cannot read must not be silently left out of the prompt")
 	assert.Contains(t, err.Error(), `SpiceboxClass "odd"`)
 }
@@ -245,7 +245,7 @@ func TestSummarizeCapabilities_Delegation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := dependencyBundle(t, "demo-agent")
 			b.Manifests = []byte(tc.manifests)
-			c, err := SummarizeCapabilities(b)
+			c, err := summarizeBundle(t, b)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -263,8 +263,182 @@ func TestSummarizeCapabilities_BundledSubagentIsNotListedAsOnTheCluster(t *testi
 	root := dependencyBundle(t, "demo-agent", dependencyBundle(t, "helper"))
 	root.Manifests = []byte(delegatingClassYAML("demo-agent", "  subagents: [helper, billing]\n"))
 
-	c, err := SummarizeCapabilities(root)
+	c, err := summarizeBundle(t, root)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"helper v1.0.0"}, c.Agents, "the bundled agent is reported as bundled")
 	assert.Equal(t, []string{"billing"}, c.Subagents, "only the agent that does not come with the bundle is one already on the cluster")
+}
+
+// summarizeBundle summarizes root's CRs exactly as shipped, with each
+// embedded agent known by its own name. Install summarizes its own planned
+// CRs instead (install.GraphPlan.SummaryNodes); this is only for exercising
+// the summary itself.
+func summarizeBundle(t *testing.T, root *Bundle) (Capabilities, error) {
+	t.Helper()
+	var nodes []SummaryNode
+	require.NoError(t, WalkDependencies(root, ParentsFirst, func(path DependencyPath, b *Bundle) error {
+		crs, err := b.CRs()
+		if err != nil {
+			return err
+		}
+		children := map[string]DependencyPath{}
+		for _, dep := range b.Dependencies {
+			name := dep.Bundle.Manifest.Agent.Name
+			children[name] = appendDependencyPath(path, name)
+		}
+		nodes = append(nodes, SummaryNode{Path: path, Bundle: b, CRs: crs, Children: children})
+		return nil
+	}))
+	return SummarizeCapabilities(nodes)
+}
+
+func TestSummarizeCapabilities_ExistingResources(t *testing.T) {
+	cases := []struct {
+		name         string
+		manifests    string
+		wantExisting []string
+		wantErr      string
+	}{
+		{
+			name: "class referencing an identity, an MCP server and a toolbox it does not bundle: each listed as already on the cluster",
+			manifests: delegatingClassYAML("demo-agent", "  agentIdentity: github-admin\n"+
+				"  mcpServers: [{name: db, ref: prod-db}]\n  sidecarToolboxes: [{name: br, ref: browser}]\n"),
+			wantExisting: []string{"identity github-admin", "MCP server prod-db", "sidecar toolbox browser"},
+		},
+		{
+			name: "tool bundle referencing an identity, sandbox tools and a sandbox class: each listed",
+			manifests: delegatingClassYAML("demo-agent",
+				"  toolBundles: [{name: gh, class: open, toolspecs: [gh-issues, gh-prs], agentIdentity: gh-bot}]\n"),
+			wantExisting: []string{"identity gh-bot", "sandbox class open", "sandbox tool gh-issues", "sandbox tool gh-prs"},
+		},
+		{
+			name:         "workspace source reference: listed",
+			manifests:    delegatingClassYAML("demo-agent", "  workspaceSource: {ref: monorepo}\n"),
+			wantExisting: []string{"workspace source monorepo"},
+		},
+		{
+			name: "references satisfied by bundled resources: not listed as already on the cluster",
+			manifests: delegatingClassYAML("demo-agent", "  agentIdentity: bot\n  mcpServers: [{name: t, ref: tracker}]\n") +
+				"---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: AgentIdentity\nmetadata: {name: bot}\nspec: {}\n" +
+				"---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: MCPServer\nmetadata: {name: tracker}\nspec: {server: {url: https://t.example.com/mcp}}\n",
+		},
+		{
+			name:         "the same reference from two places: listed once",
+			manifests:    delegatingClassYAML("demo-agent", "  agentIdentity: gh-bot\n  toolBundles: [{name: gh, class: open, toolspecs: [], agentIdentity: gh-bot}]\n"),
+			wantExisting: []string{"identity gh-bot", "sandbox class open"},
+		},
+		{
+			name:      "malformed mcpServers: refused rather than skipped",
+			manifests: delegatingClassYAML("demo-agent", "  mcpServers: prod-db\n"),
+			wantErr:   `AgentClass "demo-agent"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := dependencyBundle(t, "demo-agent")
+			b.Manifests = []byte(tc.manifests)
+			c, err := summarizeBundle(t, b)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantExisting, c.Existing)
+			if len(tc.wantExisting) > 0 {
+				assert.False(t, c.Empty(), "an agent holding existing resources never reads as granting nothing")
+			}
+		})
+	}
+}
+
+func TestSummarizeCapabilities_ExistingSkipsDeclaredClusterDeps(t *testing.T) {
+	b := dependencyBundle(t, "demo-agent")
+	b.Manifests = []byte(delegatingClassYAML("demo-agent", "  toolBundles: [{name: gh, class: default, toolspecs: [gh]}]\n"))
+	b.Manifest.Requires.ClusterDeps = []RequiredClusterDep{{Kind: "SpiceboxClass", Name: "default"}}
+	c, err := summarizeBundle(t, b)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SpiceboxClass/default"}, c.ClusterDeps)
+	assert.Equal(t, []string{"sandbox tool gh"}, c.Existing, "a shared resource already listed is not listed twice")
+}
+
+func TestSummarizeCapabilities_SkillSourcesAndChannels(t *testing.T) {
+	b := dependencyBundle(t, "demo-agent")
+	b.Manifests = append(b.Manifests, []byte("---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: SkillSource\nmetadata: {name: playbooks}\n"+
+		"spec: {repoURL: \"https://github.com/acme/playbooks\"}\n"+
+		"---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: Skill\nmetadata: {name: inline}\nspec: {}\n")...)
+	b.Manifest.Requires.Channels = []RequiredChannel{{Name: "pr-events", Kind: "github", Role: "input"}}
+	c, err := summarizeBundle(t, b)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"playbooks (https://github.com/acme/playbooks)"}, c.SkillSources, "a git-sourced skill brings outside content into the agent")
+	assert.Equal(t, []string{"pr-events (github, input)"}, c.Channels)
+	assert.False(t, c.Empty())
+}
+
+func TestSummarizeCapabilities_AgentsShowVersionOnce(t *testing.T) {
+	child := dependencyBundle(t, "helper")
+	child.Manifest.Agent.Version = "v2.0.0"
+	root := dependencyBundle(t, "demo-agent", child)
+	c, err := summarizeBundle(t, root)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"helper v2.0.0"}, c.Agents, "a version that already starts with v is not shown as vv")
+}
+
+func TestSummarizeCapabilities_DelegationModes(t *testing.T) {
+	cases := []struct {
+		name          string
+		manifests     string
+		wantSubagents []string
+		wantAgents    []string
+		wantRules     []SubagentRule
+		wantErr       string
+	}{
+		{
+			name: "task and chat on a member already on the cluster: shown on that member",
+			manifests: delegatingClassYAML("demo-agent",
+				"  subagents: [billing, research]\n  subagentModes: {billing: [chat, task], research: [single_turn]}\n"),
+			wantSubagents: []string{"billing (can run tasks, can chat)", "research"},
+		},
+		{
+			name: "task on a bundled member: shown on its bundled-agents entry",
+			manifests: delegatingClassYAML("demo-agent",
+				"  subagents: [helper]\n  subagentModes: {helper: [task]}\n"),
+			wantAgents: []string{"helper v1.0.0 (can run tasks)"},
+		},
+		{
+			name: "selector modes: shown on the rule",
+			manifests: delegatingClassYAML("demo-agent",
+				"  subagentSelector: {selector: {matchLabels: {team: support}}, modes: [chat]}\n"),
+			wantAgents: []string{"helper v1.0.0"},
+			wantRules:  []SubagentRule{{Required: []string{"whose label team is support"}, Modes: []string{"can chat"}}},
+		},
+		{
+			name:      "malformed subagentModes: refused rather than skipped",
+			manifests: delegatingClassYAML("demo-agent", "  subagents: [billing]\n  subagentModes: {billing: task}\n"),
+			wantErr:   `AgentClass "demo-agent"`,
+		},
+		{
+			name:      "unknown mode: refused rather than shown as something it is not",
+			manifests: delegatingClassYAML("demo-agent", "  subagents: [billing]\n  subagentModes: {billing: [everything]}\n"),
+			wantErr:   `"everything"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := dependencyBundle(t, "demo-agent", dependencyBundle(t, "helper"))
+			root.Manifests = []byte(tc.manifests)
+			c, err := summarizeBundle(t, root)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSubagents, c.Subagents)
+			if tc.wantAgents != nil {
+				assert.Equal(t, tc.wantAgents, c.Agents)
+			}
+			assert.Equal(t, tc.wantRules, c.SubagentRules)
+		})
+	}
 }

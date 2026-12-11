@@ -15,10 +15,11 @@ import (
 
 // Capabilities is what installing a bundle graph would hand its agents: the
 // tools they can call, the network they can reach, the credentials they hold,
-// and the other agents that come with them. It is derived from the bundled
-// CRs and manifests of the root and every dependency, for a consent prompt to
-// show before the install, so it names things rather than judging them.
-// Every entry is bundle-supplied text: a renderer must sanitize it.
+// what they use that is already on the cluster, and the other agents they can
+// reach. It is derived from the CRs the install will apply (after every
+// question answer), for a consent prompt to show before the install, so it
+// names things rather than judging them. Every entry is bundle-supplied text:
+// a renderer must sanitize it.
 type Capabilities struct {
 	// MCPServers are bundled MCP servers, as "name (url)".
 	MCPServers []string
@@ -35,13 +36,29 @@ type Capabilities struct {
 	Secrets []string
 	// ClusterDeps are shared cluster-scoped resources the agent uses, as "Kind/name".
 	ClusterDeps []string
-	// Agents are the bundled dependency agents, as "path vVersion".
+	// Agents are the bundled dependency agents, as "path vVersion", followed
+	// by the delegation modes beyond single_turn their parent grants them
+	// ("helper v1.0.0 (can run tasks)").
 	Agents []string
+	// Existing are resources an AgentClass uses that the install does not
+	// bring: they are already on the cluster, so the agent holds them without
+	// the bundle showing them. Each is "<kind> <name>", in the order the class
+	// names them ("identity github-admin", "MCP server prod-db"). A shared
+	// resource already listed in ClusterDeps is not repeated.
+	Existing []string
+	// SkillSources are bundled skills fetched from git at install time, as
+	// "name (repo URL)": outside content that becomes part of the agent.
+	SkillSources []string
+	// Channels are the channels the install sets up for the agent, as
+	// "name (kind, role)".
+	Channels []string
 	// Subagents are the agents a bundled AgentClass names in spec.subagents
 	// that do NOT come with the bundle: agents already on the cluster that
 	// this one can hand work to. Each is "name", or "name (pinned
-	// sha256:<12 hex>)" when the roster entry pins a digest. Bundled roster
-	// members are in Agents instead.
+	// sha256:<12 hex>)" when the roster entry pins a digest, followed by the
+	// delegation modes beyond single_turn spec.subagentModes grants it
+	// ("billing (can run tasks, can chat)"). Bundled roster members are in
+	// Agents instead.
 	Subagents []string
 	// SubagentRules are the label rules (spec.subagentSelector) by which a
 	// bundled AgentClass can also reach agents already on the cluster, one
@@ -58,72 +75,146 @@ type Capabilities struct {
 type SubagentRule struct {
 	Required []string
 	Excluded []string
+	// Modes are the delegation modes beyond single_turn the selector grants
+	// the agents it reaches, in words ("can run tasks").
+	Modes []string
 }
 
 func (r SubagentRule) equal(o SubagentRule) bool {
-	return slices.Equal(r.Required, o.Required) && slices.Equal(r.Excluded, o.Excluded)
+	return slices.Equal(r.Required, o.Required) && slices.Equal(r.Excluded, o.Excluded) && slices.Equal(r.Modes, o.Modes)
+}
+
+// DisplayVersion is v as shown to a person: with a leading "v", added only
+// when v does not already have one, so "1.2.0" and "v1.2.0" both read
+// "v1.2.0" and never "vv1.2.0". Empty stays empty.
+func DisplayVersion(v string) string {
+	if v == "" || strings.HasPrefix(v, "v") {
+		return v
+	}
+	return "v" + v
 }
 
 // Empty reports whether the graph grants nothing worth listing.
 func (c Capabilities) Empty() bool {
 	return len(c.MCPServers)+len(c.SidecarToolboxes)+len(c.Toolspecs)+len(c.Network)+
 		len(c.Credentials)+len(c.Secrets)+len(c.ClusterDeps)+len(c.Agents)+
+		len(c.Existing)+len(c.SkillSources)+len(c.Channels)+
 		len(c.Subagents)+len(c.SubagentRules) == 0
 }
 
-// SummarizeCapabilities walks root and its dependencies (parents first, so the
-// root's own grants lead) and collects what each would install. A CR that
-// does not decode as its declared kind is an error: a prompt that silently
-// skipped it would understate what the user is approving.
-func SummarizeCapabilities(root *Bundle) (Capabilities, error) {
-	var c Capabilities
-	err := WalkDependencies(root, ParentsFirst, func(path DependencyPath, b *Bundle) error {
-		where := graphDisplayPath(root, path)
-		if b.Manifest == nil {
-			return fmt.Errorf("summarize %s: bundle has no manifest", where)
-		}
-		if len(path) > 0 {
-			c.Agents = append(c.Agents, fmt.Sprintf("%s v%s", path, b.Manifest.Agent.Version))
-		}
-		for _, s := range b.Manifest.Requires.Secrets {
-			c.Secrets = append(c.Secrets, s.Name)
-		}
-		for _, d := range b.Manifest.Requires.ClusterDeps {
-			c.ClusterDeps = append(c.ClusterDeps, d.Kind+"/"+d.Name)
-		}
-		crs, err := b.CRs()
-		if err != nil {
-			return fmt.Errorf("summarize %s: %w", where, err)
-		}
-		bundled := map[string]bool{}
-		for _, dep := range b.Dependencies {
-			if dep != nil && dep.Bundle != nil && dep.Bundle.Manifest != nil {
-				bundled[dep.Bundle.Manifest.Agent.Name] = true
-			}
-		}
-		for _, cr := range crs {
-			if err := c.addCR(cr, bundled); err != nil {
-				return fmt.Errorf("summarize %s: %s %q: %w", where, cr.GetKind(), cr.GetName(), err)
-			}
-		}
-		return nil
-	})
-	return c, err
+// SummaryNode is one agent of an install graph as the install will apply it.
+type SummaryNode struct {
+	// Path is the agent's logical place in the graph; empty for the root.
+	Path DependencyPath
+	// Bundle supplies the manifest: version, secrets, cluster deps, channels.
+	Bundle *Bundle
+	// CRs are exactly the objects the install applies for this agent, after
+	// question answers, capacity suggestions and renames. A summary of the
+	// bundle as shipped would not do: an answer can rewrite any field of any
+	// bundled CR, so "no network" in the bundle can be egress once installed.
+	CRs []*unstructured.Unstructured
+	// Children maps each agent embedded under this one, by the name its CRs
+	// call it (its installed AgentClass name), to its Path.
+	Children map[string]DependencyPath
 }
 
-// addCR records cr's grants. Kinds that grant nothing on their own (skills,
-// UI, ConfigMaps) are skipped. An AgentClass contributes only its delegation:
-// everything else it can use is the bundled kinds below plus the cluster deps
-// already listed. bundled is the set of agent names embedded in cr's own
-// bundle.
-func (c *Capabilities) addCR(cr *unstructured.Unstructured, bundled map[string]bool) error {
+// SummarizeCapabilities collects what installing nodes would grant, in node
+// order (parents first, so the root's own grants lead). It must be given the
+// CRs the install will apply (install.GraphPlan.SummaryNodes), never the
+// bundle as shipped. A CR that does not decode as its declared kind is an
+// error: a prompt that silently skipped it would understate what the user is
+// approving.
+func SummarizeCapabilities(nodes []SummaryNode) (Capabilities, error) {
+	var c Capabilities
+	// Everything the install brings, so a reference to it is not reported as
+	// something already on the cluster.
+	brought := map[string]bool{}
+	shared := map[string]bool{}
+	for _, n := range nodes {
+		for _, cr := range n.CRs {
+			if cr.GroupVersionKind().Group == spiceboxv1alpha1.GroupName {
+				brought[cr.GetKind()+"/"+cr.GetName()] = true
+			}
+		}
+		if n.Bundle != nil && n.Bundle.Manifest != nil {
+			for _, d := range n.Bundle.Manifest.Requires.ClusterDeps {
+				shared[d.Kind+"/"+d.Name] = true
+			}
+		}
+	}
+	// childModes are the modes beyond single_turn each bundled agent's parent
+	// grants it, by the agent's path.
+	childModes := map[string][]string{}
+	for _, n := range nodes {
+		where := n.Path.String()
+		if where == "" {
+			where = "<root>"
+		}
+		if n.Bundle == nil || n.Bundle.Manifest == nil {
+			return Capabilities{}, fmt.Errorf("summarize %s: bundle has no manifest", where)
+		}
+		m := n.Bundle.Manifest
+		for _, s := range m.Requires.Secrets {
+			c.Secrets = append(c.Secrets, s.Name)
+		}
+		for _, d := range m.Requires.ClusterDeps {
+			c.ClusterDeps = append(c.ClusterDeps, d.Kind+"/"+d.Name)
+		}
+		for _, ch := range m.Requires.Channels {
+			c.Channels = append(c.Channels, fmt.Sprintf("%s (%s, %s)", ch.Name, ch.Kind, ch.Role))
+		}
+		r := refs{brought: brought, shared: shared, children: n.Children, childModes: childModes}
+		for _, cr := range n.CRs {
+			if err := c.addCR(cr, r); err != nil {
+				return Capabilities{}, fmt.Errorf("summarize %s: %s %q: %w", where, cr.GetKind(), cr.GetName(), err)
+			}
+		}
+	}
+	for _, n := range nodes {
+		if len(n.Path) == 0 {
+			continue
+		}
+		entry := fmt.Sprintf("%s %s", n.Path, DisplayVersion(n.Bundle.Manifest.Agent.Version))
+		if modes := childModes[n.Path.String()]; len(modes) > 0 {
+			entry += " (" + strings.Join(modes, ", ") + ")"
+		}
+		c.Agents = append(c.Agents, entry)
+	}
+	return c, nil
+}
+
+// refs is what addCR needs to know about the rest of the graph.
+type refs struct {
+	brought, shared map[string]bool
+	children        map[string]DependencyPath
+	childModes      map[string][]string
+}
+
+// addCR records cr's grants. Skill (inline instructions) and SpiceboxToolkit
+// (a CLI's description, which only a SpiceboxToolspec turns into a tool the
+// agent is handed, and that toolspec is listed) grant nothing on their own,
+// and AgentUI and ConfigMaps are presentation and data. An AgentClass
+// contributes its delegation and the resources it uses that the install does
+// not bring.
+func (c *Capabilities) addCR(cr *unstructured.Unstructured, r refs) error {
 	if cr.GroupVersionKind().Group != spiceboxv1alpha1.GroupName {
 		return nil
 	}
 	name := cr.GetName()
 	switch cr.GetKind() {
 	case "AgentClass":
-		return c.addDelegation(cr, bundled)
+		var o spiceboxv1alpha1.AgentClass
+		if err := fromUnstructured(cr, &o); err != nil {
+			return err
+		}
+		c.addExisting(&o.Spec, r)
+		return c.addDelegation(&o.Spec, r)
+	case "SkillSource":
+		var o spiceboxv1alpha1.SkillSource
+		if err := fromUnstructured(cr, &o); err != nil {
+			return err
+		}
+		c.SkillSources = append(c.SkillSources, fmt.Sprintf("%s (%s)", name, o.Spec.RepoURL))
 	case "MCPServer":
 		var o spiceboxv1alpha1.MCPServer
 		if err := fromUnstructured(cr, &o); err != nil {
@@ -180,44 +271,119 @@ func fromUnstructured(cr *unstructured.Unstructured, into any) error {
 // twelve hex characters the dialog shows of the bundle's own digest.
 const pinDisplayHex = 12
 
-// addDelegation records who class can hand work to beyond its own bundle. It
-// reads only the two delegation fields rather than decoding the whole
-// AgentClass, so an unrelated field this build does not know cannot make the
-// summary fail. A roster or selector it cannot read is an error, like any
-// other CR the summary cannot read.
-func (c *Capabilities) addDelegation(class *unstructured.Unstructured, bundled map[string]bool) error {
-	roster, _, err := unstructured.NestedStringSlice(class.Object, "spec", "subagents")
-	if err != nil {
-		return fmt.Errorf("spec.subagents: %w", err)
+// existingKinds names, for each kind an AgentClass can reference, how the
+// summary words it and the Kind a bundled copy would have.
+var existingKinds = map[string]string{
+	"identity":         "AgentIdentity",
+	"MCP server":       "MCPServer",
+	"sidecar toolbox":  "SidecarToolbox",
+	"sandbox class":    "SpiceboxClass",
+	"sandbox tool":     "SpiceboxToolspec",
+	"workspace source": "WorkspaceSource",
+}
+
+// addExisting records what spec uses that the install does not bring: an
+// identity, MCP server, toolbox, sandbox class or tool, or workspace source
+// already on the cluster. Without it, a bundle holding nothing but an
+// AgentClass that names an admin identity would read as granting nothing.
+func (c *Capabilities) addExisting(spec *spiceboxv1alpha1.AgentClassSpec, r refs) {
+	add := func(what, name string) {
+		if name == "" {
+			return
+		}
+		key := existingKinds[what] + "/" + name
+		entry := what + " " + name
+		if r.brought[key] || r.shared[key] || slices.Contains(c.Existing, entry) {
+			return
+		}
+		c.Existing = append(c.Existing, entry)
 	}
-	for _, entry := range roster {
+	add("identity", spec.AgentIdentity)
+	for _, m := range spec.MCPServers {
+		add("MCP server", m.Ref)
+	}
+	for _, t := range spec.SidecarToolboxes {
+		add("sidecar toolbox", t.Ref)
+	}
+	for _, tb := range spec.ToolBundles {
+		add("identity", tb.AgentIdentity)
+		add("sandbox class", tb.Class)
+		for _, ts := range tb.Toolspecs {
+			add("sandbox tool", ts)
+		}
+	}
+	if spec.WorkspaceSource != nil {
+		add("workspace source", spec.WorkspaceSource.Ref)
+	}
+}
+
+// modeWords are the delegation modes beyond single_turn, in the order they
+// are shown, as the dialog words them. single_turn (one request, one answer)
+// is what every roster member gets and needs no mention.
+var modeWords = []struct{ mode, words string }{
+	{spiceboxv1alpha1.SubagentModeTask, "can run tasks"},
+	{spiceboxv1alpha1.SubagentModeChat, "can chat"},
+	{spiceboxv1alpha1.SubagentModeAttended, "can talk with a person directly"},
+}
+
+// describeModes words declared, refusing a mode it does not know: an
+// unrecognized mode is refused at admission, and guessing what it grants
+// would put words in the dialog that may not be true.
+func describeModes(declared []string) ([]string, error) {
+	for _, m := range declared {
+		if m != spiceboxv1alpha1.SubagentModeSingleTurn && !slices.ContainsFunc(modeWords, func(w struct{ mode, words string }) bool { return w.mode == m }) {
+			return nil, fmt.Errorf("unknown delegation mode %q", m)
+		}
+	}
+	var out []string
+	for _, w := range modeWords {
+		if slices.Contains(declared, w.mode) {
+			out = append(out, w.words)
+		}
+	}
+	return out, nil
+}
+
+// addDelegation records who a class can hand work to beyond its own bundle,
+// and how. A roster member embedded in the bundle is reported on its Agents
+// entry (through r.childModes); every other member is an agent already on
+// the cluster. A selector the cluster would refuse is an error, like any
+// other CR the summary cannot read.
+func (c *Capabilities) addDelegation(spec *spiceboxv1alpha1.AgentClassSpec, r refs) error {
+	for _, entry := range spec.Subagents {
 		name, digest, pinned := spiceboxv1alpha1.SplitRosterEntry(entry)
-		if bundled[name] {
+		modes, err := describeModes(spec.SubagentModes[name])
+		if err != nil {
+			return fmt.Errorf("spec.subagentModes[%s]: %w", name, err)
+		}
+		if path, ok := r.children[name]; ok {
+			if len(modes) > 0 {
+				r.childModes[path.String()] = modes
+			}
 			continue
 		}
+		shown := name
 		if pinned {
 			algo, hex, _ := strings.Cut(digest, ":")
-			name = fmt.Sprintf("%s (pinned %s:%s)", name, algo, hex[:min(len(hex), pinDisplayHex)])
+			shown = fmt.Sprintf("%s (pinned %s:%s)", name, algo, hex[:min(len(hex), pinDisplayHex)])
 		}
-		if !slices.Contains(c.Subagents, name) {
-			c.Subagents = append(c.Subagents, name)
+		if len(modes) > 0 {
+			shown += " (" + strings.Join(modes, ", ") + ")"
+		}
+		if !slices.Contains(c.Subagents, shown) {
+			c.Subagents = append(c.Subagents, shown)
 		}
 	}
 
-	raw, found, err := unstructured.NestedMap(class.Object, "spec", "subagentSelector")
-	if err != nil {
-		return fmt.Errorf("spec.subagentSelector: %w", err)
-	}
-	if !found {
+	if spec.SubagentSelector == nil {
 		return nil
 	}
-	var sel spiceboxv1alpha1.SubagentSelector
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &sel); err != nil {
-		return fmt.Errorf("spec.subagentSelector: %w", err)
-	}
-	rule, err := describeSubagentSelector(&sel)
+	rule, err := describeSubagentSelector(spec.SubagentSelector)
 	if err != nil {
 		return err
+	}
+	if rule.Modes, err = describeModes(spec.SubagentSelector.Modes); err != nil {
+		return fmt.Errorf("spec.subagentSelector.modes: %w", err)
 	}
 	if !slices.ContainsFunc(c.SubagentRules, rule.equal) {
 		c.SubagentRules = append(c.SubagentRules, rule)
