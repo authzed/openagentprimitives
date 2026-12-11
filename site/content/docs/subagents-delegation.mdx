@@ -55,8 +55,19 @@ While that requirement is on they are also left out of the agent's instructions 
 and the front door reports `SubagentSelectorEffective=False` so the reason is visible.
 
 A member named in `subagents` without a pin is treated differently, because its author wrote that entry and can
-fix it. It is refused under the same requirement, but it stays listed, and the class reports
-`SubagentsPinned=False` naming the entries that still need a pin.
+fix it. It is refused under the same requirement, and the class reports `SubagentsPinned=False` naming the entries
+that still need a pin. Lacking a pin does not hide it: it is listed whenever it would be otherwise.
+
+The same condition reports a pin that can't be honoured, whether or not pins are required: a class named twice with
+different digests, a pinned class with no recorded install digest, or one installed at a different digest than the
+pin. It is the check delegation itself runs, so what the condition names is exactly what would be refused.
+
+The agent is told too. A named member that would be refused still appears in its instructions, marked as unavailable
+when the session started, with the reason in a few fixed words, so it doesn't pick that member on its own and can
+say why when someone asks for it. The mark is a snapshot: if the owner fixes the pin or installs the member while
+the session runs, the agent may try it when asked, and delegation, which is always checked against the live
+roster, lets it through. The same reason is published on the member's entry in `status.resolvedSubagents` as
+`refusal`.
 
 A specialist that only runs for a list of people (`authz.session.allowedStarters`) keeps that list when it is
 delegated to. The child runs as the person who asked the front door, so someone who couldn't start the
