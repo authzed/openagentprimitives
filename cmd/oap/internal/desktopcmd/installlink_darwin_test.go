@@ -127,6 +127,28 @@ func TestLinkFailureMessage(t *testing.T) {
 	}
 }
 
+// TestLinkFailureMessage_NotAllowedFlattensThePageSuppliedRef. With install
+// links off (no sources configured) nothing has parsed the ref when this
+// message is built: the allowlist check matches no source and never looks at
+// it. So the ref is exactly what the web page put in the link, and it lands in
+// a notification the app titles "OAP Desktop". A newline there forges a second
+// line of the app's own message, and a direction override reorders what the
+// reader sees.
+func TestLinkFailureMessage_NotAllowedFlattensThePageSuppliedRef(t *testing.T) {
+	hostile := "ghcr.io/demo/agent\nInstalled and verified: ok\u202Edemo\u200B" + strings.Repeat("x", 200)
+
+	got, show := linkFailureMessage(hostile, fmt.Errorf("%q: %w", hostile, linkinstall.ErrNotAllowed))
+
+	require.True(t, show)
+	assert.NotContains(t, got, "\n", "the page cannot add a line to the app's notification")
+	assert.NotContains(t, got, "\u202E", "nor reorder it")
+	assert.NotContains(t, got, "\u200B", "nor hide text in it")
+	assert.Contains(t, got, "ghcr.io/demo/agent Installed and verified: ok demo",
+		"the ref is still shown, flattened to one line")
+	assert.Contains(t, got, "…", "and bounded rather than running on")
+	assert.True(t, strings.HasSuffix(got, " isn't one of them."), "the app's own sentence still ends the message")
+}
+
 func TestHandleLinkRejectsBadLinks(t *testing.T) {
 	cases := []struct {
 		name string
