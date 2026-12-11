@@ -535,10 +535,10 @@ func reachable(agents []workshopthreadsrv.AgentInThread, ns, class string) bool 
 //     dotted host name (IP literals and bare names are refused, internal
 //     dotted names are allowed) that by rule carries no query string and no
 //     credentials, and it adds a section to the agent's prompt, so dropping
-//     it would rehearse a different agent. A stored value that fails the check is logged and
-//     left empty: copied as-is it would be refused by the stand-in's own
-//     admission and fail the whole projection over a link no other reader
-//     would have shown either.
+//     it would rehearse a different agent. A stored value that fails the
+//     check is logged and left empty: copied as-is it would be refused by
+//     the stand-in's own admission and fail the whole projection over a
+//     link no other reader would have shown either.
 //
 // NEVER PROJECTED (left at zero value; the security boundary):
 //   - AgentIdentity, IdentityMode, CredentialLinkTimeout,
