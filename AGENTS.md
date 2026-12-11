@@ -33,9 +33,25 @@ source sits — `go build -o /out/ ./internal/cmd/operator` still emits
 `/out/operator` — so a running cluster never sees this layout.
 
 **Both roots are in the ship gate.** `mage test:unit` runs `./pkg/...`,
-`./internal/...`, `./cmd/...` and `./test/...`. Any tree-walking guard test must
-name `internal/` too: a scan rooted only at `cmd/` now sees the CLI alone and
-will keep passing while silently guarding nothing on the server side.
+`./internal/...`, `./cmd/...`, `./test/...` and `./toolkits/...`. Any
+tree-walking guard test must name `internal/` too: a scan rooted only at `cmd/`
+now sees the CLI alone and will keep passing while silently guarding nothing on
+the server side.
+
+**`test/suitepatterns` decides which packages each suite runs**, and the mage
+targets ask it. `mage test:integration` does not take a list of roots: on every
+run it scans the whole module and runs the packages that have something to do
+there that `test:unit` does not already do — a package with a test file only the
+`integration` tag compiles, or one whose untagged tests depend on the
+environment the target sets (the variables in `suitepatterns.IntegrationEnv`,
+followed through imports), such as the Postgres tests that skip unless
+`AP_TEST_POSTGRES` is set. Every other package is left to `test:unit`.
+`mage test:e2e` runs the subtrees in `suitepatterns.E2E`. The guard tests in
+that package fail for a test file no suite both compiles and runs, check the
+selection against `go list`, and fail for a `-run` or `-fuzz` filter in
+`magefiles/` that matches no test — `go test` exits 0 for one, which is how a
+step that ran nothing stayed in `test:e2e`. Adding a variable to the integration
+target means adding it to `IntegrationEnv`; the target refuses to run otherwise.
 
 `cmd/oap` is the user-facing CLI and is package `main` in name only: the command
 families live in `cmd/oap/internal/<family>cmd/`, with shared plumbing in
@@ -630,7 +646,7 @@ invisible in the mode everyone tests.** See
 suites are green:**
 
 ```bash
-mage test:unit         # go test -race ./pkg/...           (no build tags)
+mage test:unit         # go test -race, every root          (no build tags)
 mage test:integration  # -tags=integration + envtest        (apiserver/etcd)
 mage test:e2e          # -tags=e2e + envtest + SpiceDB       (in-process harness)
 ```
