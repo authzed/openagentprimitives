@@ -332,6 +332,14 @@ type pinnedStatusField struct {
 // credentials or control of the audit log's trust root.
 var pinnedStatusFields = []pinnedStatusField{
 	{
+		name: "delegatedUsage",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.DelegatedUsage },
+		why: "it is what a goal run's finished children spent, charged by the SubagentRequest controller, and the controller " +
+			"reads it back to decide what the run's next child may be given: an entry also tells it a sibling is already " +
+			"counted. A runner that could erase or rewrite it, or add an entry naming a sibling that is still running, would " +
+			"hand its next child a share of limits its managers approved and its earlier children already spent",
+	},
+	{
 		name: "closureDenied",
 		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.ClosureDenied },
 		why: "it says some member of this session's delegation closure has already been DENIED, and the trifecta dispatch gate " +
