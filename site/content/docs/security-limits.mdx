@@ -157,7 +157,7 @@ See [Data & output](/docs/security-data-output).
 A toolspec can declare that a tool's stdout or a file it writes is a secret, and the model then gets a handle
 instead of the value. Nothing scans other output for credentials, so a token a tool prints without declaring
 it reaches the model and the transcript. A declared value is still stored as the tool call's captured output
-in the artifact store: the handle keeps it out of the model's context, not out of storage. Declare
+in the artifact store: the handle keeps it out of the model's context only. Declare
 `secretOutput` on every tool that produces a credential, and restrict who can read the artifact store.
 
 <h3 id="audit">The audit log has blind spots</h3>

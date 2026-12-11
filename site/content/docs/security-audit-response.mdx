@@ -60,8 +60,8 @@ under an ID that is a hash of the key, and never replaces one already registered
 
 **The operator’s memory facade checks every new append-only entry before storing it: it must be signed under a
 registered key, and a session’s token may write only as that session.** A facade with no verifier logs and
-allows; the operator always installs one. The write check covers the signature and the author, not the
-position in the chain.
+allows; the operator always installs one. The write check covers the signature and the author; a chain’s order
+is checked by `oap audit verify`.
 
 **`oap audit verify <session>` reads the scope’s entries through the operator’s admin route, takes the keys
 from the AgentSession and the ConfigMap, and runs every chain check locally.** It exits non-zero on any hard
@@ -83,29 +83,22 @@ removal once SpiceDB’s snapshot catches up (see below).
 
 ## What it doesn't cover
 
-- **Evidence, not prevention.** The chain shows tampering after the fact. It does not stop a write, and it
-  only shows what `oap audit verify` is run against. See [Known gaps](/docs/security-limits#gaps).
+- **The chain shows tampering after the fact.** It does not stop a write, and it only shows what
+  `oap audit verify` is run against.
 - **Whoever holds a key can sign.** A compromised runner can append false entries as its own session, though
   it cannot change earlier ones. A cluster administrator, or anything holding the operator’s ClusterRole, can
   read the session Secret and rewrite AgentSession status; with direct access to the memory database as well,
   it can replace a chain with one that verifies. Restrict who can `get` those Secrets: see
   [What the cluster operator owns](/docs/security-limits#operator).
-- **Truncation is detectable only after completion.** The chain heads are computed from what is stored when
-  the session succeeds or fails, so a tail cut from a running or held session, or cut before it ended, reads
-  as clean. Deleting the AgentSession takes its key and heads with it; the entries stay, but
-  `oap audit verify` refuses to run without the AgentSession. If you need evidence that outlives the
-  cluster’s administrators, run `oap audit verify` when a session ends and keep a copy of its status elsewhere.
-- **The record is as complete as its writers.** A failed authorization-decision write is logged and the call
-  still runs. An unsigned entry written straight to the database is only a warning in `oap audit verify`.
-- **A component token can register a key.** Whoever holds channelsd’s or authzd’s memory token can register
-  a new key for that component and sign as it.
-- **Revocation is delivered at most once.** A runner that misses the message keeps the credential or tool
-  until it restarts, except for a hold, which the operator enforces itself. A revocation for a deleted MCP
-  server or SidecarToolbox has nothing durable to retry from: once its publish fails, it is logged and not
-  sent again. See [ASI03](/docs/owasp-top10#asi03).
-- **Some withdrawals wait.** Sidecar credentials are frozen at pod creation, so revoking one takes effect when
-  the pod is recreated; see [Known gaps](/docs/security-limits#sidecar-credentials). A removed grant can still answer a
-  routine check for a short time, as [Authorization](/docs/security-authorization) explains.
+- **The log has blind spots.** A tail cut before the session ends reads as clean, a failed authorization-decision
+  write does not stop the call, a component token can register a key and sign as that component, and
+  `oap audit verify` cannot run once the AgentSession is deleted; see [Known gaps](/docs/security-limits#audit).
+- **Revocation is delivered at most once.** A runner that misses the message keeps the credential or tool until it
+  restarts, except under a hold, which the operator enforces itself. A revocation for a deleted MCP server or
+  SidecarToolbox is not retried once its publish fails; see [ASI03](/docs/owasp-top10#asi03).
+- **Some withdrawals wait.** A sidecar’s credential changes only when its pod is recreated
+  ([Known gaps](/docs/security-limits#sidecar-credentials)), and a removed grant can still answer a routine check
+  for a short time, as [Authorization](/docs/security-authorization) explains.
 
 ## Go deeper
 

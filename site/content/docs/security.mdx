@@ -103,7 +103,7 @@ Several controls are off until someone turns them on. The Default column says wh
 What none of them covers, and what the cluster has to provide, is listed in
 [Limits & shared responsibility](/docs/security-limits).
 
-<Callout kind="security" title="Defense in depth, not a single wall">
+<Callout kind="security" title="No layer trusts the one before it">
   No layer assumes the one before it held. The authorization check runs after the plan gate approves, and both
   must pass. The operator re-validates a CLI call against the toolspec after the runner let it through, and
   checks in SpiceDB that the session may still use each credential before injecting it. The sandbox is hardened
@@ -114,7 +114,8 @@ What none of them covers, and what the cluster has to provide, is listed in
 ## Go deeper
 
 - [Identity: who is acting](/docs/security-identity) — one identity mode per session, named credentials per tool.
-- [Authorization: may they do this](/docs/security-authorization) — a SpiceDB check per call that reaches a resource, failing closed.
+- [Authorization: may they do this](/docs/security-authorization) — a SpiceDB check per call that reaches a
+  resource, failing closed.
 - [Plans & gates: when a human decides](/docs/security-plans-gates) — a frozen plan, approved once.
 - [Tool containment: what a tool can touch](/docs/security-tool-containment) — closed specs, argv and hardened pods.
 - [Data & output: what leaves, and how](/docs/security-data-output) — memory scopes, the reply gate, inert artifacts.

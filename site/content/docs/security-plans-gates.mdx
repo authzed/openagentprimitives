@@ -103,18 +103,16 @@ information-leakage approval denied, so a parent cannot route around a refusal b
   `external` call does not: it needs the grant.
 - **Read-only phases run with no one asked**, within the auto-approve budget, and a goal run can clear
   a phase from its goal’s standing approval.
-- **A plan approver need not own what they approve.** For a `session-only` resource type, the session’s
-  approvers decide on their own, whatever their access to the resource. The resource-owner rule in
-  [Authorization](/docs/security-authorization) applies to single-call cards.
+- **A plan approver need not own what they approve**: plan cards go to the session’s approvers, as described
+  above, and the resource-owner rule in [Authorization](/docs/security-authorization) covers single-call cards only.
 - **The single-call What is a model’s summary.** It does not see the agent’s reasoning, but it summarizes
   arguments the agent wrote, and a summary can be wrong.
 - **A phase approval does not expire.** Only the grants it wrote do.
 - **The trifecta gate is off by default, and sees only bound data.** Untrusted text in the session’s own transcript
-  is not a leg. With `authz.trifecta.mode` unset or `disabled` on a session’s class, the gate is not installed in
-  that session, so nothing refuses its calls after a denied information-leakage approval in its delegation tree:
-  the operator still marks the tree, but only the gate reads the mark.
-- **Authority, not intent.** An approved plan bounds what the agent may do. Nothing checks that the work still
-  serves the task. See [Known gaps](/docs/security-limits#gaps).
+  is not a leg. With the gate off, nothing refuses a session’s calls after a denied information-leakage approval in
+  its delegation tree: the operator still marks the tree, but only the gate reads the mark.
+- **Nothing checks intent.** An approved plan bounds what the agent may do, but nothing checks that the work
+  still serves the task. See [Known gaps](/docs/security-limits#gaps).
 
 ## Go deeper
 

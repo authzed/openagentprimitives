@@ -41,17 +41,6 @@ refs:
       "Search applies the per-kind read door, refusing a named platform-only
       kind and dropping such entries from results."
     symbol: pkg/memory/facade.go#Local.Search
-  - id: search-entry-filter-needs-caller
-    claim:
-      "The per-entry SpiceDB post-filter runs only when an authorizer is set and
-      the request carries a caller."
-    file: pkg/memory/search/searcher.go
-    lines: 149-172
-  - id: authorizer-skips-no-caller
-    claim:
-      "AuthorizeQuery returns entries unfiltered when there is no caller or a
-      system caller."
-    symbol: pkg/memory/spicedbauthorizer/authorizer.go#Authorizer.AuthorizeQuery
   - id: kg-group-filter
     claim:
       "A scoped knowledge-graph search sends the session as Graphiti's
@@ -104,12 +93,6 @@ refs:
   - id: leakage-ttl
     claim: "An approved share lasts ten minutes unless the class sets approvalTTL."
     symbol: pkg/apis/v1alpha1/agentclass_types.go#InformationLeakagePolicy.ResolvedApprovalTTL
-  - id: attachments-coarse
-    claim:
-      "A reply with attachments skips the per-datum refinement and is held to
-      the session-wide check."
-    file: pkg/authz/hooks/infoleakaudience.go
-    lines: 479-498
   - id: pool-write-refused
     claim:
       "A pool write whose destination audience exceeds the session's reads is

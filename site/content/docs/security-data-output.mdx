@@ -50,12 +50,10 @@ owners or, for data that belongs only to the session, its approvers. An approval
 resource for ten minutes by default, and a denial is remembered for the rest of the session. A gate in `enforcing`
 mode that cannot reach an answer blocks the reply. `logging` records the would-be leak and sends the reply.
 
-Rich blocks in a reply are measured as text, and a reply with attachments is held to the session-wide check. In
-`enforcing` mode, a `record_observation` write into a memory pool whose readers include anyone who may not see what
-the session read is refused, with no card. With the class capability `fine_grained_info_leakage`, data carries
-per-datum tags, which can let through a reply the session-wide check would hold, and the gate also measures a
-state-changing tool call whose target resource it can resolve. Replies also pass any content inspectors a settings
-tier enables, described in [Tool containment](/docs/security-tool-containment).
+The gate also refuses, with no card, a `record_observation` write into a memory pool that someone outside the
+session’s reads can see, and with the class capability `fine_grained_info_leakage` it tags data per datum and
+measures a state-changing tool call whose target it can resolve; see
+[Information leakage & egress](/docs/information-leakage).
 
 ### Artifacts render inert
 
@@ -85,27 +83,21 @@ MCP tool’s arguments marked sensitive are redacted on approval cards.
 
 ## What it doesn't cover
 
-- **Memory is scoped per session, not per entry.** The search and query paths carry a SpiceDB filter per entry,
-  but it runs only for a request made on behalf of a user, and no token OAP issues carries one. Anyone who can
-  read a session’s `-memory-token` Secret can read all of that session’s memory. See
-  [Known gaps](/docs/security-limits#memory-scope).
+- **Memory is scoped per session.** Anyone holding a session’s memory token reads all of that session’s memory;
+  see [Known gaps](/docs/security-limits#memory-scope).
 - **Graph isolation rests on Graphiti.** The group filter is applied by Graphiti, and its answers do not carry
   the group to check afterwards.
-- **Leakage gating is off by default, and measures reads, not words.** Once the session has read a resource,
-  every later reply is held to it, whether or not the reply repeats it. Without `fine_grained_info_leakage`, tool
-  calls are not measured at all, and with it a call to a system OAP does not model as a resource is not measured
-  either. A class can also pass replies on a channel kind that cannot name its audience
-  (`onUnsupportedChannel: logOnly` or `bypass`), and a single-user channel skips the check unless
-  `singleUserBypass` is turned off. See [Known gaps](/docs/security-limits#leakage). Network egress control
-  is L3/L4 only: see [What the cluster operator owns](/docs/security-limits#operator).
+- **Leakage gating is off by default and measures what the session read**: every reply after a read is held to
+  it, whether or not the reply repeats it, and tool calls go unmeasured without `fine_grained_info_leakage`; see
+  [Known gaps](/docs/security-limits#leakage).
+- **Network egress control is L3/L4 only.** See [What the cluster operator owns](/docs/security-limits#operator).
 - **A live view bypasses the leakage gate.** Who may open an artifact is decided by the artifact’s own view
   permission, and a class that sets `authz.session.artifactVisibility: organization` opens every artifact its
   sessions make to any signed-in user. See [Known gaps](/docs/security-limits#leakage).
 - **A widget’s reach is its server’s choice.** An MCP-UI widget can call whatever domains its server declares for
   it.
-- **Only declared secrets become handles.** Nothing scans tool output for a credential the tool did not declare.
-  A declared value is still kept as the tool call’s captured output in the artifact store; the handle keeps it
-  out of the model’s context, not out of storage. See [Known gaps](/docs/security-limits#secret-output).
+- **Only declared secrets become handles**, and a declared value is still kept in the artifact store as the
+  call’s captured output; see [Known gaps](/docs/security-limits#secret-output).
 - **Memory is not checked for content.** What the agent writes is stored as written, and its own turns feed the
   knowledge graph. See [Known gaps](/docs/security-limits#gaps).
 

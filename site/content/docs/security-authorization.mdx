@@ -46,17 +46,17 @@ does not run the call: the runner checks SpiceDB again, at full consistency, and
 grant now satisfies it. The approver’s own standing is also checked in SpiceDB when they click. So under the
 default `enforcing` mode, while SpiceDB is unreachable no call that needs a check runs, approved or not.
 
-### The resource’s owners approve, not the person asking
+### A resource’s owners approve single calls on it
 
 Who may approve is read from the graph. **When a single-call approval card names a resource, the clicker must hold
 that resource’s approver permission (`owner` unless the type declares another), and their standing on the session
-is not consulted.** Any one owner is enough. A session owner who does not own the resource cannot approve access to it,
-which is what stops a requester from approving their own request for someone else’s data. Approval eligibility is
-checked again in channelsd at click time, against live relationships, not when the card was shown. An approval
+is not consulted.** Any one owner is enough. A session owner who does not own the resource cannot approve access
+to it, which is what stops a requester from approving their own request for someone else’s data. Approval
+eligibility is checked again in channelsd at click time, against the relationships as they stand then. An approval
 writes a slot grant on that one resource, pointing at this session, for that one permission. It expires and can be
 revoked. Approvals that name no resource fall back to the session’s `approve` permission, which its owners hold.
-Plan and amendment cards are the exception: they go to the session’s approvers; see
-[Plans & gates](/docs/security-plans-gates).
+Plan and amendment cards are the exception: they go to the session’s approvers; see [Plans &
+gates](/docs/security-plans-gates).
 
 ### Joining a session is a permission
 
@@ -68,15 +68,12 @@ may start a session at all with `allowedStarters`, which the operator enforces b
 
 ### Memory access carries a capability
 
-The memory store does not trust its callers to have checked. **Queries, writes and deletes through the memory
-facade require a `memory.Approval` in the request context, naming that permission and that scope.** The type’s
-fields and its context key are unexported, so another package can build one only through its exported
-constructors, and none of them can produce the audit-tier approval. The memory API mints approvals only after
-it validates a bearer token, and only for scopes that token may reach: its own session, scopes registered with
-it for reading, and resource pools the session holds a SpiceDB grant on. Writes to the append-only audit kinds
-need that separate approval, which only `pkg/memory` mints, after the entry’s signature verifies. Elsewhere,
-the exported constructors include a system-wide one used by the operator and the component tokens, and that
-each call follows a successful check is a convention, not something the type system enforces.
+**Queries, writes and deletes through the memory facade require a `memory.Approval` in the request context,
+naming that permission and that scope**, and the memory API mints one only after it validates a bearer token,
+for the scopes that token may reach. Writes to the append-only audit kinds need an approval only `pkg/memory`
+can mint, after the entry’s signature verifies; other approvals come from exported constructors, including a
+system-wide one for the operator and component tokens, so that each follows a successful check is a convention
+the type system does not enforce.
 
 <Diagram name="security-authz-graph" />
 
@@ -93,8 +90,8 @@ each call follows a successful check is a convention, not something the type sys
   revision this runner saw, so a relationship removed by another process moments ago can still answer for a
   short time. First checks and post-approval re-checks read at full consistency.
 - **One owner is a quorum.** Any single owner of the resource can approve. There is no two-person rule.
-- **Authority, not intent.** A passing check says the subject may act on the resource. It does not say the
-  action serves the task the agent was given. See [Known gaps](/docs/security-limits#gaps).
+- **A check says nothing about intent.** A passing check says the subject may act on the resource. It does not
+  say the action serves the task the agent was given. See [Known gaps](/docs/security-limits#gaps).
 - **The `local` and `desktop` kinds keep relationships in memory.** Grants and approvals are lost when SpiceDB
   restarts. See [What the cluster operator owns](/docs/security-limits#operator).
 

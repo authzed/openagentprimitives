@@ -95,19 +95,19 @@ notes it. With no rule, the default unless the install set `--pinning-mode`, a c
 
 - **Network policy is L3/L4, and only as good as the CNI.** `allowlist` cannot name hosts. See
   [What the cluster operator owns](/docs/security-limits#operator).
-- **Tool calls in one session share a sandbox.** They run as one UID with one filesystem and one process
-  namespace, so a credential injected into one tool call can be read from `/proc` by another call in the same
-  session while that tool runs. See [Known gaps](/docs/security-limits#shared-sandbox). In-pod sidecars ride
-  the runner’s network policy; see [Known gaps](/docs/security-limits#sidecar-network).
+- **Tool calls in one session share a sandbox**, so another call can read a credential from `/proc` while the
+  call it was injected into runs; see [Known gaps](/docs/security-limits#shared-sandbox).
+- **In-pod sidecars ride the runner’s network policy.** See [Known gaps](/docs/security-limits#sidecar-network).
 - **Content guards are off by default, and the classifier fails open by default.** The classifier sees at most
   32 KiB of a call, and records when it truncated. See [Known gaps](/docs/security-limits#content-guards).
 - **The nonce marks a boundary; it does not enforce one.** A model can still act on injected text. Authorization
   and the plan gate bound what that can reach.
-- **OAP checks what goes into an MCP server, not what the server does.** A tool opted out with
-  `unconstrainedArgs` accepts any argument.
-- **A pin shows change, not origin.** Nothing is signed, there is no SBOM, and an unpinned dependency is trusted
-  on first use. Breakers are per tool and origin, and byte budgets per call, not per session. Both are listed
-  under [Known gaps](/docs/security-limits#gaps).
+- **OAP checks what goes into an MCP server.** What the server does with it is up to the server, and a tool
+  opted out with `unconstrainedArgs` accepts any argument.
+- **A pin shows that something changed and says nothing of where it came from.** Nothing is signed, there is no
+  SBOM, and an unpinned dependency is trusted on first use.
+- **Breakers and byte budgets are narrow.** Breakers count per tool and origin, and byte budgets per call; see
+  [Known gaps](/docs/security-limits#gaps).
 
 ## Go deeper
 
