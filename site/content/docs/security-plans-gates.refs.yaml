@@ -136,7 +136,22 @@ refs:
   - id: min-plan-gate-mode
     claim: "minPlanGateMode is a floor a class may not go below."
     symbol: pkg/apis/v1alpha1/settings_common_types.go#MinPlanGateMode
-  - id: enforcing-needs-toolcalls
+  - id: plan-card-approvers
     claim:
-      "planGate.mode enforcing is rejected unless toolCalls.mode is enforcing."
-    symbol: pkg/controllers/agentclass/permission_validation.go#validatePlanGateMode
+      "Plan phase and amendment cards go to the session's approve set, with no
+      resource-owner intersection, and expire after approvalTimeout."
+    file: pkg/agent/runner/host_approval.go
+    lines: 2052-2120
+  - id: session-only-standing
+    claim:
+      "For a slot type not declared required (session-only, the default, e.g.
+      git repositories), the approver's yes is the authority and no SpiceDB
+      standing is checked."
+    file: pkg/agent/runner/host_approval.go
+    lines: 2306-2325
+  - id: goal-standing-approval
+    claim:
+      "A group goal run can clear a phase from a reviewed goal's standing
+      authority, recorded and bound without a new card."
+    file: pkg/authz/hooks/plangate.go
+    lines: 376-420

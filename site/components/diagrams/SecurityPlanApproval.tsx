@@ -1,5 +1,5 @@
 // A plan's life, top: proposed, frozen with a digest of its authority,
-// approved by someone with standing on the repository it names, which writes a
+// approved by one of the session's approvers, which writes a
 // slot grant for that one repository. Bottom: later calls are held to the
 // frozen plan and to that grant, so a call on a repository the plan did not
 // name stops for a person again. Colors come only from the dg-* classes in
@@ -116,7 +116,7 @@ export function SecurityPlanApproval() {
         sub="authority digest"
         tone="accent"
       />
-      <Node box={APPROVE} title="Human approves" sub="with standing on X" />
+      <Node box={APPROVE} title="Human approves" sub="a session approver" />
       <Node box={GRANT} title="Slot grant" sub="repo X, expiring" />
 
       <Arrow
@@ -206,7 +206,7 @@ export function SecurityPlanApproval() {
         textAnchor="middle"
       >
         Re-wording the plan keeps its digest. A new permission, repo or budget
-        asks again.
+        is priced again.
       </text>
     </svg>
   );
