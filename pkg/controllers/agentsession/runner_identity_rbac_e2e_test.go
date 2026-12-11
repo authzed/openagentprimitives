@@ -11,11 +11,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -405,4 +408,94 @@ func TestRunnerSAReadsSessionAgentIdentityViaRBAC(t *testing.T) {
 	err = saClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sess-tier-class-secret"}, &corev1.Secret{})
 	assert.True(t, apierrors.IsForbidden(err),
 		"runner SA must be FORBIDDEN to get the overridden class identity's Secret; got: %v", err)
+}
+
+// TestMissingSessionAgentIdentitySurfacesAndHeals covers a session whose own
+// spec.agentIdentity names an AgentIdentity that does not exist. The operator
+// cannot build a Role that grants the runner its identity, so it must not
+// start the runner, and must not sit silently either: it reports the gap on
+// RunnerReady (naming the identity and the session's spec as its source) and
+// as a Warning Event, keeps requeueing, and builds the Role once the identity
+// is created.
+func TestMissingSessionAgentIdentitySurfacesAndHeals(t *testing.T) {
+	env := testenv.Shared(t)
+	ctx := context.Background()
+	r := newReconciler(t, env)
+	recorder := record.NewFakeRecorder(16)
+	r.Recorder = recorder
+
+	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.SpiceboxClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "missing-id-class"},
+		Spec: spiceboxv1alpha1.SpiceboxClassSpec{
+			Image:     "spicebox-sandbox:dev",
+			Resources: spiceboxv1alpha1.SpiceboxResources{CPU: resource.MustParse("100m"), Memory: resource.MustParse("64Mi"), EphemeralStorage: resource.MustParse("16Mi")},
+			Tools:     []spiceboxv1alpha1.SpiceboxTool{{Name: "gh", Command: []string{"/usr/bin/gh"}}},
+		},
+	}), "create SpiceboxClass")
+
+	ac := validClass("ac-missing-session-id")
+	ac.Spec.ToolBundles = []spiceboxv1alpha1.ToolBundle{
+		{Name: "github", Class: "missing-id-class", Toolspecs: []string{}},
+	}
+	require.NoError(t, env.Client.Create(ctx, ac), "create AgentClass")
+	markValid(t, env, ac)
+
+	sess := validSession("missingsessid", "ac-missing-session-id")
+	sess.Spec.AgentIdentity = "not-created-yet-id"
+	require.NoError(t, env.Client.Create(ctx, sess), "create AgentSession")
+	key := client.ObjectKeyFromObject(sess)
+	reconcile := func(n int) (last ctrl.Result) {
+		for i := 0; i < n; i++ {
+			last, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		}
+		return last
+	}
+	reconcile(5)
+	var bs spiceboxv1alpha1.SpiceboxSession
+	require.NoError(t, env.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "missingsessid-github"}, &bs),
+		"bundle SpiceboxSession should be created")
+	bs.Status.Conditions = []metav1.Condition{{
+		Type: spiceboxv1alpha1.SpiceboxSessionConditionReady, Status: metav1.ConditionTrue,
+		Reason: spiceboxv1alpha1.ReasonPodReady, LastTransitionTime: metav1.Now(),
+	}}
+	require.NoError(t, env.Client.Status().Update(ctx, &bs), "stamp bundle Ready=True")
+
+	res := reconcile(3)
+	assert.Positive(t, res.RequeueAfter, "a missing identity requeues so the session heals once it exists")
+
+	var got spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, key, &got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRunnerReady)
+	require.NotNil(t, cond, "RunnerReady must report why the runner has not started")
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityMissing, cond.Reason)
+	assert.Contains(t, cond.Message, "not-created-yet-id", "the condition names the identity")
+	assert.Contains(t, cond.Message, "the session's spec.agentIdentity", "the condition names which spec named it")
+
+	var events []string
+	for len(recorder.Events) > 0 {
+		events = append(events, <-recorder.Events)
+	}
+	require.Len(t, events, 1, "one Warning Event per change, not one per requeue: %v", events)
+	assert.Contains(t, events[0], "Warning AgentIdentityMissing")
+	assert.Contains(t, events[0], "not-created-yet-id")
+
+	err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "missingsessid-runner"}, &rbacv1.Role{})
+	assert.True(t, apierrors.IsNotFound(err), "no Role is built while the identity is missing; got: %v", err)
+
+	// The identity appears: the next reconcile builds the Role, pinned to it.
+	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.AgentIdentity{
+		ObjectMeta: metav1.ObjectMeta{Name: "not-created-yet-id", Namespace: "default"},
+	}), "create the session's AgentIdentity")
+	reconcile(3)
+	var role rbacv1.Role
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "missingsessid-runner"}, &role),
+		"the Role is built once the identity exists")
+	idRule := findRuleForResource(role.Rules, "agentprimitives.authzed.com", "agentidentities")
+	require.NotNil(t, idRule)
+	assert.Equal(t, []string{"not-created-yet-id"}, idRule.ResourceNames)
+	require.NoError(t, env.Client.Get(ctx, key, &got))
+	cond = meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRunnerReady)
+	require.NotNil(t, cond)
+	assert.NotEqual(t, spiceboxv1alpha1.ReasonAgentIdentityMissing, cond.Reason, "the missing-identity report clears once it exists")
 }

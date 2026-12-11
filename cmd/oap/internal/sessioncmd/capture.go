@@ -401,9 +401,37 @@ func printRedactions(stdout io.Writer, res steelthread.Result) {
 	}
 }
 
+// sessionAgentIdentities returns every AgentIdentity name the captured session
+// drew credentials from, each once, sorted: the session-level identity (the
+// session's own spec.agentIdentity, else the class's) and the one each
+// ToolBundle resolves from, through the same rule the operator and runner use
+// (AgentClassSpec.SessionAgentIdentity / BundleAgentIdentity).
+//
+// Not the class's alone: a session started from a Channel that names an
+// identity of its own, or a bundle that names one, reads that identity at
+// replay too — the Channel and the class are copied into the fixture as they
+// are — and a fixture without it leaves the replayed session waiting on an
+// identity that never appears. Mode-independent on purpose, like the
+// operator's own bundle stamping: an identity the spec names is applied even
+// when a userPassthrough run never read it, because the replayed class and
+// Channel still name it.
+func sessionAgentIdentities(sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass) []string {
+	var names []string
+	if n := class.Spec.SessionAgentIdentity(sess); n != "" {
+		names = append(names, n)
+	}
+	for _, b := range class.Spec.ToolBundles {
+		if n := class.Spec.BundleAgentIdentity(sess, b); n != "" {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // gatherManifests reads the live CRs the fixture is rewritten from: the class,
-// every MCPServer it references, its AgentIdentity, and every Channel bound to
-// it.
+// every MCPServer it references, every AgentIdentity the session drew on (see
+// sessionAgentIdentities), and every Channel bound to it.
 //
 // A referenced object that is MISSING is an error, not an omission. The fixture
 // would still emit — RewriteFixture only requires the class — and the bundle it
@@ -449,14 +477,14 @@ func gatherManifests(
 		return steelthread.FixtureInput{}, err
 	}
 
-	if class.Spec.AgentIdentity != "" {
+	for _, name := range sessionAgentIdentities(sess, &class) {
 		var identity spiceboxv1alpha1.AgentIdentity
 		if err := b.Controller.Get(ctx, client.ObjectKey{
-			Namespace: b.Namespace, Name: class.Spec.AgentIdentity,
+			Namespace: b.Namespace, Name: name,
 		}, &identity); err != nil {
-			return steelthread.FixtureInput{}, fmt.Errorf("get AgentIdentity %q: %w", class.Spec.AgentIdentity, err)
+			return steelthread.FixtureInput{}, fmt.Errorf("get AgentIdentity %q: %w", name, err)
 		}
-		in.Identity = &identity
+		in.Identities = append(in.Identities, &identity)
 	}
 
 	// The session's own SessionUserIdentity, present exactly when the run
@@ -870,8 +898,8 @@ func gatherLiveSecrets(
 		}
 		addPublic(ns, ch.Spec.CredentialsRef.SecretName, keys)
 	}
-	if in.Identity != nil {
-		for _, cred := range in.Identity.Spec.Credentials {
+	for _, identity := range in.Identities {
+		for _, cred := range identity.Spec.Credentials {
 			// Dispatched through the credkind registry rather than switched on
 			// cred.Type, so a credential type added later is read here without
 			// this function being edited.

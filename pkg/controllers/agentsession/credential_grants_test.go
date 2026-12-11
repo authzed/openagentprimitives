@@ -7,7 +7,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/controllers/testfixtures"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/externaltoken"
 )
 
@@ -92,4 +99,63 @@ func TestReconcileCredentialGrants_ListErrorIsFatal(t *testing.T) {
 	require.Error(t, err)
 	assert.Empty(t, fake.touchedCaveated)
 	assert.Empty(t, fake.deleted)
+}
+
+// TestReconcileCredentialGrants_SessionIdentityLookup covers how the token-grant
+// reconcile treats the session-level AgentIdentity (the session's own
+// spec.agentIdentity, else the class's). It resolves that identity only when
+// the runner reads it, so a class that reads none is not failed by an identity
+// that does not exist; a NotFound for one the runner does read is left to the
+// RBAC step and the runner to report; any other read error is still returned.
+func TestReconcileCredentialGrants_SessionIdentityLookup(t *testing.T) {
+	const ns = "default"
+	mcpClass := func() *spiceboxv1alpha1.AgentClass {
+		return &spiceboxv1alpha1.AgentClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "ac", Namespace: ns},
+			Spec: spiceboxv1alpha1.AgentClassSpec{
+				MCPServers: []spiceboxv1alpha1.AgentClassMCPServerRef{{Name: "up", Ref: "absent-mcp"}},
+			},
+		}
+	}
+	promptOnly := &spiceboxv1alpha1.AgentClass{ObjectMeta: metav1.ObjectMeta{Name: "ac", Namespace: ns}}
+	sess := &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: ns},
+		Spec:       spiceboxv1alpha1.AgentSessionSpec{AgentIdentity: "absent-id"},
+	}
+	unavailable := interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*spiceboxv1alpha1.AgentIdentity); ok {
+				return apierrors.NewServiceUnavailable("apiserver restarting")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}
+
+	cases := []struct {
+		name    string
+		ac      *spiceboxv1alpha1.AgentClass
+		funcs   *interceptor.Funcs
+		wantErr bool
+	}{
+		{name: "prompt-only class, session names a missing identity: no error, nothing reads it", ac: promptOnly},
+		{name: "MCP class, session names a missing identity: no error, the RBAC step and runner report it", ac: mcpClass()},
+		{name: "MCP class, reading the session identity fails transiently: the error is returned", ac: mcpClass(), funcs: &unavailable, wantErr: true},
+		{name: "prompt-only class, reads would fail transiently: no error, the identity is never read", ac: promptOnly, funcs: &unavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fakeclient.NewClientBuilder().WithScheme(testfixtures.NewScheme(t))
+			if tc.funcs != nil {
+				b = b.WithInterceptorFuncs(*tc.funcs)
+			}
+			r := &Reconciler{Client: b.Build(), TokenGranter: &fakeTokenGranter{}}
+			err := r.reconcileCredentialGrants(context.Background(), sess, tc.ac, []byte("k"))
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.True(t, apierrors.IsServiceUnavailable(err), "the read error is returned unchanged: %v", err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

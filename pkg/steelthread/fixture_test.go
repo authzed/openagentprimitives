@@ -2,6 +2,7 @@ package steelthread_test
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -91,7 +92,7 @@ func liveFixture(t *testing.T, mutate func(*steelthread.FixtureInput)) steelthre
 	in := steelthread.FixtureInput{
 		Class:      class,
 		MCPServers: []*spiceboxv1alpha1.MCPServer{mcp},
-		Identity:   identity,
+		Identities: []*spiceboxv1alpha1.AgentIdentity{identity},
 		Channels:   []*spiceboxv1alpha1.Channel{chat, hooks},
 	}
 	if mutate != nil {
@@ -136,7 +137,7 @@ func fixtureWithSecretValue(t *testing.T, live string) steelthread.FixtureInput 
 	leaked := map[string]string{"leaked-during-capture": live}
 	f.Class.Annotations = leaked
 	f.Class.Labels = leaked
-	f.Identity.Annotations = leaked
+	f.Identities[0].Annotations = leaked
 	f.MCPServers[0].Annotations = leaked
 	for _, ch := range f.Channels {
 		ch.Annotations = leaked
@@ -502,4 +503,33 @@ func TestRewriteFixture_ShadowedSecretsNamesOnlyPlaceholdersStandingInForLiveOne
 		assert.Contains(t, rewritten.ShadowedSecrets, "demo-hooks-creds",
 			"the OTHER Channel still named one, and must still be required")
 	})
+}
+
+// TestRewriteFixture_EmitsEveryIdentityOnce covers a session that drew on more
+// than one AgentIdentity — a session-level override plus the class's for a
+// bundle, say. Every one is emitted, in name order so a recapture is
+// byte-identical; a repeated identity is emitted once; and a Secret two
+// identities both reference becomes one placeholder document, not two.
+func TestRewriteFixture_EmitsEveryIdentityOnce(t *testing.T) {
+	in := liveFixture(t, func(f *steelthread.FixtureInput) {
+		other := f.Identities[0].DeepCopy()
+		other.Name = "aaa-session-identity"
+		// Same credential, same backing Secret as the class's identity.
+		f.Identities = append(f.Identities, other, f.Identities[0])
+	})
+	rewritten, err := steelthread.RewriteFixture(in)
+	require.NoError(t, err)
+
+	var identityFile []byte
+	for _, f := range rewritten.Files {
+		if f.Name == "01-identity.yaml" {
+			identityFile = f.YAML
+		}
+	}
+	require.NotNil(t, identityFile, "the identities are emitted")
+	text := string(identityFile)
+	assert.Equal(t, 2, strings.Count(text, "kind: AgentIdentity"), "each identity once:\n%s", text)
+	assert.Equal(t, 1, strings.Count(text, "kind: Secret\n"), "the shared Secret once:\n%s", text)
+	assert.Less(t, strings.Index(text, "name: aaa-session-identity"), strings.Index(text, "name: demoforge-identity"),
+		"identities are emitted in name order")
 }

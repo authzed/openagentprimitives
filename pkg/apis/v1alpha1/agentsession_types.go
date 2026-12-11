@@ -53,6 +53,14 @@ type AgentSessionList struct {
 // it never runs when the field is absent on either side — hence the spec-level
 // transition rule comparing presence as well as value.
 // +kubebuilder:validation:XValidation:rule="has(self.forkedFrom) == has(oldSelf.forkedFrom) && (!has(self.forkedFrom) || self.forkedFrom == oldSelf.forkedFrom)",message="spec.forkedFrom is immutable: it cannot be added, removed or changed after create"
+//
+// agentIdentity is pinned the same way. Every writer sets it only at create
+// (channelsd from the Channel, the fork path from the parent), and the runner
+// reads it once at start while the operator re-derives the runner's Role, its
+// token grants and its bundles' identity from it on every reconcile. Changing
+// it mid-run would split the two: the runner keeps the identity it already
+// read while its grants move to another.
+// +kubebuilder:validation:XValidation:rule="has(self.agentIdentity) == has(oldSelf.agentIdentity) && (!has(self.agentIdentity) || self.agentIdentity == oldSelf.agentIdentity)",message="spec.agentIdentity is immutable: it cannot be added, removed or changed after create"
 // +kubebuilder:validation:XValidation:rule="!has(self.openingSummary) || size(self.openingSummary) == 0 || (has(self.prompt.inline) && size(self.prompt.inline) > 0)",message="openingSummary requires inline instructions"
 type AgentSessionSpec struct {
 	// GoalExecution binds an operator-created root session to a durable claim.

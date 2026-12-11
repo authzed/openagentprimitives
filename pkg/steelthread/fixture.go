@@ -85,16 +85,24 @@ const (
 )
 
 // FixtureInput is one live agent's manifests, gathered by an earlier capture
-// step: the AgentClass, its referenced MCPServers, its AgentIdentity, and
-// every Channel bound to it. RewriteFixture never sees a live Secret's VALUE —
+// step: the AgentClass, its referenced MCPServers, every AgentIdentity the
+// session drew on, and every Channel bound to it. RewriteFixture never sees a live Secret's VALUE —
 // only these CRs' references to one — matching pkg/platform/oap/source's
 // cluster exporter, which carries the same guarantee for the same reason: a
 // bug that copied a live credential forward would be committed to a repo.
 type FixtureInput struct {
 	Class      *spiceboxv1alpha1.AgentClass
 	MCPServers []*spiceboxv1alpha1.MCPServer
-	Identity   *spiceboxv1alpha1.AgentIdentity
 	Channels   []*spiceboxv1alpha1.Channel
+
+	// Identities are every AgentIdentity the captured session drew its
+	// credentials from: the session-level one (the session's own
+	// spec.agentIdentity, else the class's) and each one a ToolBundle resolves
+	// from (AgentClassSpec.BundleAgentIdentity). More than one when the
+	// session, or a bundle, names an identity of its own — a replay that
+	// emitted only the class's would leave its runner reading an identity the
+	// fixture never created.
+	Identities []*spiceboxv1alpha1.AgentIdentity
 
 	// SidecarToolboxes are the session's RESOLVED sidecar toolboxes, read from
 	// AgentSession.status.resolvedSidecarToolboxes — NOT from the class's
@@ -380,15 +388,15 @@ func RewriteFixture(in FixtureInput) (RewriteResult, error) {
 		files = append(files, userFile)
 	}
 
-	if in.Identity != nil {
-		identitySecrets, identity, identityMinted, err := rewriteIdentity(in.Identity)
+	if len(in.Identities) > 0 {
+		identitySecrets, identities, identityMinted, err := rewriteIdentities(in.Identities)
 		if err != nil {
 			return RewriteResult{}, err
 		}
 		minted = append(minted, identityMinted...)
 		allSecrets = append(allSecrets, identitySecrets...)
 		docs := secretDocs(identitySecrets)
-		docs = append(docs, identity)
+		docs = append(docs, identities...)
 		doc, err := marshalDocs(docs)
 		if err != nil {
 			return RewriteResult{}, err
@@ -754,6 +762,41 @@ func rewriteIdentity(live *spiceboxv1alpha1.AgentIdentity) ([]fixtureSecret, *sp
 		Spec:       *spec,
 	}
 	return secrets, out, minted, nil
+}
+
+// rewriteIdentities rewrites each AgentIdentity through rewriteIdentity, in
+// name order so a recapture is byte-identical. Each identity once, and each
+// placeholder Secret once: two identities may reference the same Secret, and
+// a fixture applying it twice would carry two documents for one object.
+func rewriteIdentities(live []*spiceboxv1alpha1.AgentIdentity) ([]fixtureSecret, []any, []MintedCredential, error) {
+	sorted := slices.Clone(live)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+
+	var secrets []fixtureSecret
+	var docs []any
+	var minted []MintedCredential
+	seenIdentity := map[string]bool{}
+	seenSecret := map[string]bool{}
+	for _, l := range sorted {
+		if seenIdentity[l.Name] {
+			continue
+		}
+		seenIdentity[l.Name] = true
+		s, identity, m, err := rewriteIdentity(l)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, sec := range s {
+			if seenSecret[sec.Secret.Name] {
+				continue
+			}
+			seenSecret[sec.Secret.Name] = true
+			secrets = append(secrets, sec)
+		}
+		docs = append(docs, identity)
+		minted = append(minted, m...)
+	}
+	return secrets, docs, minted, nil
 }
 
 // rewriteMCPServers deep-copies every MCPServer's spec and replaces its

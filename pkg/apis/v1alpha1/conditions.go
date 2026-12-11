@@ -348,9 +348,16 @@ const (
 
 // AgentClass reasons.
 const (
-	ReasonConfigMapMissing            = "ConfigMapMissing"
-	ReasonConfigMapKeyMissing         = "ConfigMapKeyMissing"
-	ReasonToolspecMissing             = "ToolspecMissing"
+	ReasonConfigMapMissing    = "ConfigMapMissing"
+	ReasonConfigMapKeyMissing = "ConfigMapKeyMissing"
+	ReasonToolspecMissing     = "ToolspecMissing"
+	// ReasonAgentIdentityMissing: an AgentIdentity a spec names does not
+	// exist. On an AgentClass's Valid condition, one its spec or a ToolBundle
+	// names. Also on an AgentSession's RunnerReady=False while the identity
+	// the runner would read (the session's own spec.agentIdentity, else its
+	// class's) is missing; the operator keeps requeueing, so that session
+	// starts once the identity is created, and the message names the identity
+	// and which spec named it.
 	ReasonAgentIdentityMissing        = "AgentIdentityMissing"
 	ReasonAgentIdentityBindingMissing = "AgentIdentityBindingMissing"
 	// ReasonAgentIdentityInvalid fires when the AgentClass's bound

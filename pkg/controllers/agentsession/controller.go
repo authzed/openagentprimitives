@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -156,7 +157,7 @@ import (
 // reaped by GC.
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=events,verbs=list
+// +kubebuilder:rbac:groups="",resources=events,verbs=list;create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete
 // The runner ServiceAccount's Role grants create;delete on toolcalls for
 // sandbox tool dispatch, and K8s privilege-escalation prevention requires the
@@ -589,6 +590,11 @@ type Reconciler struct {
 	GoalValidator GoalSessionValidator
 	Client        client.Client
 	APIReader     client.Reader
+
+	// Recorder emits Kubernetes Events for start-blocking problems a person
+	// must fix (a missing AgentIdentity). Optional: nil emits none, and the
+	// condition written alongside every Event still carries the same text.
+	Recorder record.EventRecorder
 
 	// UsesLocalDevImages mirrors the resolved cloud kind's
 	// InstallProfile().UsesLocalDevImages(): true on local/desktop clusters,
@@ -2148,11 +2154,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		aiKey := types.NamespacedName{Namespace: sess.Namespace, Name: runnerIdentity}
 		if err := r.Client.Get(ctx, aiKey, &ai); err != nil {
 			if errors.IsNotFound(err) {
-				log.FromContext(ctx).Info(
-					"tool AgentIdentity not found yet; requeuing before building per-session RBAC",
-					"session", sess.Namespace+"/"+sess.Name,
-					"agentIdentity", runnerIdentity)
-				return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
+				return r.surfaceAgentIdentityMissing(ctx, &sess, runnerIdentity)
 			}
 			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", runnerIdentity, err)
 		}
@@ -3717,6 +3719,44 @@ func (r *Reconciler) setFalseCondition(sess *spiceboxv1alpha1.AgentSession, cond
 	conditions.Set(sess, &sess.Status.Conditions, metav1.Condition{
 		Type: condType, Status: metav1.ConditionFalse, Reason: reason, Message: msg,
 	})
+}
+
+// surfaceAgentIdentityMissing records that the AgentIdentity the runner would
+// read does not exist, then requeues so the session starts once it is created.
+//
+// Requeueing alone left the session Pending with no condition and no runner,
+// and nothing a person watching could act on — a typo in a session's
+// spec.agentIdentity looked exactly like a slow start. So the gap is written
+// where the readiness surfaces look (RunnerReady=False is a positive gate in
+// agentstatus.notReadyGates) and emitted as a Warning Event, both naming the
+// identity and which spec named it. The Event fires only when the condition
+// changes, not on every requeue. No fallback to an unpinned Role.
+func (r *Reconciler) surfaceAgentIdentityMissing(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, identity string) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	namedBy := "its AgentClass's spec.agentIdentity"
+	if sess.Spec.AgentIdentity != "" && sess.Spec.AgentIdentity == identity {
+		namedBy = "the session's spec.agentIdentity"
+	}
+	msg := fmt.Sprintf("AgentIdentity %q, named by %s, does not exist in namespace %s; the session starts once it is created",
+		identity, namedBy, sess.Namespace)
+
+	prior := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRunnerReady)
+	changed := prior == nil || prior.Status != metav1.ConditionFalse ||
+		prior.Reason != spiceboxv1alpha1.ReasonAgentIdentityMissing || prior.Message != msg
+	r.setFalseCondition(sess, spiceboxv1alpha1.AgentSessionConditionRunnerReady,
+		spiceboxv1alpha1.ReasonAgentIdentityMissing, msg)
+	if changed {
+		if err := r.applyStatus(ctx, sess); err != nil {
+			logger.Info("agentsession: writing the missing AgentIdentity onto session status failed",
+				"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identity, "err", err.Error())
+		}
+		if r.Recorder != nil {
+			r.Recorder.Event(sess, corev1.EventTypeWarning, spiceboxv1alpha1.ReasonAgentIdentityMissing, msg)
+		}
+	}
+	logger.Info("agentsession: AgentIdentity the runner reads does not exist; requeuing before building per-session RBAC",
+		"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identity, "namedBy", namedBy)
+	return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
 }
 
 // maxRunnerRefusalMessage bounds how much of a refusal's text is copied onto
