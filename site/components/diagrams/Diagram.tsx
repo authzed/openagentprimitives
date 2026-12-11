@@ -24,17 +24,25 @@ function isDiagram(name: string): name is DiagramName {
 }
 
 // An inline-SVG figure for guides: <Diagram name="security-layers" />. The
-// wrapper carries the accessible name; the drawing scales to the column.
+// wrapper is named by the caption and described by a visually hidden copy of
+// the description, so a screen reader hears a short name first and the whole
+// account on request. Ids derive from the name: a page embeds each diagram
+// once. The drawing scales to the column.
 export function Diagram({ name }: { name: string }) {
   if (!isDiagram(name)) return null;
   const { title, description } = DIAGRAM_META[name];
   const Svg = SVGS[name];
+  const titleId = `diagram-${name}-title`;
+  const descId = `diagram-${name}-desc`;
   return (
     <figure className="doc-diagram">
-      <div role="img" aria-label={description}>
+      <div role="img" aria-labelledby={titleId} aria-describedby={descId}>
         <Svg />
       </div>
-      <figcaption>{title}</figcaption>
+      <figcaption id={titleId}>{title}</figcaption>
+      <div id={descId} className="doc-sr">
+        {description}
+      </div>
     </figure>
   );
 }

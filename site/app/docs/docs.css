@@ -648,6 +648,17 @@ body:has(.doc-app) {
   font-size: 13px;
   color: var(--doc-muted);
 }
+/* On phones a drawing scaled to the column would shrink its 13px text below
+   legible, so it keeps a floor width and scrolls inside the figure instead of
+   the page, like a wide table. */
+@media (max-width: 720px) {
+  .doc-diagram {
+    overflow-x: auto;
+  }
+  .doc-diagram svg {
+    min-width: 600px;
+  }
+}
 .dg-box {
   fill: var(--doc-panel);
   stroke: var(--doc-border);

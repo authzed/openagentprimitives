@@ -6,15 +6,34 @@ import { Diagram, SVGS } from "./Diagram";
 import { DIAGRAM_META } from "./meta";
 
 describe("Diagram", () => {
-  it("renders role=img with the description as its label", () => {
+  it("renders role=img named by its caption and described by its description", () => {
+    const { title, description } = DIAGRAM_META["security-layers"];
     const { container } = render(<Diagram name="security-layers" />);
     const img = screen.getByRole("img");
-    expect(img.getAttribute("aria-label")).toBe(
-      DIAGRAM_META["security-layers"].description,
+    expect(img.hasAttribute("aria-label")).toBe(false);
+    const byId = (attr: string) =>
+      document.getElementById(img.getAttribute(attr) ?? "")?.textContent;
+    expect(byId("aria-labelledby")).toBe(title);
+    expect(byId("aria-describedby")).toBe(description);
+    expect(screen.getByRole("img", { name: title, description })).toBe(img);
+    expect(container.querySelector("figcaption")?.textContent).toBe(title);
+  });
+
+  it("two diagrams on one page get distinct ids", () => {
+    render(
+      <>
+        <Diagram name="security-layers" />
+        <Diagram name="security-tool-call" />
+      </>,
     );
-    expect(container.querySelector("figcaption")?.textContent).toBe(
-      DIAGRAM_META["security-layers"].title,
-    );
+    const ids = screen
+      .getAllByRole("img")
+      .flatMap((img) => [
+        img.getAttribute("aria-labelledby"),
+        img.getAttribute("aria-describedby"),
+      ]);
+    expect(ids.every(Boolean)).toBe(true);
+    expect(new Set(ids).size).toBe(4);
   });
 
   it("unknown name renders nothing", () => {

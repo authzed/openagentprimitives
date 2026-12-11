@@ -230,12 +230,7 @@ export function SecurityToolPod() {
       />
 
       {/* return path */}
-      <Node
-        box={GUARD}
-        title="Result guard"
-        sub="inspects it, if configured"
-        tone="accent"
-      />
+      <Node box={GUARD} title="Result guard" sub="inspects it, if configured" />
       <Node box={WRAP} title="Nonce wrap" sub="fresh nonce per result" />
 
       <Arrow x1={MODEL.x + MODEL.w} y1={CALL_Y} x2={PRE.x} y2={CALL_Y} />

@@ -174,8 +174,8 @@ for (const p of checkLedeTags(
 // name renders nothing, so a typo would be a silent gap in the page.
 const knownDiagrams = new Set(Object.keys(DIAGRAM_META));
 for (const [slug, src] of guideSources)
-  for (const name of checkDiagramRefs(src, knownDiagrams))
-    err(`content/docs/${slug}.mdx: unknown diagram "${name}"`);
+  for (const problem of checkDiagramRefs(src, knownDiagrams))
+    err(`content/docs/${slug}.mdx: ${problem}`);
 
 // 7: every guide has a meta description. It is the page's search snippet,
 // its share-card text, and its line in /llms.txt; without one the page falls

@@ -25,7 +25,7 @@ export function SecurityLayers() {
     <svg viewBox="0 0 720 420" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <marker
-          id="dg-arrow"
+          id="dg-arrow-layers"
           viewBox="0 0 10 10"
           refX="9"
           refY="5"
@@ -76,7 +76,7 @@ export function SecurityLayers() {
         y1={MID_Y}
         x2={OUTER_X}
         y2={MID_Y}
-        markerEnd="url(#dg-arrow)"
+        markerEnd="url(#dg-arrow-layers)"
       />
 
       <rect
@@ -120,7 +120,7 @@ export function SecurityLayers() {
         y1={MID_Y}
         x2="608"
         y2={MID_Y}
-        markerEnd="url(#dg-arrow)"
+        markerEnd="url(#dg-arrow-layers)"
       />
 
       <rect
