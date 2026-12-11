@@ -80,13 +80,13 @@ Secret that the sidecar loads as environment variables. Only that one credential
 ## What it doesn't cover
 
 - **Sidecar credentials are frozen at pod creation.** OAuth refresh does not apply, and revoking the
-  credential takes effect only when the pod is recreated. See [Known gaps](/docs/security-limits#gaps).
+  credential takes effect only when the pod is recreated. See [Known gaps](/docs/security-limits#sidecar-credentials).
 - **Sidecars act as the agent, even in a `userPassthrough` session.** A SidecarToolbox's upstream credential
   always comes from an AgentIdentity, so what it does downstream carries the agent's name, not the person's.
 - **Revocation is delivered at most once.** The bus message that drops a running session's cached credential
-  is not redelivered if it is missed. See [Known gaps](/docs/security-limits#gaps).
+  is not redelivered if it is missed. See [ASI03](/docs/owasp-top10#asi03).
 - **Tool calls in one session share a UID and filesystem.** A credential one call writes to disk is readable
-  by a later call in the same session. See [Known gaps](/docs/security-limits#gaps).
+  by a later call in the same session. See [Known gaps](/docs/security-limits#shared-sandbox).
 - **Credentials rest in Kubernetes Secrets.** Encryption at rest and who may `get` those Secrets are the
   cluster operator's to set. See [What the cluster operator owns](/docs/security-limits#operator).
 - **An injected credential is in the tool's process.** OAP decides which credentials a call receives, not what

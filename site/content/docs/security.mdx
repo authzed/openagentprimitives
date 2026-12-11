@@ -73,9 +73,9 @@ through its main pre-call gates in a fixed order that operators cannot rearrange
    [Authorization](/docs/security-authorization).
 
 The same pipeline runs two more gates when a class turns them on. The
-[trifecta gate](/docs/security-plans-gates#trifecta), in enforcing mode, refuses a call that changes state when the
-session already holds untrusted input and sensitive access. Session scope runs after authorization and enforces a
-narrowed scope for the session.
+[trifecta gate](/docs/security-plans-gates#trifecta), in enforcing mode, refuses a call that changes state when data
+bound into the session carries untrusted content and something not everyone reading the session may see. Session
+scope runs after authorization and enforces a narrowed scope for the session.
 
 A CLI tool then becomes a ToolCall. The operator validates it against the toolspec, resolves only the
 credentials it names, and runs it in a sandbox pod as an argv array. An MCP call goes to its server over HTTP.
@@ -113,8 +113,8 @@ What none of them covers, and what the cluster has to provide, is listed in
 
 ## Go deeper
 
-- [Identity: who is acting](/docs/security-identity) — one identity per session, named credentials per tool.
-- [Authorization: may they do this](/docs/security-authorization) — one SpiceDB check per call, failing closed.
+- [Identity: who is acting](/docs/security-identity) — one identity mode per session, named credentials per tool.
+- [Authorization: may they do this](/docs/security-authorization) — a SpiceDB check per call that reaches a resource, failing closed.
 - [Plans & gates: when a human decides](/docs/security-plans-gates) — a frozen plan, approved once.
 - [Tool containment: what a tool can touch](/docs/security-tool-containment) — closed specs, argv and hardened pods.
 - [Data & output: what leaves, and how](/docs/security-data-output) — memory scopes, the reply gate, inert artifacts.

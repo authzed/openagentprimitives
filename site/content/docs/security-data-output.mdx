@@ -97,7 +97,7 @@ MCP tool’s arguments marked sensitive are redacted on approval cards.
   either. A class can also pass replies on a channel kind that cannot name its audience
   (`onUnsupportedChannel: logOnly` or `bypass`), and a single-user channel skips the check unless
   `singleUserBypass` is turned off. See [Known gaps](/docs/security-limits#leakage). Network egress control
-  is L3/L4 only: see [Known gaps](/docs/security-limits#gaps).
+  is L3/L4 only: see [What the cluster operator owns](/docs/security-limits#operator).
 - **A live view bypasses the leakage gate.** Who may open an artifact is decided by the artifact’s own view
   permission, and a class that sets `authz.session.artifactVisibility: organization` opens every artifact its
   sessions make to any signed-in user. See [Known gaps](/docs/security-limits#leakage).

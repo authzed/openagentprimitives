@@ -102,9 +102,9 @@ removal once SpiceDB’s snapshot catches up (see below).
 - **Revocation is delivered at most once.** A runner that misses the message keeps the credential or tool
   until it restarts, except for a hold, which the operator enforces itself. A revocation for a deleted MCP
   server or SidecarToolbox has nothing durable to retry from: once its publish fails, it is logged and not
-  sent again. See [Known gaps](/docs/security-limits#gaps).
+  sent again. See [ASI03](/docs/owasp-top10#asi03).
 - **Some withdrawals wait.** Sidecar credentials are frozen at pod creation, so revoking one takes effect when
-  the pod is recreated; see [Known gaps](/docs/security-limits#gaps). A removed grant can still answer a
+  the pod is recreated; see [Known gaps](/docs/security-limits#sidecar-credentials). A removed grant can still answer a
   routine check for a short time, as [Authorization](/docs/security-authorization) explains.
 
 ## Go deeper

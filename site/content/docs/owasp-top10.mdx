@@ -41,10 +41,9 @@ zero-egress pod) and a URL allowlist. — see [Safe tools](/docs/safe-tools),
 **What OAP does.** This is OAP's home turf. Tools are dual-validated — at authoring time and again at
 execution time — behind deny-by-default subcommand/field allowlists and CEL, and they run as **argv arrays,
 never through a shell**. Each tool's `stateImpact` (readonly / readwrite / external) drives the authorization
-check and whether a human is asked; every action is checked per-action against SpiceDB. Secrets are scrubbed
-from output; default-on circuit breakers, plus opt-in per-tool rate limits and per-call data-volume budgets,
-bound runaway use. — see
-[Safe tools](/docs/safe-tools).
+check and whether a human is asked; every call that reaches a resource is checked against SpiceDB. A credential a
+toolspec declares as `secretOutput` reaches the model only as a handle. Default-on circuit breakers, plus opt-in
+per-tool rate limits and per-call data-volume budgets, bound runaway use. — see [Safe tools](/docs/safe-tools).
 
 **Gaps.** Egress control is L3/L4 only; the volume budget is per-call, not cumulative.
 
@@ -64,8 +63,8 @@ at-most-once.
 <h3 id="asi04">ASI04 — Agentic Supply Chain <Coverage level="partial" /></h3>
 
 **What OAP does.** The MCP tool manifest is content-hash-pinned, with pluggable pinning kinds (mcp / image /
-cli / skill) under a tiered policy, and drift is *enforced*, not merely recorded. A tiered `allowedMCPServers`
-allowlist bounds what an agent may install. — see [Safe tools](/docs/safe-tools).
+cli / skill) under a tiered policy; drift is recorded, and blocked or sent for approval where the pinning policy
+says so. A tiered `allowedMCPServers` allowlist bounds what an agent may install. — see [Safe tools](/docs/safe-tools).
 
 **Gaps.** No descriptor signing or attestation, and no SBOM/AIBOM — a hash pins *content*, not *origin*.
 
@@ -82,9 +81,9 @@ shell, never `eval`** — against a closed set of tools, in per-session sandbox 
 <h3 id="asi06">ASI06 — Memory & Context Poisoning <Coverage level="partial" /></h3>
 
 **What OAP does.** Memory is authorized per-subject through SpiceDB — read is session membership, write and
-delete are the creator's — with tenant/scope isolation and search post-filtered through SpiceDB. External
-entries are tagged untrusted, and the transcript, authz decisions, and audit kinds are an **append-only,
-Ed25519-signed, tamper-evident log** verifiable offline with `oap audit verify`. — see [Memory](/docs/memory) and
+delete are the creator's — with tenant/scope isolation and search confined to the scopes the session token
+reaches. External entries are tagged untrusted, and the transcript, authz decisions, and audit kinds are an
+**append-only, Ed25519-signed, tamper-evident log** verifiable with `oap audit verify`. — see [Memory](/docs/memory) and
 [Authorization](/docs/authorization).
 
 **Gaps.** No content validation on memory writes. Assistant turns are ingested into the knowledge graph without
@@ -127,10 +126,10 @@ is session-derived and owner-gated at click time. — see [Channels](/docs/chann
 
 <h3 id="asi10">ASI10 — Rogue Agents <Coverage level="partial" /></h3>
 
-**What OAP does.** Sessions are disposable and scoped, checked per-action against SpiceDB; the declared tool
-set is an **enforced behavioral manifest** — an undeclared tool is structurally uncallable. The audit system
-*is* the audit trail: every authorization check writes a tamper-evident, signed decision record that outlives
-the session. Runtime scope can be narrowed, and both credentials and tools can be revoked into in-flight
+**What OAP does.** Sessions are disposable and scoped, and every call that reaches a resource is checked against
+SpiceDB; the declared tool set is an **enforced behavioral manifest** — an undeclared tool is structurally
+uncallable. The audit system *is* the audit trail: every authorization check makes a best-effort write of a
+tamper-evident, signed decision record that outlives the session. Runtime scope can be narrowed, and both credentials and tools can be revoked into in-flight
 sessions. — see [Authorization](/docs/authorization) and [Memory](/docs/memory).
 
 **Gaps.** The tool manifest isn't signed/attested and drift within the allowed surface is undetected;

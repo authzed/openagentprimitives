@@ -90,7 +90,7 @@ cloud's kind instead; they run SpiceDB and memory on Postgres.
 These are open in the current code. None of them is hidden by a setting. Each has a workaround or an
 explicit risk you can choose to accept.
 
-### Sidecar credentials are frozen at pod creation
+<h3 id="sidecar-credentials">Sidecar credentials are frozen at pod creation</h3>
 
 The operator resolves a SidecarToolbox's upstream credential once and writes it into a per-session Secret
 that the sidecar loads as environment variables. OAuth refresh does not apply, and revoking the credential
