@@ -1,10 +1,12 @@
 import type { JSX } from "react";
 import { DIAGRAM_META, type DiagramName } from "./meta";
+import { SecurityIdentityResolution } from "./SecurityIdentityResolution";
 import { SecurityLayers } from "./SecurityLayers";
 
 // Typed over DiagramName so a meta entry with no drawing fails typecheck.
 export const SVGS: Record<DiagramName, () => JSX.Element> = {
   "security-layers": SecurityLayers,
+  "security-identity-resolution": SecurityIdentityResolution,
 };
 
 function isDiagram(name: string): name is DiagramName {

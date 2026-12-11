@@ -1,0 +1,73 @@
+page: security/security-identity
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: idp-signin
+    claim: "A person signs in through an OIDC provider configured as a ClusterIdentityProvider (kind oidc or google)."
+    symbol: pkg/apis/v1alpha1/clusteridentityprovider_types.go#ClusterIdentityProviderSpec
+  - id: user-subject
+    claim: "A signed-in person is represented as a canonical 'user:<id>' SpiceDB subject."
+    symbol: pkg/platform/identity/subject.go#Subject
+  - id: identity-mode-enum
+    claim: "An AgentClass's identityMode is one of agent, userPassthrough, ask or dynamic; ask and dynamic park in AwaitingIdentityChoice."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 105-123
+  - id: effective-identity-mode
+    claim: "The resolved identity mode, always agent or userPassthrough, lands on the session's status.effectiveIdentityMode; for ask and dynamic it is unset until the starter chooses."
+    file: pkg/apis/v1alpha1/agentsession_types.go
+    lines: 392-397
+  - id: identity-choice-gate
+    claim: "Static modes are mirrored onto effectiveIdentityMode; interactive modes wait for the signed choice event, and an elapsed choice deadline fails the session."
+    symbol: pkg/controllers/agentsession/identitychoice.go#reconcileIdentityChoice
+  - id: identity-choice-starter-only
+    claim: "Only the session's starter may answer the identity-choice card."
+    file: pkg/channels/channelinteractions/categories/categories.go
+    lines: 215-221
+  - id: identity-choice-outcomes
+    claim: "The card offers agent, run as me, or cancel; the dynamic recommendation only highlights a button and its reason is rendered as an inert excerpt; the confirmation is logged with who made it, and cancel halts the session."
+    file: pkg/agent/runner/identitygate.go
+    lines: 140-262
+  - id: passthrough-narrowing
+    claim: "A userPassthrough session narrows the user's UserIdentity catalog to the credential names the agent needs, and reports the ones not linked."
+    symbol: pkg/controllers/agentsession/passthrough.go#BuildSessionUserIdentity
+  - id: passthrough-no-fallback
+    claim: "In userPassthrough mode the runner builds its runtime identity only from the SessionUserIdentity and fails the session if it is absent; it never reads the AgentIdentity."
+    file: internal/cmd/runner/main.go
+    lines: 829-853
+  - id: descriptors-by-name
+    claim: "A tool's declared credential names are looked up in the resolved identity and turned into reference-only descriptors; a missing name is an error."
+    symbol: pkg/platform/identity/credresolve/descriptors.go#Descriptors
+  - id: toolcall-carries-tool-creds
+    claim: "A sandbox tool carries only its own toolspec's credential descriptors, which the runner stamps onto the ToolCall."
+    file: pkg/agent/tool/sandbox/synthesize.go
+    lines: 40-88
+  - id: toolcall-broker-resolve
+    claim: "For a sandbox call, the operator re-checks source namespace and per-session ownership, then has the token broker resolve that call's descriptors into env vars."
+    file: pkg/controllers/toolcall/controller.go
+    lines: 255-311
+  - id: toolcall-use-token
+    claim: "Before exec, the operator checks in SpiceDB that the session may still use each injected credential, failing closed when the check cannot run."
+    symbol: pkg/controllers/toolcall/controller.go#checkTokenUse
+  - id: broker-interface
+    claim: "The token broker turns credential descriptors into env vars or HTTP headers; it is also the revocation entry point for cached credentials."
+    symbol: pkg/platform/identity/broker/broker.go#Broker
+  - id: mcp-session-start
+    claim: "An MCP server's credential is resolved through the broker at session start and sent as an HTTP header."
+    file: internal/cmd/runner/main.go
+    lines: 1075-1100
+  - id: credential-type-enum
+    claim: "A credential's type is one of static, oauth, federated or githubApp, enforced by the CRD enum."
+    file: pkg/apis/v1alpha1/agentidentity_types.go
+    lines: 63-65
+  - id: credential-type-enum-test
+    claim: "A test fails if any registered credential type is missing from the CRD enum."
+    symbol: pkg/platform/identity/credkind/enum_invariant_test.go#TestEveryRegisteredKindIsInTheCRDEnum
+  - id: federated-user-only
+    claim: "federated is valid only on a session's user identity; githubApp only on an AgentIdentity. Both mint short-lived tokens."
+    symbol: pkg/platform/identity/credkind/credkind.go#Kind
+  - id: sidecar-materialize
+    claim: "The operator resolves a SidecarToolbox's upstream credential, runs one use_token check, and writes only that credential into a per-session Secret the sidecar loads; the value is frozen at pod creation."
+    symbol: pkg/controllers/agentsession/controller.go#materializeSidecarSecret
+  - id: revocation-at-most-once
+    claim: "Revocation envelopes on the bus are delivered at most once."
+    file: pkg/authz/revocation/invalidator.go
+    lines: 30-36
