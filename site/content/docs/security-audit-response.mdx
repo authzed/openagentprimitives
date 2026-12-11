@@ -34,8 +34,8 @@ approvals, plan-gate records, tool sessions, tool catalogs, trigger deliveries a
 memory facade refuses a write that changes an existing entry and refuses to delete one; re-writing identical
 bytes is a no-op.** Deleting a session’s memory scope removes only its mutable kinds, and `oap memory put` and
 `oap memory delete` are refused for these. The transcript holds every tool call the model makes, including the
-meta tools that skip the authorization pipeline; calls that go through the pipeline also leave an
-authorization-decision record.
+meta tools that skip the authorization pipeline; calls that get an authorization check also leave a decision
+record.
 
 ### Each entry is signed and chained
 
@@ -43,7 +43,7 @@ Every append-only entry carries a publisher, a key ID, a sequence number, the di
 previous entry in the scope, and an **Ed25519 signature over a digest of the entry that includes all four**.
 Each publisher keeps its own chain per scope. Because the sequence number and the back-link are signed, an
 entry cannot be edited, renumbered or moved without breaking its signature, a deleted entry leaves a gap, and
-two entries at one sequence number are a fork. **When the session reaches a terminal phase, the operator writes
+two entries at one sequence number are a fork. **When the session succeeds or fails, the operator writes
 each publisher’s last sequence number and digest to `AgentSession.status.auditChainHeads`**, and a tail cut
 after that falls short of the recorded head.
 
@@ -76,7 +76,8 @@ SidecarToolbox, or an MCP server or toolkit removed from a settings allowlist, i
 A session hold, placed with `oap session hold` or by the operator itself, cancels the runner at once, and the
 operator parks the session and deletes its pods on its own pass even if the message never arrives. An applied
 revocation is written to the session’s signed lifecycle log and re-applied if the runner restarts. A SpiceDB
-grant is withdrawn by deleting its relationship; there is no bus message, and the next check reads the change.
+grant is withdrawn by deleting its relationship; there is no bus message, and checks see the
+removal once SpiceDB’s snapshot catches up (see below).
 
 <Diagram name="security-audit-chain" />
 
@@ -90,8 +91,9 @@ grant is withdrawn by deleting its relationship; there is no bus message, and th
   it can replace a chain with one that verifies. Restrict who can `get` those Secrets: see
   [What the cluster operator owns](/docs/security-limits#operator).
 - **Truncation is detectable only after completion.** The chain heads are computed from what is stored when
-  the session ends, so a tail cut from a running session, or cut before it ended, reads as clean. Deleting
-  the AgentSession takes its key and heads with it; the entries stay. If you need evidence that outlives the
+  the session succeeds or fails, so a tail cut from a running or held session, or cut before it ended, reads
+  as clean. Deleting the AgentSession takes its key and heads with it; the entries stay, but
+  `oap audit verify` refuses to run without the AgentSession. If you need evidence that outlives the
   cluster’s administrators, run `oap audit verify` when a session ends and keep a copy of its status elsewhere.
 - **The record is as complete as its writers.** A failed authorization-decision write is logged and the call
   still runs. An unsigned entry written straight to the database is only a warning in `oap audit verify`.
@@ -107,7 +109,7 @@ grant is withdrawn by deleting its relationship; there is no bus message, and th
 
 ## Go deeper
 
-- [The tamper-evident audit log](/docs/audit-log) — append-only, signed and verified offline.
+- [The tamper-evident audit log](/docs/audit-log) — append-only, signed and hash-chained.
 - [Revocation](/docs/revocation) — pulling a credential, grant or session while it runs.
 - [Audit log & budget](/docs/admin-audit) — browsing the same records in the admin console.
 - [`oap audit`](/docs/oap-audit) — the verify command and its output.
