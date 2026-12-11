@@ -39,23 +39,23 @@ export function SecurityLayers() {
 
       <rect
         className="dg-box dg-box--bad"
-        x="8"
+        x="0"
         y={MID_Y - 52}
-        width="112"
+        width="104"
         height="104"
         rx="10"
       />
       <text
         className="dg-text dg-text--strong"
-        x="64"
-        y={MID_Y - 18}
+        x="52"
+        y={MID_Y - 22}
         textAnchor="middle"
       >
         Model
       </text>
       <text
         className="dg-text dg-text--muted"
-        x="64"
+        x="52"
         y={MID_Y + 2}
         textAnchor="middle"
       >
@@ -63,8 +63,8 @@ export function SecurityLayers() {
       </text>
       <text
         className="dg-text dg-text--muted"
-        x="64"
-        y={MID_Y + 28}
+        x="52"
+        y={MID_Y + 26}
         textAnchor="middle"
       >
         proposes
@@ -72,9 +72,9 @@ export function SecurityLayers() {
 
       <line
         className="dg-edge"
-        x1="122"
+        x1="104"
         y1={MID_Y}
-        x2={STACK_X - 4}
+        x2={OUTER_X}
         y2={MID_Y}
         markerEnd="url(#dg-arrow)"
       />
@@ -116,9 +116,9 @@ export function SecurityLayers() {
 
       <line
         className="dg-edge"
-        x1={STACK_X + STACK_W + 2}
+        x1={OUTER_X + OUTER_W}
         y1={MID_Y}
-        x2="606"
+        x2="608"
         y2={MID_Y}
         markerEnd="url(#dg-arrow)"
       />
