@@ -1,0 +1,114 @@
+export const meta = {
+  title: 'How OAP secures an agent',
+  section: 'Security',
+  group: '',
+  order: 300,
+  description:
+    'OAP assumes the model can be steered by text it reads, so the decisions that matter are made outside it: six layers, each checked on its own, between what the model proposes and what happens.',
+}
+
+# How OAP secures an agent
+
+<div className="doc-lede">
+  An agent is a program whose instructions arrive partly from text nobody vetted: an issue comment, a web page, a
+  tool’s output. OAP assumes that some of that text will be a prompt injection and that it will work on the
+  model. So the model does not decide anything that matters. It proposes tool calls, and <strong>the platform
+  decides</strong>, in six layers that each check for themselves.
+</div>
+
+## The premise: the model proposes, the platform decides
+
+A prompt injection changes what the model asks for. It does not change who is asking, what that person may
+touch, or what a person approved. OAP keeps those facts in places the model cannot write to, and checks the
+model’s requests against them.
+
+**Untrusted:** everything the model produces, including its tool calls, its plans, and the reasons it gives
+on an approval card. Tool results and MCP servers’ tool descriptions, which can carry an injection back in.
+Memory the agent reads, since earlier turns wrote it. Messages from people in a channel are also input to the
+model, though who may send them is checked.
+
+**Trusted:** the resources a cluster operator applied: AgentClasses, toolspecs, MCPServers, settings tiers.
+The SpiceDB graph of who may do what. A person’s answer on an approval card, from someone the graph says may give
+it. Each of these is trusted for less than it might seem:
+
+- A plan card goes to the session’s approvers, who need not own the resources the plan names. Only a
+  single-call card requires the resource’s approver permission. See
+  [Plans & gates](/docs/security-plans-gates).
+- A SidecarToolbox acts as the agent, even in a `userPassthrough` session, because its credential always
+  comes from an AgentIdentity. See [Identity](/docs/security-identity).
+- A tool is trusted to do what its declared permission says. A tool marked `stateless` or `passthrough` is
+  never checked against SpiceDB. See [Authorization](/docs/security-authorization).
+
+<h2 id="layers">Six layers</h2>
+
+<Diagram name="security-layers" />
+
+Identity and authorization decide who is acting and what they may touch. Plans and gates decide when a person
+is asked, tool containment limits what a running tool can reach, data and output controls govern what leaves
+the session, and audit and response record what happened and cut access off.
+
+<h2 id="one-tool-call">One tool call, end to end</h2>
+
+<Diagram name="security-tool-call" />
+
+Two facts are settled before the first call. The session has resolved to one identity mode, `agent` or
+`userPassthrough`, which decides whose credentials its tools use. And by default the subject of each per-call
+check is the person whose message the agent is acting on. Then the model proposes a call, and the runner puts it
+through its pre-call gates in a fixed order that operators cannot rearrange:
+
+1. **Origin checks.** For an MCP tool, the call is checked against the server’s spec. A call to a revoked MCP
+   server, SidecarToolbox or toolkit is refused, and an open circuit breaker refuses a tool or server that
+   keeps failing. See [Tool containment](/docs/security-tool-containment) and
+   [Audit & response](/docs/security-audit-response).
+2. **Content guard on the arguments**, if a settings tier configures one. See
+   [Tool containment](/docs/security-tool-containment).
+3. **Plan gate**, if the class turns it on. The call’s permission must be in the active, approved phase. See
+   [Plans & gates](/docs/security-plans-gates).
+4. **Authorization.** SpiceDB is asked whether the subject holds the tool’s permission on the resource the
+   arguments name. Under the default `enforcing` mode, an error is a denial. See
+   [Authorization](/docs/security-authorization).
+
+A CLI tool then becomes a ToolCall. The operator validates it against the toolspec, resolves only the
+credentials it names, and runs it in a sandbox pod as an argv array. An MCP call goes to its server over HTTP.
+Configured content guards inspect the result. The result is wrapped in a marker with a fresh nonce, so the
+model reads it as data, and the call and result are kept in the session’s signed, append-only transcript.
+See [Tool containment](/docs/security-tool-containment) and [Audit & response](/docs/security-audit-response).
+
+A refusal at any gate comes back to the model as an error, and the tool never ran. Meta tools whose permission
+is `stateless` or `passthrough`, such as `respond_to_user` and `update_plan`, skip the gates. Configured
+content guards still inspect their arguments, and their results are marked as data like any other.
+
+<h2 id="map">What each layer stops</h2>
+
+Several controls are off until someone turns them on. The Default column says which.
+
+| Layer | Stops | Default | Page |
+| --- | --- | --- | --- |
+| Identity | A tool using credentials it never declared; a session acting under an identity nobody chose | On. `identityMode` defaults to `agent`, and every mode resolves credentials by name per tool. | [Identity](/docs/security-identity) |
+| Authorization | A call on a resource the subject cannot reach; a requester approving their own access to someone else’s data on a single-call card | On. `toolCalls.mode` defaults to `enforcing`. A class can set `permissive` or `disabled`. | [Authorization](/docs/security-authorization) |
+| Plans & gates | An external call nobody approved; with the plan gate, a call outside the approved plan | Approval cards for single calls are on. The plan gate is off: `authz.planGate.mode` defaults to `disabled`. | [Plans & gates](/docs/security-plans-gates) |
+| Tool containment | Subcommands and arguments the spec does not allow; shell injection; a tool that keeps failing | On: closed specs, argv execution, hardened sandbox pods, circuit breakers, session NetworkPolicies (which need a CNI that enforces them). Off until configured: content guards, rate limits and byte budgets, and pin-drift enforcement (a changed pin is only recorded). | [Tool containment](/docs/security-tool-containment) |
+| Data & output | One session reading another’s memory; scripts in a rendered artifact; a declared secret output reaching the model | On: memory scoped to the session’s token, inert artifact rendering, handles for declared secret outputs. Off: the information-leakage gate, until a class sets `authz.informationLeakage`. | [Data & output](/docs/security-data-output) |
+| Audit & response | An edit or deletion in the record going unnoticed; a revoked credential, tool or session still in use | On: append-only audit kinds, signing, and the operator’s check on write. `oap audit verify` runs when you run it. | [Audit & response](/docs/security-audit-response) |
+
+What none of them covers, and what the cluster has to provide, is listed in
+[Limits & shared responsibility](/docs/security-limits).
+
+<Callout kind="security" title="Defense in depth, not a single wall">
+  No layer assumes the one before it held. The authorization check runs after the plan gate approves, and both
+  must pass. The operator re-validates a CLI call against the toolspec after the runner let it through, and
+  checks in SpiceDB that the session may still use each credential before injecting it. The sandbox is hardened
+  whether or not the call was authorized. The memory store asks every caller for an approval instead of
+  trusting that it checked. A result that passed the content guards is still marked as data.
+</Callout>
+
+## Go deeper
+
+- [Identity: who is acting](/docs/security-identity) — one identity per session, named credentials per tool.
+- [Authorization: may they do this](/docs/security-authorization) — one SpiceDB check per call, failing closed.
+- [Plans & gates: when a human decides](/docs/security-plans-gates) — a frozen plan, approved once.
+- [Tool containment: what a tool can touch](/docs/security-tool-containment) — closed specs, argv and hardened pods.
+- [Data & output: what leaves, and how](/docs/security-data-output) — memory scopes, the reply gate, inert artifacts.
+- [Audit & response: prove it, revoke it](/docs/security-audit-response) — a signed chain and revocation mid-run.
+- [Limits & shared responsibility](/docs/security-limits) — what the cluster operator owns, and the open gaps.
+- [OWASP Agentic Top 10](/docs/owasp-top10) — the same controls, mapped threat by threat.

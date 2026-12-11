@@ -8,6 +8,11 @@ export const DIAGRAM_META = {
     description:
       "A stack of six layers, outermost first. Identity decides whose credentials a session uses, and gives each tool only the ones it names. Authorization checks each tool call that reaches a resource against the permission graph. Plans and gates decide when a person is asked: an external call needs an approval, and with the plan gate on, calls are held to a plan someone approved. Tool containment limits what a tool can run and reach. Data and output controls keep memory reads inside the session's scopes and render artifacts with their scripts disabled. Audit and response keep a signed, append-only record that shows tampering, and revoke a credential, tool or session while it runs. The model sits outside the stack: it can only propose.",
   },
+  "security-tool-call": {
+    title: "One tool call, every checkpoint",
+    description:
+      "One tool call, in the order the runner checks it. The model proposes a call. For an MCP tool the runner checks the call against the server's spec, a call whose origin was revoked is refused, and the circuit breaker refuses a tool or server that keeps failing. If a settings tier configures content guards, they inspect the arguments. If the class turns the plan gate on, it refuses a call outside the approved phase. The authorization check asks SpiceDB whether the subject holds the tool's permission on the resource, and an error counts as a no. For a CLI tool, the operator then validates the arguments against the toolspec. The tool runs, in a sandbox pod as an argv array with only the credentials it names, or as a call to its MCP server. Configured content guards inspect the result. The result is wrapped in a marker with a fresh nonce, so the model reads it as data, and the call and its result are kept in the session's signed transcript. A refusal at any check before the tool runs comes back to the model as an error, and nothing ran. Meta tools whose permission is stateless or passthrough, such as respond_to_user, skip these checks; configured content guards still inspect their arguments, and their results are marked as data too.",
+  },
   "security-identity-resolution": {
     title: "From session to tool: one named credential",
     description:
