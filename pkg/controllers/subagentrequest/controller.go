@@ -1073,6 +1073,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// can equal another request's: a session that appeared under it since
 		// the check above is adopted only if this request controls it. The
 		// read is uncached so a lagging cache cannot vouch for it.
+		//
+		// Refusing here cannot undo the plan root written above: it is already
+		// in that session's scope, and plan_gate_audit is append-only. That is
+		// the cost of writing the root before the CR (see above), and it is as
+		// small as that order allows: resolveChildName's uncached read is the
+		// last thing before the write, and reconciles of this controller are
+		// serialized, so no other delegation can create a child in between.
+		// Only a session created outside this controller, under exactly this
+		// name, during the plan-root write and the sweep, reaches this branch.
 		_, conflict, err := r.childAt(ctx, &sr, child.Name)
 		if err != nil {
 			return ctrl.Result{}, err

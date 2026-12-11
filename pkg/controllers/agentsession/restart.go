@@ -666,9 +666,27 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	if err != nil {
 		return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: look up child: %w", err)
 	}
+	// "No child" from the CACHED client is not enough to seed on: the cache
+	// can lag a session that already holds the name. childScope is addressed
+	// by name alone, so seeding on a stale miss would append the parent's
+	// transcript and lineage to that session's append-only memory, which no
+	// later refusal can take back. Confirm uncached (APIReader, when wired)
+	// before anything is written, in every mode. A fork of this parent found
+	// this way is this restart's own child from an earlier pass, and is
+	// resumed without reseeding, exactly as a cached hit would be.
+	if child == nil {
+		live := client.Reader(r.Client)
+		if r.APIReader != nil {
+			live = r.APIReader
+		}
+		if child, err = findChildSession(ctx, live, sess.Namespace, pr.TargetSessionName); err != nil {
+			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: confirm child absent before seeding: %w", err)
+		}
+	}
 	// A session already under the child's name is resumed only if it is a
 	// fork of this parent. Anything else would have this restart's grants,
-	// supersededBy link and workspace restore pointed at an unrelated session.
+	// supersededBy link, workspace restore and seeded memory pointed at an
+	// unrelated session.
 	if child != nil && !isForkOf(child, sess) {
 		return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, child.Spec.ForkedFrom)
 	}
@@ -697,10 +715,10 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 		// sweep instead. Fail closed: an unswept name must not be handed to a
 		// child.
 		//
-		// The child == nil above came from the CACHED client, which can lag a
-		// child this reconcile created on an earlier pass. Re-check uncached
-		// (APIReader, when wired) so a cache blink can never sweep a live
-		// child's own pins and grants.
+		// The absence was confirmed uncached before seeding, but steps 3-4
+		// took time since. Re-check uncached (APIReader, when wired) right
+		// before the sweep so nothing that appeared meanwhile can have its
+		// pins and grants swept.
 		if !takeover {
 			live := client.Reader(r.Client)
 			if r.APIReader != nil {

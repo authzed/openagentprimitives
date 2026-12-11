@@ -10,7 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -853,4 +855,139 @@ func TestEnvtest_RestartChildNameHeldByAnUnrelatedSessionIsRefused(t *testing.T)
 	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: target}, &still))
 	assert.Equal(t, "some-other-session", still.Spec.ForkedFrom, "the unrelated session is left as it was")
 	assert.Empty(t, g.startedBy, "no grant may be written for the unrelated session")
+}
+
+// staleCacheClient is a client whose reads have not yet seen one object: a
+// Get of hidden reports NotFound, as the operator's informer cache does for a
+// session created moments ago. Everything else passes through.
+type staleCacheClient struct {
+	client.Client
+	hidden types.NamespacedName
+}
+
+func (c staleCacheClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if key == c.hidden {
+		return apierrors.NewNotFound(schema.GroupResource{Group: spiceboxv1alpha1.SchemeGroupVersion.Group, Resource: "agentsessions"}, key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// TestEnvtest_RestartTargetHeldButNotYetCachedIsRefusedBeforeAnyWrite is the
+// stale-cache half of TestEnvtest_RestartChildNameHeldByAnUnrelatedSessionIsRefused:
+// the operator's cache has not yet seen the unrelated session holding the
+// child's name. Refusing is not enough. The child's memory scope is addressed
+// by name alone, so a restart that seeds it first appends the parent's
+// transcript and the new user text to the unrelated session's append-only
+// transcript, which nothing can take back. The uncached read must decide
+// before anything is written, in every mode, takeover included.
+func TestEnvtest_RestartTargetHeldButNotYetCachedIsRefusedBeforeAnyWrite(t *testing.T) {
+	cases := []struct {
+		name   string
+		parent string
+		marker spiceboxv1alpha1.PendingRestart
+	}{
+		{
+			name:   "fork restart: refused, nothing written to the unrelated session's scope",
+			parent: "stale-fork-parent",
+			marker: spiceboxv1alpha1.PendingRestart{
+				CutTurnIndex: 1, NewUserText: "edited!", TriggeredBy: "user:alice",
+				RequestedAt: metav1.NewTime(time.Unix(1, 0)), TargetSessionName: "stale-fork-parent-fk-held",
+			},
+		},
+		{
+			name:   "takeover: refused, nothing written to the unrelated session's scope",
+			parent: "stale-takeover-parent",
+			marker: spiceboxv1alpha1.PendingRestart{
+				Mode: spiceboxv1alpha1.PendingRestartModeTakeover, NewUserText: "bob takes over",
+				TriggeredBy: "user:bob", NewOwnerExternalID: "UBOB", InheritHistory: true,
+				RequestedAt: metav1.NewTime(time.Unix(1, 0)), TargetSessionName: "stale-takeover-parent-tk-held",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(memory.WithSystemApproval(context.Background(), "test"), 60*time.Second)
+			defer cancel()
+
+			env := testenv.Shared(t)
+			ns := "default"
+			target := tc.marker.TargetSessionName
+
+			unrelated := &spiceboxv1alpha1.AgentSession{
+				ObjectMeta: metav1.ObjectMeta{Name: target, Namespace: ns},
+				Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo-stale", ForkedFrom: "some-other-session",
+					Prompt: spiceboxv1alpha1.PromptSource{Inline: "unrelated"}},
+			}
+			require.NoError(t, env.Client.Create(ctx, unrelated))
+
+			parent := &spiceboxv1alpha1.AgentSession{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: tc.parent, Namespace: ns,
+					Annotations: map[string]string{
+						spiceboxv1alpha1.AnnotationStartedByCanonicalID: "user:alice",
+						spiceboxv1alpha1.AnnotationStartedByExternalID:  "UALICE",
+					},
+				},
+				Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo-stale", Prompt: spiceboxv1alpha1.PromptSource{Inline: "hi"}},
+			}
+			require.NoError(t, env.Client.Create(ctx, parent))
+			if err := env.Client.Create(ctx, ungatedClass(ns, "demo-stale")); err != nil {
+				require.True(t, apierrors.IsAlreadyExists(err), "create class: %v", err)
+			}
+			marker := tc.marker
+			parent.Status = spiceboxv1alpha1.AgentSessionStatus{
+				Phase:          spiceboxv1alpha1.AgentSessionPhaseSucceeded,
+				PendingRestart: &marker,
+			}
+			armSignedRestart(t, parent)
+			require.NoError(t, env.Client.Status().Update(ctx, parent))
+
+			mem := memory.NewLocal(inmem.NewBackend())
+			parentScope := memory.Scope{Kind: "session", ID: ns + "/" + tc.parent}
+			appender := turn.NewAppender(mem, parentScope)
+			for i := 0; i <= 2; i++ {
+				require.NoError(t, appender.Append(ctx, memory.Turn{
+					Index: i, Role: "user", CreatedAt: time.Unix(int64(i), 0),
+					Content: []memory.ContentBlock{{Type: "text", Text: "parent-history"}},
+				}))
+			}
+
+			g := &fakeGranter{}
+			r := &agentsession.Reconciler{
+				Client:            staleCacheClient{Client: env.Client, hidden: types.NamespacedName{Namespace: ns, Name: target}},
+				APIReader:         env.Client,
+				RestartMemory:     mem,
+				Snapshotter:       &recordingSnap{},
+				AuthzGranter:      g,
+				ForkChecker:       fakeForkChecker{allow: true},
+				DeniedLister:      fakeDeniedLister{},
+				ForkNoticePublish: func(_ context.Context, _, _, _, _ string) error { return nil },
+				PublisherKeys:     testMarkerKeys,
+			}
+
+			_, _, err := r.ReconcileRestart(ctx, parent)
+			require.NoError(t, err, "a refusal is a verdict, not an error to retry forever")
+
+			var updatedParent spiceboxv1alpha1.AgentSession
+			require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: tc.parent}, &updatedParent))
+			assert.Empty(t, updatedParent.Status.SupersededBy, "the parent must not point at a session that is not its fork")
+			assert.Nil(t, updatedParent.Status.PendingRestart, "the marker is cleared so the thread is not wedged")
+			denied := false
+			for _, cond := range updatedParent.Status.Conditions {
+				if cond.Type == spiceboxv1alpha1.AgentSessionConditionRestartDenied {
+					denied = cond.Status == metav1.ConditionTrue && cond.Reason == spiceboxv1alpha1.ReasonRestartTargetConflict
+				}
+			}
+			assert.True(t, denied, "RestartDenied=True/RestartTargetConflict must be recorded")
+
+			childScope := memory.Scope{Kind: "session", ID: ns + "/" + target}
+			childTurns, err := turn.NewAppender(mem, childScope).ReadAll(ctx)
+			require.NoError(t, err)
+			assert.Empty(t, childTurns, "no transcript may be written into the unrelated session's scope")
+			inEdges, err := lineage.InEdges(ctx, mem, childScope)
+			require.NoError(t, err)
+			assert.Empty(t, inEdges, "no lineage may be written into the unrelated session's scope")
+			assert.Empty(t, g.startedBy, "no grant may be written for the unrelated session")
+		})
+	}
 }
