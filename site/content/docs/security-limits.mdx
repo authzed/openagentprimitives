@@ -97,7 +97,7 @@ that the sidecar loads as environment variables. OAuth refresh does not apply, a
 takes effect only when the pod is recreated. Give sidecars short sessions or credentials that you can revoke
 at the upstream.
 
-### In-pod sidecars share the runner's network policy
+<h3 id="sidecar-network">In-pod sidecars share the runner's network policy</h3>
 
 A sidecar running in the agent pod uses the runner's network namespace, so its `none` or `allowlist`
 network mode is not enforced separately. It gets the runner's 443 and 6443 egress. Set

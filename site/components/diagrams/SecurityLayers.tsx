@@ -39,7 +39,7 @@ export function SecurityLayers() {
 
       <rect
         className="dg-box dg-box--bad"
-        x="0"
+        x="2"
         y={MID_Y - 52}
         width="104"
         height="104"
@@ -47,7 +47,7 @@ export function SecurityLayers() {
       />
       <text
         className="dg-text dg-text--strong"
-        x="52"
+        x="54"
         y={MID_Y - 22}
         textAnchor="middle"
       >
@@ -55,7 +55,7 @@ export function SecurityLayers() {
       </text>
       <text
         className="dg-text dg-text--muted"
-        x="52"
+        x="54"
         y={MID_Y + 2}
         textAnchor="middle"
       >
@@ -63,7 +63,7 @@ export function SecurityLayers() {
       </text>
       <text
         className="dg-text dg-text--muted"
-        x="52"
+        x="54"
         y={MID_Y + 26}
         textAnchor="middle"
       >
@@ -72,7 +72,7 @@ export function SecurityLayers() {
 
       <line
         className="dg-edge"
-        x1="104"
+        x1="106"
         y1={MID_Y}
         x2={OUTER_X}
         y2={MID_Y}

@@ -51,9 +51,9 @@ server.
 
 **The sandbox pod runs as a non-root user with a read-only root filesystem, every capability dropped, privilege
 escalation off, the runtime-default seccomp profile, and no service-account token.** Its writable space is
-memory-backed scratch plus any workspace volume the session mounts. A class can name a runtime class, such as a micro-VM, where the cluster
-has one. Sidecar toolboxes run non-root and read-only too, and never get the service-account token, even when
-they share the runner’s pod.
+memory-backed scratch plus any workspace volume the session mounts. A class can name a runtime class, such as a
+micro-VM, where the cluster has one. Sidecar toolboxes run non-root and read-only too, and never get the
+service-account token, even when they share the runner’s pod.
 
 The operator also writes a NetworkPolicy for each session’s runner, each sandbox and each separate-pod sidecar,
 on by default. A sandbox class that sets no network mode gets `none`, no egress at all. Tools still run, because
@@ -85,11 +85,11 @@ origin’s, which stops every tool from that MCP server at once. The cool-off st
 10 minutes. Two consecutive authentication failures end the session. Rate limits and per-call byte budgets are
 off until a class or a settings tier sets them. A result over its byte budget is withheld from the model.
 
-Dependencies record a pin: an MCP server’s tool manifest, container images, skills, CLI tools and packaged
-agents. An MCP pin is a hash of each tool’s name, description and input schema, the text that steers the model,
-and remote installs pin OAP’s own images by digest. **What a changed pin does depends on the pinning policy.**
-`block` withholds the changed tools and refuses a sidecar whose image changed, `approve` asks a person per call, and `warn` notes it. With no rule, the
-default unless the install set `--pinning-mode`, a change is only recorded.
+Dependencies record a pin: an MCP server’s tool manifest, container images, skills, CLI tools and packaged agents.
+An MCP pin is a hash of each tool’s name, description and input schema, the text that steers the model, and remote
+installs pin OAP’s own images by digest. **What a changed pin does depends on the pinning policy.** `block`
+withholds the changed tools and refuses a sidecar whose image changed, `approve` asks a person per call, and `warn`
+notes it. With no rule, the default unless the install set `--pinning-mode`, a change is only recorded.
 
 ## What it doesn't cover
 
@@ -97,8 +97,8 @@ default unless the install set `--pinning-mode`, a change is only recorded.
   [What the cluster operator owns](/docs/security-limits#operator).
 - **Tool calls in one session share a sandbox.** They run as one UID with one filesystem and one process
   namespace, so a credential injected into one tool call can be read from `/proc` by another call in the same
-  session while that tool runs. In-pod sidecars ride the runner’s network policy. See
-  [Known gaps](/docs/security-limits#shared-sandbox).
+  session while that tool runs. See [Known gaps](/docs/security-limits#shared-sandbox). In-pod sidecars ride
+  the runner’s network policy; see [Known gaps](/docs/security-limits#sidecar-network).
 - **Content guards are off by default, and the classifier fails open by default.** The classifier sees at most
   32 KiB of a call, and records when it truncated. See [Known gaps](/docs/security-limits#content-guards).
 - **The nonce marks a boundary; it does not enforce one.** A model can still act on injected text. Authorization

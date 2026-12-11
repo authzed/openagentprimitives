@@ -12,8 +12,8 @@ export const meta = {
 <div className="doc-lede">
   An agent that holds a working token can do anything the token allows, whoever asked and whatever the resource.
   In OAP each tool call that reaches a resource is checked against one <strong>SpiceDB graph</strong> at the moment
-  it runs, by default a check that cannot answer counts as a no, and the people who may approve an exception are the
-  resource’s owners, not whoever is in the conversation.
+  it runs. By default a check that cannot answer counts as a no, and the people who may approve an exception are
+  the resource’s owners, not whoever is in the conversation.
 </div>
 
 ## The threat
@@ -48,14 +48,14 @@ default `enforcing` mode, while SpiceDB is unreachable no call that needs a chec
 
 ### The resource’s owners approve, not the person asking
 
-Who may approve is read from the graph. **When an approval names a resource, the clicker must hold that
-resource’s approver permission (`owner` unless the type declares another), and their standing on the session is
-not consulted.** Any one owner is enough. A session owner who does not own the resource cannot approve access to
-it, which is what stops a requester from approving their own request for someone else’s data. Approval
-eligibility is checked again in channelsd at click time, against live relationships, not when the card was
-shown. An approval writes a slot grant on that one resource, pointing at this session, for that one permission.
-It expires and can be revoked. Approvals that name no resource fall back to the session’s `approve`
-permission, which its owners hold. How a plan bundles these approvals is covered in [Plan gating & approvals](/docs/plan-gating).
+Who may approve is read from the graph. **When an approval names a resource, the clicker must hold that resource’s
+approver permission (`owner` unless the type declares another), and their standing on the session is not
+consulted.** Any one owner is enough. A session owner who does not own the resource cannot approve access to it,
+which is what stops a requester from approving their own request for someone else’s data. Approval eligibility is
+checked again in channelsd at click time, against live relationships, not when the card was shown. An approval
+writes a slot grant on that one resource, pointing at this session, for that one permission. It expires and can be
+revoked. Approvals that name no resource fall back to the session’s `approve` permission, which its owners hold.
+How a plan bundles these approvals is covered in [Plan gating & approvals](/docs/plan-gating).
 
 ### Joining a session is a permission
 
@@ -84,10 +84,10 @@ each call follows a successful check is a convention, not something the type sys
 - **A check is only as precise as the tool’s declared permission.** A tool marked `stateless` or `passthrough`
   is never checked against SpiceDB, and a `passthrough` tool may change state. Review the permissions in a
   toolspec the same way you review its code.
-- **A class can turn enforcement down.** `toolCalls.mode: permissive` logs `readonly` and `readwrite` denials
-  and lets the call run, including a denial caused by a SpiceDB error or outage. External tools and checks marked `enforceMode: always` are still enforced. `disabled`
-  skips the positive check entirely. A disabled class reports a `ToolAuthDisabled` condition and warns the
-  person in the session, but nothing prevents setting it.
+- **A class can turn enforcement down.** `toolCalls.mode: permissive` logs `readonly` and `readwrite` denials and
+  lets the call run, including a denial caused by a SpiceDB error or outage. External tools and checks marked
+  `enforceMode: always` are still enforced. `disabled` skips the positive check entirely. A disabled class reports
+  a `ToolAuthDisabled` condition and warns the person in the session, but nothing prevents setting it.
 - **A check may read a recent snapshot.** Routine checks ask SpiceDB for low latency, bounded by the last
   revision this runner saw, so a relationship removed by another process moments ago can still answer for a
   short time. First checks and post-approval re-checks read at full consistency.

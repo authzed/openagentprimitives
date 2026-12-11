@@ -151,8 +151,8 @@ refs:
     lines: 2306-2325
   - id: goal-standing-approval
     claim:
-      "A group goal run can clear a phase from a reviewed goal's standing
-      authority, recorded and bound without a new card."
+      "A goal run can clear a phase from its goal's standing authority without
+      a new card; the approval is recorded, and a group run's is also bound."
     file: pkg/authz/hooks/plangate.go
     lines: 376-420
   - id: trifecta-legs

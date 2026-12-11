@@ -64,18 +64,18 @@ through its main pre-call gates in a fixed order that operators cannot rearrange
    person. Right after it, a sandbox call whose subcommand the toolspec excludes is always refused, whether or
    not a guard is configured. See
    [Tool containment](/docs/security-tool-containment).
-3. **Plan gate**, if the class turns it on. The call’s permission must be in the active, approved phase. A call outside it is
-   refused or, if the agent gives a reason, raises a card for a person. See
+3. **Plan gate**, if the class turns it on. The call’s permission must be in the active, approved phase. A call
+   outside it is refused or, if the agent gives a reason, raises a card for a person. See
    [Plans & gates](/docs/security-plans-gates).
 4. **Authorization.** SpiceDB is asked whether the subject holds the tool’s permission on the resource the
    arguments name. Under the default `enforcing` mode, an error is a denial, and a denial of a
    `readonly` or `readwrite` call can ask a person to approve. See
    [Authorization](/docs/security-authorization).
 
-The same pipeline runs two more gates when a class turns them on. The [trifecta gate](/docs/security-plans-gates#trifecta), in
-enforcing mode, refuses a call that changes state when the session already holds untrusted input and sensitive
-access. Session scope runs after
-authorization and enforces a narrowed scope for the session.
+The same pipeline runs two more gates when a class turns them on. The
+[trifecta gate](/docs/security-plans-gates#trifecta), in enforcing mode, refuses a call that changes state when the
+session already holds untrusted input and sensitive access. Session scope runs after authorization and enforces a
+narrowed scope for the session.
 
 A CLI tool then becomes a ToolCall. The operator validates it against the toolspec, resolves only the
 credentials it names, and runs it in a sandbox pod as an argv array. An MCP call goes to its server over HTTP.

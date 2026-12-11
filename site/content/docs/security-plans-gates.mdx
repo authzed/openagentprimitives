@@ -35,12 +35,12 @@ separate model call that sees the tool’s schema and the call’s arguments, bu
 agent’s reason. If that call is unavailable or fails, the card states the permission and resource instead.
 An unanswered card is refused after the class’s `authz.approvalTimeout`, 10 minutes by default.
 
-With the plan gate on, the same tiers price a whole phase. **A phase whose permissions are all `readonly`
-approves itself, inside a session-wide budget of 8 permissions by default, unless it asks for a resource.**
-Approving a resource request writes a grant, so outside a group goal run, which can clear a phase from the
-goal’s reviewed standing approval, it costs a person. A `readwrite` phase needs one approval. An `external` phase needs one too, and the card marks its lines as the ones that cannot be undone.
-An unrecognized `stateImpact` is priced as `external`, and a phase that declares no permissions is never
-free.
+With the plan gate on, the same tiers price a whole phase. **A phase whose permissions are all `readonly` approves
+itself, inside a session-wide budget of 8 permissions by default, unless it asks for a resource.** Approving a
+resource request writes a grant, so outside a group goal run, which can clear a phase from the goal’s reviewed
+standing approval, it costs a person. A `readwrite` phase needs one approval. An `external` phase needs one too,
+and the card marks its lines as the ones that cannot be undone. An unrecognized `stateImpact` is priced as
+`external`, and a phase that declares no permissions is never free.
 
 ### A plan is frozen before anyone approves it
 
@@ -81,17 +81,17 @@ owners of the resources they name.** The approver’s own access matters only fo
 instance. For a `session-only` type, a git repository among them, any session approver’s yes writes the grant.
 Like the single-call card, a plan card is withdrawn and counts as a no after `authz.approvalTimeout`.
 
-<h3 id="trifecta">The trifecta gate refuses a delegation that has all three</h3>
+<h3 id="trifecta">The trifecta gate refuses a call when all three legs meet</h3>
 
-A child session can be handed data by the agent that delegated to it. **The trifecta gate refuses a
-`readwrite` or `external` call when the data bound into the session both carries untrusted content and
-includes something that someone who can read this session may not.** Any two of the three are allowed, and a
-`readonly` call never completes the set. The gate has its own mode, `authz.trifecta.mode`: `disabled` when
-unset, `logging` to record each verdict and let the call run, or `enforcing` to refuse. It does not follow
-`toolCalls.mode`, so turning per-call authorization off leaves it running. While the gate is on, in either
-mode, it also refuses every call from a delegation tree in which someone has had an information-leakage
-approval denied, so a parent cannot route around a refusal by delegating to another child. In `enforcing`
-mode, a leg it cannot establish refuses the call.
+A child session can be handed data by the agent that delegated to it. **The trifecta gate refuses a `readwrite` or
+`external` call when the data bound into the session both carries untrusted content and includes something that
+someone who can read this session may not.** Any two of the three are allowed, and a `readonly` call never
+completes the set. The gate has its own mode, `authz.trifecta.mode`, read from that session’s class: `disabled`
+when unset, `logging` to record each verdict and let the call run, or `enforcing` to refuse. It does not follow
+`toolCalls.mode`, so turning per-call authorization off leaves it running. While a session’s class has the gate on,
+in either mode, it also refuses every call that session makes from a delegation tree in which someone has had an
+information-leakage approval denied, so a parent cannot route around a refusal by delegating to another child. In
+`enforcing` mode, a leg it cannot establish refuses the call.
 
 ## What it doesn't cover
 
@@ -101,7 +101,7 @@ mode, a leg it cannot establish refuses the call.
 - **A plan does not narrow what the requester already holds.** A `readonly` or `readwrite` call on a resource
   the plan never named still runs if the person asking holds that permission there in their own right. An
   `external` call does not: it needs the grant.
-- **Read-only phases run with no one asked**, within the auto-approve budget, and a group goal run can clear
+- **Read-only phases run with no one asked**, within the auto-approve budget, and a goal run can clear
   a phase from its goal’s standing approval.
 - **A plan approver need not own what they approve.** For a `session-only` resource type, the session’s
   approvers decide on their own, whatever their access to the resource. The resource-owner rule in
@@ -109,10 +109,10 @@ mode, a leg it cannot establish refuses the call.
 - **The single-call What is a model’s summary.** It does not see the agent’s reasoning, but it summarizes
   arguments the agent wrote, and a summary can be wrong.
 - **A phase approval does not expire.** Only the grants it wrote do.
-- **The trifecta gate is off by default, and sees only bound data.** Untrusted text in the session’s own
-  transcript is not a leg. With `authz.trifecta.mode` unset or `disabled`, the gate is not installed, so
-  nothing refuses calls from a delegation tree after a denied information-leakage approval: the operator
-  still marks the tree, but only the gate reads the mark.
+- **The trifecta gate is off by default, and sees only bound data.** Untrusted text in the session’s own transcript
+  is not a leg. With `authz.trifecta.mode` unset or `disabled` on a session’s class, the gate is not installed in
+  that session, so nothing refuses its calls after a denied information-leakage approval in its delegation tree:
+  the operator still marks the tree, but only the gate reads the mark.
 - **Authority, not intent.** An approved plan bounds what the agent may do. Nothing checks that the work still
   serves the task. See [Known gaps](/docs/security-limits#gaps).
 
