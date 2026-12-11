@@ -707,7 +707,13 @@ func ensureWebdOnDemandReadyTracked(ctx context.Context, out io.Writer, c client
 // re-reads the same object.
 const publicEndpointPollInterval = 2 * time.Second
 
-// awaitWebdReady polls until the endpoint publishes a URL, or until timeout.
+// awaitWebdReady polls until the endpoint publishes a URL, until timeout runs
+// out, or until ctx ends.
+//
+// timeout is the whole bound: every read runs under the wait's own deadline, so
+// a read still in flight when it passes is cut off there and the call returns
+// at timeout, not after it. A ctx that ends first is reported as itself, not as
+// the endpoint failing to publish within timeout.
 //
 // A non-positive timeout is refused rather than treated as "forever" or as "do
 // not wait": both are silent, and one of them is the hang this bound exists to
@@ -727,21 +733,42 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	// than only that it did not happen in time, and so its advice follows the
 	// reason the controller gave rather than a guess at the usual one.
 	lastSeen, lastReason := "the endpoint was never read", ""
+	// A read that failed as the wait ran out, for a reason other than the wait
+	// running out. It is part of the refusal: the advice that follows assumes
+	// the endpoint could be read, and an RBAC or apiserver fault says otherwise.
+	var lastReadErr error
 	pollErr := wait.PollUntilContextTimeout(ctx, publicEndpointPollInterval, timeout, true,
-		func(ctx context.Context) (bool, error) {
+		func(pollCtx context.Context) (bool, error) {
 			var pe v1alpha1.PublicEndpoint
-			if err := c.Get(ctx, types.NamespacedName{Name: WebdName}, &pe); err != nil {
-				if apierrors.IsNotFound(err) {
-					// Deleted from under us between the create and this read.
-					// Keep polling and let the bound speak: something else is
-					// writing this cluster, and a hard failure here would name
-					// the wrong cause.
-					lastSeen, lastReason = "the endpoint is no longer on the cluster", ""
-					return false, nil
-				}
+			err := c.Get(pollCtx, types.NamespacedName{Name: WebdName}, &pe)
+			switch {
+			case err == nil:
+			case apierrors.IsNotFound(err):
+				// Deleted from under us between the create and this read.
+				// Keep polling and let the bound speak: something else is
+				// writing this cluster, and a hard failure here would name
+				// the wrong cause.
+				lastSeen, lastReason = "the endpoint is no longer on the cluster", ""
+				return false, nil
+			case isRateLimiterDeadlineRefusal(err):
+				// The client declined to wait for a request slot because the
+				// wait would pass this read's deadline, which is the wait's
+				// own. No request was sent, so there is nothing to report:
+				// this poll saw nothing new, and the bound ends the wait.
+				return false, nil
+			case pollCtx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)):
+				// The read was cut off by the wait ending; what ended it is
+				// reported once the poll returns.
+				return false, nil
+			case pollCtx.Err() != nil:
+				// A real failure that landed as the wait ran out. Keep it for
+				// the refusal rather than dropping it or reporting it bare.
+				lastReadErr = err
+				return false, nil
+			default:
 				return false, fmt.Errorf("get PublicEndpoint %s: %w", WebdName, err)
 			}
-			lastSeen, lastReason = describePublicEndpointState(&pe), notReadyReason(&pe)
+			lastSeen, lastReason, lastReadErr = describePublicEndpointState(&pe), notReadyReason(&pe), nil
 			if pe.Status.Phase == v1alpha1.PublicEndpointPhaseReady && pe.Status.URL != "" {
 				cliout.Info(out, "  PublicEndpoint %s is Ready at %s", WebdName, pe.Status.URL)
 				return true, nil
@@ -751,12 +778,47 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	if pollErr == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		// The caller gave up (an interrupt, or its own deadline), not the
+		// bound this wait was given.
+		return fmt.Errorf("stopped waiting for the public endpoint %q to publish a URL: %w", WebdName, err)
+	}
 	if !wait.Interrupted(pollErr) {
 		return pollErr
 	}
-	return fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
+	refusal := fmt.Sprintf("the public endpoint %q did not publish a URL within %s (%s); "+
 		"without one this cluster has no address a webhook provider can deliver to. %s",
 		WebdName, timeout.Round(time.Second), lastSeen, notReadyAdvice(lastReason, undoneOnFailure))
+	if lastReadErr != nil {
+		return fmt.Errorf("%s. The last read of the endpoint failed, so the state above may be out of date: %w",
+			refusal, lastReadErr)
+	}
+	return errors.New(refusal)
+}
+
+// The two halves of the error client-go returns when its client-side rate
+// limiter will not wait for a request slot because the wait would pass the
+// request's context deadline. Neither half is a typed error: rest.Request
+// wraps the limiter's error as "client rate limiter Wait returned an error:
+// %w", and golang.org/x/time/rate builds "rate: Wait(n=%d) would exceed
+// context deadline" with fmt.Errorf. No request reaches the apiserver.
+const (
+	clientRateLimiterRefusal = "client rate limiter Wait returned an error: rate: Wait(n="
+	rateDeadlineRefusal      = ") would exceed context deadline"
+)
+
+// isRateLimiterDeadlineRefusal reports whether err is that refusal. The match
+// is deliberately narrow: both halves, in order, with nothing after the second,
+// and never an error that carries an apiserver status — a server message that
+// happens to quote the same words is a server failure and is reported as one.
+func isRateLimiterDeadlineRefusal(err error) bool {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		return false
+	}
+	msg := err.Error()
+	i := strings.Index(msg, clientRateLimiterRefusal)
+	return i >= 0 && strings.HasSuffix(msg[i:], rateDeadlineRefusal)
 }
 
 // notReadyReason is the reason the controller recorded for the endpoint not
