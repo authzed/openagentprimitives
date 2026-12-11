@@ -531,10 +531,11 @@ func reachable(agents []workshopthreadsrv.AgentInThread, ns, class string) bool 
 //     so a rehearsal save keys a distinct preference entry ID and can
 //     never collide with the real class's own saved values.
 //   - Docs — copied when it passes AgentClassSpec.DocsURL, the same
-//     read-side check every other reader applies. It is a public https link
-//     that by rule carries no query string and no credentials, and it adds
-//     a section to the agent's prompt, so dropping it would rehearse a
-//     different agent. A stored value that fails the check is logged and
+//     read-side check every other reader applies. It is an https link to a
+//     dotted host name (IP literals and bare names are refused, internal
+//     dotted names are allowed) that by rule carries no query string and no
+//     credentials, and it adds a section to the agent's prompt, so dropping
+//     it would rehearse a different agent. A stored value that fails the check is logged and
 //     left empty: copied as-is it would be refused by the stand-in's own
 //     admission and fail the whole projection over a link no other reader
 //     would have shown either.

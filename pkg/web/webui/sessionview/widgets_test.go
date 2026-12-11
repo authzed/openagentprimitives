@@ -357,7 +357,7 @@ func TestBuildWidgetCSP_SanitizesUntrustedDomains(t *testing.T) {
 // server-minted /mcpui-host URL (the browser holds no signing key — see
 // live.go's mintWidgetOfferHostURL).
 func TestLive_ForwardsWidgetOfferEnvelope_WithMintedHostURL(t *testing.T) {
-	natsSrv := natstest.RunServer(&natsserver.Options{Port: -1})
+	natsSrv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer natsSrv.Shutdown()
 	subConn, err := nats.Connect(natsSrv.ClientURL())
 	require.NoError(t, err)
@@ -399,7 +399,7 @@ func TestLive_ForwardsWidgetOfferEnvelope_WithMintedHostURL(t *testing.T) {
 // still reaches the client (with an empty hostUrl the frontend skips
 // rendering), rather than killing the socket or dropping the event silently.
 func TestLive_WidgetOffer_MintFailure_ForwardsWithoutHostURL(t *testing.T) {
-	natsSrv := natstest.RunServer(&natsserver.Options{Port: -1})
+	natsSrv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer natsSrv.Shutdown()
 	subConn, err := nats.Connect(natsSrv.ClientURL())
 	require.NoError(t, err)

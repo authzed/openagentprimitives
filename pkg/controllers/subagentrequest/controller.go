@@ -537,48 +537,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// reusing the name here would either shadow it pointlessly or, since both
 	// sit in the same function scope, collide outright.
 	tierEff, _ := settings.Resolve(settings.Inputs{Cluster: clusterSpec, Namespace: nsSpec})
-	pins := parentClass.Spec.RosterPins()[sr.Spec.Class]
-	if tierEff.RequireSubagentDigestPins && len(pins) == 0 {
-		// The selector is only to blame for a class it actually matched. A
-		// workshop child is off the roster too, but R1 admitted it, not a
-		// selector, and the parent may not declare one at all.
-		if selected && !onRoster(parentClass, sr.Spec.Class) {
-			return r.deny(ctx, &sr, "DigestPinRequired",
-				fmt.Sprintf("settings require digest-pinned delegation, but %q reaches %q only through spec.subagentSelector, which pins nothing; name it with a pin in spec.subagents",
-					parentClass.Name, sr.Spec.Class))
-		}
-		return r.deny(ctx, &sr, "DigestPinRequired",
-			fmt.Sprintf("settings require digest-pinned delegation, but %q is unpinned on %q's roster", sr.Spec.Class, parentClass.Name))
-	}
-
 	// 1b. Digest pin. A pinned roster entry binds the delegation target to the
 	// exact installed bundle digest — the "agent card" check. Missing install
 	// record and mismatch both refuse: an unpinned INSTALL cannot satisfy a
 	// pinned ENTRY, fail closed.
-	if len(pins) > 0 {
-		if len(pins) > 1 {
-			return r.deny(ctx, &sr, "DigestPinConflict",
-				fmt.Sprintf("%q appears on %q's roster with %d different digest pins; a contradictory roster pins nothing",
-					sr.Spec.Class, parentClass.Name, len(pins)))
-		}
+	//
+	// Both halves are AgentClassSpec.CheckSubagentPin's answer, the same
+	// function the AgentClass controller asks when it warns about a roster
+	// ahead of time, so a member it reports as refused is refused here and
+	// the reverse.
+	pinVerdict, err := parentClass.Spec.CheckSubagentPin(sr.Spec.Class, tierEff.RequireSubagentDigestPins, func() (*v1.AgentClass, error) {
 		var target v1.AgentClass
 		if err := r.Get(ctx, types.NamespacedName{Namespace: sr.Namespace, Name: sr.Spec.Class}, &target); err != nil {
 			if apierrors.IsNotFound(err) {
-				return r.deny(ctx, &sr, "ClassMissing",
-					fmt.Sprintf("digest-pinned subagent class %q does not exist", sr.Spec.Class))
+				return nil, nil
 			}
-			return ctrl.Result{}, err
+			return nil, err
 		}
-		if target.Status.OapInstall == nil || target.Status.OapInstall.Digest == "" {
-			return r.deny(ctx, &sr, "DigestUnrecorded",
-				fmt.Sprintf("%q is digest-pinned on %q's roster but has no recorded .oap install digest — install it from a bundle (oap agent install) or drop the pin",
-					sr.Spec.Class, parentClass.Name))
-		}
-		if target.Status.OapInstall.Digest != pins[0] {
-			return r.deny(ctx, &sr, "DigestPinMismatch",
-				fmt.Sprintf("%q's installed digest %s does not match the roster pin %s on %q",
-					sr.Spec.Class, target.Status.OapInstall.Digest, pins[0], parentClass.Name))
-		}
+		return &target, nil
+	})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if pinVerdict.Refused() {
+		// The selector is only to blame for a class it actually matched. A
+		// workshop child is off the roster too, but R1 admitted it, not a
+		// selector, and the parent may not declare one at all.
+		selectorOnly := selected && !onRoster(parentClass, sr.Spec.Class)
+		return r.deny(ctx, &sr, string(pinVerdict.Refusal),
+			pinRefusalDetermination(pinVerdict, parentClass.Name, sr.Spec.Class, selectorOnly))
 	}
 
 	// 2. The delegation-mode ceiling, checked HERE and beside membership on
@@ -2227,6 +2214,33 @@ func onRoster(pc *v1.AgentClass, class string) bool {
 		}
 	}
 	return false
+}
+
+// pinRefusalDetermination is the determination for a delegation the digest pin
+// check refused: what the delegating agent's model, and the operator reading
+// the request, are told. selectorOnly says the child is on the parent's roster
+// only through spec.subagentSelector, which can pin nothing.
+func pinRefusalDetermination(v v1.SubagentPinVerdict, parent, child string, selectorOnly bool) string {
+	switch v.Refusal {
+	case v1.SubagentPinRefusalRequired:
+		if selectorOnly {
+			return fmt.Sprintf("settings require digest-pinned delegation, but %q reaches %q only through spec.subagentSelector, which pins nothing; name it with a pin in spec.subagents",
+				parent, child)
+		}
+		return fmt.Sprintf("settings require digest-pinned delegation, but %q is unpinned on %q's roster", child, parent)
+	case v1.SubagentPinRefusalConflict:
+		return fmt.Sprintf("%q appears on %q's roster with %d different digest pins; a contradictory roster pins nothing",
+			child, parent, len(v.Pins))
+	case v1.SubagentPinRefusalClassMissing:
+		return fmt.Sprintf("digest-pinned subagent class %q does not exist", child)
+	case v1.SubagentPinRefusalUnrecorded:
+		return fmt.Sprintf("%q is digest-pinned on %q's roster but has no recorded .oap install digest — install it from a bundle (oap agent install) or drop the pin",
+			child, parent)
+	case v1.SubagentPinRefusalMismatch:
+		return fmt.Sprintf("%q's installed digest %s does not match the roster pin %s on %q",
+			child, v.InstalledDigest, strings.Join(v.Pins, ", "), parent)
+	}
+	return ""
 }
 
 // errUnusableSelector marks a parent whose spec.subagentSelector cannot be
