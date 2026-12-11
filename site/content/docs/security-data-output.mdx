@@ -50,10 +50,10 @@ owners or, for data that belongs only to the session, its approvers. An approval
 resource for ten minutes by default, and a denial is remembered for the rest of the session. A gate in `enforcing`
 mode that cannot reach an answer blocks the reply. `logging` records the would-be leak and sends the reply.
 
-The gate also refuses, with no card, a `record_observation` write into a memory pool that someone outside the
-session’s reads can see, and with the class capability `fine_grained_info_leakage` it tags data per datum and
-measures a state-changing tool call whose target it can resolve; see
-[Information leakage & egress](/docs/information-leakage).
+In `enforcing` mode the gate also refuses, with no card, a `record_observation` write into a memory pool whose
+readers include someone who may not see what the session read; with the class capability
+`fine_grained_info_leakage` it tags data per datum and measures a state-changing tool call whose target it can
+resolve. See [Information leakage & egress](/docs/information-leakage).
 
 ### Artifacts render inert
 
