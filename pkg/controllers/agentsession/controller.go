@@ -2158,6 +2158,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", runnerIdentity, err)
 		}
+		// Clear a missing-identity report from an earlier pass. Only when one
+		// was written: a session that never waited carries no condition.
+		if conditions.Find(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved) != nil {
+			r.setTrueCondition(&sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
+				spiceboxv1alpha1.ReasonAgentIdentityResolved, "")
+		}
 		mcpAgentIdentityName = runnerIdentity
 		mcpSecretNames = collectCredentialSecretNames(ctx, &ai)
 	}
@@ -3727,10 +3733,15 @@ func (r *Reconciler) setFalseCondition(sess *spiceboxv1alpha1.AgentSession, cond
 // Requeueing alone left the session Pending with no condition and no runner,
 // and nothing a person watching could act on — a typo in a session's
 // spec.agentIdentity looked exactly like a slow start. So the gap is written
-// where the readiness surfaces look (RunnerReady=False is a positive gate in
-// agentstatus.notReadyGates) and emitted as a Warning Event, both naming the
-// identity and which spec named it. The Event fires only when the condition
-// changes, not on every requeue. No fallback to an unpinned Role.
+// as AgentIdentityResolved=False, a positive readiness gate
+// (agentstatus.notReadyGates) the startup surfaces read, and emitted as a
+// Warning Event, both naming the identity and which spec named it. The Event
+// fires only when the condition changes, not on every requeue. No fallback to
+// an unpinned Role.
+//
+// Deliberately NOT RunnerReady: any RunnerReady condition makes
+// podAlreadyStarted true, which would exempt this not-yet-started session
+// from the fatal-settings and image-pin start gates once the identity appears.
 func (r *Reconciler) surfaceAgentIdentityMissing(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, identity string) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	namedBy := "its AgentClass's spec.agentIdentity"
@@ -3740,10 +3751,10 @@ func (r *Reconciler) surfaceAgentIdentityMissing(ctx context.Context, sess *spic
 	msg := fmt.Sprintf("AgentIdentity %q, named by %s, does not exist in namespace %s; the session starts once it is created",
 		identity, namedBy, sess.Namespace)
 
-	prior := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRunnerReady)
+	prior := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
 	changed := prior == nil || prior.Status != metav1.ConditionFalse ||
 		prior.Reason != spiceboxv1alpha1.ReasonAgentIdentityMissing || prior.Message != msg
-	r.setFalseCondition(sess, spiceboxv1alpha1.AgentSessionConditionRunnerReady,
+	r.setFalseCondition(sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
 		spiceboxv1alpha1.ReasonAgentIdentityMissing, msg)
 	if changed {
 		if err := r.applyStatus(ctx, sess); err != nil {

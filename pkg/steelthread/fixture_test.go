@@ -2,6 +2,8 @@ package steelthread_test
 
 import (
 	"bytes"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -532,4 +534,94 @@ func TestRewriteFixture_EmitsEveryIdentityOnce(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(text, "kind: Secret\n"), "the shared Secret once:\n%s", text)
 	assert.Less(t, strings.Index(text, "name: aaa-session-identity"), strings.Index(text, "name: demoforge-identity"),
 		"identities are emitted in name order")
+}
+
+// staticIdentity is an AgentIdentity holding one static credential per
+// (credential name, Secret key) pair, all backed by the Secret secretName.
+func staticIdentity(name, secretName string, credKeys ...[2]string) *spiceboxv1alpha1.AgentIdentity {
+	ai := &spiceboxv1alpha1.AgentIdentity{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+	for _, ck := range credKeys {
+		ai.Spec.Credentials = append(ai.Spec.Credentials, spiceboxv1alpha1.AgentCredential{
+			Name: ck[0], Type: "static",
+			Static: &spiceboxv1alpha1.StaticCredentialSource{
+				SecretRef: spiceboxv1alpha1.SecretKeyRef{Name: secretName, Key: ck[1]},
+			},
+		})
+	}
+	return ai
+}
+
+// identitySecret decodes the one emitted Secret named name from the identity
+// file.
+func identitySecret(t *testing.T, files []steelthread.FixtureFile, name string) map[string]string {
+	t.Helper()
+	for _, f := range files {
+		if f.Name != "01-identity.yaml" {
+			continue
+		}
+		var found map[string]string
+		count := 0
+		for _, doc := range strings.Split(string(f.YAML), "\n---\n") {
+			var obj struct {
+				Kind       string                `json:"kind"`
+				Metadata   struct{ Name string } `json:"metadata"`
+				StringData map[string]string     `json:"stringData"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(doc), &obj))
+			if obj.Kind == "Secret" && obj.Metadata.Name == name {
+				count++
+				found = obj.StringData
+			}
+		}
+		require.Equal(t, 1, count, "Secret %q is emitted exactly once", name)
+		return found
+	}
+	t.Fatalf("no identity file")
+	return nil
+}
+
+// TestRewriteFixture_MergesSharedPlaceholderSecrets covers two credentials, in
+// two identities, that reference the same Secret. Different keys are unioned
+// into one Secret so both credentials resolve on replay; the same key with the
+// same placeholder is fine; the same key needing two different placeholder
+// values (incompatible token shapes) is refused, naming the Secret, the key
+// and both identities.
+func TestRewriteFixture_MergesSharedPlaceholderSecrets(t *testing.T) {
+	rewrite := func(identities ...*spiceboxv1alpha1.AgentIdentity) (steelthread.RewriteResult, error) {
+		in := liveFixture(t, nil)
+		in.Identities = identities
+		return steelthread.RewriteFixture(in)
+	}
+
+	t.Run("different keys on one Secret: one Secret holding the union", func(t *testing.T) {
+		got, err := rewrite(
+			staticIdentity("aaa-id", "shared-secret", [2]string{"plain-one", "token"}),
+			staticIdentity("bbb-id", "shared-secret", [2]string{"plain-two", "private_key"}),
+		)
+		require.NoError(t, err)
+		data := identitySecret(t, got.Files, "shared-secret")
+		assert.Equal(t, []string{"private_key", "token"}, slices.Sorted(maps.Keys(data)))
+		assert.Contains(t, got.ShadowedSecrets, "shared-secret")
+	})
+
+	t.Run("same key, same placeholder: one Secret, no error", func(t *testing.T) {
+		got, err := rewrite(
+			staticIdentity("aaa-id", "shared-secret", [2]string{"plain-one", "token"}),
+			staticIdentity("bbb-id", "shared-secret", [2]string{"plain-two", "token"}),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"token": "fixture-placeholder-token"}, identitySecret(t, got.Files, "shared-secret"))
+	})
+
+	t.Run("same key, incompatible token shapes: refused, naming the Secret, key and both identities", func(t *testing.T) {
+		_, err := rewrite(
+			staticIdentity("aaa-id", "shared-secret", [2]string{"plain-one", "token"}),
+			// github-token resolves to a shaped provider, so its placeholder differs.
+			staticIdentity("bbb-id", "shared-secret", [2]string{"github-token", "token"}),
+		)
+		require.Error(t, err)
+		for _, want := range []string{`"shared-secret"`, `"token"`, `"aaa-id"`, `"bbb-id"`} {
+			assert.Contains(t, err.Error(), want)
+		}
+	})
 }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -230,8 +229,8 @@ func sessionOf(t *testing.T, h *e2e.Harness) *spiceboxv1alpha1.AgentSession {
 }
 
 // gatherManifests reads the live CRs the fixture is rewritten from: the class,
-// every MCPServer it references, every AgentIdentity the session drew on (the
-// session-level one and each ToolBundle's, by the operator's own rule), and
+// every MCPServer it references, every AgentIdentity the session or its class
+// names (steelthread.AgentIdentityNames, shared with `oap session capture`), and
 // every Channel bound to it. A referenced object that is missing FAILS rather than being omitted — the
 // bundle would still emit, with fewer tools or no channel than the session had.
 func gatherManifests(t *testing.T, h *e2e.Harness, sess *spiceboxv1alpha1.AgentSession) steelthread.FixtureInput {
@@ -251,15 +250,7 @@ func gatherManifests(t *testing.T, h *e2e.Harness, sess *spiceboxv1alpha1.AgentS
 		in.MCPServers = append(in.MCPServers, &server)
 	}
 
-	identityNames := []string{class.Spec.SessionAgentIdentity(sess)}
-	for _, b := range class.Spec.ToolBundles {
-		identityNames = append(identityNames, class.Spec.BundleAgentIdentity(sess, b))
-	}
-	slices.Sort(identityNames)
-	for _, name := range slices.Compact(identityNames) {
-		if name == "" {
-			continue
-		}
+	for _, name := range steelthread.AgentIdentityNames(sess, &class) {
 		var identity spiceboxv1alpha1.AgentIdentity
 		require.NoError(t, h.K8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &identity),
 			"get AgentIdentity %q", name)

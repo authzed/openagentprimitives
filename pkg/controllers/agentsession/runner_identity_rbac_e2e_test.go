@@ -24,6 +24,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/agent/runner"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
 )
 
@@ -414,9 +415,10 @@ func TestRunnerSAReadsSessionAgentIdentityViaRBAC(t *testing.T) {
 // spec.agentIdentity names an AgentIdentity that does not exist. The operator
 // cannot build a Role that grants the runner its identity, so it must not
 // start the runner, and must not sit silently either: it reports the gap on
-// RunnerReady (naming the identity and the session's spec as its source) and
-// as a Warning Event, keeps requeueing, and builds the Role once the identity
-// is created.
+// AgentIdentityResolved (naming the identity and the session's spec as its
+// source) and as a Warning Event, keeps requeueing, and builds the Role once
+// the identity is created. It writes nothing on RunnerReady, whose presence
+// means a runner was started.
 func TestMissingSessionAgentIdentitySurfacesAndHeals(t *testing.T) {
 	env := testenv.Shared(t)
 	ctx := context.Background()
@@ -465,8 +467,8 @@ func TestMissingSessionAgentIdentitySurfacesAndHeals(t *testing.T) {
 
 	var got spiceboxv1alpha1.AgentSession
 	require.NoError(t, env.Client.Get(ctx, key, &got))
-	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRunnerReady)
-	require.NotNil(t, cond, "RunnerReady must report why the runner has not started")
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	require.NotNil(t, cond, "AgentIdentityResolved must report why the runner has not started")
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityMissing, cond.Reason)
 	assert.Contains(t, cond.Message, "not-created-yet-id", "the condition names the identity")
@@ -480,6 +482,8 @@ func TestMissingSessionAgentIdentitySurfacesAndHeals(t *testing.T) {
 	assert.Contains(t, events[0], "Warning AgentIdentityMissing")
 	assert.Contains(t, events[0], "not-created-yet-id")
 
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRunnerReady),
+		"no RunnerReady while waiting: its presence means a runner was started")
 	err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "missingsessid-runner"}, &rbacv1.Role{})
 	assert.True(t, apierrors.IsNotFound(err), "no Role is built while the identity is missing; got: %v", err)
 
@@ -495,7 +499,134 @@ func TestMissingSessionAgentIdentitySurfacesAndHeals(t *testing.T) {
 	require.NotNil(t, idRule)
 	assert.Equal(t, []string{"not-created-yet-id"}, idRule.ResourceNames)
 	require.NoError(t, env.Client.Get(ctx, key, &got))
-	cond = meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRunnerReady)
+	cond = meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
 	require.NotNil(t, cond)
-	assert.NotEqual(t, spiceboxv1alpha1.ReasonAgentIdentityMissing, cond.Reason, "the missing-identity report clears once it exists")
+	assert.Equal(t, metav1.ConditionTrue, cond.Status, "the missing-identity report clears once it exists")
+	assert.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityResolved, cond.Reason)
+}
+
+// waitOnMissingSessionIdentity creates a ToolBundle class (plus extra refs)
+// and a session whose own spec.agentIdentity does not exist yet, and drives
+// it into the missing-identity wait. Returns the reconcile helper.
+func waitOnMissingSessionIdentity(t *testing.T, env *testenv.Env, r *agentsession.Reconciler, name string, mutate func(*spiceboxv1alpha1.AgentClass)) func(int) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.SpiceboxClass{
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-sbx"},
+		Spec: spiceboxv1alpha1.SpiceboxClassSpec{
+			Image:     "spicebox-sandbox:dev",
+			Resources: spiceboxv1alpha1.SpiceboxResources{CPU: resource.MustParse("100m"), Memory: resource.MustParse("64Mi"), EphemeralStorage: resource.MustParse("16Mi")},
+			Tools:     []spiceboxv1alpha1.SpiceboxTool{{Name: "gh", Command: []string{"/usr/bin/gh"}}},
+		},
+	}), "create SpiceboxClass")
+	ac := validClass(name + "-class")
+	ac.Spec.ToolBundles = []spiceboxv1alpha1.ToolBundle{{Name: "github", Class: name + "-sbx", Toolspecs: []string{}}}
+	if mutate != nil {
+		mutate(ac)
+	}
+	require.NoError(t, env.Client.Create(ctx, ac), "create AgentClass")
+	markValid(t, env, ac)
+
+	sess := validSession(name, ac.Name)
+	sess.Spec.AgentIdentity = name + "-id"
+	require.NoError(t, env.Client.Create(ctx, sess), "create AgentSession")
+	key := client.ObjectKeyFromObject(sess)
+	reconcile := func(n int) {
+		for i := 0; i < n; i++ {
+			_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		}
+	}
+	reconcile(5)
+	var bs spiceboxv1alpha1.SpiceboxSession
+	require.NoError(t, env.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: name + "-github"}, &bs),
+		"bundle SpiceboxSession should be created")
+	bs.Status.Conditions = []metav1.Condition{{
+		Type: spiceboxv1alpha1.SpiceboxSessionConditionReady, Status: metav1.ConditionTrue,
+		Reason: spiceboxv1alpha1.ReasonPodReady, LastTransitionTime: metav1.Now(),
+	}}
+	require.NoError(t, env.Client.Status().Update(ctx, &bs), "stamp bundle Ready=True")
+	reconcile(3)
+
+	var got spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, key, &got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	require.NotNil(t, cond, "precondition: the session is waiting on its identity")
+	require.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityMissing, cond.Reason)
+	return reconcile
+}
+
+// TestMissingSessionAgentIdentityWaitKeepsStartGates covers what the wait must
+// NOT do: count as a started runner. A session waiting on its identity has no
+// runner, so a start gate that tightens during the wait — settings that make
+// its model fatal, an image pin that drifts under "block" — must still hold it
+// once the identity appears, exactly as for any session not yet started.
+// Each case runs in its own control plane, because the cluster-wide settings
+// it creates would otherwise leak into every other test.
+func TestMissingSessionAgentIdentityWaitKeepsStartGates(t *testing.T) {
+	t.Run("settings made fatal during the wait: refused once the identity appears, no runner", func(t *testing.T) {
+		env := testenv.Start(t)
+		ctx := context.Background()
+		r := newReconciler(t, env)
+		reconcile := waitOnMissingSessionIdentity(t, env, r, "gatesettings", nil)
+
+		require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.ClusterAgentSettings{
+			ObjectMeta: metav1.ObjectMeta{Name: spiceboxv1alpha1.ClusterAgentSettingsName},
+			// deniedModels is enforced on the catalog path, so a catalog is set.
+			Spec: spiceboxv1alpha1.SettingsSpec{
+				ModelCatalog: &[]spiceboxv1alpha1.ModelCatalogEntry{{
+					Name: "claude-opus-4-8", Provider: "anthropic", Default: true,
+					TokenRef: &spiceboxv1alpha1.NamespacedSecretKeyRef{Namespace: "agentprimitives-system", Name: "k", Key: "token"},
+				}},
+				Limits: &spiceboxv1alpha1.SettingsLimits{DeniedModels: []string{"claude-opus-4-7"}},
+			},
+		}), "deny the class's model")
+		require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.AgentIdentity{
+			ObjectMeta: metav1.ObjectMeta{Name: "gatesettings-id", Namespace: "default"},
+		}), "the identity appears")
+		reconcile(3)
+
+		var got spiceboxv1alpha1.AgentSession
+		require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatesettings"}, &got))
+		sa := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionSettingsAccepted)
+		require.NotNil(t, sa)
+		assert.Equal(t, metav1.ConditionFalse, sa.Status)
+		assert.Equal(t, "ModelForbidden", sa.Reason)
+		// The gate returns before the RBAC step: had the wait counted as a
+		// started runner, the gate would be skipped and the runner's Role
+		// built the moment the identity appeared.
+		err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatesettings-runner"}, &rbacv1.Role{})
+		assert.True(t, apierrors.IsNotFound(err), "the start path must stop at the settings gate, before the runner's Role; got: %v", err)
+		err = env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatesettings-runner"}, &corev1.Pod{})
+		assert.True(t, apierrors.IsNotFound(err), "no runner pod for a session the settings refuse; got: %v", err)
+	})
+
+	t.Run("image pin drifts under block during the wait: refused once the identity appears, no runner", func(t *testing.T) {
+		env := testenv.Start(t)
+		ctx := context.Background()
+		r := newReconciler(t, env)
+		tb := sidecarToolboxWithImage(t, "gatepin-box", "ghcr.io/x/gatepin-box:v1")
+		require.NoError(t, env.Client.Create(ctx, tb))
+		reconcile := waitOnMissingSessionIdentity(t, env, r, "gatepin", func(ac *spiceboxv1alpha1.AgentClass) {
+			ac.Spec.SidecarToolboxes = []spiceboxv1alpha1.AgentClassSidecarToolboxRef{{Name: "gatepin-box", Ref: "gatepin-box"}}
+		})
+
+		clusterImageBlockSettings(t, ctx, env)
+		stampSidecarToolboxPin(t, ctx, env, tb, "sha256:original",
+			string(metav1.ConditionFalse), spiceboxv1alpha1.ReasonPinDrifted)
+		require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.AgentIdentity{
+			ObjectMeta: metav1.ObjectMeta{Name: "gatepin-id", Namespace: "default"},
+		}), "the identity appears")
+		reconcile(3)
+
+		var got spiceboxv1alpha1.AgentSession
+		require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatepin"}, &got))
+		sa := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionSettingsAccepted)
+		require.NotNil(t, sa)
+		assert.Equal(t, metav1.ConditionFalse, sa.Status)
+		assert.Equal(t, spiceboxv1alpha1.ReasonAgentSessionImagePinDrifted, sa.Reason)
+		err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatepin-runner"}, &rbacv1.Role{})
+		assert.True(t, apierrors.IsNotFound(err), "the start path must stop at the pin gate, before the runner's Role; got: %v", err)
+		err = env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatepin-runner"}, &corev1.Pod{})
+		assert.True(t, apierrors.IsNotFound(err), "no runner pod for a session the pin gate blocks; got: %v", err)
+	})
 }
