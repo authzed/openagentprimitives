@@ -282,6 +282,30 @@ type AgentSessionStatus struct {
 	// unlike RunDuration it resets when the pod is replaced.
 	// +optional
 	Progress *AgentSessionProgress `json:"progress,omitempty"`
+	// DelegatedUsage is what this goal run's finished children spent, one
+	// entry per SubagentRequest, written by the SubagentRequest controller
+	// when the child finishes (whether or not the run was still waiting on
+	// it). The runner counts the sum against the run's approved limits on
+	// every budget check; status.progress stays the run's own usage. Keyed
+	// by request, so writing a charge again is a no-op rather than a second
+	// charge. Empty for an ordinary session.
+	// +optional
+	// +listType=map
+	// +listMapKey=request
+	DelegatedUsage []DelegatedUsageCharge `json:"delegatedUsage,omitempty"`
+	// OutstandingAllotments are the budgets this goal run's children were
+	// started with and have not yet been charged for, one entry per
+	// SubagentRequest. Written only by the SubagentRequest controller: an
+	// entry is added when a child is admitted and removed in the same write
+	// that adds its delegatedUsage charge, so a child is always counted as
+	// exactly one of outstanding or charged. The runner counts both against
+	// the run's approved limits on every budget check, so a child still
+	// running after the run stopped waiting for it holds its share. Empty
+	// for an ordinary session.
+	// +optional
+	// +listType=map
+	// +listMapKey=request
+	OutstandingAllotments []OutstandingAllotment `json:"outstandingAllotments,omitempty"`
 	// Result is the agent's final summary and artifacts, set on success.
 	// +optional
 	Result *AgentResult `json:"result,omitempty"`
@@ -984,6 +1008,80 @@ func RemoveCredentialAuthFailure(list []CredentialAuthFailure, origin string) []
 		return nil
 	}
 	return out
+}
+
+// DelegatedUsageCharge is one finished child's usage, charged to the goal
+// run that delegated to it.
+type DelegatedUsageCharge struct {
+	// Request is the SubagentRequest that started the child.
+	Request string `json:"request"`
+	// Usage is the child's turns and tokens when it finished.
+	Usage AgentSessionProgress `json:"usage"`
+}
+
+// HasDelegatedCharge reports whether the child of request has already been
+// charged to this session.
+func (s *AgentSessionStatus) HasDelegatedCharge(request string) bool {
+	for _, c := range s.DelegatedUsage {
+		if c.Request == request {
+			return true
+		}
+	}
+	return false
+}
+
+// DelegatedTotal sums the turns and tokens charged to this session for its
+// finished children.
+func (s *AgentSessionStatus) DelegatedTotal() AgentSessionProgress {
+	var total AgentSessionProgress
+	for _, c := range s.DelegatedUsage {
+		total.TurnCount += c.Usage.TurnCount
+		total.InputTokens += c.Usage.InputTokens
+		total.OutputTokens += c.Usage.OutputTokens
+	}
+	return total
+}
+
+// OutstandingAllotment is the budget a goal run's child was started with,
+// held against the run until the child's actual usage is charged.
+type OutstandingAllotment struct {
+	// Request is the SubagentRequest that started the child.
+	Request string `json:"request"`
+	// Budget is what the child was allotted.
+	Budget BudgetConfig `json:"budget"`
+}
+
+// OutstandingFor returns the allotment still held for request's child, or nil.
+func (s *AgentSessionStatus) OutstandingFor(request string) *BudgetConfig {
+	for i := range s.OutstandingAllotments {
+		if s.OutstandingAllotments[i].Request == request {
+			return &s.OutstandingAllotments[i].Budget
+		}
+	}
+	return nil
+}
+
+// OutstandingTotal sums the turns and tokens held for children not yet
+// charged, in the shape of a usage total (tokens are counted as input).
+func (s *AgentSessionStatus) OutstandingTotal() AgentSessionProgress {
+	var total AgentSessionProgress
+	for _, a := range s.OutstandingAllotments {
+		total.TurnCount += a.Budget.MaxTurns
+		total.InputTokens += a.Budget.MaxTokens
+	}
+	return total
+}
+
+// DelegatedCommitted is what a goal run's budget counts for its children:
+// the charged usage of finished ones plus the allotments of those not yet
+// charged.
+func (s *AgentSessionStatus) DelegatedCommitted() AgentSessionProgress {
+	c, o := s.DelegatedTotal(), s.OutstandingTotal()
+	return AgentSessionProgress{
+		TurnCount:    c.TurnCount + o.TurnCount,
+		InputTokens:  c.InputTokens + o.InputTokens,
+		OutputTokens: c.OutputTokens + o.OutputTokens,
+	}
 }
 
 // AgentSessionProgress accumulates usage counters for the CURRENT runner pod;

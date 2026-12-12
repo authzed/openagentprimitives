@@ -1,0 +1,199 @@
+# Fixture for the goals-group-run-delegates bronzethread bundle: the
+# goals-group-standing-plan fixture (prefix grpdel), plus a gated reader agent
+# the group goal's runs delegate the digest read to.
+# Group-goal fixture: an agent-mode class opted in to group goals, with one
+# MCP tool per session-only resource type (a repository digest, a release
+# board), so the only route to an allowed call is a slot grant a plan approval
+# wrote — a standing plan's derived approval, or a manager's click. Two types
+# because a session's slot holds one instance of a type: a run that widens the
+# standing plan does so by naming a second resource of another type.
+#
+# Uses the scripted test provider and must not be deployed to a real cluster.
+#
+# The fake kind hosts group goals through the base schema's `group` type: a
+# conversation whose inbounds carry External["group"]=team belongs to
+# group:team, and the bundle seeds that group's members.
+#
+# grpdel_repo is named for this fixture so guardian's cluster-wide schema
+# composition cannot collide with any toolkit's own resource type.
+apiVersion: v1
+kind: Secret
+metadata: {name: grpdel-placeholder, namespace: default}
+type: Opaque
+stringData: {api-key: "grpdel-model-key-never-read-by-provider-test"}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: grpdel-fake-creds, namespace: default}
+type: Opaque
+stringData: {placeholder: "grpdel-channel-creds-never-read-by-the-fake-kind"}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: grpdel-mcp-token, namespace: default}
+type: Opaque
+stringData: {access_token: "grpdel-mcp-token-never-checked-by-the-stub"}
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentIdentity
+metadata: {name: grpdel-identity, namespace: default}
+spec:
+  description: "Group-goal e2e fixture: static MCP bearer token."
+  credentials:
+    - name: grpdel-mcp-bearer
+      type: static
+      static: {secretRef: {name: grpdel-mcp-token, key: access_token}}
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: MCPServer
+metadata: {name: grpdel-fixture, namespace: default}
+spec:
+  name: grpdel-fixture
+  version: v1
+  intent: "Self-contained repository-digest fixture for the e2e harness."
+  server:
+    url: "{{MCP_URL}}"   # Rewritten by the e2e harness before apply.
+    transport: http
+  auth:
+    credential: grpdel-mcp-bearer
+  spicedbSchema:
+    resources:
+      - name: grpdel_repo
+        # Nobody holds standing on these repositories: the only allow is
+        # the slot grant an approval writes for the run session.
+        standing: session-only
+        relations:
+          - {name: owner, subjectType: user}
+        permissions:
+          - {name: digest, expr: owner, title: "Read the repository's weekly digest"}
+      - name: grpdel_board
+        standing: session-only
+        relations:
+          - {name: owner, subjectType: user}
+        permissions:
+          - {name: view, expr: owner, title: "Read the release board"}
+  tools:
+    - name: digest
+      intent: "Return a repository's weekly digest."
+      args:
+        allowedFields: [repo]
+      permission:
+        stateImpact: external
+        check:
+          resourceType: grpdel_repo
+          resourceIDExpr: '"" + args.repo'
+          permission: digest
+      effects:
+        readOnly: true
+        idempotent: true
+    - name: changes
+      intent: "Return a public repository's changes from the last week."
+      args:
+        allowedFields: [repo]
+      permission:
+        stateImpact: passthrough
+      effects:
+        readOnly: true
+        idempotent: true
+    - name: board
+      intent: "Return a release board's open items."
+      args:
+        allowedFields: [board]
+      permission:
+        stateImpact: external
+        check:
+          resourceType: grpdel_board
+          resourceIDExpr: '"" + args.board'
+          permission: view
+      effects:
+        readOnly: true
+        idempotent: true
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata: {name: grpdel, namespace: default}
+spec:
+  displayName: GroupDigestBot
+  description: "E2E fixture agent. Do not deploy to a real cluster."
+  model:
+    provider: test                 # production operator REFUSES this
+    name: scripted                 # cosmetic; ignored at runtime
+    apiKey: {name: grpdel-placeholder, key: api-key}
+  systemPrompt:
+    inline: |
+      You are a group-goal fixture agent for the agentprimitives e2e harness.
+      DO NOT deploy to a real cluster — your model provider is `test`.
+      You post repository digests to the group on a schedule.
+  identityMode: agent
+  agentIdentity: grpdel-identity
+  mcpServers:
+    - name: grpdel
+      ref: grpdel-fixture
+  capabilities:
+    goals: {groups: true}
+    subagents: {}
+  subagents: ["grpdel-reader"]
+  authz:
+    informationLeakage:
+      mode: enforcing
+    toolCalls:
+      mode: enforcing
+    slots:
+      - resourceType: grpdel_repo
+        description: "A repository whose digest the group reads"
+        permission: digest
+      - resourceType: grpdel_board
+        description: "A release board the digest may include"
+        permission: view
+    planGate:
+      mode: enforcing
+      requirePlan: true
+      rendering:
+        maxAutoApproveHandles: 0
+  budget: {maxTurns: 50, maxTokens: 100000, maxDuration: "1h"}
+---
+# The agent a run hands the read to. Gated exactly like the goal's own class
+# (enforcing gates, fresh plans, no auto-approve), which is what lets a goal
+# run delegate to it at all. It declares no plan of its own: it inherits the
+# run's phase, which the goal's standing approval cleared.
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata: {name: grpdel-reader, namespace: default}
+spec:
+  displayName: DigestReader
+  description: "E2E fixture agent. Do not deploy to a real cluster."
+  model:
+    provider: test
+    name: scripted
+    apiKey: {name: grpdel-placeholder, key: api-key}
+  systemPrompt:
+    inline: |
+      You are a fixture agent for the agentprimitives e2e harness.
+      DO NOT deploy to a real cluster — your model provider is `test`.
+      You read one public repository's recent changes and return them.
+  identityMode: agent
+  agentIdentity: grpdel-identity
+  mcpServers:
+    - name: grpdel
+      ref: grpdel-fixture
+  authz:
+    informationLeakage:
+      mode: enforcing
+    toolCalls:
+      mode: enforcing
+    planGate:
+      mode: enforcing
+      requirePlan: true
+      rendering:
+        maxAutoApproveHandles: 0
+  budget: {maxTurns: 50, maxTokens: 100000, maxDuration: "1h"}
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: Channel
+metadata: {name: grpdel-fake, namespace: default}
+spec:
+  kind: fake
+  role: both
+  agentClass: grpdel
+  credentialsRef: {secretName: grpdel-fake-creds}
+  fake: {echo: false}

@@ -2277,7 +2277,11 @@ func run(cfg *config) error {
 		LifecycleMemory: memSigned,
 		KG:              httpclient.NewKGClient(memHTTP, scope),
 		Status:          statusPatcher,
-		Tools:           mergedTools,
+		// A goal run's children are charged to it by the SubagentRequest
+		// controller; the loop reads the charged total before every budget
+		// check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(&sess, statusPatcher),
+		Tools:          mergedTools,
 		// AppTools is the separate MCP-UI app-visible-only registry — NEVER
 		// merged into mergedTools/l.Tools, so buildToolDefs (which iterates
 		// l.Tools only) structurally never offers these to the LLM. See appTools
@@ -2327,7 +2331,7 @@ func run(cfg *config) error {
 		// one-phase plan over the live surface, replaced once the agent freezes
 		// phases of its own.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(mergedTools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),

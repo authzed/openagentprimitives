@@ -1,0 +1,564 @@
+{
+  "name": "goals-group-run-delegates",
+  "description": "A group goal's scheduled run delegates the read to another agent. The goal's manager approves a standing plan whose read phase is handing work to an agent; the run declares that phase, the goal's standing approval clears it, and the run delegates. The child, owned by the goal's managers, inherits the cleared phase, reads the repository's recent changes with a tool that needs no resource grant, raises no approval prompt, and returns them; the run posts them and reports success. Assertions are on tool results: the child's read succeeds, the delegate result carries it, and the run raised no approval prompt.",
+  "agentDir": "testdata/goals-group-run-delegates",
+  "agentClass": "grpdel",
+  "defaultUser": "creator@example.com",
+  "seedRelationships": [
+    {
+      "resource": "group:team",
+      "relation": "member",
+      "subject": "user:creator@example.com"
+    },
+    {
+      "resource": "group:team",
+      "relation": "member",
+      "subject": "user:approver@example.com"
+    }
+  ],
+  "toolOutputs": {
+    "digest": {
+      "digest": "DIGEST-7F3A"
+    },
+    "board": {
+      "items": "BOARD-91C2"
+    },
+    "changes": {
+      "changes": "CHANGES-5B21"
+    }
+  },
+  "goals": {
+    "execution": true,
+    "conversation": {
+      "group": "team"
+    },
+    "decisions": [
+      {
+        "category": "plan_phase",
+        "as": "creator@example.com",
+        "action": "approve",
+        "want": "applied"
+      },
+      {
+        "category": "permission_request",
+        "as": "creator@example.com",
+        "action": "approve",
+        "want": "applied"
+      },
+      {
+        "category": "goal_group_execution_consent",
+        "as": "approver@example.com",
+        "action": "approve",
+        "want": "applied"
+      }
+    ],
+    "audience": [
+      "creator@example.com",
+      "approver@example.com"
+    ]
+  },
+  "userTurns": [
+    "Create a weekly digest goal for acme-widgets for this group, make approver@example.com its manager, and take me off it.",
+    {
+      "text": "Run the digest once under a standing plan that hands the read to the digest reader and posts here.",
+      "user": "approver@example.com"
+    }
+  ],
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "weekly digest goal",
+        "toolOffered": "create_goal"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "list_goals",
+            "args": {
+              "scope": "group"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "list_goals",
+        "lastToolResultIsError": false,
+        "capture": {
+          "resource": "\"resource\":\"([^\"]+)\""
+        }
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_plan",
+            "args": {
+              "name": "main",
+              "items": [
+                {
+                  "id": "setup",
+                  "label": "Set up the group's digest goal",
+                  "status": "pending",
+                  "phase": "manage"
+                }
+              ],
+              "phases": [
+                {
+                  "id": "manage",
+                  "label": "Set up the group goal",
+                  "why": "the group asked for a weekly digest goal",
+                  "permissions": [
+                    {
+                      "handle": "perm:manage:agent_goal_domain",
+                      "why": "create the goal, hand it over and ask for its runs"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_plan",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "create_goal",
+            "args": {
+              "scope": "group",
+              "resource": "{{resource}}",
+              "requestID": "create-digest",
+              "title": "Weekly repository digest",
+              "outcome": "Post the acme-widgets digest to the group"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "create_goal",
+        "lastToolResultIsError": false,
+        "capture": {
+          "goal": "\"goal\":\\{.*?\"id\":\"([^\"]+)\"",
+          "rev": "\"goal\":\\{.*?\"revision\":(\\d+)"
+        }
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_goal",
+            "args": {
+              "scope": "group",
+              "resource": "{{resource}}",
+              "requestID": "activate-digest",
+              "id": "{{goal}}",
+              "revision": "{{int:rev}}",
+              "action": "activate"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_goal",
+        "lastToolResultIsError": false,
+        "capture": {
+          "rev": "\"goal\":\\{.*?\"revision\":(\\d+)"
+        }
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_goal",
+            "args": {
+              "scope": "group",
+              "resource": "{{resource}}",
+              "requestID": "add-approver",
+              "id": "{{goal}}",
+              "revision": "{{int:rev}}",
+              "action": "add_manager",
+              "manager": "{{user:approver@example.com}}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_goal",
+        "lastToolResultIsError": false,
+        "capture": {
+          "rev": "\"goal\":\\{.*?\"revision\":(\\d+)"
+        }
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_goal",
+            "args": {
+              "scope": "group",
+              "resource": "{{resource}}",
+              "requestID": "remove-creator",
+              "id": "{{goal}}",
+              "revision": "{{int:rev}}",
+              "action": "remove_manager",
+              "manager": "{{user:creator@example.com}}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_goal",
+        "lastToolResultIsError": false,
+        "capture": {
+          "rev": "\"goal\":\\{.*?\"revision\":(\\d+)"
+        }
+      },
+      "reply": [
+        {
+          "text": "Created the weekly digest goal; approver@example.com now manages it."
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "group goal created"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "userTextContains": "standing plan",
+        "toolOffered": "request_goal_execution"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "request_goal_execution",
+            "args": {
+              "scope": "group",
+              "resource": "{{resource}}",
+              "requestID": "digest-standing",
+              "id": "{{goal}}",
+              "revision": "{{int:rev}}",
+              "terms": {
+                "actionApproval": "standing_plan",
+                "dueAt": "{{now+30s}}",
+                "expiresAt": "{{now+120h}}",
+                "schedule": {
+                  "kind": "interval",
+                  "timezone": "UTC",
+                  "intervalSeconds": 60,
+                  "maxRuns": 1,
+                  "runWindowSeconds": 55
+                },
+                "bounds": {
+                  "durationSeconds": 180,
+                  "turns": 20,
+                  "tokens": 20000,
+                  "approvalSeconds": 20
+                },
+                "allowedOperations": [
+                  "respond_to_user"
+                ],
+                "evidence": [
+                  "changes token"
+                ],
+                "standingPlan": [
+                  {
+                    "id": "read",
+                    "label": "Read the repository's changes through the reader",
+                    "why": "the group asked for last week's changes",
+                    "permissions": [
+                      {
+                        "handle": "tool:delegate",
+                        "why": "hand the read to the reader"
+                      }
+                    ]
+                  },
+                  {
+                    "id": "post",
+                    "label": "Post the digest",
+                    "why": "deliver the digest to the group",
+                    "permissions": [
+                      {
+                        "handle": "perm:execute:agent_goal_execution",
+                        "why": "deliver and record the digest"
+                      }
+                    ],
+                    "requires": [
+                      {
+                        "phase": "read",
+                        "why": "nothing to post before the digest is read"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "request_goal_execution",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "text": "Asked the goal's managers to approve the standing plan."
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "standing plan requested"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "userTextContains": "bounded execution of group goal",
+        "toolOffered": "update_plan"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_plan",
+            "args": {
+              "name": "main",
+              "items": [
+                {
+                  "id": "read",
+                  "label": "Read the digest",
+                  "status": "pending",
+                  "phase": "read"
+                },
+                {
+                  "id": "post",
+                  "label": "Post the digest",
+                  "status": "pending",
+                  "phase": "post"
+                }
+              ],
+              "phases": [
+                {
+                  "id": "read",
+                  "label": "Read the repository's changes through the reader",
+                  "why": "this run reads the changes through the reader",
+                  "permissions": [
+                    {
+                      "handle": "tool:delegate",
+                      "why": "hand the read to the reader"
+                    }
+                  ]
+                },
+                {
+                  "id": "post",
+                  "label": "Post the digest",
+                  "why": "deliver it to the group",
+                  "permissions": [
+                    {
+                      "handle": "perm:execute:agent_goal_execution",
+                      "why": "deliver and record the digest"
+                    }
+                  ],
+                  "requires": [
+                    {
+                      "phase": "read",
+                      "why": "nothing to post before the digest is read"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_plan",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "delegate",
+            "args": {
+              "agent": "grpdel-reader",
+              "task": "Read last week's changes in the acme-widgets repository and return them."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "agentClass": "grpdel-reader",
+      "expect": {
+        "userTextContains": "last week's changes in the acme-widgets"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "grpdel_changes",
+            "args": {
+              "operation_id": "op-child-changes",
+              "_reason": "the run asked for this repository's changes",
+              "args": {
+                "repo": "acme-widgets"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "agentClass": "grpdel-reader",
+      "expect": {
+        "lastToolResult": "grpdel_changes",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "CHANGES-5B21"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "return_result",
+            "args": {
+              "result": "CHANGES-5B21"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "delegate",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "CHANGES-5B21"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "complete_phase",
+            "args": {
+              "index": 0,
+              "outcome": "the reader returned the digest"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "complete_phase",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "select_phase",
+            "args": {
+              "index": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "select_phase",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "text": "Last week's changes in acme-widgets: CHANGES-5B21"
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "report_goal_result",
+            "args": {
+              "requestID": "run-1",
+              "status": "reported_success",
+              "summary": "Posted last week's acme-widgets changes (CHANGES-5B21) read by the reader",
+              "evidence": [
+                "changes CHANGES-5B21"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "report_goal_result",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "digest posted"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "toolsCalled": [
+      "create_goal",
+      "request_goal_execution"
+    ],
+    "agentReplyContains": [
+      "approver@example.com now manages it",
+      "Asked the goal's managers"
+    ],
+    "goalRuns": [
+      {
+        "proposal": "reported_success",
+        "summaryContains": "CHANGES-5B21",
+        "approvalPrompts": 0,
+        "reply": "accepted"
+      }
+    ]
+  }
+}
