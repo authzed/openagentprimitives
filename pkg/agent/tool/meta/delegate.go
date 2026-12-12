@@ -350,8 +350,9 @@ func (t *delegateTool) Execute(ctx context.Context, raw json.RawMessage, _ *tool
 			// no way to retry differently against a name it never chose.
 			//
 			// Bounded, not the bare session name: the child session and its
-			// inbox Channel are named from this request's name and must still
-			// fit 63 bytes. spec.parent below carries the parent in full.
+			// inbox Channel are named from this request's name, and the child
+			// must fit v1.AgentSessionNameMaxLength (54 bytes). spec.parent
+			// below carries the parent in full.
 			GenerateName: v1.SubagentRequestGenerateName(t.cfg.SessionName),
 			Namespace:    t.cfg.Namespace,
 		},

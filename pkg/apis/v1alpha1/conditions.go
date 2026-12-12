@@ -1046,6 +1046,12 @@ const (
 	// bounds behind it, so goal runs are never forked or continued.
 	ReasonGoalExecutionNoRestart = "GoalExecutionNoRestart"
 
+	// ReasonRestartTargetConflict is the reason for RestartDenied=True when the
+	// name the continuation's child must have is already held by a session that
+	// is not a fork of this one. That session is never adopted as the child:
+	// the restart is refused and the person can ask again.
+	ReasonRestartTargetConflict = "RestartTargetConflict"
+
 	// ReasonRestartAttemptPending is the reason for
 	// AgentSessionConditionRestartDenied=False: the operator has picked up a new
 	// PendingRestart and cleared the previous attempt's verdict before running
