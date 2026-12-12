@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability"
@@ -298,6 +299,12 @@ func TestReconcile_AttendedMode_RetryAfterStatusWriteFailureDoesNotDenyItself(t 
 	ownChild := &v1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "ns", Name: "req-retryatt-child",
+			// Every child the controller creates is controlled by its request;
+			// that owner reference, not the name, is how a retry recognises it.
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: v1.SchemeGroupVersion.String(), Kind: "SubagentRequest",
+				Name: "req-retryatt", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+			}},
 			Labels: map[string]string{
 				v1.LabelDelegationRoot:          "demo-root",
 				v1.LabelAttendedParentNamespace: "ns",

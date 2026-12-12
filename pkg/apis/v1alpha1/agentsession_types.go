@@ -13,7 +13,7 @@ import (
 // +kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="Turns",type="integer",JSONPath=".status.progress.turnCount"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
-// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || self.metadata.name.size() <= 63",optionalOldSelf=true,message="metadata.name must be at most 63 characters: a session's name is stamped as a label on its pods, claims and network policies, and a label value cannot be longer"
+// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || self.metadata.name.size() <= 54",optionalOldSelf=true,message="metadata.name must be at most 54 characters: a session's name is stamped as a label on its pods, claims and network policies, and its workspace Jobs are named ws-sync-<name> and ws-apply-<name>, all of which must fit in 63"
 // +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || !self.metadata.name.contains('.')",optionalOldSelf=true,message="metadata.name must not contain a dot: a session's name is one token of its message subjects and part of its authorization object id, and neither admits one"
 // +genclient
 //

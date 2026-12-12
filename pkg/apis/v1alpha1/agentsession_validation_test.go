@@ -260,17 +260,24 @@ func TestAgentSessionNameCEL(t *testing.T) {
 		wantErr     string
 	}{
 		{name: "short name: admitted", sessionName: "name-rule-short"},
-		{name: "62 bytes: admitted", sessionName: "name-rule-" + strings.Repeat("a", 52)},
-		{name: "63 bytes, the limit: admitted", sessionName: "name-rule-" + strings.Repeat("a", 53)},
+		{name: "53 bytes: admitted", sessionName: "name-rule-" + strings.Repeat("a", 43)},
+		{name: "54 bytes, the limit: admitted", sessionName: "name-rule-" + strings.Repeat("a", 44)},
 		{
-			name:        "64 bytes: refused, naming the limit",
-			sessionName: "name-rule-" + strings.Repeat("a", 54),
-			wantErr:     "metadata.name must be at most 63 characters",
+			// The reviewer's collision needed a session this long: its
+			// workspace Job name could only fit by being shortened.
+			name:        "55 bytes, one over: refused, naming the limit",
+			sessionName: "name-rule-" + strings.Repeat("a", 45),
+			wantErr:     "metadata.name must be at most 54 characters",
+		},
+		{
+			name:        "63 bytes, the old limit: refused, naming the limit",
+			sessionName: "name-rule-" + strings.Repeat("a", 53),
+			wantErr:     "metadata.name must be at most 54 characters",
 		},
 		{
 			name:        "253 bytes, the longest the API server allows: refused, naming the limit",
 			sessionName: "name-rule-" + strings.Repeat("a", 243),
-			wantErr:     "metadata.name must be at most 63 characters",
+			wantErr:     "metadata.name must be at most 54 characters",
 		},
 		{
 			name:        "short dotted name: refused, naming the dot",
@@ -320,10 +327,12 @@ func TestAgentSessionNameCEL(t *testing.T) {
 	// cases above should all have run against the CRD untouched.
 	t.Run("a session that predates the rules", func(t *testing.T) {
 		longName := "name-rule-predates-" + strings.Repeat("l", 54) // 73 bytes
+		// Admitted under the old 63-byte limit, past the 54 that holds now.
+		oldLimitName := "name-rule-predates-" + strings.Repeat("m", 41) // 60 bytes
 		const dottedName = "name-rule-predates.dotted"
-		createBeforeNameRules(t, env, longName, dottedName)
+		createBeforeNameRules(t, env, longName, oldLimitName, dottedName)
 
-		for _, name := range []string{longName, dottedName} {
+		for _, name := range []string{longName, oldLimitName, dottedName} {
 			key := client.ObjectKey{Namespace: "default", Name: name}
 			get := func(t *testing.T) *v1alpha1.AgentSession {
 				t.Helper()
@@ -370,9 +379,9 @@ func TestAgentSessionNameCEL(t *testing.T) {
 			wantErr     string
 		}{
 			{
-				name:        "a new 64-byte name: still refused",
-				sessionName: "name-rule-" + strings.Repeat("b", 54),
-				wantErr:     "metadata.name must be at most 63 characters",
+				name:        "a new 55-byte name: still refused",
+				sessionName: "name-rule-" + strings.Repeat("b", 45),
+				wantErr:     "metadata.name must be at most 54 characters",
 			},
 			{
 				name:        "a new dotted name: still refused",
@@ -382,7 +391,12 @@ func TestAgentSessionNameCEL(t *testing.T) {
 			{
 				name:        "the deleted long name, created again: refused",
 				sessionName: longName,
-				wantErr:     "metadata.name must be at most 63 characters",
+				wantErr:     "metadata.name must be at most 54 characters",
+			},
+			{
+				name:        "the deleted 60-byte name, created again: refused",
+				sessionName: oldLimitName,
+				wantErr:     "metadata.name must be at most 54 characters",
 			},
 		}
 		for _, tc := range refused {

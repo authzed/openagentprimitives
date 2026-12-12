@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
 )
 
 // agentSessionSecretMemoryToken is the per-session Secret key holding the
@@ -366,9 +367,13 @@ func BuildRunnerRBAC(
 		// webhook closes this gap for runner-created Jobs by matching the
 		// operator-derived session template; it must remain fail-closed.
 		//
-		// The two names are computed the same way the runner computes them
-		// (pkg/agent/tool/meta/workspace_tools.go: "ws-"+op+"-"+session), so
-		// pinning costs nothing.
+		// The two names come from the same functions the runner names its Jobs
+		// with (workspace.SyncJobName / ApplyJobName), so pinning costs nothing.
+		//
+		// A session named before the name limit was lowered has no reconcile
+		// Job name (the functions refuse it, and the runner's tools fail with
+		// that reason). It then gets NO get/delete rule: a rule with an empty
+		// resourceNames would match every Job in the namespace.
 		//
 		// SPLIT, because resourceNames cannot authorize every verb and a single
 		// pinned rule silently REFUSED the ones it cannot.
@@ -388,13 +393,21 @@ func BuildRunnerRBAC(
 		// CREATE remains unpinned because Kubernetes cannot authorize it with
 		// resourceNames. The workspacejob webhook validates the name, owner,
 		// image, ServiceAccount, volumes and commands at admission instead.
-		role.Rules = append(role.Rules,
-			rbacv1.PolicyRule{
+		var jobNames []string
+		for _, name := range []func(string) (string, error){workspace.SyncJobName, workspace.ApplyJobName} {
+			if job, err := name(s.Name); err == nil {
+				jobNames = append(jobNames, job)
+			}
+		}
+		if len(jobNames) > 0 {
+			role.Rules = append(role.Rules, rbacv1.PolicyRule{
 				APIGroups:     []string{"batch"},
 				Resources:     []string{"jobs"},
-				ResourceNames: []string{"ws-sync-" + s.Name, "ws-apply-" + s.Name},
+				ResourceNames: jobNames,
 				Verbs:         []string{"get", "delete"},
-			},
+			})
+		}
+		role.Rules = append(role.Rules,
 			rbacv1.PolicyRule{
 				APIGroups: []string{"batch"},
 				Resources: []string{"jobs"},
