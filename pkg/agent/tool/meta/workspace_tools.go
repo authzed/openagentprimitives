@@ -159,6 +159,10 @@ func runWorkspaceReconcile(ctx context.Context, sess *tool.SessionContext, b wsT
 	spec := workspacekinds.Spec{Kind: b.kind, Locator: b.locator, Ref: b.revision}
 	var cmds []workspacekinds.Command
 	var err error
+	// The Job's name comes from the workspace package, never built here: the
+	// session's Role pins get/delete to it and the workspacejob webhook admits
+	// the Job only under it, and both take it from the same two functions.
+	var jobName string
 	if op == "apply" {
 		ap, isApplier := drv.(workspacekinds.Applier)
 		if !isApplier {
@@ -171,8 +175,18 @@ func runWorkspaceReconcile(ctx context.Context, sess *tool.SessionContext, b wsT
 	if err != nil {
 		return wsErr("workspace " + op + ": " + err.Error()), nil
 	}
+	if op == "apply" {
+		jobName, err = workspace.ApplyJobName(sess.Name)
+	} else {
+		jobName, err = workspace.SyncJobName(sess.Name)
+	}
+	if err != nil {
+		// A session named before the limit was lowered: no Job name exists
+		// that the Role and webhook would accept, so refuse rather than make
+		// one up.
+		return wsErr("workspace " + op + ": " + err.Error()), nil
+	}
 
-	jobName := "ws-" + op + "-" + sess.Name
 	key := client.ObjectKey{Namespace: sess.Namespace, Name: jobName}
 
 	// Clean up any prior run (idempotent re-invoke), wait until it's gone.

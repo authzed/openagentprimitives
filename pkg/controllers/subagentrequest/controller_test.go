@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -238,7 +239,7 @@ func TestBuildChild_Closure_StampsChildWithParentsDelegationRoot(t *testing.T) {
 
 	// root is unused by buildChild for single_turn (sr carries no mode, so
 	// EffectiveMode() is single_turn); passing parent stands in for it.
-	child := r.buildChild(sr, parent, parent)
+	child := r.buildChild(sr, parent, parent, childName(sr))
 
 	require.NotNil(t, child.Labels, "buildChild must stamp the delegation-root label")
 	assert.Equal(t, "demo-root", child.Labels[v1.LabelDelegationRoot],
@@ -256,9 +257,10 @@ func TestBuildChild_StaysTiedToItsParentAtTheLongestNames(t *testing.T) {
 		parentName string
 	}{
 		{name: "short parent", parentName: "demo-parent"},
-		{name: "44-byte parent, the longest named in full", parentName: strings.Repeat("a", 44)},
-		{name: "45-byte parent", parentName: strings.Repeat("a", 45)},
-		{name: "63-byte parent, the longest session name", parentName: strings.Repeat("a", v1.AgentSessionNameMaxLength)},
+		{name: "35-byte parent, the longest named in full", parentName: strings.Repeat("a", 35)},
+		{name: "36-byte parent", parentName: strings.Repeat("a", 36)},
+		{name: "54-byte parent, the longest new session name", parentName: strings.Repeat("a", v1.AgentSessionNameMaxLength)},
+		{name: "63-byte parent, named under the old limit", parentName: strings.Repeat("a", 63)},
 	}
 	for _, tc := range cases {
 		for _, mode := range []string{v1.SubagentModeSingleTurn, v1.SubagentModeTask, v1.SubagentModeAttended} {
@@ -269,7 +271,7 @@ func TestBuildChild_StaysTiedToItsParentAtTheLongestNames(t *testing.T) {
 				sr.Spec.Mode = mode
 				parent := parentSession(t, tc.parentName, "demo-lead")
 
-				child := r.buildChild(sr, parent, parent)
+				child := r.buildChild(sr, parent, parent, childName(sr))
 
 				assert.LessOrEqual(t, len(child.Name), v1.AgentSessionNameMaxLength)
 				assert.Empty(t, validation.IsDNS1123Label(child.Name), "child name %q must be a DNS label", child.Name)
@@ -459,19 +461,18 @@ func TestReconcile_CrossNamespaceParentIsDenied(t *testing.T) {
 }
 
 // TestReconcile_ChildCreateInvalidNameIsFailedNotHung pins the fix for a
-// permanently-invalid child Create: buildChild names the child
-// sr.Name+"-child", so a SubagentRequest name within 6 characters of the
-// 253-character Kubernetes name limit produces a child name the API server
-// rejects as Invalid. The fake client performs no such validation, so the
-// rejection is injected via an interceptor -- standing in for what a real
-// apiserver does -- to prove the RECONCILER's handling, not the fake's.
+// permanently-invalid child Create. The child's name is now always bounded
+// (v1.DelegatedChildName), so the request's name alone can no longer make it
+// Invalid, but anything else the API server refuses as Invalid takes the same
+// path. The fake client performs no validation, so the rejection is injected
+// via an interceptor -- standing in for what a real apiserver does -- to prove
+// the RECONCILER's handling, not the fake's.
 // Before this fix, IsInvalid fell through to the generic wrapped-error
 // return, controller-runtime backed off and retried forever, and the
 // request never resolved at all -- the parent's delegate
 // tool call would hang for the full poll timeout. It must instead resolve
 // Failed (retryable, not a policy Denied) within this single reconcile.
 func TestReconcile_ChildCreateInvalidNameIsFailedNotHung(t *testing.T) {
-	// 250 'a's + "-child" (6 chars) = 256, past the 253-character limit.
 	longName := strings.Repeat("a", 250)
 
 	sch := newScheme(t)
@@ -485,12 +486,12 @@ func TestReconcile_ChildCreateInvalidNameIsFailedNotHung(t *testing.T) {
 		WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).Build()
 	c := interceptor.NewClient(base, interceptor.Funcs{
 		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			if s, ok := obj.(*v1.AgentSession); ok && s.Name == longName+"-child" {
+			if s, ok := obj.(*v1.AgentSession); ok && s.Name == v1.DelegatedChildName(longName) {
 				return apierrors.NewInvalid(
 					schema.GroupKind{Group: v1.SchemeGroupVersion.Group, Kind: "AgentSession"},
 					s.Name,
 					field.ErrorList{field.Invalid(field.NewPath("metadata", "name"), s.Name,
-						"must be no more than 253 characters")},
+						"refused by the API server")},
 				)
 			}
 			return cl.Create(ctx, obj, opts...)
@@ -1130,6 +1131,94 @@ func childSession(t *testing.T, name, class string, status v1.AgentSessionStatus
 	}
 }
 
+// A runner still on an older release when the CRD was upgraded names its
+// SubagentRequests with the old 44-byte share of the parent's name, so a
+// request can be up to 57 bytes and "<request>-child" up to 63, past the 54
+// a new session may have. The operator names that child to fit instead of
+// having the create refused, so a session that started before the upgrade
+// keeps delegating. A request that already leaves room keeps exactly the child
+// name it always had. Either way the request's ChildRef names the child and
+// the child's controller owner is the request, which is how both directions
+// are found again; nothing looks the child up by "<request>-child".
+//
+// The fake client enforces no CRD rules, so the creation-time name limit is
+// injected as the API server would apply it.
+func TestReconcile_RequestNamedByAnOlderRunnerStillCreatesAFittingChild(t *testing.T) {
+	const random = "x7k2p"
+	oldParentShare := strings.Repeat("p", 44) // the old delegationParentMaxLen
+	cases := []struct {
+		name      string
+		request   string
+		wantChild string
+	}{
+		{
+			name:      "request that leaves room: child named exactly <request>-child, as before",
+			request:   v1.SubagentRequestGenerateName("demo-parent") + random,
+			wantChild: v1.SubagentRequestGenerateName("demo-parent") + random + "-child",
+		},
+		{
+			name:      "request at the current limit (48 bytes): child is exactly 54, unchanged",
+			request:   v1.SubagentRequestGenerateName(strings.Repeat("p", 35)) + random,
+			wantChild: v1.SubagentRequestGenerateName(strings.Repeat("p", 35)) + random + "-child",
+		},
+		{
+			name:    "57-byte request from an older runner: child shortened to fit, created and linked",
+			request: "subreq-" + oldParentShare + "-" + random,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sch := newScheme(t)
+			base := fake.NewClientBuilder().WithScheme(sch).
+				WithObjects(
+					parentClass(t, "demo-lead", "demo-coder"),
+					childClass(t, "demo-coder"),
+					parentSession(t, "demo-parent", "demo-lead"),
+					request(t, tc.request, "demo-parent", "demo-coder"),
+				).
+				WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).Build()
+			c := interceptor.NewClient(base, interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if s, ok := obj.(*v1.AgentSession); ok && len(s.Name) > v1.AgentSessionNameMaxLength {
+						return apierrors.NewInvalid(
+							schema.GroupKind{Group: v1.SchemeGroupVersion.Group, Kind: "AgentSession"}, s.Name,
+							field.ErrorList{field.Invalid(field.NewPath("metadata", "name"), s.Name,
+								fmt.Sprintf("metadata.name must be at most %d characters", v1.AgentSessionNameMaxLength))})
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			})
+			r := &Reconciler{Client: c, Scheme: sch, Authz: &fakeAuthz{}, MaxDelegationDepth: 3}
+
+			reconcileOnce(t, r, tc.request)
+
+			var got v1.SubagentRequest
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: tc.request}, &got))
+			require.Equal(t, v1.SubagentRequestPhaseRunning, got.Status.Phase,
+				"the delegation must run, not fail on its child's name: %s", got.Status.FailureReason)
+			require.NotNil(t, got.Status.ChildRef, "the request must link the child it created")
+
+			var child v1.AgentSession
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{
+				Namespace: got.Status.ChildRef.Namespace, Name: got.Status.ChildRef.Name,
+			}, &child), "ChildRef must name the child that exists")
+			assert.LessOrEqual(t, len(child.Name), v1.AgentSessionNameMaxLength)
+			assert.Empty(t, validation.IsDNS1123Label(child.Name), "child name %q must be a DNS label", child.Name)
+			assert.Equal(t, v1.DelegatedChildName(tc.request), child.Name, "a pure function of the request's name")
+			if tc.wantChild != "" {
+				assert.Equal(t, tc.wantChild, child.Name, "a child name that fits is unchanged")
+			}
+			require.NotNil(t, child.Spec.Parent)
+			assert.Equal(t, "demo-parent", child.Spec.Parent.Name)
+			owner := metav1.GetControllerOf(&child)
+			require.NotNil(t, owner, "the child must be controlled by its request")
+			assert.Equal(t, tc.request, owner.Name)
+			assert.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: "ns", Name: tc.request}}},
+				r.mapChildToRequest(context.Background(), &child), "the child must map back to its request")
+		})
+	}
+}
+
 // Enforcement explains every way the shared pin check refuses, so a refusal
 // added to that check cannot reach a delegating agent as an empty denial.
 func TestPinRefusalDetermination_CoversEveryRefusal(t *testing.T) {
@@ -1142,4 +1231,129 @@ func TestPinRefusalDetermination_CoversEveryRefusal(t *testing.T) {
 	assert.Contains(t,
 		pinRefusalDetermination(v1.SubagentPinVerdict{Refusal: v1.SubagentPinRefusalRequired}, "demo-lead", "demo-coder", true),
 		"spec.subagentSelector", "a class reached only through the selector is told so")
+}
+
+// enforceSessionNameCapOnCreate makes r's client refuse an AgentSession
+// Create whose name is past v1.AgentSessionNameMaxLength with Invalid, as the
+// CRD's create-time rule does on a real apiserver. The fake client does not
+// run CRD validation, and the apiserver validates BEFORE it checks for an
+// existing object, so an over-long Create is Invalid even when a session of
+// that name already exists, never AlreadyExists. Without this, a test of a
+// session an older operator created past today's limit passes against a
+// client no cluster behaves like.
+func enforceSessionNameCapOnCreate(t *testing.T, r *Reconciler) {
+	t.Helper()
+	base, ok := r.Client.(client.WithWatch)
+	require.True(t, ok, "the reconciler's client must be a fake client.WithWatch")
+	r.Client = interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, isSession := obj.(*v1.AgentSession); isSession && len(obj.GetName()) > v1.AgentSessionNameMaxLength {
+				return apierrors.NewInvalid(
+					schema.GroupKind{Group: v1.SchemeGroupVersion.Group, Kind: "AgentSession"}, obj.GetName(),
+					field.ErrorList{field.Invalid(field.NewPath("metadata", "name"), obj.GetName(),
+						fmt.Sprintf("metadata.name must be at most %d characters", v1.AgentSessionNameMaxLength))})
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+}
+
+// A shortened child name (an older runner's long request) is itself the plain
+// child name of a shorter request, so a session already under the name is
+// not proof that it is this request's child. The controller adopts it only
+// when this request is its controller owner: a child another request owns is
+// never linked, lineaged, given a plan root or rolled back, and the request
+// is refused saying why. The request's own child (a retry after a failed
+// status write), and one an older operator created under the full
+// "<request>-child" before the limit was lowered, are adopted as before.
+func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
+	longRequest := "subreq-" + strings.Repeat("p", 44) + "-ab12c"      // 57 bytes, an older runner's
+	shortRequest := "subreq-pppppppppppppppppppppppppppppppp-31d2d8f7" // 48 bytes, a current one
+	require.Equal(t, v1.DelegatedChildName(longRequest), shortRequest+"-child", "fixture: the two names collide")
+
+	controlledBy := func(name string, uid types.UID) []metav1.OwnerReference {
+		return []metav1.OwnerReference{{
+			APIVersion: v1.SchemeGroupVersion.String(), Kind: "SubagentRequest",
+			Name: name, UID: uid, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+		}}
+	}
+	existingChild := func(name string, owners []metav1.OwnerReference) *v1.AgentSession {
+		return &v1.AgentSession{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, OwnerReferences: owners},
+			Spec: v1.AgentSessionSpec{Class: "demo-coder", Parent: &v1.NamespacedRef{Namespace: "ns", Name: "victim-parent"},
+				Prompt: v1.PromptSource{Inline: "the victim's task"}},
+			Status: v1.AgentSessionStatus{Phase: v1.AgentSessionPhaseRunning},
+		}
+	}
+	cases := []struct {
+		name      string
+		existing  *v1.AgentSession
+		wantChild string // "" when the request must be refused
+	}{
+		{
+			name:     "child name held by a session another request controls: refused, nothing linked",
+			existing: existingChild(shortRequest+"-child", controlledBy(shortRequest, "uid-victim")),
+		},
+		{
+			name:     "child name held by a session with no controller: refused, nothing linked",
+			existing: existingChild(shortRequest+"-child", nil),
+		},
+		{
+			name:      "the request's own child from an earlier pass: adopted",
+			existing:  existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, "")),
+			wantChild: v1.DelegatedChildName(longRequest),
+		},
+		{
+			name:      "its own child an older operator created under the full <request>-child: resumed, not duplicated",
+			existing:  existingChild(longRequest+"-child", controlledBy(longRequest, "")),
+			wantChild: longRequest + "-child",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fa := &fakeAuthz{}
+			r, c := newReconciler(t,
+				parentClass(t, "demo-lead", "demo-coder"),
+				childClass(t, "demo-coder"),
+				parentSession(t, "demo-parent", "demo-lead"),
+				request(t, longRequest, "demo-parent", "demo-coder"),
+				tc.existing,
+			)
+			r.Authz = fa
+			enforceSessionNameCapOnCreate(t, r)
+			var planRoots []string
+			r.DeriveChildPlanRoot = func(_ context.Context, _, child authz.SessionRef) error {
+				planRoots = append(planRoots, child.Name)
+				return nil
+			}
+
+			reconcileOnce(t, r, longRequest)
+
+			var got v1.SubagentRequest
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: longRequest}, &got))
+			var sessions v1.AgentSessionList
+			require.NoError(t, c.List(context.Background(), &sessions, client.InNamespace("ns")))
+
+			if tc.wantChild == "" {
+				assert.Equal(t, v1.SubagentRequestPhaseFailed, got.Status.Phase)
+				assert.Equal(t, "ChildNameConflict", got.Status.FailureReason)
+				assert.Nil(t, got.Status.ChildRef, "another request's child must not be linked")
+				assert.Empty(t, fa.lineageWrites, "no lineage may be written onto another request's child")
+				assert.Empty(t, planRoots, "no plan root may be written into another request's child")
+				var victim v1.AgentSession
+				require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(tc.existing), &victim),
+					"the other request's child must be left in place")
+				assert.Equal(t, tc.existing.OwnerReferences, victim.OwnerReferences)
+				assert.Equal(t, "the victim's task", victim.Spec.Prompt.Inline)
+				assert.Len(t, sessions.Items, 2, "no child may be created for the refused request")
+				return
+			}
+			require.Equal(t, v1.SubagentRequestPhaseRunning, got.Status.Phase, "%s", got.Status.FailureReason)
+			require.NotNil(t, got.Status.ChildRef)
+			assert.Equal(t, tc.wantChild, got.Status.ChildRef.Name)
+			require.Len(t, fa.lineageWrites, 1)
+			assert.Equal(t, tc.wantChild, fa.lineageWrites[0].childName)
+			assert.Len(t, sessions.Items, 2, "the parent and the one child; no second child")
+		})
+	}
 }

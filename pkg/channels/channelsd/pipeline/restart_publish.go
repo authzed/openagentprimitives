@@ -16,7 +16,6 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
-	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 // NewRestartPublisher returns a RestartSubmitFunc that:
@@ -97,32 +96,13 @@ func NewRestartPublisher(publish channelevents.PublishFunc, k8s client.Client, s
 	}
 }
 
-// forkSuffixLen is the length of the suffix every fork, continuation and
-// takeover name appends to its parent's: "-fk", "-ic" or "-tk" plus 6 hex.
-const forkSuffixLen = 9
-
-// maxParentLen is how many bytes of the parent session's name a child's name
-// may carry before that suffix. A session name is capped at 63
-// (AgentSessionNameMaxLength: it is stamped as a label value on everything the
-// session owns), so the parent's share is 54.
+// The fork, continuation and takeover names below are all
+// spiceboxv1alpha1.RestartChildName: the parent's name (shortened when it
+// would not leave room for the suffix within AgentSessionNameMaxLength) plus a
+// 9-byte suffix. The operator names the child from the same function when it
+// reads a marker an older channelsd wrote (RestartChildNameFromMarker), so a
+// marker always maps to one child name whichever release wrote it.
 //
-// It used to be 244, sized for the 253 an object NAME allows. That let a child
-// be created and then never run: each generation adds 9 bytes, so a
-// channel-minted name (up to 49) was past 63 by its second restart, and the
-// child's pods were refused for carrying its name as a label.
-const maxParentLen = spiceboxv1alpha1.AgentSessionNameMaxLength - forkSuffixLen
-
-// forkParentPart is the part of parent a child's name carries: all of it when
-// it leaves room for the suffix, and otherwise a readable prefix plus a hash
-// of the WHOLE parent name. The hash is what a plain cut lacked: two parents
-// sharing their first 54 bytes, restarted with the same text, would otherwise
-// be given the same child. A parent that fits is untouched, so every child
-// name that was ever usable is still computed exactly as before. The child's
-// spec.forkedFrom carries the parent's name in full either way.
-func forkParentPart(parent string) string {
-	return boundedname.Shorten(parent, maxParentLen)
-}
-
 // deterministicForkName computes the child session name. Schema:
 //
 //	<parent>-fk<6-hex-of-sha256(cutTurn || newText)>
@@ -132,15 +112,14 @@ func forkParentPart(parent string) string {
 // replicas yields the same name, so the controller's Create returns
 // AlreadyExists harmlessly.
 //
-// A parent longer than maxParentLen is shortened first (forkParentPart) so
-// the resulting name never exceeds the 63 characters a session name may have.
+// A parent too long to leave room for the suffix is shortened first
+// (RestartChildName) so the result never exceeds AgentSessionNameMaxLength.
 func deterministicForkName(parent string, cutTurn int, newText string) string {
-	parent = forkParentPart(parent)
 	h := sha256.New()
 	fmt.Fprintf(h, "%d|", cutTurn)
 	h.Write([]byte(newText))
 	sum := h.Sum(nil)
-	return fmt.Sprintf("%s-fk%s", parent, hex.EncodeToString(sum[:3])) // 6 hex chars
+	return spiceboxv1alpha1.RestartChildName(parent, "-fk"+hex.EncodeToString(sum[:3])) // 6 hex chars
 }
 
 // deterministicInheritName computes the child session name for a
@@ -155,11 +134,10 @@ func deterministicForkName(parent string, cutTurn int, newText string) string {
 // cut turn in inherit mode (the whole transcript carries), so newText is the
 // only hashed input.
 func deterministicInheritName(parent, newText string) string {
-	parent = forkParentPart(parent)
 	h := sha256.New()
 	h.Write([]byte(newText))
 	sum := h.Sum(nil)
-	return fmt.Sprintf("%s-ic%s", parent, hex.EncodeToString(sum[:3])) // 6 hex chars
+	return spiceboxv1alpha1.RestartChildName(parent, "-ic"+hex.EncodeToString(sum[:3])) // 6 hex chars
 }
 
 // deterministicTakeoverName computes the child session name for a different-user
@@ -174,11 +152,10 @@ func deterministicInheritName(parent, newText string) string {
 // (parent, owner, newText) so a duplicate inbound from two channelsd replicas
 // yields the same name — Create then returns AlreadyExists harmlessly.
 func deterministicTakeoverName(parent, ownerCanonical, newText string) string {
-	parent = forkParentPart(parent)
 	h := sha256.New()
 	h.Write([]byte(ownerCanonical))
 	h.Write([]byte{0})
 	h.Write([]byte(newText))
 	sum := h.Sum(nil)
-	return fmt.Sprintf("%s-tk%s", parent, hex.EncodeToString(sum[:3])) // 6 hex chars
+	return spiceboxv1alpha1.RestartChildName(parent, "-tk"+hex.EncodeToString(sum[:3])) // 6 hex chars
 }

@@ -915,9 +915,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// this would undercount every tree by exactly one.
 		//
 		// A child THIS SAME REQUEST already created on an earlier pass is
-		// excluded from the count. childName derives it from the request
-		// rather than minting it, which is what makes the exclusion exact
-		// rather than a guess. Reconcile only reaches this check with
+		// excluded from the count. It is recognised by its controller owner
+		// reference (controlledByRequest), which every child this controller
+		// creates carries, so the exclusion is exact whatever the child ended
+		// up being named. Reconcile only reaches this check with
 		// sr.Status.ChildRef == nil -- true on a genuine first pass, but ALSO
 		// true on a retry whose final status write (the one that persists
 		// ChildRef, at the bottom of this function) failed after the child and
@@ -931,9 +932,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// ceiling existed, the identical retry was safe (Create returned
 		// AlreadyExists and was ignored).
 		count := 1 // the root itself; ListClosure returns descendants only
-		ownChildName := childName(&sr)
 		for i := range closure {
-			if closure[i].Namespace == sr.Namespace && closure[i].Name == ownChildName {
+			if controlledByRequest(&closure[i], &sr) {
 				continue
 			}
 			count++
@@ -947,7 +947,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// left as-is; only this new half is phase-filtered.
 		//
 		// The identical own-child-from-a-retry exclusion above applies here
-		// too, keyed off the same (sr.Namespace, ownChildName) pair: a
+		// too, by the same controller owner reference: a
 		// cross-namespace SubagentRequest's child is always created IN
 		// sr.Namespace (buildChild has to -- OwnerReferences are
 		// namespace-local), which for a workshop delegation IS the workshop
@@ -955,7 +955,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// child was already committed must not count that same child against
 		// itself here any more than it may in the root's own namespace.
 		for i := range workshopMembers {
-			if workshopMembers[i].Namespace == sr.Namespace && workshopMembers[i].Name == ownChildName {
+			if controlledByRequest(&workshopMembers[i], &sr) {
 				continue
 			}
 			if isTerminalAgentSessionPhase(workshopMembers[i].Status.Phase) {
@@ -1006,10 +1006,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// status write -- the identical shape the tree-ceiling exclusion
 		// above guards against, and for the same reason: it must not deny
 		// itself against a child it already created.
-		ownChildName := childName(&sr)
 		for i := range closure {
 			member := &closure[i]
-			if member.Namespace == sr.Namespace && member.Name == ownChildName {
+			if controlledByRequest(member, &sr) {
 				continue
 			}
 			if member.Labels[v1.LabelAttendedParentName] == "" {
@@ -1058,7 +1057,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return res, err
 	}
 
-	child := r.buildChild(&sr, parent, root)
+	childSessionName, childExists, conflict, err := r.resolveChildName(ctx, &sr)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflict != "" {
+		return r.refuseChildNameConflict(ctx, &sr, childSessionName, conflict)
+	}
+	child := r.buildChild(&sr, parent, root, childSessionName)
 
 	// A goal run's child starts with what the run has left of its approved
 	// limits, less the run's reserve (goalrun_budget.go), so what it spends
@@ -1129,14 +1135,46 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
-	if err := r.Create(ctx, child); err != nil && !apierrors.IsAlreadyExists(err) {
+	// A child sr already controls (found by resolveChildName) is resumed, not
+	// created again: for one an older operator named past today's limit, a
+	// Create is Invalid rather than AlreadyExists (resolveChildName's doc).
+	var createErr error
+	if !childExists {
+		createErr = r.Create(ctx, child)
+	}
+	if apierrors.IsAlreadyExists(createErr) {
+		// Normally this request's own child, from a retry after a pass that
+		// created it and then failed. But the name is a function of the
+		// request's name, and a shortened one (an older runner's long request)
+		// can equal another request's: a session that appeared under it since
+		// the check above is adopted only if this request controls it. The
+		// read is uncached so a lagging cache cannot vouch for it.
+		//
+		// Refusing here cannot undo the plan root written above: it is already
+		// in that session's scope, and plan_gate_audit is append-only. That is
+		// the cost of writing the root before the CR (see above), and it is as
+		// small as that order allows: resolveChildName's uncached read is the
+		// last thing before the write, and reconciles of this controller are
+		// serialized, so no other delegation can create a child in between.
+		// Only a session created outside this controller, under exactly this
+		// name, during the plan-root write and the sweep, reaches this branch.
+		_, conflict, err := r.childAt(ctx, &sr, child.Name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if conflict != "" {
+			return r.refuseChildNameConflict(ctx, &sr, child.Name, conflict)
+		}
+		createErr = nil
+	}
+	if err := createErr; err != nil {
 		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
 			// Same hang shape loadParent's ParentClassMissing case exists to
 			// fix, one CRD later: wrapping and returning ANY Create error here
 			// backs off exponentially and retries forever, but neither of
 			// these is something a retry can fix. IsInvalid is a permanently
 			// malformed object -- e.g. a hand-written request whose name
-			// leaves sr.Name+"-child" past the 63 characters a session name
+			// leaves sr.Name+"-child" past the characters a new session name
 			// may have (v1.AgentSessionNameMaxLength); IsForbidden is
 			// an RBAC denial of the controller's own identity, not a
 			// transient API hiccup. Route both through fail() so the request
@@ -1261,7 +1299,7 @@ func (r *Reconciler) sweepAbsentChild(ctx context.Context, child *v1.AgentSessio
 	return true, nil
 }
 
-func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSession) *v1.AgentSession {
+func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSession, name string) *v1.AgentSession {
 	// The child's tree root is the parent's root if the parent carries one,
 	// and the parent's own name otherwise (a parent without the label IS a
 	// root). Computed once here, from the parent alone -- no API call, no walk
@@ -1310,7 +1348,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 		// request before reaching here (ReasonAttendedRootNotChannelAttached)
 		// rather than build a child that could never be attended in fact.
 		if rb := v1.OutboundBinding(root); rb != nil {
-			prefix := channelevents.SubjectPrefix(sr.Namespace, childName(sr))
+			prefix := channelevents.SubjectPrefix(sr.Namespace, name)
 			inputChannel = attendedChildBinding(rb, prefix)
 			outputChannel = attendedChildBinding(rb, prefix)
 		}
@@ -1328,7 +1366,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 		labels[v1.LabelAttendedParentName] = sr.Spec.Parent.Name
 	default:
 		if channelName := agentChannelNameFor(sr); channelName != "" {
-			key := agentChannelKey(childName(sr))
+			key := agentChannelKey(name)
 			inputChannel = &v1.ChannelBinding{
 				Name: channelName,
 				Kind: agent.KindName,
@@ -1340,7 +1378,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 				// reaches another session (pkg/agent/tool/meta/capability's
 				// respondToUserSkip), and it is the only tool that reads them.
 				Capabilities:      agent.Kind{}.Capabilities(),
-				NATSSubjectPrefix: channelevents.SubjectPrefix(sr.Namespace, childName(sr)),
+				NATSSubjectPrefix: channelevents.SubjectPrefix(sr.Namespace, name),
 			}
 			labels[v1.LabelChannelName] = channelName
 			labels[v1.LabelChannelKind] = agent.KindName
@@ -1351,7 +1389,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 	return &v1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: sr.Namespace,
-			Name:      childName(sr),
+			Name:      name,
 			Labels:    labels,
 			// The child inherits the parent's starter verbatim. A passthrough
 			// child MUST act as the same human (CheckMonotonicIdentity), and the
@@ -1393,8 +1431,8 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 // connect on the ROOT's own session subjects -- two live runners sharing one
 // session's inbound/outbound NATS traffic, not a channel choice. Every
 // caller must derive subjectPrefix the same way buildChild always has for a
-// channel-bound child: channelevents.SubjectPrefix(sr.Namespace,
-// childName(sr)).
+// channel-bound child: channelevents.SubjectPrefix(sr.Namespace, <the
+// child's name>).
 //
 // External is cloned, not aliased, so a future in-place mutation of the
 // copy (there is none today -- every consumer reassigns the field rather
@@ -1413,9 +1451,94 @@ func attendedChildBinding(rb *v1.ChannelBinding, subjectPrefix string) *v1.Chann
 // property the tree-ceiling exclusion above depends on to be exact rather than
 // approximate.
 //
-// Within AgentSessionNameMaxLength for every request the delegate tool
-// creates: SubagentRequestGenerateName leaves room for the suffix.
-func childName(sr *v1.SubagentRequest) string { return sr.Name + v1.DelegatedChildNameSuffix }
+// Within AgentSessionNameMaxLength for every request: one the delegate tool
+// creates today leaves room for the suffix and is named exactly
+// "<request>-child"; one created by a runner on an older release, before the
+// limit was lowered, is shortened to fit (v1.DelegatedChildName) rather than
+// having its child refused.
+func childName(sr *v1.SubagentRequest) string { return v1.DelegatedChildName(sr.Name) }
+
+// controlledByRequest reports whether sr is obj's controller: the owner
+// reference buildChild puts on every child, matched on kind, name and UID.
+// The name is compared as well as the UID so an owner with no UID (a
+// request object built without one) can never match a different request.
+func controlledByRequest(obj metav1.Object, sr *v1.SubagentRequest) bool {
+	owner := metav1.GetControllerOf(obj)
+	return owner != nil &&
+		owner.APIVersion == v1.SchemeGroupVersion.String() &&
+		owner.Kind == "SubagentRequest" &&
+		owner.Name == sr.Name &&
+		owner.UID == sr.UID
+}
+
+// childAt reads the session named name, uncached when an APIReader is wired.
+// It reports whether one exists that sr controls, and, when one exists that
+// sr does NOT control, a description of who does (conflict); both are zero
+// when no session has the name.
+func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name string) (owned bool, conflict string, err error) {
+	var existing v1.AgentSession
+	switch err := r.reader().Get(ctx, types.NamespacedName{Namespace: sr.Namespace, Name: name}, &existing); {
+	case apierrors.IsNotFound(err):
+		return false, "", nil
+	case err != nil:
+		return false, "", fmt.Errorf("look up child session %s/%s: %w", sr.Namespace, name, err)
+	}
+	if controlledByRequest(&existing, sr) {
+		return true, "", nil
+	}
+	if owner := metav1.GetControllerOf(&existing); owner != nil {
+		return false, owner.Kind + " " + owner.Name, nil
+	}
+	return false, "no controller", nil
+}
+
+// resolveChildName is the name sr's child is created, or found again, under,
+// and whether a session sr controls already exists under it (exists), in
+// which case Reconcile resumes that session and does not Create it again.
+//
+// Normally childName(sr). Two cases need a read first, and both are about the
+// child's name no longer being simply "<request>-child":
+//
+//   - A request named by a runner on an older release can be long enough that
+//     an operator on that release created "<request>-child" past today's
+//     session-name limit, then failed before recording it in ChildRef. That
+//     child is resumed under its own name when sr controls it, rather than a
+//     second child being created under the shortened one. It MUST NOT be
+//     re-Created: the apiserver validates a Create before it looks for an
+//     existing object, so the CRD's name limit makes that Create Invalid,
+//     never AlreadyExists, and Reconcile would fail the request whose child
+//     is already running.
+//   - The shortened name (v1.DelegatedChildName) is a prefix and a hash, which
+//     can be the plain child name of a different, shorter request. A session
+//     already under the name that sr does not control is never adopted: the
+//     returned conflict names its controller, and the request is refused
+//     before anything (plan root, lineage, ChildRef) is written for it.
+func (r *Reconciler) resolveChildName(ctx context.Context, sr *v1.SubagentRequest) (name string, exists bool, conflict string, err error) {
+	name = childName(sr)
+	if legacy := sr.Name + v1.DelegatedChildNameSuffix; legacy != name {
+		owned, _, err := r.childAt(ctx, sr, legacy)
+		if err != nil {
+			return "", false, "", err
+		}
+		if owned {
+			return legacy, true, "", nil
+		}
+	}
+	if exists, conflict, err = r.childAt(ctx, sr, name); err != nil {
+		return "", false, "", err
+	}
+	return name, exists, conflict, nil
+}
+
+// refuseChildNameConflict fails sr because a session it does not control
+// already holds the name its child must have. Logged as well as recorded on
+// the request, so the refusal is findable from either side.
+func (r *Reconciler) refuseChildNameConflict(ctx context.Context, sr *v1.SubagentRequest, name, controller string) (ctrl.Result, error) {
+	log.FromContext(ctx).Info("subagentrequest: child session name is held by a session this request does not control; refusing rather than adopting it",
+		"request", sr.Namespace+"/"+sr.Name, "child", sr.Namespace+"/"+name, "controlledBy", controller)
+	return r.fail(ctx, sr, "ChildNameConflict",
+		fmt.Sprintf("the child session name %q is already held by a session this request does not control (%s); start the delegation again", name, controller))
+}
 
 // agentChannelNameFor is the name of the `agent` Channel a conversational
 // child talks over, and "" for a mode that gets no Channel at all. One
