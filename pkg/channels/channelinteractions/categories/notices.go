@@ -122,6 +122,17 @@ const (
 	// case a glyph override is for.
 	SessionCost = "session_cost"
 
+	// SessionStopped — a person sent one of the agent's stop phrases and the
+	// agent stopped the work in progress; the session waits for the next
+	// message. Housekeeping: it reports something already settled, at the
+	// request of someone in the conversation, and needs no action.
+	SessionStopped = "session_stopped"
+
+	// NothingToStop — a stop phrase arrived while the agent was not working on
+	// anything. Housekeeping, so the person who sent it learns it landed and
+	// that there was nothing to stop, rather than seeing silence.
+	NothingToStop = "nothing_to_stop"
+
 	// ForkDenied — a restart-from-here was refused because the requester does
 	// not own the session.
 	ForkDenied = "fork_denied"
@@ -280,6 +291,11 @@ func registerNotices() {
 		{Name: SessionCost, Tone: channelinteractions.ToneHousekeeping,
 			Glyph: channelinteractions.GlyphMoney},
 
+		// Housekeeping with the stop sign: the reader wants to know why the
+		// agent went quiet, and the sign a person sent is the answer.
+		{Name: SessionStopped, Tone: channelinteractions.ToneHousekeeping,
+			Glyph: channelinteractions.GlyphStop},
+		{Name: NothingToStop, Tone: channelinteractions.ToneHousekeeping},
 		{Name: ThreadContinuedFrom, Tone: channelinteractions.ToneHousekeeping},
 		// Terminal from the reader's position: the thread they are looking at
 		// has nothing more coming, even though the conversation continues

@@ -130,6 +130,13 @@ const (
 	// InterruptRequestPayload.
 	KindInterruptRequest Kind = "interrupt_request"
 
+	// KindStopRequest is published channelsd→runner when a person sends one
+	// of the class's stop phrases into a running session. Unlike an
+	// interrupt, which cancels in-flight work so queued messages can jump
+	// ahead, a stop ends the round: the agent is not called again until the
+	// next message. See StopRequestPayload.
+	KindStopRequest Kind = "stop_request"
+
 	// KindInterruptApplied is published runner→channel carrying the
 	// outcome of an interrupt request ("interrupted" | "rejected"). See
 	// InterruptAppliedPayload.
@@ -310,7 +317,7 @@ func (k Kind) Valid() bool {
 		KindOperationActivity,
 		KindIdentityChoiceRequest, KindIdentityChoiceApplied, KindIdentityChoiceDecision,
 		KindThreadTitle, KindViewMessage, KindUserEcho,
-		KindInterruptRequest, KindInterruptApplied, KindEnqueueAck,
+		KindInterruptRequest, KindInterruptApplied, KindEnqueueAck, KindStopRequest,
 		KindInteractionRequest, KindInteractionApplied, KindInteractionDecision, KindInteractionDecisionRejected,
 		KindRevoked, KindSessionViewOffer, KindWidgetOffer, KindAgentUIOffer, KindAppToolCall, KindResurfaceRequest,
 		KindMetaagentRequest, KindMetaagentScopeApproval, KindMetaagentApprovalApplied, KindMetaagentNotice,
@@ -347,7 +354,7 @@ func (k Kind) Implemented() bool {
 		KindOperationActivity,
 		KindIdentityChoiceRequest, KindIdentityChoiceApplied, KindIdentityChoiceDecision,
 		KindThreadTitle, KindViewMessage, KindUserEcho,
-		KindInterruptRequest, KindInterruptApplied, KindEnqueueAck,
+		KindInterruptRequest, KindInterruptApplied, KindEnqueueAck, KindStopRequest,
 		KindInteractionRequest, KindInteractionApplied, KindInteractionDecision, KindInteractionDecisionRejected,
 		KindRevoked, KindSessionViewOffer, KindWidgetOffer, KindAgentUIOffer, KindAppToolCall, KindResurfaceRequest,
 		KindMetaagentRequest, KindMetaagentScopeApproval, KindMetaagentApprovalApplied, KindMetaagentNotice,

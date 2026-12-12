@@ -32,3 +32,22 @@ type InterruptAppliedPayload struct {
 	// the Slack applied-handler can edit the ephemeral in place.
 	ResponseURL string `json:"responseURL,omitempty"`
 }
+
+// StopRequestPayload is the body of a KindStopRequest envelope, published
+// channelsd→runner when a person sends a stop phrase into a running session.
+type StopRequestPayload struct {
+	// RequestID is minted by channelsd and names this stop in logs and in the
+	// notice the runner posts when it stops.
+	RequestID string `json:"requestID"`
+	// SessionRef is "<ns>/<name>", denormalized for logging; the subject is the
+	// routing authority.
+	SessionRef string `json:"sessionRef"`
+	// Requester is who asked, as the surface saw them. channelsd has already
+	// checked that this person may interact with the session.
+	Requester ExternalIdentity `json:"requester"`
+	// RequesterMention is the channel-native token that mentions the requester
+	// (Slack's "<@U…>"), stamped by the listener from the verified sender. The
+	// stop notice names the requester with it; empty on a kind with no mention
+	// syntax.
+	RequesterMention string `json:"requesterMention,omitempty"`
+}

@@ -52,3 +52,21 @@ turn — or, if it's urgent, it interrupts the in-flight work and is delivered r
 the loop instead of waiting for the turn to finish.
 
 <Screenshot name="mid-turn-queue" />
+
+### Stopping the agent
+
+To stop the agent entirely, send `stop` (or the 🛑 emoji) as the whole message. The agent stops at the next point
+it safely can. A model call in progress is cancelled, as is any tool that changes nothing, and a pending approval
+is declined. A tool that does change something is allowed to finish rather than being cut off halfway. The agent
+then waits for your next message, and the conversation shows who stopped it. If nothing is running, you're told
+there was nothing to stop.
+
+Only a whole message counts: "stop the deploy" is an instruction for the agent, not a stop. Anyone who can talk
+to the session can stop it. An agent class sets its own stop messages under `spec.stop.phrases`, and an empty list
+turns stopping off:
+
+```yaml
+spec:
+  stop:
+    phrases: ["stop", "halt", "🛑"]
+```

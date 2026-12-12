@@ -2313,6 +2313,7 @@ func run(cfg *config) error {
 		DelegatedChild:           delegatedChild,
 		AgentName:                sess.Spec.Class,
 		Notify:                   buildLoopNotify(chanAttached, natsRT, &sess, envSigner),
+		Stopped:                  buildLoopStopped(chanAttached, natsRT, &sess, envSigner),
 		OnToolDispatch:           buildLoopToolDispatch(chanAttached, natsRT, &sess, envSigner),
 		OnToolProgress:           buildLoopToolProgress(chanAttached, natsRT, &sess, envSigner),
 		PublishTurnActivity:      buildLoopTurnActivity(chanAttached, natsRT, &sess, envSigner),
@@ -2927,6 +2928,7 @@ func run(cfg *config) error {
 		// content_inspection resume) is started ABOVE in the NATS-gated block, so
 		// a headless session can also hear an `oap session approve` decision.
 		go subscribeInterruptRequest(rootCtx, natsRT, loop, ns, name, envSigner)
+		go subscribeStopRequest(rootCtx, natsRT, loop, ns, name)
 		// Synchronous MCP-UI app-tool responder: a browser widget's readonly
 		// app-tool call round-trips webd→runner and replies with the result. The
 		// runner re-authorizes the claimed viewer independently (D-B4) via the
@@ -3675,6 +3677,25 @@ func buildLoopDisabledNotify(chanAttached bool, rt *natsRuntime, sess *spiceboxv
 			"notice-tool-authz-disabled-"+string(sess.UID))
 		besteffort.Log(slog.Default().Info, "publish toolAuthDisabled notice", err,
 			"session", ns+"/"+name)
+	}
+}
+
+// buildLoopStopped returns the loop's Stopped hook: the notice that tells the
+// conversation this session's work was stopped, and by whom. Nil for a session
+// with no channel to tell.
+func buildLoopStopped(chanAttached bool, rt *natsRuntime, sess *spiceboxv1alpha1.AgentSession, signer *channelevents.EnvelopeSigner) func(ctx context.Context, req runner.StopRequest) {
+	if !chanAttached || rt == nil || rt.conn == nil || sess.Spec.InputChannel == nil {
+		return nil
+	}
+	publish := natsPublishFunc(rt.conn)
+	ns, name := sess.Namespace, sess.Name
+	return func(ctx context.Context, req runner.StopRequest) {
+		err := runner.StoppedNotice(req).PublishSigned(signer,
+			func(subject string, data []byte) error { return publish(ctx, subject, data) },
+			channelevents.SessionRef{Namespace: ns, Name: name},
+			"notice-session-stopped-"+req.RequestID)
+		besteffort.Log(slog.Default().Info, "publish session-stopped notice", err,
+			"session", ns+"/"+name, "requestID", req.RequestID)
 	}
 }
 

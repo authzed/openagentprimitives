@@ -2030,6 +2030,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// post-session cost reporter's completion/failure message —
 		// observable via the fake driver's Notifications().
 		Notify: f.buildNotify(sess),
+		// Stopped mirrors internal/cmd/runner/main.go's buildLoopStopped: the
+		// session_stopped notice a bundle asserts with noticesPublished.
+		Stopped: f.buildStopped(sess),
 
 		// Slice 3: thread the live CR pointers so the loop's binding +
 		// autofill paths can run. Without these, BoundEntities binding
@@ -2636,6 +2639,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// answers with KindInterruptApplied.
 		interruptSubCtx, interruptSubCancel := context.WithCancel(context.Background())
 		go subscribeFactoryInterruptRequest(interruptSubCtx, f.NATS, loop, sess.Namespace, sess.Name)
+		// Stop phrases: mirrors the runner's subscribeStopRequest, on the same
+		// context so the one registered cancel drains both.
+		go subscribeFactoryStopRequest(interruptSubCtx, f.NATS, loop, sess.Namespace, sess.Name)
 		f.registerToolSessionShutdown(sess, interruptSubCancel)
 
 		// UIPublish mirrors internal/cmd/runner/main.go's identical wiring, gated there
@@ -2795,6 +2801,25 @@ func (f *InProcessRunnerFactory) buildNotify(sess *spiceboxv1alpha1.AgentSession
 		)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "InProcessRunnerFactory: publish notification for %s/%s: %v\n", ns, name, err)
+		}
+	}
+}
+
+// buildStopped mirrors internal/cmd/runner/main.go's buildLoopStopped,
+// publishing unsigned like the rest of the harness's notices.
+func (f *InProcessRunnerFactory) buildStopped(sess *spiceboxv1alpha1.AgentSession) func(ctx context.Context, req runner.StopRequest) {
+	if f.NATS == nil || sess.Spec.InputChannel == nil {
+		return nil
+	}
+	nc := f.NATS
+	ns, name := sess.Namespace, sess.Name
+	return func(_ context.Context, req runner.StopRequest) {
+		err := runner.StoppedNotice(req).Publish(
+			func(subject string, data []byte) error { return nc.Publish(subject, data) },
+			channelevents.SessionRef{Namespace: ns, Name: name},
+			"notice-session-stopped-"+req.RequestID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "InProcessRunnerFactory: publish session-stopped notice for %s/%s: %v\n", ns, name, err)
 		}
 	}
 }
@@ -3928,6 +3953,38 @@ func subscribeFactoryWake(ctx context.Context, nc *nats.Conn, inboundCh chan<- s
 // on the request's contents — unlike the Applied-routing subscribers above,
 // there is no orchestrator Await to resume; loop.Interrupt itself decides
 // whether anything was truthfully cancelled.
+// subscribeFactoryStopRequest mirrors internal/cmd/runner/nats.go's
+// subscribeStopRequest: each KindStopRequest goes to loop.Stop.
+func subscribeFactoryStopRequest(ctx context.Context, nc *nats.Conn, loop *runner.Loop, ns, name string) {
+	if nc == nil || loop == nil {
+		return
+	}
+	subject := channelevents.SubjectIn(channelevents.SubjectPrefix(ns, name), channelevents.KindStopRequest)
+	sub, err := nc.Subscribe(subject, func(m *nats.Msg) {
+		var env channelevents.Envelope
+		if uerr := json.Unmarshal(m.Data, &env); uerr != nil {
+			slog.Info("e2e stop-request: unmarshal envelope", "err", uerr.Error())
+			return
+		}
+		var pl channelevents.StopRequestPayload
+		if uerr := json.Unmarshal(env.Payload, &pl); uerr != nil {
+			slog.Info("e2e stop-request: unmarshal payload", "err", uerr.Error())
+			return
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		loop.Stop(stopCtx, runner.StopRequest{RequestID: pl.RequestID, RequesterMention: pl.RequesterMention})
+	})
+	if err != nil {
+		slog.Info("e2e stop-request: subscribe", "session", ns+"/"+name, "err", err.Error())
+		return
+	}
+	<-ctx.Done()
+	if derr := sub.Drain(); derr != nil {
+		slog.Info("e2e stop-request: drain", "session", ns+"/"+name, "err", derr.Error())
+	}
+}
+
 func subscribeFactoryInterruptRequest(ctx context.Context, nc *nats.Conn, loop *runner.Loop, ns, name string) {
 	if nc == nil || loop == nil {
 		return

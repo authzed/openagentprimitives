@@ -116,11 +116,14 @@ const (
 	// low. Spends the colour and the shape deliberately: for these, "can this
 	// be served?" is what the reader needs, not "is this over?".
 	GlyphWarning Glyph = "warning"
+	// GlyphStop — a person stopped the agent's work. The reader's question is
+	// "why did it stop?", and the answer is the sign the person sent.
+	GlyphStop Glyph = "stop"
 )
 
 func (g Glyph) valid() bool {
 	switch g {
-	case GlyphDefault, GlyphMoney, GlyphClock, GlyphWarning:
+	case GlyphDefault, GlyphMoney, GlyphClock, GlyphWarning, GlyphStop:
 		return true
 	default:
 		return false
@@ -187,4 +190,4 @@ func (g Glyph) Valid() bool { return g.valid() }
 // means "draw the tone chip" and has no chip of its own, so including it would
 // make every has-a-chip guard fail on it. Same derive-don't-transcribe
 // reasoning as AllTones.
-func AllGlyphs() []Glyph { return []Glyph{GlyphMoney, GlyphClock, GlyphWarning} }
+func AllGlyphs() []Glyph { return []Glyph{GlyphMoney, GlyphClock, GlyphWarning, GlyphStop} }

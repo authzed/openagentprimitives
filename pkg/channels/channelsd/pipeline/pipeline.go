@@ -1062,6 +1062,26 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			}
 		}
 
+		// A stop phrase (stop.go). With nothing running there is nothing to
+		// stop, and recording it would only hand the next turn a stale "stop":
+		// say so and route nothing. With a runner still starting, a stop request
+		// would be lost, so it is delivered as an ordinary message. Otherwise it
+		// is recorded and delivered like any message below, and the runner is
+		// also asked to stop.
+		stopping := p.isStopFor(ctx, active, ev, nonHumanSubject)
+		if stopping {
+			switch stopReachFor(active) {
+			case stopNothingRunning:
+				return channelkinds.InboundDecision{
+					Outcome: channelkinds.OutcomeHandledNoAgent,
+					Session: channelkinds.SessionInfo{Namespace: active.Namespace, Name: active.Name, Channel: active.Spec.InputChannel},
+					Notice:  nothingToStopNotice(),
+				}, nil
+			case stopNotYetListening:
+				stopping = false
+			}
+		}
+
 		// 3. Memory append + (respawn-on-wake ? annotation patch :) NATS publish.
 		//
 		// Attachments are processed here — not before the permission check
@@ -1120,6 +1140,13 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// anchor posted the reply top-level in the user's DM.
 		preTurnStamped := p.stampPreTurnAnnotations(ctx, active, ev, canonical.String())
 
+		// A stop is requested BEFORE the wake: a runner parked on a question
+		// resumes on the wake, and must already hold the stop when it does, or
+		// it hands the stop phrase to the model as an answer.
+		if stopping {
+			p.publishStop(ctx, active, ev)
+		}
+
 		// Both mechanisms live behind ONE call, applyWake, because either one
 		// alone drives a turn: the annotation respawns an exited runner, and
 		// the NATS wakeup nudges a live one. Two separately-gated call sites
@@ -1164,6 +1191,12 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// unarmed. internal/cmd/channelsd's watchdog reads this same scalar the same way.
 		queued := active.Status.Phase == spiceboxv1alpha1.AgentSessionPhaseRunning &&
 			active.Status.AwaitingUserInputSince == nil
+		// A stop phrase gets no "your message is queued" card: it is not
+		// waiting behind the turn, it is ending it. It still reports queued, so
+		// a kind does not announce a new turn starting for it.
+		if stopping {
+			queued = true
+		}
 		// The ACK, unlike the flag, is addressed to a REQUESTER — both shapes
 		// below carry one — and a non-human acting subject supplies none:
 		// ev.ExternalIDs is empty by construction on that branch. The Slack
@@ -1174,7 +1207,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// nonHumanSubject arm of the deny switch above: a surface meant for a
 		// person is skipped when there is no person. The flag still rides the
 		// decision, because the message genuinely did queue behind a live turn.
-		if queued && !nonHumanSubject {
+		if queued && !nonHumanSubject && !stopping {
 			requestID := mintRequestID()
 			// Slack sessions get the generic interaction_request(queued_messages)
 			// so the App Home and mobile agent_view surfaces render it uniformly

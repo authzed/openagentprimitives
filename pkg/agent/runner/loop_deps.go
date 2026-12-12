@@ -462,6 +462,10 @@ type Loop struct {
 	// (best-effort, channel UX only). Only meaningful when ChannelAttached.
 	Notify func(ctx context.Context, text string)
 
+	// Stopped, when set, tells the channel that the session's work was stopped
+	// at someone's request (see Loop.Stop). Best-effort, channel UX only.
+	Stopped func(ctx context.Context, req StopRequest)
+
 	// OnToolDispatch, when set, is invoked just before every sandbox or MCP tool
 	// Execute, so the channel-attached runner can publish a tool_activity envelope
 	// and channelsd's silence watchdog auto-ticks even when the agent forgets to
