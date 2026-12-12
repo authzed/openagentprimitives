@@ -85,16 +85,24 @@ const (
 )
 
 // FixtureInput is one live agent's manifests, gathered by an earlier capture
-// step: the AgentClass, its referenced MCPServers, its AgentIdentity, and
-// every Channel bound to it. RewriteFixture never sees a live Secret's VALUE —
+// step: the AgentClass, its referenced MCPServers, every AgentIdentity the
+// session drew on, and every Channel bound to it. RewriteFixture never sees a live Secret's VALUE —
 // only these CRs' references to one — matching pkg/platform/oap/source's
 // cluster exporter, which carries the same guarantee for the same reason: a
 // bug that copied a live credential forward would be committed to a repo.
 type FixtureInput struct {
 	Class      *spiceboxv1alpha1.AgentClass
 	MCPServers []*spiceboxv1alpha1.MCPServer
-	Identity   *spiceboxv1alpha1.AgentIdentity
 	Channels   []*spiceboxv1alpha1.Channel
+
+	// Identities are every AgentIdentity the captured session drew its
+	// credentials from: the session-level one (the session's own
+	// spec.agentIdentity, else the class's) and each one a ToolBundle resolves
+	// from (AgentClassSpec.BundleAgentIdentity). More than one when the
+	// session, or a bundle, names an identity of its own — a replay that
+	// emitted only the class's would leave its runner reading an identity the
+	// fixture never created.
+	Identities []*spiceboxv1alpha1.AgentIdentity
 
 	// SidecarToolboxes are the session's RESOLVED sidecar toolboxes, read from
 	// AgentSession.status.resolvedSidecarToolboxes — NOT from the class's
@@ -380,15 +388,15 @@ func RewriteFixture(in FixtureInput) (RewriteResult, error) {
 		files = append(files, userFile)
 	}
 
-	if in.Identity != nil {
-		identitySecrets, identity, identityMinted, err := rewriteIdentity(in.Identity)
+	if len(in.Identities) > 0 {
+		identitySecrets, identities, identityMinted, err := rewriteIdentities(in.Identities)
 		if err != nil {
 			return RewriteResult{}, err
 		}
 		minted = append(minted, identityMinted...)
 		allSecrets = append(allSecrets, identitySecrets...)
 		docs := secretDocs(identitySecrets)
-		docs = append(docs, identity)
+		docs = append(docs, identities...)
 		doc, err := marshalDocs(docs)
 		if err != nil {
 			return RewriteResult{}, err
@@ -754,6 +762,108 @@ func rewriteIdentity(live *spiceboxv1alpha1.AgentIdentity) ([]fixtureSecret, *sp
 		Spec:       *spec,
 	}
 	return secrets, out, minted, nil
+}
+
+// AgentIdentityNames returns every AgentIdentity name a captured session's
+// fixture must carry, each once, sorted:
+//
+//   - the ones the session drew credentials from, by the operator's and
+//     runner's own rule (AgentClassSpec.SessionAgentIdentity and
+//     BundleAgentIdentity: bundle, else session, else class), and
+//   - the class's own spec.agentIdentity even when the session overrides it,
+//     because the class is copied into the fixture as it is and its
+//     controller requires that identity to exist before it goes Valid.
+//
+// Not the class's alone: a session started from a Channel that names an
+// identity of its own, or a bundle that names one, reads that identity at
+// replay too — the Channel and the class are copied as they are — and a
+// fixture without it leaves the replayed session waiting on an identity that
+// never appears. Mode-independent on purpose, like the operator's bundle
+// stamping: an identity the spec names is applied even when a userPassthrough
+// run never read it, because the replayed class and Channel still name it.
+//
+// Shared by `oap session capture` and the steel-thread round-trip test so the
+// two cannot gather different sets.
+func AgentIdentityNames(sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass) []string {
+	if class == nil {
+		return nil
+	}
+	names := []string{class.Spec.AgentIdentity, class.Spec.SessionAgentIdentity(sess)}
+	for _, b := range class.Spec.ToolBundles {
+		names = append(names, class.Spec.BundleAgentIdentity(sess, b))
+	}
+	names = slices.DeleteFunc(names, func(n string) bool { return n == "" })
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// rewriteIdentities rewrites each AgentIdentity through rewriteIdentity, in
+// name order so a recapture is byte-identical, and emits each identity once.
+//
+// Placeholder Secrets are merged by name, not deduplicated: two credentials —
+// in one identity or in two — may reference the same Secret for different
+// keys (a token under one key, an app's private key under another), and
+// keeping only the first would leave the replayed Secret without the other's
+// key, so that credential would fail to resolve. Keys are unioned. The same
+// key placeholdered with two DIFFERENT values is a real conflict — the two
+// credentials need incompatible token shapes from one stored value, and one
+// of the replayed identities would go Valid=False — so it fails the rewrite,
+// naming the Secret, the key and both identities, rather than picking one.
+func rewriteIdentities(live []*spiceboxv1alpha1.AgentIdentity) ([]fixtureSecret, []any, []MintedCredential, error) {
+	sorted := slices.Clone(live)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+
+	var secrets []fixtureSecret
+	var docs []any
+	var minted []MintedCredential
+	seenIdentity := map[string]bool{}
+	secretIndex := map[string]int{} // Secret name -> index in secrets
+	keyOwner := map[string]string{} // "secret\x00key" -> identity that set it
+	for _, l := range sorted {
+		if seenIdentity[l.Name] {
+			continue
+		}
+		seenIdentity[l.Name] = true
+		s, identity, m, err := rewriteIdentity(l)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, sec := range s {
+			name := sec.Secret.Name
+			i, ok := secretIndex[name]
+			if !ok {
+				secretIndex[name] = len(secrets)
+				for key := range sec.Secret.StringData {
+					keyOwner[name+"\x00"+key] = l.Name
+				}
+				secrets = append(secrets, sec)
+				continue
+			}
+			merged := secrets[i]
+			for _, key := range slices.Sorted(maps.Keys(sec.Secret.StringData)) {
+				val := sec.Secret.StringData[key]
+				if prior, has := merged.Secret.StringData[key]; has {
+					if prior != val {
+						return nil, nil, nil, fmt.Errorf("steelthread: RewriteFixture: Secret %q key %q needs two different "+
+							"placeholder values, one for AgentIdentity %q and one for AgentIdentity %q: their credentials "+
+							"expect different token shapes from the same stored value, and a replay can hold only one",
+							name, key, keyOwner[name+"\x00"+key], l.Name)
+					}
+					continue
+				}
+				merged.Secret.StringData[key] = val
+				keyOwner[name+"\x00"+key] = l.Name
+			}
+			merged.ShadowsLive = merged.ShadowsLive || sec.ShadowsLive
+			secrets[i] = merged
+		}
+		docs = append(docs, identity)
+		minted = append(minted, m...)
+	}
+	return secrets, docs, minted, nil
 }
 
 // rewriteMCPServers deep-copies every MCPServer's spec and replaces its

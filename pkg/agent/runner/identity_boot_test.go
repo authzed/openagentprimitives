@@ -171,7 +171,7 @@ func TestBundleRuntimeIdentity_HonorsEffectiveMode(t *testing.T) {
 	bundleCfg := spiceboxv1alpha1.ToolBundle{Name: "b1"}
 
 	t.Run("effectiveMode=userPassthrough returns the session identity, not the agent identity", func(t *testing.T) {
-		got, err := BundleRuntimeIdentity(context.Background(), c, ns, sessID, class, bundleCfg,
+		got, err := BundleRuntimeIdentity(context.Background(), c, ns, sessID, nil, class, bundleCfg,
 			spiceboxv1alpha1.IdentityModeUserPassthrough)
 		require.NoError(t, err)
 		assert.Equal(t, sessID.Label, got.Label, "passthrough must reuse the session identity")
@@ -179,7 +179,7 @@ func TestBundleRuntimeIdentity_HonorsEffectiveMode(t *testing.T) {
 	})
 
 	t.Run("effectiveMode=agent resolves the class AgentIdentity", func(t *testing.T) {
-		got, err := BundleRuntimeIdentity(context.Background(), c, ns, sessID, class, bundleCfg,
+		got, err := BundleRuntimeIdentity(context.Background(), c, ns, sessID, nil, class, bundleCfg,
 			spiceboxv1alpha1.IdentityModeAgent)
 		require.NoError(t, err)
 		assert.Equal(t, "AgentIdentity agent-ai", got.Label, "agent mode resolves the class AgentIdentity")

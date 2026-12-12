@@ -402,8 +402,8 @@ func printRedactions(stdout io.Writer, res steelthread.Result) {
 }
 
 // gatherManifests reads the live CRs the fixture is rewritten from: the class,
-// every MCPServer it references, its AgentIdentity, and every Channel bound to
-// it.
+// every MCPServer it references, every AgentIdentity the session or its class
+// names (see steelthread.AgentIdentityNames), and every Channel bound to it.
 //
 // A referenced object that is MISSING is an error, not an omission. The fixture
 // would still emit — RewriteFixture only requires the class — and the bundle it
@@ -449,14 +449,14 @@ func gatherManifests(
 		return steelthread.FixtureInput{}, err
 	}
 
-	if class.Spec.AgentIdentity != "" {
+	for _, name := range steelthread.AgentIdentityNames(sess, &class) {
 		var identity spiceboxv1alpha1.AgentIdentity
 		if err := b.Controller.Get(ctx, client.ObjectKey{
-			Namespace: b.Namespace, Name: class.Spec.AgentIdentity,
+			Namespace: b.Namespace, Name: name,
 		}, &identity); err != nil {
-			return steelthread.FixtureInput{}, fmt.Errorf("get AgentIdentity %q: %w", class.Spec.AgentIdentity, err)
+			return steelthread.FixtureInput{}, fmt.Errorf("get AgentIdentity %q: %w", name, err)
 		}
-		in.Identity = &identity
+		in.Identities = append(in.Identities, &identity)
 	}
 
 	// The session's own SessionUserIdentity, present exactly when the run
@@ -870,8 +870,8 @@ func gatherLiveSecrets(
 		}
 		addPublic(ns, ch.Spec.CredentialsRef.SecretName, keys)
 	}
-	if in.Identity != nil {
-		for _, cred := range in.Identity.Spec.Credentials {
+	for _, identity := range in.Identities {
+		for _, cred := range identity.Spec.Credentials {
 			// Dispatched through the credkind registry rather than switched on
 			// cred.Type, so a credential type added later is read here without
 			// this function being edited.

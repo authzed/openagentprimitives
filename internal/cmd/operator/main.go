@@ -2677,6 +2677,7 @@ func run(cfg *config) {
 		GoalValidator: goalValidator,
 		Client:        mgr.GetClient(),
 		APIReader:     mgr.GetAPIReader(),
+		Recorder:      mgr.GetEventRecorderFor("agentsession-controller"),
 		// On local/desktop clusters, images are loaded by mutable tag and are not
 		// pullable by digest, so the per-session SidecarToolbox by-digest launch
 		// rewrite must be skipped (mirrors `oap install --no-digest-pin`).

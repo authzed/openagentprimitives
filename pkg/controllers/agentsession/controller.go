@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -156,7 +157,7 @@ import (
 // reaped by GC.
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=events,verbs=list
+// +kubebuilder:rbac:groups="",resources=events,verbs=list;create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete
 // The runner ServiceAccount's Role grants create;delete on toolcalls for
 // sandbox tool dispatch, and K8s privilege-escalation prevention requires the
@@ -589,6 +590,11 @@ type Reconciler struct {
 	GoalValidator GoalSessionValidator
 	Client        client.Client
 	APIReader     client.Reader
+
+	// Recorder emits Kubernetes Events for start-blocking problems a person
+	// must fix (a missing AgentIdentity). Optional: nil emits none, and the
+	// condition written alongside every Event still carries the same text.
+	Recorder record.EventRecorder
 
 	// UsesLocalDevImages mirrors the resolved cloud kind's
 	// InstallProfile().UsesLocalDevImages(): true on local/desktop clusters,
@@ -1024,13 +1030,14 @@ func sessionsForUserIdentityChange(items []spiceboxv1alpha1.AgentSession, subjec
 //
 // This is intentionally namespace-scoped rather than matched against a
 // specific session field: the identity that actually drives
-// reconcileCredentialGrants is the AgentClass's class-level default
-// (sessionRuntimeIdentity in credential_grants.go resolves
-// ac.Spec.AgentIdentity, in sess.Namespace — it does not consult
-// sess.Spec.AgentIdentity). Precisely matching "sessions bound to this
-// AgentIdentity" would require loading each session's AgentClass inside the
-// map func. Since AgentIdentity changes are rare (rotation/revocation, not a
-// per-turn event) and reconcileCredentialGrants is idempotent (a no-op write
+// reconcileCredentialGrants depends on the session's AgentClass as well as
+// the session (sessionRuntimeIdentity in credential_grants.go resolves
+// AgentClassSpec.SessionAgentIdentity: the session's own spec.agentIdentity,
+// else the class's, in sess.Namespace, and bundles may name their own).
+// Precisely matching "sessions bound to this AgentIdentity" would require
+// loading each session's AgentClass inside the map func. Since AgentIdentity
+// changes are rare (rotation/revocation, not a per-turn event) and
+// reconcileCredentialGrants is idempotent (a no-op write
 // when the desired grant set is unchanged — see applyGrantDiff), a
 // namespace-wide over-enqueue on every non-terminal session is correct and
 // far simpler than threading class resolution through the watch. Terminal
@@ -1821,13 +1828,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			var earliestBundleStart time.Time
 			bundleSessionStatuses := make([]spiceboxv1alpha1.ResolvedBundle, 0, len(ac.Spec.ToolBundles))
 			for _, b := range ac.Spec.ToolBundles {
-				identity := b.AgentIdentity
-				if identity == "" {
-					identity = sess.Spec.AgentIdentity
-				}
-				if identity == "" {
-					identity = ac.Spec.AgentIdentity
-				}
+				identity := ac.Spec.BundleAgentIdentity(&sess, b)
 
 				if err := r.ensureSandboxNetworkPolicy(ctx, &sess, b); err != nil {
 					return ctrl.Result{}, err
@@ -2136,29 +2137,34 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// 3. RBAC + memory-token Secret. Token is generated once and stored.
 
-	// Resolve the tool credential pin set. When the AgentClass references tools
-	// that resolve credentials runner-side — MCPServers or sandbox toolBundles —
-	// and names an AgentIdentity, the runner reads that identity and its
-	// credential-backed Secrets, so the per-session Role pins
-	// agentidentities/secrets `get` to exactly those names. A not-yet-created
-	// AgentIdentity requeues rather than falling back to an unpinned Role.
-	// SidecarToolboxes resolve creds controller-side and do not drive this pin.
+	// Resolve the tool credential pin set. The runner reads exactly the
+	// identity AgentClassSpec.RunnerAgentIdentity names — the session's own
+	// spec.agentIdentity, else the class's, only when a tool resolves
+	// credentials runner-side (MCPServers or sandbox toolBundles) and never
+	// under userPassthrough, where it reads the SessionUserIdentity instead —
+	// plus that identity's credential-backed Secrets, so the per-session Role
+	// pins agentidentities/secrets `get` to exactly those names. A
+	// not-yet-created AgentIdentity requeues rather than falling back to an
+	// unpinned Role. SidecarToolboxes resolve creds controller-side and do not
+	// drive this pin.
 	mcpAgentIdentityName := ""
 	var mcpSecretNames []string
-	if ac.Spec.ResolvesCredentialsInRunner() && ac.Spec.AgentIdentity != "" {
+	if runnerIdentity := ac.Spec.RunnerAgentIdentity(&sess, ResolveEffectiveIdentityMode(&sess, &ac)); runnerIdentity != "" {
 		var ai spiceboxv1alpha1.AgentIdentity
-		aiKey := types.NamespacedName{Namespace: sess.Namespace, Name: ac.Spec.AgentIdentity}
+		aiKey := types.NamespacedName{Namespace: sess.Namespace, Name: runnerIdentity}
 		if err := r.Client.Get(ctx, aiKey, &ai); err != nil {
 			if errors.IsNotFound(err) {
-				log.FromContext(ctx).Info(
-					"tool AgentIdentity not found yet; requeuing before building per-session RBAC",
-					"session", sess.Namespace+"/"+sess.Name,
-					"agentIdentity", ac.Spec.AgentIdentity)
-				return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
+				return r.surfaceAgentIdentityMissing(ctx, &sess, runnerIdentity)
 			}
-			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", ac.Spec.AgentIdentity, err)
+			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", runnerIdentity, err)
 		}
-		mcpAgentIdentityName = ac.Spec.AgentIdentity
+		// Clear a missing-identity report from an earlier pass. Only when one
+		// was written: a session that never waited carries no condition.
+		if conditions.Find(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved) != nil {
+			r.setTrueCondition(&sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
+				spiceboxv1alpha1.ReasonAgentIdentityResolved, "")
+		}
+		mcpAgentIdentityName = runnerIdentity
 		mcpSecretNames = collectCredentialSecretNames(ctx, &ai)
 	}
 
@@ -3719,6 +3725,49 @@ func (r *Reconciler) setFalseCondition(sess *spiceboxv1alpha1.AgentSession, cond
 	conditions.Set(sess, &sess.Status.Conditions, metav1.Condition{
 		Type: condType, Status: metav1.ConditionFalse, Reason: reason, Message: msg,
 	})
+}
+
+// surfaceAgentIdentityMissing records that the AgentIdentity the runner would
+// read does not exist, then requeues so the session starts once it is created.
+//
+// Requeueing alone left the session Pending with no condition and no runner,
+// and nothing a person watching could act on — a typo in a session's
+// spec.agentIdentity looked exactly like a slow start. So the gap is written
+// as AgentIdentityResolved=False, a positive readiness gate
+// (agentstatus.notReadyGates) the startup surfaces read, and emitted as a
+// Warning Event, both naming the identity and which spec named it. The Event
+// fires only when the condition changes, not on every requeue. No fallback to
+// an unpinned Role.
+//
+// Deliberately NOT RunnerReady: any RunnerReady condition makes
+// podAlreadyStarted true, which would exempt this not-yet-started session
+// from the fatal-settings and image-pin start gates once the identity appears.
+func (r *Reconciler) surfaceAgentIdentityMissing(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, identity string) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	namedBy := "its AgentClass's spec.agentIdentity"
+	if sess.Spec.AgentIdentity != "" && sess.Spec.AgentIdentity == identity {
+		namedBy = "the session's spec.agentIdentity"
+	}
+	msg := fmt.Sprintf("AgentIdentity %q, named by %s, does not exist in namespace %s; the session starts once it is created",
+		identity, namedBy, sess.Namespace)
+
+	prior := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	changed := prior == nil || prior.Status != metav1.ConditionFalse ||
+		prior.Reason != spiceboxv1alpha1.ReasonAgentIdentityMissing || prior.Message != msg
+	r.setFalseCondition(sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
+		spiceboxv1alpha1.ReasonAgentIdentityMissing, msg)
+	if changed {
+		if err := r.applyStatus(ctx, sess); err != nil {
+			logger.Info("agentsession: writing the missing AgentIdentity onto session status failed",
+				"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identity, "err", err.Error())
+		}
+		if r.Recorder != nil {
+			r.Recorder.Event(sess, corev1.EventTypeWarning, spiceboxv1alpha1.ReasonAgentIdentityMissing, msg)
+		}
+	}
+	logger.Info("agentsession: AgentIdentity the runner reads does not exist; requeuing before building per-session RBAC",
+		"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identity, "namedBy", namedBy)
+	return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
 }
 
 // maxRunnerRefusalMessage bounds how much of a refusal's text is copied onto

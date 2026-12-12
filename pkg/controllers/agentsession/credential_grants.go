@@ -319,7 +319,7 @@ func (r *Reconciler) reconcileCredentialGrants(
 	// grant EXISTS for a credID actually presented — whereas a missing one is the
 	// exact deny-on-first-use bug this closes.
 	for _, bundleCfg := range ac.Spec.ToolBundles {
-		bundleRID, brErr := runner.BundleRuntimeIdentity(ctx, r.Client, sess.Namespace, rid, ac, bundleCfg, effectiveMode)
+		bundleRID, brErr := runner.BundleRuntimeIdentity(ctx, r.Client, sess.Namespace, rid, sess, ac, bundleCfg, effectiveMode)
 		if brErr != nil {
 			// The runner performs the authoritative, user-facing bundle-identity
 			// resolution; don't mask it here. This bundle's grants are simply not
@@ -500,10 +500,7 @@ func (r *Reconciler) resolveSidecarCredential(
 	provider := upstreamAuth.Provider
 
 	// Pick the AgentIdentity: session override wins, else AgentClass default.
-	identityName := sess.Spec.AgentIdentity
-	if identityName == "" {
-		identityName = ac.Spec.AgentIdentity
-	}
+	identityName := ac.Spec.SessionAgentIdentity(sess)
 	if envVar == "" || provider == "" || identityName == "" {
 		return nil, nil, spiceboxv1alpha1.CredentialSource{}, false, nil
 	}
@@ -596,15 +593,33 @@ func (r *Reconciler) sessionRuntimeIdentity(
 	}
 
 	// agent mode (static agent/unset, or ask|dynamic provisional/resolved-agent).
-	// Note: a class-level AgentIdentity of "" still needs the bundle enumeration
-	// to run — a ToolBundle may carry its own agentIdentity override — so the
-	// caller must not treat a zero RuntimeIdentity here as "no bundle grants".
-	if ac.Spec.AgentIdentity == "" {
-		return credresolve.RuntimeIdentity{}, nil, mode, nil // no class-level credentials
+	// Resolve exactly the session-level identity the runner reads
+	// (AgentClassSpec.RunnerAgentIdentity: the session's own spec.agentIdentity,
+	// else the class's), so the grants bind the same credentials it presents.
+	// When the runner reads none — no MCPServer or ToolBundle — nothing here
+	// uses one, and an identity that does not exist must not fail a class that
+	// never reads it. A sidecar's credential is not resolved from this: the
+	// sidecar enumeration resolves its own identity (resolveSidecarCredential).
+	// Note: an empty one still needs the bundle enumeration to run — a
+	// ToolBundle may carry its own agentIdentity override — so the caller must
+	// not treat a zero RuntimeIdentity here as "no bundle grants".
+	identityName := ac.Spec.RunnerAgentIdentity(sess, mode)
+	if identityName == "" {
+		return credresolve.RuntimeIdentity{}, nil, mode, nil // the runner reads no session-level identity
 	}
 	var ai spiceboxv1alpha1.AgentIdentity
-	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: ac.Spec.AgentIdentity}, &ai); err != nil {
-		return credresolve.RuntimeIdentity{}, nil, mode, fmt.Errorf("get AgentIdentity %q for token grants: %w", ac.Spec.AgentIdentity, err)
+	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: identityName}, &ai); err != nil {
+		if apierrors.IsNotFound(err) {
+			// The RBAC step surfaces a missing runner identity on the session
+			// (RunnerReady=False/AgentIdentityMissing) and requeues until it
+			// exists; it runs first, so reaching here means the identity
+			// vanished in between. Leave the authoritative report to that step
+			// and the runner rather than failing the session from here.
+			log.FromContext(ctx).Info("token grant: session-level AgentIdentity not found; resolving no session-level grants (the RBAC step and the runner report it)",
+				"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identityName)
+			return credresolve.RuntimeIdentity{}, nil, mode, nil
+		}
+		return credresolve.RuntimeIdentity{}, nil, mode, fmt.Errorf("get AgentIdentity %q for token grants: %w", identityName, err)
 	}
 	return credresolve.RuntimeIdentityFromAgentIdentity(&ai), nil, mode, nil
 }

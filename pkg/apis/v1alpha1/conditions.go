@@ -348,9 +348,16 @@ const (
 
 // AgentClass reasons.
 const (
-	ReasonConfigMapMissing            = "ConfigMapMissing"
-	ReasonConfigMapKeyMissing         = "ConfigMapKeyMissing"
-	ReasonToolspecMissing             = "ToolspecMissing"
+	ReasonConfigMapMissing    = "ConfigMapMissing"
+	ReasonConfigMapKeyMissing = "ConfigMapKeyMissing"
+	ReasonToolspecMissing     = "ToolspecMissing"
+	// ReasonAgentIdentityMissing: an AgentIdentity a spec names does not
+	// exist. On an AgentClass's Valid condition, one its spec or a ToolBundle
+	// names. Also on an AgentSession's AgentIdentityResolved=False while the
+	// identity the runner would read (the session's own spec.agentIdentity,
+	// else its class's) is missing; the operator keeps requeueing, so that
+	// session starts once the identity is created, and the message names the
+	// identity and which spec named it.
 	ReasonAgentIdentityMissing        = "AgentIdentityMissing"
 	ReasonAgentIdentityBindingMissing = "AgentIdentityBindingMissing"
 	// ReasonAgentIdentityInvalid fires when the AgentClass's bound
@@ -542,6 +549,10 @@ const (
 	// ReasonAgentIdentityUnused is set when the class names an AgentIdentity
 	// carrying credentials but offers no tool that consumes any of them.
 	ReasonAgentIdentityUnused = "AgentIdentityUnused"
+
+	// ReasonAgentIdentityResolved is the Reason on an AgentSession's
+	// AgentIdentityResolved=True once an identity it waited on exists.
+	ReasonAgentIdentityResolved = "AgentIdentityResolved"
 )
 
 // AgentSession condition types.
@@ -591,6 +602,18 @@ const (
 	// taint or a volume-affinity conflict too) with the scheduler's raw text:
 	// this one is the policy decision layered on the capacity-shaped subset.
 	AgentSessionConditionCapacityHold = "CapacityHold"
+	// AgentSessionConditionAgentIdentityResolved is False
+	// (ReasonAgentIdentityMissing) while the AgentIdentity the runner would
+	// read — the session's own spec.agentIdentity, else its class's — does not
+	// exist, so the operator holds the session before building its runner's
+	// Role and keeps requeueing; True (ReasonAgentIdentityResolved) once it
+	// exists again. Absent for a session that never waited on one.
+	//
+	// A condition of its own, not RunnerReady: RunnerReady's presence is read
+	// as "a runner was already started" (podAlreadyStarted), which would let a
+	// session that waited here skip the start gates — fatal settings, image
+	// pins — that bind every session not yet started.
+	AgentSessionConditionAgentIdentityResolved = "AgentIdentityResolved"
 )
 
 // AgentSessionConditionCapacityHold reasons.
@@ -1360,6 +1383,14 @@ const (
 	ReasonAgentSessionMCPAllowlistDrift         = "MCPAllowlistDrift"
 	ReasonAgentSessionMCPConstraintCompileError = "MCPConstraintCompileError"
 )
+
+// ReasonAgentSessionBundleIdentityResolutionFailed is set on the AgentSession
+// Failed condition when the runner cannot read the AgentIdentity a ToolBundle
+// resolves its credentials from (AgentClassSpec.BundleAgentIdentity): the
+// identity does not exist, or the runner is not allowed to read it. Fatal at
+// start, like MCPAuthResolutionFailed, so the session reports why instead of
+// its runner pod restarting on the same error.
+const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
 
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token
