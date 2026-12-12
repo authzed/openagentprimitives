@@ -300,6 +300,14 @@ func HeldBy(sess *AgentSession, holder string) bool {
 	return held && got == holder
 }
 
+// CreatedBy reports whether the operator created sess for exactly the creator
+// named by creator (an OperatorStartHoldFor value), per its durable
+// AnnotationOperatorCreatedBy mark.
+func CreatedBy(sess *AgentSession, creator string) bool {
+	got, ok := sess.Annotations[AnnotationOperatorCreatedBy]
+	return ok && got == creator
+}
+
 // StartApprovalRequestRef returns the RequestRef of the pending start_approval
 // request sess is parked on, or "" when it is not parked.
 func StartApprovalRequestRef(sess *AgentSession) string {

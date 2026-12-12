@@ -70,7 +70,11 @@ func installStartHoldPolicy(t *testing.T, ctx context.Context, env *testenv.Env)
 }
 
 // TestAgentSessionStartHoldPolicy proves the shipped policy makes the operator
-// start hold the operator's alone, against a real API server: nobody else can
+// start hold and creator mark the operator's alone, against a real API
+// server: nobody else can create a session carrying a creator mark (which
+// would pass for the operator's proof that it made the session and let it
+// receive what the operator grants a child), add, change or remove one; and
+// nobody else can
 // create a session pre-held (which would let a forged hold pass for the
 // operator's proof that it made the session), release a held one early (its
 // runner would boot before its memory is seeded), or hold one. Sessions that
@@ -132,6 +136,34 @@ func TestAgentSessionStartHoldPolicy(t *testing.T) {
 		}
 		s.Labels["touched"] = "yes"
 		assert.NoError(t, untrusted.Update(ctx, s))
+	})
+	t.Run("user CREATE carrying a creator mark: refused", func(t *testing.T) {
+		s := startHoldTestSession("user-premarked", "")
+		s.Annotations = map[string]string{spiceboxv1alpha1.AnnotationOperatorCreatedBy: "AgentSession/forged"}
+		forbidden(t, untrusted.Create(ctx, s))
+	})
+	t.Run("channelsd CREATE carrying a creator mark: refused", func(t *testing.T) {
+		s := startHoldTestSession("channelsd-premarked", "")
+		s.Annotations = map[string]string{spiceboxv1alpha1.AnnotationOperatorCreatedBy: "SubagentRequest/forged"}
+		forbidden(t, channelsd.Create(ctx, s))
+	})
+	t.Run("user UPDATE adding a creator mark: refused", func(t *testing.T) {
+		s := get(t, "user-plain")
+		s.Annotations = map[string]string{spiceboxv1alpha1.AnnotationOperatorCreatedBy: "AgentSession/forged"}
+		forbidden(t, untrusted.Update(ctx, s))
+	})
+	t.Run("operator CREATE held and marked: allowed; user UPDATE changing or removing the mark: refused", func(t *testing.T) {
+		s := startHoldTestSession("operator-marked", "AgentSession/parent-uid")
+		s.Annotations[spiceboxv1alpha1.AnnotationOperatorCreatedBy] = "AgentSession/parent-uid"
+		require.NoError(t, operator.Create(ctx, s))
+
+		changed := get(t, "operator-marked")
+		changed.Annotations[spiceboxv1alpha1.AnnotationOperatorCreatedBy] = "AgentSession/someone-else"
+		forbidden(t, untrusted.Update(ctx, changed))
+
+		removed := get(t, "operator-marked")
+		delete(removed.Annotations, spiceboxv1alpha1.AnnotationOperatorCreatedBy)
+		forbidden(t, untrusted.Update(ctx, removed))
 	})
 	t.Run("operator releasing its hold with a merge patch: allowed", func(t *testing.T) {
 		s := get(t, "operator-held")

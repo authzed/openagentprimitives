@@ -167,8 +167,9 @@ func TestAgentSessionFinalizerPolicyCEL(t *testing.T) {
 
 // TestAgentSessionStartHoldPolicyCEL pins the shipped start-hold admission
 // policy's logic: its matchCondition selects exactly the writes that touch
-// the operator start hold (present on a create; added, changed or removed on
-// an update), and its validation admits only the operator's service account.
+// the operator start hold or the operator creator mark (present on a create;
+// added, changed or removed on an update), and its validation admits only the
+// operator's service account.
 // Not channelsd: the hold is the operator's proof that it created the session,
 // and no other component sets one.
 func TestAgentSessionStartHoldPolicyCEL(t *testing.T) {
@@ -201,6 +202,8 @@ func TestAgentSessionStartHoldPolicyCEL(t *testing.T) {
 		return map[string]any{"metadata": md}
 	}
 	held := func(v string) map[string]any { return obj(map[string]any{hold: v, "other": "x"}) }
+	const mark = "agentprimitives.authzed.com/operator-created-by"
+	marked := func(v string) map[string]any { return obj(map[string]any{mark: v, "other": "x"}) }
 	req := func(op string) map[string]any {
 		return map[string]any{"operation": op, "userInfo": map[string]any{"username": "alice"}}
 	}
@@ -222,6 +225,14 @@ func TestAgentSessionStartHoldPolicyCEL(t *testing.T) {
 		{name: "UPDATE changing its value: evaluated", op: "UPDATE", object: held("SubagentRequest/u2"), old: held("SubagentRequest/u1"), want: true},
 		{name: "UPDATE keeping it: not evaluated", op: "UPDATE", object: held("SubagentRequest/u1"), old: held("SubagentRequest/u1"), want: false},
 		{name: "UPDATE never having it: not evaluated", op: "UPDATE", object: obj(map[string]any{"other": "y"}), old: obj(nil), want: false},
+		// The creator mark: the same rules, and it stays after the hold goes.
+		{name: "CREATE with the creator mark: evaluated", op: "CREATE", object: marked("SubagentRequest/u1"), want: true},
+		{name: "UPDATE adding the creator mark: evaluated", op: "UPDATE", object: marked("SubagentRequest/u1"), old: obj(nil), want: true},
+		{name: "UPDATE changing the creator mark: evaluated", op: "UPDATE", object: marked("SubagentRequest/u2"), old: marked("SubagentRequest/u1"), want: true},
+		{name: "UPDATE removing the creator mark: evaluated", op: "UPDATE", object: obj(map[string]any{"other": "x"}), old: marked("SubagentRequest/u1"), want: true},
+		{name: "UPDATE keeping the creator mark: not evaluated", op: "UPDATE", object: marked("SubagentRequest/u1"), old: marked("SubagentRequest/u1"), want: false},
+		{name: "UPDATE releasing the hold, keeping the mark: evaluated", op: "UPDATE",
+			object: obj(map[string]any{mark: "AgentSession/p"}), old: obj(map[string]any{hold: "AgentSession/p", mark: "AgentSession/p"}), want: true},
 	}
 	for _, tc := range matchCases {
 		t.Run("match: "+tc.name, func(t *testing.T) {

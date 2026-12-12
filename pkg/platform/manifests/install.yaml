@@ -31641,14 +31641,13 @@ metadata:
 spec:
   failurePolicy: Fail
   matchConditions:
-  - expression: 'request.operation == ''CREATE'' ? (has(object.metadata.annotations)
-      && ''agentprimitives.authzed.com/operator-start-hold'' in object.metadata.annotations)
-      : ((has(object.metadata.annotations) && ''agentprimitives.authzed.com/operator-start-hold''
-      in object.metadata.annotations) != (has(oldObject.metadata.annotations) && ''agentprimitives.authzed.com/operator-start-hold''
-      in oldObject.metadata.annotations) || (has(object.metadata.annotations) && ''agentprimitives.authzed.com/operator-start-hold''
-      in object.metadata.annotations && object.metadata.annotations[''agentprimitives.authzed.com/operator-start-hold'']
-      != oldObject.metadata.annotations[''agentprimitives.authzed.com/operator-start-hold'']))'
-    name: touches-operator-start-hold
+  - expression: '[''agentprimitives.authzed.com/operator-start-hold'', ''agentprimitives.authzed.com/operator-created-by''].exists(k,
+      request.operation == ''CREATE'' ? (has(object.metadata.annotations) && k in
+      object.metadata.annotations) : ((has(object.metadata.annotations) && k in object.metadata.annotations)
+      != (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations)
+      || (has(object.metadata.annotations) && k in object.metadata.annotations &&
+      object.metadata.annotations[k] != oldObject.metadata.annotations[k])))'
+    name: touches-operator-start-hold-or-creator-mark
   matchConstraints:
     resourceRules:
     - apiGroups:
@@ -31663,8 +31662,8 @@ spec:
   validations:
   - expression: request.userInfo.username == 'system:serviceaccount:agentprimitives-system:spicebox-operator'
     messageExpression: '''only the agentprimitives operator may set, change or remove
-      the agentprimitives.authzed.com/operator-start-hold annotation; '' + request.userInfo.username
-      + '' may not.'''
+      the agentprimitives.authzed.com/operator-start-hold and agentprimitives.authzed.com/operator-created-by
+      annotations; '' + request.userInfo.username + '' may not.'''
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

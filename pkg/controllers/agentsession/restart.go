@@ -707,10 +707,12 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	// between any check and the create; no later refusal can take them back.
 	// Written after, they land only in a child this restart has proven it made.
 	//
-	// The proof is the operator start hold (restartChildHold). BuildChildSession
-	// stamps it on the create, only the operator can set it (the start-hold
-	// admission policy), and its value is this parent's UID, so a session that
-	// carries it is this restart's own child. The hold also keeps the child's
+	// The proof is the operator's creator mark and start hold
+	// (restartChildHold). BuildChildSession stamps both on the create, only the
+	// operator can set them (the start-hold admission policy), and their value
+	// is this parent's UID, so a session that carries them is this restart's
+	// own child. The hold is released once the seed is in; the creator mark
+	// stays for good. The hold also keeps the child's
 	// runner from booting until the seed is in: a runner that boots against an
 	// unseeded scope reads empty memory and places its own turn-0 from
 	// Spec.Prompt, which then collides with the prefix copy on the append-only
@@ -763,10 +765,26 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: ensure child: %w", err)
 		}
 	}
-	if holder, held := spiceboxv1alpha1.OperatorStartHold(child); held && holder != restartChildHold(sess) {
-		// Held for some other creator: a fork whose spec names this parent but
-		// which this restart did not make. Never seed or release it.
-		return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, holder)
+	// Everything from here on confers on the child or links it to this parent:
+	// the seed, the parent's denied list and permissions (step 6), the
+	// workspace restore, and the parent's supersededBy (step 8). It runs only
+	// for a child this parent's restart created, proven by the operator's
+	// durable creator mark (only the operator can write it). spec.forkedFrom,
+	// checked above, is not proof: whoever creates a session writes it.
+	//
+	// A child created before the mark existed has none and is refused too.
+	// The only durable record that could vouch for one is the parent's own
+	// supersededBy, and a parent that has one never gets here (the check after
+	// marker verification clears the marker instead), so an unmarked child
+	// would only ever be one an older operator created during a restart still
+	// in flight at the upgrade. That restart is refused visibly and can be
+	// asked for again.
+	if !spiceboxv1alpha1.CreatedBy(child, restartChildHold(sess)) {
+		heldBy := child.Annotations[spiceboxv1alpha1.AnnotationOperatorCreatedBy]
+		if heldBy == "" {
+			heldBy = "a session the operator did not create for this restart (forkedFrom " + child.Spec.ForkedFrom + ")"
+		}
+		return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, heldBy)
 	}
 	if spiceboxv1alpha1.HeldBy(child, restartChildHold(sess)) {
 		// Step 4: sweep the target name. A non-takeover child is created with

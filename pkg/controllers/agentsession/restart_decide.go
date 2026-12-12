@@ -225,6 +225,10 @@ func BuildChildSession(parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alph
 	// this create proves the child is the one this restart made, and the
 	// runner must not boot before it is there.
 	childAnnotations[spiceboxv1alpha1.AnnotationOperatorStartHold] = restartChildHold(parent)
+	// And marked, for good, as this parent's restart child: the restart tail
+	// confers the parent's permissions and its supersededBy link only on a
+	// session carrying this mark (spiceboxv1alpha1.AnnotationOperatorCreatedBy).
+	childAnnotations[spiceboxv1alpha1.AnnotationOperatorCreatedBy] = restartChildHold(parent)
 	return &spiceboxv1alpha1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        pr.TargetSessionName,

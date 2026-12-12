@@ -1653,6 +1653,22 @@ const AnnotationStartApprovalRequestRef = "agentprimitives.authzed.com/start-app
 // bound with AgentSessionConditionCreatorStalled.
 const AnnotationOperatorStartHold = "agentprimitives.authzed.com/operator-start-hold"
 
+// AnnotationOperatorCreatedBy records which object the operator created a
+// session for, with the same value as the start hold it was created under
+// (OperatorStartHoldFor: the creator's kind and UID). Stamped on the same
+// create as AnnotationOperatorStartHold and, unlike the hold, never removed.
+//
+// It is the durable proof that a session is a given creator's child. Every
+// step that confers something on a child or links it to its creator (the
+// restart tail's permission copy and the parent's supersededBy, a delegation's
+// lineage, data slots and childRef) acts only on a session carrying its
+// creator's value here. The fields that used to stand in for that proof,
+// spec.forkedFrom and the controller owner reference, are written by whoever
+// creates the session, so a session made by anyone else could carry them.
+// Only the operator may set, change or remove this annotation
+// (config/admission/agentsession-start-hold-policy.yaml).
+const AnnotationOperatorCreatedBy = "agentprimitives.authzed.com/operator-created-by"
+
 // AnnotationAuthzServiceSubject records the fully-qualified, non-human SpiceDB
 // subject ("service:<id>") an AgentSession acts as when its inbound carried no
 // human at all — a webhook delivery, a cron tick. The value is

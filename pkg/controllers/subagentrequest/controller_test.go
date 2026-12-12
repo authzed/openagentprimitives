@@ -1275,11 +1275,13 @@ func enforceSessionNameCapOnCreate(t *testing.T, r *Reconciler) {
 // A shortened child name (an older runner's long request) is itself the plain
 // child name of a shorter request, so a session already under the name is
 // not proof that it is this request's child. The controller adopts it only
-// when this request is its controller owner: a child another request owns is
+// when the operator's creator mark names this request: a session another
+// request owns, or one merely claiming this request as its controller, is
 // never linked, lineaged, given a plan root or rolled back, and the request
-// is refused saying why. The request's own child (a retry after a failed
-// status write), and one an older operator created under the full
-// "<request>-child" before the limit was lowered, are adopted as before.
+// is refused saying why. The request's own marked child (a retry after a
+// failed status write) is adopted. One an older operator created under the
+// full "<request>-child" before the mark existed cannot be proven this
+// request's and is refused rather than adopted or duplicated.
 func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 	longRequest := "subreq-" + strings.Repeat("p", 44) + "-ab12c"      // 57 bytes, an older runner's
 	shortRequest := "subreq-pppppppppppppppppppppppppppppppp-31d2d8f7" // 48 bytes, a current one
@@ -1291,9 +1293,13 @@ func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 			Name: name, UID: uid, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 		}}
 	}
-	existingChild := func(name string, owners []metav1.OwnerReference) *v1.AgentSession {
+	existingChild := func(name string, owners []metav1.OwnerReference, createdFor string) *v1.AgentSession {
+		var annotations map[string]string
+		if createdFor != "" {
+			annotations = map[string]string{v1.AnnotationOperatorCreatedBy: createdFor}
+		}
 		return &v1.AgentSession{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, OwnerReferences: owners},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, OwnerReferences: owners, Annotations: annotations},
 			Spec: v1.AgentSessionSpec{Class: "demo-coder", Parent: &v1.NamespacedRef{Namespace: "ns", Name: "victim-parent"},
 				Prompt: v1.PromptSource{Inline: "the victim's task"}},
 			Status: v1.AgentSessionStatus{Phase: v1.AgentSessionPhaseRunning},
@@ -1305,22 +1311,31 @@ func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 		wantChild string // "" when the request must be refused
 	}{
 		{
-			name:     "child name held by a session another request controls: refused, nothing linked",
-			existing: existingChild(shortRequest+"-child", controlledBy(shortRequest, "uid-victim")),
+			name: "child name held by a session another request controls: refused, nothing linked",
+			existing: existingChild(shortRequest+"-child", controlledBy(shortRequest, "uid-victim"),
+				v1.OperatorStartHoldFor("SubagentRequest", "uid-victim")),
 		},
 		{
 			name:     "child name held by a session with no controller: refused, nothing linked",
-			existing: existingChild(shortRequest+"-child", nil),
+			existing: existingChild(shortRequest+"-child", nil, ""),
 		},
 		{
-			name:      "the request's own child from an earlier pass: adopted",
-			existing:  existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, "")),
+			// The owner reference is written by whoever creates a session, so a
+			// session pointing it at this request proves nothing.
+			name:     "session forging this request as its controller, no creator mark: refused, nothing linked",
+			existing: existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, ""), ""),
+		},
+		{
+			name: "the request's own child from an earlier pass, carrying its creator mark: adopted",
+			existing: existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, ""),
+				v1.OperatorStartHoldFor("SubagentRequest", "")),
 			wantChild: v1.DelegatedChildName(longRequest),
 		},
 		{
-			name:      "its own child an older operator created under the full <request>-child: resumed, not duplicated",
-			existing:  existingChild(longRequest+"-child", controlledBy(longRequest, "")),
-			wantChild: longRequest + "-child",
+			// Created before the creator mark existed: nothing proves it is this
+			// request's, so it is neither adopted nor duplicated.
+			name:     "a child an older operator created under the full <request>-child: refused, not adopted or duplicated",
+			existing: existingChild(longRequest+"-child", controlledBy(longRequest, ""), ""),
 		},
 	}
 	for _, tc := range cases {

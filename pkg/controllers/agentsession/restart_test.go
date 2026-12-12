@@ -892,9 +892,13 @@ func TestReconcileRestart_ReplayAfterChildExists_StillSupersedesAndClears(t *tes
 			},
 		},
 	}
+	// Released by that first attempt, so it carries the operator's creator mark
+	// and no hold.
 	child := &spiceboxv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "p-ic1", Namespace: "ns"},
-		Spec:       spiceboxv1alpha1.AgentSessionSpec{ForkedFrom: "p"},
+		ObjectMeta: metav1.ObjectMeta{Name: "p-ic1", Namespace: "ns", Annotations: map[string]string{
+			spiceboxv1alpha1.AnnotationOperatorCreatedBy: spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", sess.UID),
+		}},
+		Spec: spiceboxv1alpha1.AgentSessionSpec{ForkedFrom: "p"},
 	}
 	armSignedRestart(t, sess)
 	c := fake.NewClientBuilder().

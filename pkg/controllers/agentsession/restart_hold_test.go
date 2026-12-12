@@ -45,6 +45,7 @@ type restartFixture struct {
 	c       client.Client
 	mem     memory.Memory
 	sweeper *sweepRecorder
+	granter *fakeGranter
 	parent  *spiceboxv1alpha1.AgentSession
 	r       *agentsession.Reconciler
 }
@@ -82,13 +83,14 @@ func newRestartFixture(t *testing.T, ctx context.Context, parentName, childName 
 	require.NoError(t, base.Create(ctx, ungatedClass(ns, "demo")))
 
 	sweeper := &sweepRecorder{}
+	granter := &fakeGranter{}
 	return &restartFixture{
-		base: base, c: c, mem: mem, sweeper: sweeper, parent: parent,
+		base: base, c: c, mem: mem, sweeper: sweeper, granter: granter, parent: parent,
 		r: &agentsession.Reconciler{
 			Client:            c,
 			RestartMemory:     mem,
 			Snapshotter:       noopSnap{},
-			AuthzGranter:      &fakeGranter{},
+			AuthzGranter:      granter,
 			ForkChecker:       fakeForkChecker{allow: true},
 			DeniedLister:      fakeDeniedLister{},
 			ForkNoticePublish: func(_ context.Context, _, _, _, _ string) error { return nil },
@@ -121,8 +123,8 @@ func TestReconcileRestart_SessionTakingTheNameBeforeTheCreateGetsNoWrites(t *tes
 	}{
 		{name: "unrelated session: restart refused, nothing written or swept",
 			forkedFrom: func(string) string { return "some-other-session" }, wantDenied: true},
-		{name: "session forging this parent in forkedFrom, no hold: nothing written or swept",
-			forkedFrom: func(p string) string { return p }},
+		{name: "session forging this parent in forkedFrom, no creator mark: restart refused, nothing written, swept or granted",
+			forkedFrom: func(p string) string { return p }, wantDenied: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,6 +160,9 @@ func TestReconcileRestart_SessionTakingTheNameBeforeTheCreateGetsNoWrites(t *tes
 			_, held := spiceboxv1alpha1.OperatorStartHold(&intruder)
 			assert.False(t, held)
 
+			assert.Empty(t, f.granter.startedBy, "no permission may be copied onto the intruder")
+			assert.Empty(t, f.granter.interactParts, "no permission may be copied onto the intruder")
+			assert.Empty(t, f.granter.deniedUsers, "nothing may be written onto the intruder")
 			if tc.wantDenied {
 				var parent spiceboxv1alpha1.AgentSession
 				require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
@@ -220,6 +225,64 @@ func TestReconcileRestart_CrashBetweenCreateAndReleaseIsFinishedNextTime(t *test
 		}
 	}
 	assert.Equal(t, 1, inbox, "one inbox turn, keyed by the marker")
+	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+	assert.Equal(t, childName, parent.Status.SupersededBy)
+}
+
+// A session forging spec.forkedFrom to name the parent, created by someone
+// else under the restart's target name BEFORE the restart runs (so the
+// restart finds it rather than racing it). forkedFrom is written by whoever
+// creates a session, so it proves nothing: without the operator's creator
+// mark for this parent the session gets none of the restart tail (no
+// permission copy, no supersededBy), nothing is written into its memory or
+// swept from its tuples, and the restart is refused with RestartTargetConflict.
+func TestReconcileRestart_ForgedForkedFromGetsNoPermissionsOrSupersededBy(t *testing.T) {
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	const parentName, childName = "parent-forged", "parent-forged-ic123456"
+	f := newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{})
+	require.NoError(t, f.base.Create(ctx, &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: childName, Namespace: "default", UID: "uid-forger"},
+		Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo", ForkedFrom: parentName,
+			Prompt: spiceboxv1alpha1.PromptSource{Inline: "not yours"}},
+	}))
+
+	_, _, err := f.r.ReconcileRestart(ctx, f.parent)
+	require.NoError(t, err, "a refusal is a verdict, not an error to retry")
+
+	assert.Empty(t, f.granter.startedBy, "no permission may be copied onto the forger")
+	assert.Empty(t, f.granter.interactParts, "no permission may be copied onto the forger")
+	assert.Empty(t, f.granter.deniedUsers, "nothing may be written onto the forger")
+	assert.Zero(t, f.childScopeEntries(t, ctx, childName), "nothing may be written into the forger's memory")
+	for _, s := range f.sweeper.swept {
+		assert.NotContains(t, s, childName, "none of the forger's tuples may be swept")
+	}
+	var parent spiceboxv1alpha1.AgentSession
+	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+	assert.Empty(t, parent.Status.SupersededBy, "the parent must not be linked to the forger")
+	c := meta.FindStatusCondition(parent.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRestartDenied)
+	require.NotNil(t, c)
+	assert.Equal(t, spiceboxv1alpha1.ReasonRestartTargetConflict, c.Reason)
+}
+
+// The restart's own child, which carries the operator's creator mark for this
+// parent, completes: permissions copied, parent superseded, child released
+// with the mark kept.
+func TestReconcileRestart_MarkedChildCompletes(t *testing.T) {
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	const parentName, childName = "parent-real", "parent-real-fkabc123"
+	f := newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{})
+
+	_, _, err := f.r.ReconcileRestart(ctx, f.parent)
+	require.NoError(t, err)
+
+	var child spiceboxv1alpha1.AgentSession
+	require.NoError(t, f.base.Get(ctx, client.ObjectKey{Namespace: "default", Name: childName}, &child))
+	assert.True(t, spiceboxv1alpha1.CreatedBy(&child, spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", f.parent.UID)),
+		"the creator mark stays after the release")
+	_, held := spiceboxv1alpha1.OperatorStartHold(&child)
+	assert.False(t, held)
+	assert.NotEmpty(t, f.granter.interactParts, "the parent's permissions reach its real child")
+	var parent spiceboxv1alpha1.AgentSession
 	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
 	assert.Equal(t, childName, parent.Status.SupersededBy)
 }

@@ -869,10 +869,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// this would undercount every tree by exactly one.
 		//
 		// A child THIS SAME REQUEST already created on an earlier pass is
-		// excluded from the count. It is recognised by its controller owner
-		// reference (controlledByRequest), which every child this controller
-		// creates carries, so the exclusion is exact whatever the child ended
-		// up being named. Reconcile only reaches this check with
+		// excluded from the count. It is recognised by the operator's durable
+		// mark (createdByRequest), which every child this controller creates
+		// carries and nobody else can write, so the exclusion is exact whatever
+		// the child ended up being named, and a session someone else created
+		// cannot make itself uncounted. Reconcile only reaches this check with
 		// sr.Status.ChildRef == nil -- true on a genuine first pass, but ALSO
 		// true on a retry whose final status write (the one that persists
 		// ChildRef, at the bottom of this function) failed after the child and
@@ -887,7 +888,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// AlreadyExists and was ignored).
 		count := 1 // the root itself; ListClosure returns descendants only
 		for i := range closure {
-			if controlledByRequest(&closure[i], &sr) {
+			if createdByRequest(&closure[i], &sr) {
 				continue
 			}
 			count++
@@ -901,7 +902,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// left as-is; only this new half is phase-filtered.
 		//
 		// The identical own-child-from-a-retry exclusion above applies here
-		// too, by the same controller owner reference: a
+		// too, by the same mark: a
 		// cross-namespace SubagentRequest's child is always created IN
 		// sr.Namespace (buildChild has to -- OwnerReferences are
 		// namespace-local), which for a workshop delegation IS the workshop
@@ -909,7 +910,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// child was already committed must not count that same child against
 		// itself here any more than it may in the root's own namespace.
 		for i := range workshopMembers {
-			if controlledByRequest(&workshopMembers[i], &sr) {
+			if createdByRequest(&workshopMembers[i], &sr) {
 				continue
 			}
 			if isTerminalAgentSessionPhase(workshopMembers[i].Status.Phase) {
@@ -962,7 +963,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// itself against a child it already created.
 		for i := range closure {
 			member := &closure[i]
-			if controlledByRequest(member, &sr) {
+			if createdByRequest(member, &sr) {
 				continue
 			}
 			if member.Labels[v1.LabelAttendedParentName] == "" {
@@ -1400,23 +1401,22 @@ func attendedChildBinding(rb *v1.ChannelBinding, subjectPrefix string) *v1.Chann
 // having its child refused.
 func childName(sr *v1.SubagentRequest) string { return v1.DelegatedChildName(sr.Name) }
 
-// controlledByRequest reports whether sr is obj's controller: the owner
-// reference buildChild puts on every child, matched on kind, name and UID.
-// The name is compared as well as the UID so an owner with no UID (a
-// request object built without one) can never match a different request.
-func controlledByRequest(obj metav1.Object, sr *v1.SubagentRequest) bool {
-	owner := metav1.GetControllerOf(obj)
-	return owner != nil &&
-		owner.APIVersion == v1.SchemeGroupVersion.String() &&
-		owner.Kind == "SubagentRequest" &&
-		owner.Name == sr.Name &&
-		owner.UID == sr.UID
+// createdByRequest reports whether the operator created obj as sr's child,
+// per the durable mark buildChild stamps on it (v1.AnnotationOperatorCreatedBy,
+// keyed by sr's UID). Only the operator can write that mark, which is what
+// makes it proof: the controller owner reference buildChild also sets is
+// written by whoever creates a session, so anyone able to create one could
+// point it at sr. A child created before the mark existed has none, and is
+// not taken for sr's.
+func createdByRequest(obj *v1.AgentSession, sr *v1.SubagentRequest) bool {
+	return v1.CreatedBy(obj, childStartHold(sr))
 }
 
 // childAt reads the session named name, uncached when an APIReader is wired.
-// It reports whether one exists that sr controls, and, when one exists that
-// sr does NOT control, a description of who does (conflict); both are zero
-// when no session has the name.
+// It reports whether one exists that the operator created for sr
+// (createdByRequest), and, when one exists that it did not, a description of
+// the session's claimed controller (conflict); both are zero when no session
+// has the name.
 func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name string) (owned bool, conflict string, err error) {
 	var existing v1.AgentSession
 	switch err := r.reader().Get(ctx, types.NamespacedName{Namespace: sr.Namespace, Name: name}, &existing); {
@@ -1425,11 +1425,11 @@ func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name s
 	case err != nil:
 		return false, "", fmt.Errorf("look up child session %s/%s: %w", sr.Namespace, name, err)
 	}
-	if controlledByRequest(&existing, sr) {
+	if createdByRequest(&existing, sr) {
 		return true, "", nil
 	}
 	if owner := metav1.GetControllerOf(&existing); owner != nil {
-		return false, owner.Kind + " " + owner.Name, nil
+		return false, owner.Kind + " " + owner.Name + ", not created by the operator for this request", nil
 	}
 	return false, "no controller", nil
 }
@@ -1443,27 +1443,31 @@ func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name s
 //
 //   - A request named by a runner on an older release can be long enough that
 //     an operator on that release created "<request>-child" past today's
-//     session-name limit, then failed before recording it in ChildRef. That
-//     child is resumed under its own name when sr controls it, rather than a
-//     second child being created under the shortened one. It MUST NOT be
-//     re-Created: the apiserver validates a Create before it looks for an
-//     existing object, so the CRD's name limit makes that Create Invalid,
-//     never AlreadyExists, and Reconcile would fail the request whose child
-//     is already running.
+//     session-name limit, then failed before recording it in ChildRef. Such a
+//     child predates the operator's creator mark, so nothing proves it is
+//     sr's: its owner reference is written by whoever creates a session.
+//     Adopting it would write lineage, data-slot grants and ChildRef for a
+//     session that may be anyone's, and creating a second child beside it
+//     would leave two. So any session under that name refuses the request
+//     (conflict), which the parent sees as a failed delegation it can retry.
 //   - The shortened name (v1.DelegatedChildName) is a prefix and a hash, which
 //     can be the plain child name of a different, shorter request. A session
-//     already under the name that sr does not control is never adopted: the
-//     returned conflict names its controller, and the request is refused
-//     before anything (plan root, lineage, ChildRef) is written for it.
+//     already under the name that the operator did not create for sr is never
+//     adopted: the returned conflict names its claimed controller, and the
+//     request is refused before anything (plan root, lineage, ChildRef) is
+//     written for it.
 func (r *Reconciler) resolveChildName(ctx context.Context, sr *v1.SubagentRequest) (name string, exists bool, conflict string, err error) {
 	name = childName(sr)
 	if legacy := sr.Name + v1.DelegatedChildNameSuffix; legacy != name {
-		owned, _, err := r.childAt(ctx, sr, legacy)
+		owned, conflict, err := r.childAt(ctx, sr, legacy)
 		if err != nil {
 			return "", false, "", err
 		}
-		if owned {
-			return legacy, true, "", nil
+		if owned || conflict != "" {
+			// owned cannot happen for a name past today's limit (the operator
+			// now creates only the shortened one), but is refused the same way
+			// rather than resumed, since resuming would re-Create an Invalid name.
+			return legacy, false, "a child created under the full name before this release, which cannot be verified as this request's", nil
 		}
 	}
 	if exists, conflict, err = r.childAt(ctx, sr, name); err != nil {
@@ -2449,15 +2453,20 @@ func isTerminalAgentSessionPhase(phase string) bool {
 // child of one correctly gets none either: agentsession#started_by is
 // user-only in the schema.
 // childAnnotations is the annotation set a delegated child is created with:
-// its parent's starter, carried verbatim (startedByAnnotations), and the
-// operator start hold that keeps its runner from booting until
-// finishHeldChild has written its plan-gate root.
+// its parent's starter, carried verbatim (startedByAnnotations), the operator
+// start hold that keeps its runner from booting until finishHeldChild has
+// written its plan-gate root, and the operator's durable mark that this
+// request created it.
 func childAnnotations(sr *v1.SubagentRequest, parent *v1.AgentSession) map[string]string {
 	out := startedByAnnotations(parent)
 	if out == nil {
 		out = map[string]string{}
 	}
 	out[v1.AnnotationOperatorStartHold] = childStartHold(sr)
+	// Kept after the hold is released: the durable proof that this request
+	// created the child, which adoption, lineage, data slots and childRef all
+	// require (createdByRequest).
+	out[v1.AnnotationOperatorCreatedBy] = childStartHold(sr)
 	return out
 }
 
