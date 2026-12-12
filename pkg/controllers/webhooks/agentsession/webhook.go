@@ -332,6 +332,14 @@ type pinnedStatusField struct {
 // credentials or control of the audit log's trust root.
 var pinnedStatusFields = []pinnedStatusField{
 	{
+		name: "outstandingAllotments",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.OutstandingAllotments },
+		why: "it is what a goal run's still-running children were allotted, written by the SubagentRequest controller and " +
+			"read back both by the run's own budget check and by the controller when it sizes the next child. A runner that " +
+			"could erase it would stop counting children still spending the limits its managers approved, and hand its next " +
+			"child a share those children already hold",
+	},
+	{
 		name: "delegatedUsage",
 		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.DelegatedUsage },
 		why: "it is what a goal run's finished children spent, charged by the SubagentRequest controller, and the controller " +

@@ -195,12 +195,18 @@ delegates, so the manager approves the hand-off along with the rest of the run.
   a person cannot be reached, because a run has no person behind it, and nor can
   one whose session-owner policy (a fixed or starter-only owner ceiling) would
   keep the goal's managers from owning it.
-- Its turns and tokens count against the limits the manager approved for the
-  run, even when it finishes after the run stopped waiting for it. It starts
-  with what the run has left, less a reserve the run keeps so it can still
-  report: one turn, and a tenth of its remaining tokens and run time (at least
-  2,000 tokens and one minute). A run with nothing left after that reserve
-  cannot delegate.
+- Its turns and tokens count against the run's limits: the limits the manager
+  approved, lowered to any tighter budget the agent's class or the cluster sets,
+  which are the limits the run is actually held to. From the moment it starts,
+  its whole allotment counts against the run, even if the run stops waiting for
+  it; when it finishes, what it actually used replaces the allotment.
+- It is given half of what the run has left after a reserve the run keeps so it
+  can still report (one turn, and a tenth of its remaining tokens and run time,
+  at least 2,000 tokens and one minute). Halves round up, so a run with one turn
+  to spare can still delegate. Because each agent takes half, a run can start a
+  second (a quarter) and a third while earlier ones are still working. Run time
+  is not halved: agents working side by side spend it together. A run with
+  nothing left after the reserve cannot delegate.
 - The run hands over one self-contained task and waits for the result
   (single-turn mode); it cannot hold a conversation with the other agent or hand
   it to a person. The other agent cannot delegate again.

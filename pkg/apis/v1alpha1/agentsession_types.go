@@ -293,6 +293,19 @@ type AgentSessionStatus struct {
 	// +listType=map
 	// +listMapKey=request
 	DelegatedUsage []DelegatedUsageCharge `json:"delegatedUsage,omitempty"`
+	// OutstandingAllotments are the budgets this goal run's children were
+	// started with and have not yet been charged for, one entry per
+	// SubagentRequest. Written only by the SubagentRequest controller: an
+	// entry is added when a child is admitted and removed in the same write
+	// that adds its delegatedUsage charge, so a child is always counted as
+	// exactly one of outstanding or charged. The runner counts both against
+	// the run's approved limits on every budget check, so a child still
+	// running after the run stopped waiting for it holds its share. Empty
+	// for an ordinary session.
+	// +optional
+	// +listType=map
+	// +listMapKey=request
+	OutstandingAllotments []OutstandingAllotment `json:"outstandingAllotments,omitempty"`
 	// Result is the agent's final summary and artifacts, set on success.
 	// +optional
 	Result *AgentResult `json:"result,omitempty"`
@@ -1027,6 +1040,48 @@ func (s *AgentSessionStatus) DelegatedTotal() AgentSessionProgress {
 		total.OutputTokens += c.Usage.OutputTokens
 	}
 	return total
+}
+
+// OutstandingAllotment is the budget a goal run's child was started with,
+// held against the run until the child's actual usage is charged.
+type OutstandingAllotment struct {
+	// Request is the SubagentRequest that started the child.
+	Request string `json:"request"`
+	// Budget is what the child was allotted.
+	Budget BudgetConfig `json:"budget"`
+}
+
+// OutstandingFor returns the allotment still held for request's child, or nil.
+func (s *AgentSessionStatus) OutstandingFor(request string) *BudgetConfig {
+	for i := range s.OutstandingAllotments {
+		if s.OutstandingAllotments[i].Request == request {
+			return &s.OutstandingAllotments[i].Budget
+		}
+	}
+	return nil
+}
+
+// OutstandingTotal sums the turns and tokens held for children not yet
+// charged, in the shape of a usage total (tokens are counted as input).
+func (s *AgentSessionStatus) OutstandingTotal() AgentSessionProgress {
+	var total AgentSessionProgress
+	for _, a := range s.OutstandingAllotments {
+		total.TurnCount += a.Budget.MaxTurns
+		total.InputTokens += a.Budget.MaxTokens
+	}
+	return total
+}
+
+// DelegatedCommitted is what a goal run's budget counts for its children:
+// the charged usage of finished ones plus the allotments of those not yet
+// charged.
+func (s *AgentSessionStatus) DelegatedCommitted() AgentSessionProgress {
+	c, o := s.DelegatedTotal(), s.OutstandingTotal()
+	return AgentSessionProgress{
+		TurnCount:    c.TurnCount + o.TurnCount,
+		InputTokens:  c.InputTokens + o.InputTokens,
+		OutputTokens: c.OutputTokens + o.OutputTokens,
+	}
 }
 
 // AgentSessionProgress accumulates usage counters for the CURRENT runner pod;

@@ -210,13 +210,15 @@ type LineageWriter interface {
 // channelsd's own applyWake writes), which also lives in metadata, not
 // status.
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions,verbs=get;list;watch;create;delete;patch
-// `agentsessions/status` carries exactly `update`, for two writes:
-// refuseExchange clears status.parentExchange.pending on a child whose question
-// this delegation's mode has no budget left to carry, and chargeGoalRun adds a
-// finished child's usage to its goal run's status.delegatedUsage. Nothing else
-// here writes a session's status — completion propagation READS the child's
-// and writes only the request's own. A marker is this controller's statement of need, not a copy of
-// the operator's union, so the verb is claimed where the write is.
+// `agentsessions/status` carries exactly `update`, for two kinds of write:
+// refuseExchange clears status.parentExchange.pending on a child whose
+// question this delegation's mode has no budget left to carry, and
+// holdAllotment and settleGoalRun keep a goal run's books
+// (status.outstandingAllotments and status.delegatedUsage). Nothing else here
+// writes a session's status — completion propagation READS the child's and
+// writes only the request's own. A marker is this controller's statement of
+// need, not a copy of the operator's union, so the verb is claimed where the
+// write is.
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions/status,verbs=update
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentclasses,verbs=get;list;watch
 // `channels` carries exactly create AND delete, the two verbs this reconciler
@@ -1066,12 +1068,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	child := r.buildChild(&sr, parent, root, childSessionName)
 
-	// A goal run's child starts with what the run has left of its approved
-	// limits, less the run's reserve (goalrun_budget.go), so what it spends
-	// stays inside them and the run can still report. The run is re-read past
-	// the cache AFTER its siblings are listed: a sibling's usage lands on the
-	// run's status.delegatedUsage before the sibling records it was charged,
-	// so this order can count a sibling twice but never miss one.
+	// A goal run's child starts with a share of what the run has left of its
+	// effective limits after the run's reserve (goalrun_budget.go), so what
+	// it spends stays inside them and the run can still report. The share is
+	// held against the run (status.outstandingAllotments) BEFORE the child is
+	// created, so the run's own budget check counts the child from the start
+	// (goalrun_books.go). The run is re-read past the cache AFTER its
+	// siblings are listed, so a sibling settled in between is counted twice
+	// at worst, never missed.
 	var allotted *v1.BudgetConfig
 	if goalRun {
 		siblings, err := r.siblingRequests(ctx, &sr)
@@ -1082,11 +1086,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: parent.Name}, &run); err != nil {
 			return ctrl.Result{}, fmt.Errorf("read the goal run for its child's budget: %w", err)
 		}
-		b, err := childBudgetFromRun(&run, siblings, r.clock())
-		if err != nil {
-			if errors.Is(err, errRunBudgetExhausted) {
+		var b v1.BudgetConfig
+		if held := run.Status.OutstandingFor(sr.Name); held != nil {
+			// A retry of this admission: the share was already cut and held.
+			b = *held
+		} else {
+			b, err = childBudgetFromRun(&run, sr.Name, siblings, r.clock())
+			switch {
+			case errors.Is(err, errRunBudgetUnresolved):
+				log.FromContext(ctx).Info("subagentrequest: the goal run's effective budget is not resolved yet; waiting before cutting its child's share",
+					"request", sr.Namespace+"/"+sr.Name, "run", run.Namespace+"/"+run.Name)
+				return ctrl.Result{RequeueAfter: goalRunBudgetWait}, nil
+			case errors.Is(err, errRunBudgetExhausted):
 				return r.deny(ctx, &sr, "GoalRunBudgetExhausted", err.Error())
+			case err != nil:
+				return ctrl.Result{}, err
 			}
+		}
+		if err := r.holdAllotment(ctx, &sr, &run, b); err != nil {
 			return ctrl.Result{}, err
 		}
 		child.Spec.Budget = &b
@@ -1721,6 +1738,13 @@ func (r *Reconciler) resolve(
 				"parent", sr.Spec.Parent.Namespace+"/"+sr.Spec.Parent.Name, "phase", phase, "err", err.Error())
 		}
 	}
+	// A goal run's books are settled before the terminal write: the child's
+	// allotment is released and, if it ran, its usage charged
+	// (goalrun_books.go). Every terminal phase passes here, so no admitted
+	// child's allotment is left held once its request has resolved.
+	if err := r.settleGoalRun(ctx, sr); err != nil {
+		return ctrl.Result{}, err
+	}
 	sr.Status.Phase = phase
 	sr.Status.FailureReason = reason
 	sr.Status.Determination = msg
@@ -1798,16 +1822,10 @@ func (r *Reconciler) reconcileChild(ctx context.Context, sr *v1.SubagentRequest)
 		// reclaims. No FailureReason — this is the one terminal phase that is
 		// not a refusal.
 		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
-		if err := r.chargeGoalRun(ctx, sr); err != nil {
-			return ctrl.Result{}, err
-		}
 		return r.resolve(ctx, sr, v1.SubagentRequestPhaseSucceeded, "", determination)
 	case v1.AgentSessionPhaseFailed:
 		// A failed child's usage is charged too: the work was spent either way.
 		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
-		if err := r.chargeGoalRun(ctx, sr); err != nil {
-			return ctrl.Result{}, err
-		}
 		reason := child.Status.FailureReason
 		msg := fmt.Sprintf("child %s failed", child.Name)
 		if reason != "" {
@@ -2226,6 +2244,10 @@ func childRefText(sr *v1.SubagentRequest) string {
 	}
 	return sr.Status.ChildRef.Namespace + "/" + sr.Status.ChildRef.Name
 }
+
+// goalRunBudgetWait is how long a goal run's delegation waits for the run's
+// effective budget to be resolved before trying again.
+const goalRunBudgetWait = 5 * time.Second
 
 // siblingRequests lists the other SubagentRequests of sr's parent, in sr's
 // namespace (where a delegation's requests live). Read past the cache: a

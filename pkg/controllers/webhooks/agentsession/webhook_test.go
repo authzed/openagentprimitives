@@ -548,6 +548,13 @@ func TestRunnerCannotForgeSessionIdentity(t *testing.T) {
 			},
 		},
 		{
+			name: "runner erases its status.outstandingAllotments: denied (its budget would stop counting children still running)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.OutstandingAllotments = []spiceboxv1alpha1.OutstandingAllotment{{Request: "req-running"}}
+			},
+		},
+		{
 			name: "runner erases its status.delegatedUsage: denied (its next child would be given limits its earlier children spent)",
 			sub:  "status",
 			mut: func(s *spiceboxv1alpha1.AgentSession) {

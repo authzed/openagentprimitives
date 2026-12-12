@@ -8,18 +8,21 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
 
-// delegatedUsage is what a goal run's finished children spent, as the run's
-// own budget counts it. The runner never charges a child itself: the
-// SubagentRequest controller charges each finished child to the run, once, in
-// the run's status.delegatedUsage (whether or not the run was still waiting on
-// it), and this reads that total back before every budget check. So a child
-// that finished after its delegate call timed out is counted, a child the
-// waiting call observed is not counted twice, and a restarted runner starts
-// from the same total. Zero value is ready (and reads nothing).
+// delegatedUsage is what a goal run's children count against its own budget:
+// the actual usage of finished children, and the allotment of each child not
+// yet charged. The runner never charges a child itself: the SubagentRequest
+// controller holds each admitted child's allotment in the run's
+// status.outstandingAllotments and, when the child finishes, replaces it with
+// the child's usage in status.delegatedUsage in one write (whether or not the
+// run was still waiting on it). This reads both back before every budget
+// check. So a child still running after its delegate call timed out holds
+// its share, a child that finished is counted once, and a restarted runner
+// starts from the same total. Zero value is ready (and reads nothing).
 type delegatedUsage struct {
 	mu sync.Mutex
-	// last is the most recent total read. Charges are only ever added, so on
-	// a failed read the last total is still a floor, never an over-count.
+	// last is the most recent total read, used again when a read fails. It
+	// can be stale in either direction (a child that finished under its
+	// allotment lowers the total), so a failed read is logged every time.
 	last spiceboxv1alpha1.AgentSessionProgress
 }
 
@@ -33,7 +36,7 @@ func (l *Loop) withDelegated(ctx context.Context, turns int32, input, output int
 	if l.DelegatedUsage != nil {
 		total, err := l.DelegatedUsage(ctx)
 		if err != nil {
-			slog.Default().Info("read the goal run's charged delegated usage failed; using the last total read",
+			slog.Default().Info("read what the goal run's children are counted for failed; using the last total read",
 				"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "turns", d.last.TurnCount, "err", err.Error())
 		} else {
 			d.last = total

@@ -86,8 +86,9 @@ child.
 A [group goal's](/docs/oap-goals) scheduled run can delegate too, without anyone watching. The managers'
 standing approval covers the hand-off when the plan names it. The delegated agent stays inside that approved
 plan, must be gated as strictly as the goal's own agent, and spends from the limits the managers approved for
-the run, not a budget of its own. The run keeps a small reserve back so it can still report after the delegated
-agent has spent its share.
+the run (lowered to any tighter budget its class or the cluster sets), not a budget of its own. Each delegated
+agent is given half of what the run has left after a small reserve the run keeps to report with, so several can
+work side by side, and its whole share counts against the run until it finishes and its actual use replaces it.
 
 ## Delegation can't launder a data boundary
 

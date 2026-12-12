@@ -181,3 +181,82 @@ func TestStatusPatcher_DelegatedUsageReadsTheSameTotalEveryTime(t *testing.T) {
 		assert.Equal(t, int32(5), got.TurnCount)
 	}
 }
+
+// childSettlesTool stands in for the SubagentRequest controller settling a
+// finished child while the run works: the child's held allotment is replaced
+// by its actual usage, in one status write.
+type childSettlesTool struct {
+	c       client.Client
+	key     client.ObjectKey
+	request string
+	used    int32
+}
+
+func (childSettlesTool) Name() string                 { return "settle_stand_in" }
+func (childSettlesTool) Kind() tool.Kind              { return tool.KindMCP }
+func (childSettlesTool) Description() string          { return "" }
+func (childSettlesTool) InputSchema() json.RawMessage { return json.RawMessage(`{}`) }
+func (childSettlesTool) Permission() authz.Permission {
+	return authz.Permission{StateImpact: authz.Stateless}
+}
+func (childSettlesTool) PermissionVariants() []authz.PermissionVariant { return nil }
+func (d childSettlesTool) Execute(ctx context.Context, _ json.RawMessage, _ *tool.SessionContext) (tool.Result, error) {
+	var s spiceboxv1alpha1.AgentSession
+	if err := d.c.Get(ctx, d.key, &s); err != nil {
+		return tool.Result{}, err
+	}
+	s.Status.OutstandingAllotments = nil
+	s.Status.DelegatedUsage = append(s.Status.DelegatedUsage, charge(d.request, d.used))
+	if err := d.c.Status().Update(ctx, &s); err != nil {
+		return tool.Result{}, err
+	}
+	return tool.Result{Content: "the child finished"}, nil
+}
+
+// A child still running after the run stopped waiting for it holds its
+// allotment against the run's own budget; once it finishes, its actual usage
+// replaces the allotment and is counted once.
+func TestLoop_OutstandingAllotmentCountsUntilTheChildIsCharged(t *testing.T) {
+	cases := []struct {
+		name       string
+		first      string // the run's first tool call
+		wantFailed bool
+		wantTurns  int32
+	}{
+		// 3 of the run's own turns plus the 6 held: under 10. The fourth
+		// turn makes 4+6=10, and the check after it ends the run.
+		{"the child is still running: its 6 held turns count, the run ends after its fourth turn", "quick", true, 4},
+		// The child finishes in turn 1 having used 2: 2 charged, 0 held, so
+		// six own turns stay under 10. Counting both would end it at turn 2.
+		{"the child finishes having used 2: the allotment becomes the charge, counted once", "settle_stand_in", false, 6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			script := []llmfake.Step{callStep("tu_1", tc.first, `{}`)}
+			for i := 2; i <= 5; i++ {
+				script = append(script, callStep("tu_"+string(rune('0'+i)), "quick", `{}`))
+			}
+			script = append(script, callStep("tu_6", "agent_work_complete", `{"summary":"done"}`))
+			l, c := goalRunLoop(t, script, 10)
+			key := client.ObjectKey{Namespace: "default", Name: "s1"}
+			var s spiceboxv1alpha1.AgentSession
+			require.NoError(t, c.Get(context.Background(), key, &s))
+			s.Status.OutstandingAllotments = []spiceboxv1alpha1.OutstandingAllotment{{Request: "req-1", Budget: spiceboxv1alpha1.BudgetConfig{MaxTurns: 6}}}
+			require.NoError(t, c.Status().Update(context.Background(), &s))
+			l.Tools = append(l.Tools, childSettlesTool{c: c, key: key, request: "req-1", used: 2})
+
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			require.NoError(t, l.Run(ctx))
+
+			var got spiceboxv1alpha1.AgentSession
+			require.NoError(t, l.Status.Get(ctx, &got))
+			if tc.wantFailed {
+				assert.Equal(t, spiceboxv1alpha1.AgentSessionPhaseFailed, got.Status.Phase)
+			} else {
+				assert.NotEqual(t, spiceboxv1alpha1.AgentSessionPhaseFailed, got.Status.Phase, "failure: %s", got.Status.FailureReason)
+			}
+			require.NotNil(t, got.Status.Progress)
+			assert.Equal(t, tc.wantTurns, got.Status.Progress.TurnCount)
+		})
+	}
+}
