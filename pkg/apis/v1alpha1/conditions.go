@@ -955,6 +955,13 @@ const (
 	// annotation (AnnotationStartApprovalRequestRef), not this condition, to
 	// withhold the runner.
 	AgentSessionConditionStartApprovalPending = "StartApprovalPending"
+	// AgentSessionConditionCreatorStalled is True when a session has carried
+	// the operator's start hold (AnnotationOperatorStartHold) for longer than
+	// the operator allows its creator to finish setting the session up, and
+	// False once the hold is released. The runner stays withheld either way;
+	// the condition is what makes a hold that is not progressing visible
+	// instead of a session that silently never starts.
+	AgentSessionConditionCreatorStalled = "CreatorStalled"
 	// The three *ApprovalPending conditions are channelsd-owned observable
 	// surfaces for an outstanding decision of each category. All are written by
 	// the generic park handler (registry-driven via
@@ -1623,6 +1630,44 @@ const AnnotationStartedByCanonicalID = "agentprimitives.authzed.com/started-by-c
 // close. The operator withholds the runner (and owner resolution) while it is
 // present; the approve handler removes it to unpark.
 const AnnotationStartApprovalRequestRef = "agentprimitives.authzed.com/start-approval-request-ref"
+
+// AnnotationOperatorStartHold withholds a session's runner while the operator
+// finishes writing what the runner reads once at startup. The operator stamps
+// it ON THE CREATE of a session it builds from another object (a delegated
+// child, a restart, continuation or takeover child), then writes the child's
+// memory (the plan-gate root, the copied transcript and lineage) and sweeps
+// its stale tuples, and only then removes it. Those writes come after the
+// create so that they land only in a session the operator has proven is the
+// one it created: a write made before the create could land in an unrelated
+// session that took the name in between, and the memory kinds involved are
+// append-only.
+//
+// The value names the creator (OperatorStartHoldFor), so the creator can
+// tell its own held child from any other. Only the operator may set, change
+// or remove it (config/admission/agentsession-start-hold-policy.yaml): a
+// session cannot be pre-held by its creator or released by anyone the
+// operator did not finish for.
+//
+// The operator withholds the runner while it is present through the same gate
+// as AnnotationStartApprovalRequestRef, and flags a hold that outlives its
+// bound with AgentSessionConditionCreatorStalled.
+const AnnotationOperatorStartHold = "agentprimitives.authzed.com/operator-start-hold"
+
+// AnnotationOperatorCreatedBy records which object the operator created a
+// session for, with the same value as the start hold it was created under
+// (OperatorStartHoldFor: the creator's kind and UID). Stamped on the same
+// create as AnnotationOperatorStartHold and, unlike the hold, never removed.
+//
+// It is the durable proof that a session is a given creator's child. Every
+// step that confers something on a child or links it to its creator (the
+// restart tail's permission copy and the parent's supersededBy, a delegation's
+// lineage, data slots and childRef) acts only on a session carrying its
+// creator's value here. The fields that used to stand in for that proof,
+// spec.forkedFrom and the controller owner reference, are written by whoever
+// creates the session, so a session made by anyone else could carry them.
+// Only the operator may set, change or remove this annotation
+// (config/admission/agentsession-start-hold-policy.yaml).
+const AnnotationOperatorCreatedBy = "agentprimitives.authzed.com/operator-created-by"
 
 // AnnotationAuthzServiceSubject records the fully-qualified, non-human SpiceDB
 // subject ("service:<id>") an AgentSession acts as when its inbound carried no

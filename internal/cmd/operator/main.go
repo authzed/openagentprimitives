@@ -2933,8 +2933,8 @@ func run(cfg *config) {
 		// The child inherits its portion of the parent's plan as its own gate
 		// root. opSigned: plan_gate_audit is append-only, so the WRITE must be
 		// signed — the same facade the fork path (RestartMemory) writes through.
-		// The read→fold→derive→write (and the idempotency + the write-before-CR
-		// contract) lives in plangate.WriteChildRoot so this and the e2e harness
+		// The read→fold→derive→write (and the idempotency + the write-before-the-
+		// runner-starts contract) lives in plangate.WriteChildRoot so this and the e2e harness
 		// cannot drift. Scopes are fixed by the request's own parent/child refs.
 		DeriveChildPlanRoot: func(ctx context.Context, parent, child authz.SessionRef) error {
 			return plangate.WriteChildRoot(ctx, opSigned,

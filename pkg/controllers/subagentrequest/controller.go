@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -870,10 +869,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// this would undercount every tree by exactly one.
 		//
 		// A child THIS SAME REQUEST already created on an earlier pass is
-		// excluded from the count. It is recognised by its controller owner
-		// reference (controlledByRequest), which every child this controller
-		// creates carries, so the exclusion is exact whatever the child ended
-		// up being named. Reconcile only reaches this check with
+		// excluded from the count. It is recognised by the operator's durable
+		// mark (createdByRequest), which every child this controller creates
+		// carries and nobody else can write, so the exclusion is exact whatever
+		// the child ended up being named, and a session someone else created
+		// cannot make itself uncounted. Reconcile only reaches this check with
 		// sr.Status.ChildRef == nil -- true on a genuine first pass, but ALSO
 		// true on a retry whose final status write (the one that persists
 		// ChildRef, at the bottom of this function) failed after the child and
@@ -888,7 +888,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// AlreadyExists and was ignored).
 		count := 1 // the root itself; ListClosure returns descendants only
 		for i := range closure {
-			if controlledByRequest(&closure[i], &sr) {
+			if createdByRequest(&closure[i], &sr) {
 				continue
 			}
 			count++
@@ -902,7 +902,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// left as-is; only this new half is phase-filtered.
 		//
 		// The identical own-child-from-a-retry exclusion above applies here
-		// too, by the same controller owner reference: a
+		// too, by the same mark: a
 		// cross-namespace SubagentRequest's child is always created IN
 		// sr.Namespace (buildChild has to -- OwnerReferences are
 		// namespace-local), which for a workshop delegation IS the workshop
@@ -910,7 +910,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// child was already committed must not count that same child against
 		// itself here any more than it may in the root's own namespace.
 		for i := range workshopMembers {
-			if controlledByRequest(&workshopMembers[i], &sr) {
+			if createdByRequest(&workshopMembers[i], &sr) {
 				continue
 			}
 			if isTerminalAgentSessionPhase(workshopMembers[i].Status.Phase) {
@@ -963,7 +963,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// itself against a child it already created.
 		for i := range closure {
 			member := &closure[i]
-			if controlledByRequest(member, &sr) {
+			if createdByRequest(member, &sr) {
 				continue
 			}
 			if member.Labels[v1.LabelAttendedParentName] == "" {
@@ -1021,50 +1021,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	child := r.buildChild(&sr, parent, root, childSessionName)
 
-	// The child inherits its PORTION of the parent's plan as its own plan-gate
-	// root (the phase the parent was in when it delegated), projected to the
-	// child's scope. Written BEFORE Create, deliberately: the child's runner
-	// reads its plan-gate log ONCE at startup, and it starts as soon as the
-	// child AgentSession CR exists — so a write after Create races the runner
-	// and loses, leaving a plan-gated child with no root that fails every
-	// permissioned call with "requires an approved plan" and cannot recover
-	// (a child has no update_plan). Writing to the child's memory scope before
-	// the CR exists is safe: the scope is a key, not a live object, and an
-	// orphan root from a failed Create below is never read. The func is
-	// idempotent, so an AlreadyExists retry does not append a second root.
-	// Injected (mirroring Grader) so this package keeps no fold dependency. A
-	// parent that ran no plan gate leaves the log empty and nothing is written.
-	// NOT fatal: a missing root fails the child's gate CLOSED, the safe
-	// direction; logged, never swallowed.
-	if r.DeriveChildPlanRoot != nil {
-		if err := r.DeriveChildPlanRoot(ctx,
-			authz.SessionRef{Namespace: parent.Namespace, Name: parent.Name},
-			authz.SessionRef{Namespace: child.Namespace, Name: child.Name}); err != nil {
-			log.FromContext(ctx).Info("subagentrequest: derive child plan-gate root failed; "+
-				"the child starts without an inherited ceiling and its gate fails closed until it re-plans",
-				"parent", parent.Namespace+"/"+parent.Name, "child", child.Namespace+"/"+child.Name,
-				"err", err.Error())
-		}
-	}
-
-	if r.SlotSweeper != nil {
-		swept, err := r.sweepAbsentChild(ctx, child)
-		if err != nil {
-			// Fail closed: creating the child over a predecessor's unswept
-			// authority is the leak the sweep exists to prevent. Retried.
-			return ctrl.Result{}, err
-		}
-		if swept {
-			controllerutil.AddFinalizer(child, v1.FinalizerAgentSession)
-		}
-	}
-
 	// A child sr already controls (found by resolveChildName) is resumed, not
 	// created again: for one an older operator named past today's limit, a
 	// Create is Invalid rather than AlreadyExists (resolveChildName's doc).
 	var createErr error
+	created := false
 	if !childExists {
 		createErr = r.Create(ctx, child)
+		created = createErr == nil
 	}
 	if apierrors.IsAlreadyExists(createErr) {
 		// Normally this request's own child, from a retry after a pass that
@@ -1074,14 +1038,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// the check above is adopted only if this request controls it. The
 		// read is uncached so a lagging cache cannot vouch for it.
 		//
-		// Refusing here cannot undo the plan root written above: it is already
-		// in that session's scope, and plan_gate_audit is append-only. That is
-		// the cost of writing the root before the CR (see above), and it is as
-		// small as that order allows: resolveChildName's uncached read is the
-		// last thing before the write, and reconciles of this controller are
-		// serialized, so no other delegation can create a child in between.
-		// Only a session created outside this controller, under exactly this
-		// name, during the plan-root write and the sweep, reaches this branch.
+		// Nothing has been written for the child yet at this point: the plan
+		// root and the tuple sweep come only after this check, so refusing
+		// leaves the other session exactly as it was.
 		_, conflict, err := r.childAt(ctx, &sr, child.Name)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -1110,6 +1069,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				fmt.Sprintf("creating the child session was rejected: %s", err))
 		}
 		return ctrl.Result{}, fmt.Errorf("create child session: %w", err)
+	}
+	// The child exists and is this request's own: created just now, or
+	// confirmed above as controlled by sr. Only now is anything written for
+	// it (finishHeldChild's doc says why), and only while it is still held.
+	if err := r.finishHeldChild(ctx, &sr, parent, child, created); err != nil {
+		return ctrl.Result{}, err
 	}
 	// The `agent` Channel a conversational child talks over. nil for
 	// single_turn, which stays headless (buildAgentChannel's doc).
@@ -1195,31 +1160,85 @@ type SlotSweeper interface {
 	DeleteDataSlotGrants(ctx context.Context, ns, name string) error
 }
 
-// sweepAbsentChild sweeps the child's name when the child does not exist yet,
-// reporting whether it swept. An existing child — an AlreadyExists retry — is
-// never swept: it may already hold the grants this controller wrote for it.
-// Read uncached when an APIReader is wired, so a lagging cache cannot report a
-// live child absent.
-func (r *Reconciler) sweepAbsentChild(ctx context.Context, child *v1.AgentSession) (bool, error) {
-	reader := client.Reader(r.Client)
-	if r.APIReader != nil {
-		reader = r.APIReader
+// childStartHold is the operator start hold a child of sr carries from its
+// create until finishHeldChild has written what its runner reads at startup.
+// Keyed by the request's UID, so only this request treats a held child as its
+// own.
+func childStartHold(sr *v1.SubagentRequest) string {
+	return v1.OperatorStartHoldFor("SubagentRequest", sr.UID)
+}
+
+// finishHeldChild does, for a child that is still held from starting, what has
+// to be in place before its runner boots, and then releases it:
+//
+//   - sweeps the child's name of a dead predecessor's slot and data-slot
+//     tuples (slot tuples are keyed by name, not UID). The child is created
+//     with the AgentSession finalizer pre-stamped when a SlotSweeper is wired,
+//     so its own first reconcile skips the admission sweep and this one is
+//     the sweep.
+//   - writes the child's plan-gate root: its PORTION of the parent's plan (the
+//     phase the parent was in when it delegated), projected to the child's
+//     scope. The child's runner reads its plan-gate log ONCE at startup, and a
+//     plan-gated child with no root fails every permissioned call with
+//     "requires an approved plan" and cannot recover (a child has no
+//     update_plan). NOT fatal: a missing root fails the child's gate CLOSED,
+//     the safe direction; logged, never swallowed.
+//
+// Both happen only after the create, because before it the child's name is
+// not yet proven to be this request's: the memory scope and the tuples are
+// keyed by name, an unrelated session can take the name between any check and
+// the create, and plan_gate_audit is append-only. The hold is what makes the
+// write-after-create order safe: it keeps the child's runner from starting
+// until the root is in, and only the operator can set it, so a child held for
+// this request is one this request created.
+//
+// A child that is not held for this request is left alone: one released on an
+// earlier pass (its root is in, its runner may be running, and sweeping it
+// would strip grants this controller already wrote), or one an operator on an
+// older release created, which wrote both before its create. Every step is
+// idempotent, so a pass interrupted between the create and the release is
+// finished by the next reconcile. created reports whether this pass made the
+// child; the read that decides the rest is skipped for it.
+func (r *Reconciler) finishHeldChild(ctx context.Context, sr *v1.SubagentRequest, parent, child *v1.AgentSession, created bool) error {
+	current := child
+	if !created {
+		var live v1.AgentSession
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(child), &live); err != nil {
+			return fmt.Errorf("subagentrequest: read child %s/%s: %w", child.Namespace, child.Name, err)
+		}
+		current = &live
 	}
-	var existing v1.AgentSession
-	err := reader.Get(ctx, client.ObjectKeyFromObject(child), &existing)
-	if err == nil {
-		return false, nil
+	if !v1.HeldBy(current, childStartHold(sr)) {
+		return nil
 	}
-	if !apierrors.IsNotFound(err) {
-		return false, fmt.Errorf("subagentrequest: check child %s/%s before sweep: %w", child.Namespace, child.Name, err)
+	if r.SlotSweeper != nil {
+		// Fail closed: releasing the child over a predecessor's unswept
+		// authority is the leak the sweep exists to prevent. Retried.
+		if err := r.SlotSweeper.DeleteSlotGrants(ctx, current.Namespace, current.Name); err != nil {
+			return fmt.Errorf("subagentrequest: sweep stale slot tuples for child %s/%s: %w", current.Namespace, current.Name, err)
+		}
+		if err := r.SlotSweeper.DeleteDataSlotGrants(ctx, current.Namespace, current.Name); err != nil {
+			return fmt.Errorf("subagentrequest: sweep stale data-slot grants for child %s/%s: %w", current.Namespace, current.Name, err)
+		}
 	}
-	if err := r.SlotSweeper.DeleteSlotGrants(ctx, child.Namespace, child.Name); err != nil {
-		return false, fmt.Errorf("subagentrequest: sweep stale slot tuples for child %s/%s: %w", child.Namespace, child.Name, err)
+	if r.DeriveChildPlanRoot != nil {
+		if err := r.DeriveChildPlanRoot(ctx,
+			authz.SessionRef{Namespace: parent.Namespace, Name: parent.Name},
+			authz.SessionRef{Namespace: current.Namespace, Name: current.Name}); err != nil {
+			log.FromContext(ctx).Info("subagentrequest: derive child plan-gate root failed; "+
+				"the child starts without an inherited ceiling and its gate fails closed until it re-plans",
+				"parent", parent.Namespace+"/"+parent.Name, "child", current.Namespace+"/"+current.Name,
+				"err", err.Error())
+		}
 	}
-	if err := r.SlotSweeper.DeleteDataSlotGrants(ctx, child.Namespace, child.Name); err != nil {
-		return false, fmt.Errorf("subagentrequest: sweep stale data-slot grants for child %s/%s: %w", child.Namespace, child.Name, err)
+	// Released last, so a hold still present always means the steps above may
+	// be incomplete.
+	base := current.DeepCopy()
+	delete(current.Annotations, v1.AnnotationOperatorStartHold)
+	if err := r.Patch(ctx, current, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("subagentrequest: release child %s/%s: %w", current.Namespace, current.Name, err)
 	}
-	return true, nil
+	return nil
 }
 
 func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSession, name string) *v1.AgentSession {
@@ -1318,7 +1337,8 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 			// child MUST act as the same human (CheckMonotonicIdentity), and the
 			// owner resolver reads this annotation to decide ownership; deriving
 			// it any other way would let the two disagree.
-			Annotations: startedByAnnotations(parent),
+			Annotations: childAnnotations(sr, parent),
+			Finalizers:  childFinalizers(r.SlotSweeper != nil),
 			// Owner-ref to the REQUEST, not the parent session: the request is
 			// what this child answers, and GC'ing the child with the request
 			// keeps the lifetimes aligned.
@@ -1381,23 +1401,22 @@ func attendedChildBinding(rb *v1.ChannelBinding, subjectPrefix string) *v1.Chann
 // having its child refused.
 func childName(sr *v1.SubagentRequest) string { return v1.DelegatedChildName(sr.Name) }
 
-// controlledByRequest reports whether sr is obj's controller: the owner
-// reference buildChild puts on every child, matched on kind, name and UID.
-// The name is compared as well as the UID so an owner with no UID (a
-// request object built without one) can never match a different request.
-func controlledByRequest(obj metav1.Object, sr *v1.SubagentRequest) bool {
-	owner := metav1.GetControllerOf(obj)
-	return owner != nil &&
-		owner.APIVersion == v1.SchemeGroupVersion.String() &&
-		owner.Kind == "SubagentRequest" &&
-		owner.Name == sr.Name &&
-		owner.UID == sr.UID
+// createdByRequest reports whether the operator created obj as sr's child,
+// per the durable mark buildChild stamps on it (v1.AnnotationOperatorCreatedBy,
+// keyed by sr's UID). Only the operator can write that mark, which is what
+// makes it proof: the controller owner reference buildChild also sets is
+// written by whoever creates a session, so anyone able to create one could
+// point it at sr. A child created before the mark existed has none, and is
+// not taken for sr's.
+func createdByRequest(obj *v1.AgentSession, sr *v1.SubagentRequest) bool {
+	return v1.CreatedBy(obj, childStartHold(sr))
 }
 
 // childAt reads the session named name, uncached when an APIReader is wired.
-// It reports whether one exists that sr controls, and, when one exists that
-// sr does NOT control, a description of who does (conflict); both are zero
-// when no session has the name.
+// It reports whether one exists that the operator created for sr
+// (createdByRequest), and, when one exists that it did not, a description of
+// the session's claimed controller (conflict); both are zero when no session
+// has the name.
 func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name string) (owned bool, conflict string, err error) {
 	var existing v1.AgentSession
 	switch err := r.reader().Get(ctx, types.NamespacedName{Namespace: sr.Namespace, Name: name}, &existing); {
@@ -1406,11 +1425,11 @@ func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name s
 	case err != nil:
 		return false, "", fmt.Errorf("look up child session %s/%s: %w", sr.Namespace, name, err)
 	}
-	if controlledByRequest(&existing, sr) {
+	if createdByRequest(&existing, sr) {
 		return true, "", nil
 	}
 	if owner := metav1.GetControllerOf(&existing); owner != nil {
-		return false, owner.Kind + " " + owner.Name, nil
+		return false, owner.Kind + " " + owner.Name + ", not created by the operator for this request", nil
 	}
 	return false, "no controller", nil
 }
@@ -1424,27 +1443,31 @@ func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name s
 //
 //   - A request named by a runner on an older release can be long enough that
 //     an operator on that release created "<request>-child" past today's
-//     session-name limit, then failed before recording it in ChildRef. That
-//     child is resumed under its own name when sr controls it, rather than a
-//     second child being created under the shortened one. It MUST NOT be
-//     re-Created: the apiserver validates a Create before it looks for an
-//     existing object, so the CRD's name limit makes that Create Invalid,
-//     never AlreadyExists, and Reconcile would fail the request whose child
-//     is already running.
+//     session-name limit, then failed before recording it in ChildRef. Such a
+//     child predates the operator's creator mark, so nothing proves it is
+//     sr's: its owner reference is written by whoever creates a session.
+//     Adopting it would write lineage, data-slot grants and ChildRef for a
+//     session that may be anyone's, and creating a second child beside it
+//     would leave two. So any session under that name refuses the request
+//     (conflict), which the parent sees as a failed delegation it can retry.
 //   - The shortened name (v1.DelegatedChildName) is a prefix and a hash, which
 //     can be the plain child name of a different, shorter request. A session
-//     already under the name that sr does not control is never adopted: the
-//     returned conflict names its controller, and the request is refused
-//     before anything (plan root, lineage, ChildRef) is written for it.
+//     already under the name that the operator did not create for sr is never
+//     adopted: the returned conflict names its claimed controller, and the
+//     request is refused before anything (plan root, lineage, ChildRef) is
+//     written for it.
 func (r *Reconciler) resolveChildName(ctx context.Context, sr *v1.SubagentRequest) (name string, exists bool, conflict string, err error) {
 	name = childName(sr)
 	if legacy := sr.Name + v1.DelegatedChildNameSuffix; legacy != name {
-		owned, _, err := r.childAt(ctx, sr, legacy)
+		owned, conflict, err := r.childAt(ctx, sr, legacy)
 		if err != nil {
 			return "", false, "", err
 		}
-		if owned {
-			return legacy, true, "", nil
+		if owned || conflict != "" {
+			// owned cannot happen for a name past today's limit (the operator
+			// now creates only the shortened one), but is refused the same way
+			// rather than resumed, since resuming would re-Create an Invalid name.
+			return legacy, false, "a child created under the full name before this release, which cannot be verified as this request's", nil
 		}
 	}
 	if exists, conflict, err = r.childAt(ctx, sr, name); err != nil {
@@ -2429,6 +2452,37 @@ func isTerminalAgentSessionPhase(phase string) bool {
 // copied together or not at all. A cron/service parent has none, and a
 // child of one correctly gets none either: agentsession#started_by is
 // user-only in the schema.
+// childAnnotations is the annotation set a delegated child is created with:
+// its parent's starter, carried verbatim (startedByAnnotations), the operator
+// start hold that keeps its runner from booting until finishHeldChild has
+// written its plan-gate root, and the operator's durable mark that this
+// request created it.
+func childAnnotations(sr *v1.SubagentRequest, parent *v1.AgentSession) map[string]string {
+	out := startedByAnnotations(parent)
+	if out == nil {
+		out = map[string]string{}
+	}
+	out[v1.AnnotationOperatorStartHold] = childStartHold(sr)
+	// Kept after the hold is released: the durable proof that this request
+	// created the child, which adoption, lineage, data slots and childRef all
+	// require (createdByRequest).
+	out[v1.AnnotationOperatorCreatedBy] = childStartHold(sr)
+	return out
+}
+
+// childFinalizers is the finalizer a delegated child is created with. When
+// this controller sweeps the child's name itself (finishHeldChild, while the
+// child is held), the AgentSession finalizer is pre-stamped so the child's own
+// first reconcile skips the admission sweep, which would otherwise run again
+// after this controller had started writing the child's grants. Only the
+// operator may create a session that way (the finalizer admission policy).
+func childFinalizers(controllerSweeps bool) []string {
+	if !controllerSweeps {
+		return nil
+	}
+	return []string{v1.FinalizerAgentSession}
+}
+
 func startedByAnnotations(parent *v1.AgentSession) map[string]string {
 	out := map[string]string{}
 	for _, k := range []string{

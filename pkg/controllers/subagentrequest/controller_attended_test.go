@@ -299,12 +299,14 @@ func TestReconcile_AttendedMode_RetryAfterStatusWriteFailureDoesNotDenyItself(t 
 	ownChild := &v1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "ns", Name: "req-retryatt-child",
-			// Every child the controller creates is controlled by its request;
-			// that owner reference, not the name, is how a retry recognises it.
+			// Every child the controller creates carries the operator's creator
+			// mark for its request (and is controlled by it); the mark, not the
+			// name or the owner reference, is how a retry recognises it.
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: v1.SchemeGroupVersion.String(), Kind: "SubagentRequest",
 				Name: "req-retryatt", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 			}},
+			Annotations: map[string]string{v1.AnnotationOperatorCreatedBy: v1.OperatorStartHoldFor("SubagentRequest", "")},
 			Labels: map[string]string{
 				v1.LabelDelegationRoot:          "demo-root",
 				v1.LabelAttendedParentNamespace: "ns",

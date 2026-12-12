@@ -1275,11 +1275,13 @@ func enforceSessionNameCapOnCreate(t *testing.T, r *Reconciler) {
 // A shortened child name (an older runner's long request) is itself the plain
 // child name of a shorter request, so a session already under the name is
 // not proof that it is this request's child. The controller adopts it only
-// when this request is its controller owner: a child another request owns is
+// when the operator's creator mark names this request: a session another
+// request owns, or one merely claiming this request as its controller, is
 // never linked, lineaged, given a plan root or rolled back, and the request
-// is refused saying why. The request's own child (a retry after a failed
-// status write), and one an older operator created under the full
-// "<request>-child" before the limit was lowered, are adopted as before.
+// is refused saying why. The request's own marked child (a retry after a
+// failed status write) is adopted. One an older operator created under the
+// full "<request>-child" before the mark existed cannot be proven this
+// request's and is refused rather than adopted or duplicated.
 func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 	longRequest := "subreq-" + strings.Repeat("p", 44) + "-ab12c"      // 57 bytes, an older runner's
 	shortRequest := "subreq-pppppppppppppppppppppppppppppppp-31d2d8f7" // 48 bytes, a current one
@@ -1291,9 +1293,13 @@ func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 			Name: name, UID: uid, Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 		}}
 	}
-	existingChild := func(name string, owners []metav1.OwnerReference) *v1.AgentSession {
+	existingChild := func(name string, owners []metav1.OwnerReference, createdFor string) *v1.AgentSession {
+		var annotations map[string]string
+		if createdFor != "" {
+			annotations = map[string]string{v1.AnnotationOperatorCreatedBy: createdFor}
+		}
 		return &v1.AgentSession{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, OwnerReferences: owners},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, OwnerReferences: owners, Annotations: annotations},
 			Spec: v1.AgentSessionSpec{Class: "demo-coder", Parent: &v1.NamespacedRef{Namespace: "ns", Name: "victim-parent"},
 				Prompt: v1.PromptSource{Inline: "the victim's task"}},
 			Status: v1.AgentSessionStatus{Phase: v1.AgentSessionPhaseRunning},
@@ -1305,22 +1311,31 @@ func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 		wantChild string // "" when the request must be refused
 	}{
 		{
-			name:     "child name held by a session another request controls: refused, nothing linked",
-			existing: existingChild(shortRequest+"-child", controlledBy(shortRequest, "uid-victim")),
+			name: "child name held by a session another request controls: refused, nothing linked",
+			existing: existingChild(shortRequest+"-child", controlledBy(shortRequest, "uid-victim"),
+				v1.OperatorStartHoldFor("SubagentRequest", "uid-victim")),
 		},
 		{
 			name:     "child name held by a session with no controller: refused, nothing linked",
-			existing: existingChild(shortRequest+"-child", nil),
+			existing: existingChild(shortRequest+"-child", nil, ""),
 		},
 		{
-			name:      "the request's own child from an earlier pass: adopted",
-			existing:  existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, "")),
+			// The owner reference is written by whoever creates a session, so a
+			// session pointing it at this request proves nothing.
+			name:     "session forging this request as its controller, no creator mark: refused, nothing linked",
+			existing: existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, ""), ""),
+		},
+		{
+			name: "the request's own child from an earlier pass, carrying its creator mark: adopted",
+			existing: existingChild(v1.DelegatedChildName(longRequest), controlledBy(longRequest, ""),
+				v1.OperatorStartHoldFor("SubagentRequest", "")),
 			wantChild: v1.DelegatedChildName(longRequest),
 		},
 		{
-			name:      "its own child an older operator created under the full <request>-child: resumed, not duplicated",
-			existing:  existingChild(longRequest+"-child", controlledBy(longRequest, "")),
-			wantChild: longRequest + "-child",
+			// Created before the creator mark existed: nothing proves it is this
+			// request's, so it is neither adopted nor duplicated.
+			name:     "a child an older operator created under the full <request>-child: refused, not adopted or duplicated",
+			existing: existingChild(longRequest+"-child", controlledBy(longRequest, ""), ""),
 		},
 	}
 	for _, tc := range cases {
@@ -1370,4 +1385,125 @@ func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 			assert.Len(t, sessions.Items, 2, "the parent and the one child; no second child")
 		})
 	}
+}
+
+// A session can take the delegated child's name between the controller's
+// check and its create. Injected here at the create itself, the last moment it
+// can happen: the create then finds the name taken by a session another
+// request controls. The request is refused, and nothing has been done to that
+// session: no plan-gate root written into its memory scope (append-only, so
+// it could never be taken back), none of its tuples swept, no lineage, and no
+// childRef. The writes come only after the create, for a child held for this
+// request, and this one never was.
+func TestReconcile_SessionTakingTheChildNameBeforeTheCreateGetsNoWrites(t *testing.T) {
+	const req = "req-race"
+	childNameFor := v1.DelegatedChildName(req)
+	sch := newScheme(t)
+	base := fake.NewClientBuilder().WithScheme(sch).
+		WithObjects(
+			parentClass(t, "demo-lead", "demo-coder"),
+			childClass(t, "demo-coder"),
+			parentSession(t, "demo-parent", "demo-lead"),
+			request(t, req, "demo-parent", "demo-coder"),
+		).
+		WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).Build()
+	injected := false
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if s, ok := obj.(*v1.AgentSession); ok && s.Name == childNameFor && !injected {
+				injected = true
+				intruder := &v1.AgentSession{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: childNameFor, OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1.SchemeGroupVersion.String(), Kind: "SubagentRequest",
+						Name: "someone-elses-request", UID: "uid-other", Controller: ptr.To(true),
+					}}},
+					Spec: v1.AgentSessionSpec{Class: "demo-coder", Prompt: v1.PromptSource{Inline: "not yours"}},
+				}
+				require.NoError(t, cl.Create(ctx, intruder))
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	fa := &fakeAuthz{}
+	sw := &recordingSweeper{}
+	var roots []string
+	r := &Reconciler{Client: c, Scheme: sch, Authz: fa, MaxDelegationDepth: 3, SlotSweeper: sw,
+		DeriveChildPlanRoot: func(_ context.Context, _, child authz.SessionRef) error {
+			roots = append(roots, child.Name)
+			return nil
+		}}
+
+	reconcileOnce(t, r, req)
+
+	require.True(t, injected, "the intruder must have been injected at the create")
+	var got v1.SubagentRequest
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: req}, &got))
+	assert.Equal(t, v1.SubagentRequestPhaseFailed, got.Status.Phase)
+	assert.Equal(t, "ChildNameConflict", got.Status.FailureReason)
+	assert.Nil(t, got.Status.ChildRef)
+	assert.Empty(t, roots, "no plan-gate root may be written into the intruder's scope")
+	assert.Empty(t, sw.calls, "none of the intruder's tuples may be swept")
+	assert.Empty(t, fa.lineageWrites, "no lineage may be written for the intruder")
+	var intruder v1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: childNameFor}, &intruder))
+	assert.Equal(t, "not yours", intruder.Spec.Prompt.Inline, "the intruder is left as it was")
+}
+
+// A crash between the child's create and its release leaves the child held,
+// so its runner has not started. The next reconcile of the request (its
+// childRef is still empty) finds its own held child, finishes the steps (all
+// idempotent) and releases it; nothing is stranded. Simulated by failing the
+// release patch once.
+func TestReconcile_CrashBetweenChildCreateAndReleaseIsFinishedNextTime(t *testing.T) {
+	const req = "req-crash"
+	childNameFor := v1.DelegatedChildName(req)
+	sch := newScheme(t)
+	base := fake.NewClientBuilder().WithScheme(sch).
+		WithObjects(
+			parentClass(t, "demo-lead", "demo-coder"),
+			childClass(t, "demo-coder"),
+			parentSession(t, "demo-parent", "demo-lead"),
+			request(t, req, "demo-parent", "demo-coder"),
+		).
+		WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).Build()
+	failRelease := true
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if s, ok := obj.(*v1.AgentSession); ok && s.Name == childNameFor && failRelease {
+				if _, held := v1.OperatorStartHold(s); !held {
+					failRelease = false
+					return errors.New("operator crashed")
+				}
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	fa := &fakeAuthz{}
+	var roots []string
+	r := &Reconciler{Client: c, Scheme: sch, Authz: fa, MaxDelegationDepth: 3, SlotSweeper: &recordingSweeper{},
+		DeriveChildPlanRoot: func(_ context.Context, _, child authz.SessionRef) error {
+			roots = append(roots, child.Name)
+			return nil
+		}}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: req}})
+	require.Error(t, err, "the first pass dies at the release")
+	var child v1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: childNameFor}, &child))
+	_, held := v1.OperatorStartHold(&child)
+	require.True(t, held, "the child is left held, so its runner has not started")
+	assert.Contains(t, child.Finalizers, v1.FinalizerAgentSession, "pre-stamped: this controller owns the child's sweep")
+
+	reconcileOnce(t, r, req)
+
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: childNameFor}, &child))
+	_, held = v1.OperatorStartHold(&child)
+	assert.False(t, held, "the child is released on the next pass")
+	var got v1.SubagentRequest
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: req}, &got))
+	assert.Equal(t, v1.SubagentRequestPhaseRunning, got.Status.Phase)
+	require.NotNil(t, got.Status.ChildRef)
+	assert.Equal(t, childNameFor, got.Status.ChildRef.Name)
+	assert.Equal(t, []string{childNameFor, childNameFor}, roots, "the plan root is written on both passes (it is idempotent)")
+	assert.Len(t, fa.lineageWrites, 1, "lineage is written once the child is released")
 }

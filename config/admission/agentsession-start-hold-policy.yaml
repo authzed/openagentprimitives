@@ -1,0 +1,86 @@
+# Only the operator may set, change or remove the operator start hold and the
+# operator creator mark on an AgentSession.
+#
+# Why this exists. The operator stamps two annotations on the CREATE of a
+# session it builds from another object (a delegated child, a restart,
+# continuation or takeover child), both naming that object by kind and UID:
+#   - agentprimitives.authzed.com/operator-start-hold, which withholds the
+#     session's runner until the operator has written the child's memory (its
+#     plan-gate root, the copied transcript, lineage) and swept its stale
+#     tuples, and is then removed;
+#   - agentprimitives.authzed.com/operator-created-by, which stays for good.
+# The operator writes the child's memory only for a session carrying its own
+# hold, and confers anything on a child or links it to its creator (lineage,
+# data slots, the parent's permissions and supersededBy) only for a session
+# carrying its own creator mark. Those writes are keyed by the session's name,
+# the memory kinds involved are append-only, and the grants are permissions,
+# so doing any of it for a session the operator did not make could hand that
+# session another's memory or authority for good.
+#
+# That proof holds only if nobody else can write the annotations. Anyone able
+# to create an AgentSession could otherwise create one carrying a forged hold
+# or mark under a name the operator is about to use, and receive what the
+# operator writes or grants; and anyone able to update one could release a
+# hold early (its runner would boot before its memory is seeded), hold a
+# session that was never the operator's to hold, or move a mark. So a CREATE
+# carrying either annotation, and an UPDATE that adds, changes or removes
+# either, is refused unless the caller is the operator's service account.
+# Every write that leaves both as they were is not evaluated at all
+# (matchConditions).
+#
+# A ValidatingAdmissionPolicy and not a webhook, for the reason the finalizer
+# policy beside this one gives: it runs inside the apiserver and fails closed
+# without making every AgentSession write depend on the operator pod.
+#
+# The service-account name is spelled out because CEL cannot read kustomize's
+# namespace. It must match config/manager/serviceaccount.yaml.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["agentprimitives.authzed.com"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        # The main resource only. A status write cannot change
+        # metadata.annotations, so agentsessions/status is not matched.
+        resources: ["agentsessions"]
+  matchConditions:
+    # True only for a write that touches the hold: present on a CREATE, or
+    # different between the old and new object on an UPDATE (added, changed or
+    # removed). oldObject is null on CREATE, so the operation is tested first.
+    - name: touches-operator-start-hold-or-creator-mark
+      # For each of the two annotations: on a CREATE, present; on an UPDATE,
+      # present on one side only (added or removed), or present on both with
+      # different values (changed). The value comparison runs only when the
+      # presence comparison is false, i.e. when presence is equal.
+      expression: >-
+        ['agentprimitives.authzed.com/operator-start-hold',
+        'agentprimitives.authzed.com/operator-created-by'].exists(k,
+        request.operation == 'CREATE' ?
+        (has(object.metadata.annotations) && k in object.metadata.annotations) :
+        ((has(object.metadata.annotations) && k in object.metadata.annotations) !=
+        (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations) ||
+        (has(object.metadata.annotations) && k in object.metadata.annotations &&
+        object.metadata.annotations[k] != oldObject.metadata.annotations[k])))
+  validations:
+    - expression: >-
+        request.userInfo.username ==
+        'system:serviceaccount:agentprimitives-system:spicebox-operator'
+      reason: Forbidden
+      messageExpression: >-
+        'only the agentprimitives operator may set, change or remove the
+        agentprimitives.authzed.com/operator-start-hold and
+        agentprimitives.authzed.com/operator-created-by annotations; '
+        + request.userInfo.username + ' may not.'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-start-hold.agentprimitives.authzed.com
+  validationActions: ["Deny"]

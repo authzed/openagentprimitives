@@ -19,11 +19,12 @@ import (
 // (Loop.PlanGateRecords). A plan-gated child with no root there fails EVERY
 // permissioned call with "requires an approved plan before any" and cannot
 // recover — it has no update_plan to declare one. So the caller writes this
-// BEFORE the child AgentSession CR exists: the runner starts only once the CR
-// appears, and writing to a memory scope is keyed by the id string, not gated on
-// a live object, so the root is guaranteed present by the time anything reads it.
-// A write racing the runner AFTER create loses — the child reads an empty log
-// and fails every permissioned call. The plangate-child-amends-its-own-ceiling
+// while the child's runner is still withheld: the child AgentSession is created
+// carrying the operator start hold (v1alpha1.AnnotationOperatorStartHold), this
+// is written, and only then is the hold released. Writing BEFORE the create is
+// not an option, because a memory scope is keyed by the session name alone and
+// a session other than the child can hold that name by then; writing after a
+// create with no hold loses the race with the runner. The plangate-child-amends-its-own-ceiling
 // bundle exercises a child running under, and then WIDENING (via an approved
 // plan_amendment), that inherited root, so it stands on the root being present
 // before the runner starts.
