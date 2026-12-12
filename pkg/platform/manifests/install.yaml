@@ -31635,11 +31635,53 @@ spec:
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConditions:
+  - expression: 'request.operation == ''CREATE'' ? (has(object.metadata.annotations)
+      && ''agentprimitives.authzed.com/operator-start-hold'' in object.metadata.annotations)
+      : ((has(object.metadata.annotations) && ''agentprimitives.authzed.com/operator-start-hold''
+      in object.metadata.annotations) != (has(oldObject.metadata.annotations) && ''agentprimitives.authzed.com/operator-start-hold''
+      in oldObject.metadata.annotations) || (has(object.metadata.annotations) && ''agentprimitives.authzed.com/operator-start-hold''
+      in object.metadata.annotations && object.metadata.annotations[''agentprimitives.authzed.com/operator-start-hold'']
+      != oldObject.metadata.annotations[''agentprimitives.authzed.com/operator-start-hold'']))'
+    name: touches-operator-start-hold
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - agentprimitives.authzed.com
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - agentsessions
+  validations:
+  - expression: request.userInfo.username == 'system:serviceaccount:agentprimitives-system:spicebox-operator'
+    messageExpression: '''only the agentprimitives operator may set, change or remove
+      the agentprimitives.authzed.com/operator-start-hold annotation; '' + request.userInfo.username
+      + '' may not.'''
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentsession-finalizer.agentprimitives.authzed.com
 spec:
   policyName: agentsession-finalizer.agentprimitives.authzed.com
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-start-hold.agentprimitives.authzed.com
   validationActions:
   - Deny
 ---

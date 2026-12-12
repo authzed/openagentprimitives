@@ -188,7 +188,7 @@ func TestCopyMemoryPrefix_CopiesTurnsAndWritesInbox(t *testing.T) {
 		Content: []memorypkg.ContentBlock{{Type: "text", Text: "skipped"}},
 	}))
 
-	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, parent, child, 3, "edited", plangate.ForkInherit))
+	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, parent, child, 3, "edited", time.Time{}, plangate.ForkInherit))
 
 	got, err := turn.NewAppender(mem, child).ReadAll(ctx)
 	require.NoError(t, err)
@@ -527,7 +527,7 @@ func TestCopyMemoryPrefix_NegativeCutSeedsOnlyNewMessage(t *testing.T) {
 		}))
 	}
 
-	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, -1, "bobs fresh message", plangate.ForkInherit))
+	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, -1, "bobs fresh message", time.Time{}, plangate.ForkInherit))
 
 	childTurns, err := turn.ReadAll(ctx, mem, dst)
 	require.NoError(t, err)
@@ -1856,7 +1856,7 @@ func TestCopyMemoryPrefix_planGateRecordsAreDerivedNotCopied(t *testing.T) {
 	}
 	require.Len(t, planGateRootFor(t, mem, src), 3)
 
-	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, 5, "next", plangate.ForkInherit))
+	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, 5, "next", time.Time{}, plangate.ForkInherit))
 
 	child := planGateRootFor(t, mem, dst)
 	require.Len(t, child, 1, "the child starts from exactly one derived root, not copies")
@@ -1881,7 +1881,7 @@ func TestCopyMemoryPrefix_takeoverInheritsNoPlanGateAuthority(t *testing.T) {
 		Ceiling: []string{"perm:write:tracker_issue"}, Mode: "logging",
 	}))
 
-	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, 5, "mine now", plangate.ForkTakeover))
+	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, 5, "mine now", time.Time{}, plangate.ForkTakeover))
 
 	child := planGateRootFor(t, mem, dst)
 	require.Len(t, child, 1)
@@ -1896,7 +1896,7 @@ func TestCopyMemoryPrefix_noPlanGateHistoryWritesNoRoot(t *testing.T) {
 	src := memorypkg.Scope{Kind: "session", ID: "ns/parent"}
 	dst := memorypkg.Scope{Kind: "session", ID: "ns/child"}
 
-	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, -1, "hello", plangate.ForkInherit))
+	require.NoError(t, agentsession.CopyMemoryPrefix(ctx, mem, src, dst, -1, "hello", time.Time{}, plangate.ForkInherit))
 
 	assert.Empty(t, planGateRootFor(t, mem, dst),
 		"a session that never used the gate must fork exactly as it did before")

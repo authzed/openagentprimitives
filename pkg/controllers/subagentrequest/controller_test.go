@@ -1371,3 +1371,124 @@ func TestReconcile_ChildNameHeldByAnotherRequestIsNotAdopted(t *testing.T) {
 		})
 	}
 }
+
+// A session can take the delegated child's name between the controller's
+// check and its create. Injected here at the create itself, the last moment it
+// can happen: the create then finds the name taken by a session another
+// request controls. The request is refused, and nothing has been done to that
+// session: no plan-gate root written into its memory scope (append-only, so
+// it could never be taken back), none of its tuples swept, no lineage, and no
+// childRef. The writes come only after the create, for a child held for this
+// request, and this one never was.
+func TestReconcile_SessionTakingTheChildNameBeforeTheCreateGetsNoWrites(t *testing.T) {
+	const req = "req-race"
+	childNameFor := v1.DelegatedChildName(req)
+	sch := newScheme(t)
+	base := fake.NewClientBuilder().WithScheme(sch).
+		WithObjects(
+			parentClass(t, "demo-lead", "demo-coder"),
+			childClass(t, "demo-coder"),
+			parentSession(t, "demo-parent", "demo-lead"),
+			request(t, req, "demo-parent", "demo-coder"),
+		).
+		WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).Build()
+	injected := false
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if s, ok := obj.(*v1.AgentSession); ok && s.Name == childNameFor && !injected {
+				injected = true
+				intruder := &v1.AgentSession{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: childNameFor, OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1.SchemeGroupVersion.String(), Kind: "SubagentRequest",
+						Name: "someone-elses-request", UID: "uid-other", Controller: ptr.To(true),
+					}}},
+					Spec: v1.AgentSessionSpec{Class: "demo-coder", Prompt: v1.PromptSource{Inline: "not yours"}},
+				}
+				require.NoError(t, cl.Create(ctx, intruder))
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	fa := &fakeAuthz{}
+	sw := &recordingSweeper{}
+	var roots []string
+	r := &Reconciler{Client: c, Scheme: sch, Authz: fa, MaxDelegationDepth: 3, SlotSweeper: sw,
+		DeriveChildPlanRoot: func(_ context.Context, _, child authz.SessionRef) error {
+			roots = append(roots, child.Name)
+			return nil
+		}}
+
+	reconcileOnce(t, r, req)
+
+	require.True(t, injected, "the intruder must have been injected at the create")
+	var got v1.SubagentRequest
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: req}, &got))
+	assert.Equal(t, v1.SubagentRequestPhaseFailed, got.Status.Phase)
+	assert.Equal(t, "ChildNameConflict", got.Status.FailureReason)
+	assert.Nil(t, got.Status.ChildRef)
+	assert.Empty(t, roots, "no plan-gate root may be written into the intruder's scope")
+	assert.Empty(t, sw.calls, "none of the intruder's tuples may be swept")
+	assert.Empty(t, fa.lineageWrites, "no lineage may be written for the intruder")
+	var intruder v1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: childNameFor}, &intruder))
+	assert.Equal(t, "not yours", intruder.Spec.Prompt.Inline, "the intruder is left as it was")
+}
+
+// A crash between the child's create and its release leaves the child held,
+// so its runner has not started. The next reconcile of the request (its
+// childRef is still empty) finds its own held child, finishes the steps (all
+// idempotent) and releases it; nothing is stranded. Simulated by failing the
+// release patch once.
+func TestReconcile_CrashBetweenChildCreateAndReleaseIsFinishedNextTime(t *testing.T) {
+	const req = "req-crash"
+	childNameFor := v1.DelegatedChildName(req)
+	sch := newScheme(t)
+	base := fake.NewClientBuilder().WithScheme(sch).
+		WithObjects(
+			parentClass(t, "demo-lead", "demo-coder"),
+			childClass(t, "demo-coder"),
+			parentSession(t, "demo-parent", "demo-lead"),
+			request(t, req, "demo-parent", "demo-coder"),
+		).
+		WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).Build()
+	failRelease := true
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if s, ok := obj.(*v1.AgentSession); ok && s.Name == childNameFor && failRelease {
+				if _, held := v1.OperatorStartHold(s); !held {
+					failRelease = false
+					return errors.New("operator crashed")
+				}
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	fa := &fakeAuthz{}
+	var roots []string
+	r := &Reconciler{Client: c, Scheme: sch, Authz: fa, MaxDelegationDepth: 3, SlotSweeper: &recordingSweeper{},
+		DeriveChildPlanRoot: func(_ context.Context, _, child authz.SessionRef) error {
+			roots = append(roots, child.Name)
+			return nil
+		}}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: req}})
+	require.Error(t, err, "the first pass dies at the release")
+	var child v1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: childNameFor}, &child))
+	_, held := v1.OperatorStartHold(&child)
+	require.True(t, held, "the child is left held, so its runner has not started")
+	assert.Contains(t, child.Finalizers, v1.FinalizerAgentSession, "pre-stamped: this controller owns the child's sweep")
+
+	reconcileOnce(t, r, req)
+
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: childNameFor}, &child))
+	_, held = v1.OperatorStartHold(&child)
+	assert.False(t, held, "the child is released on the next pass")
+	var got v1.SubagentRequest
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: req}, &got))
+	assert.Equal(t, v1.SubagentRequestPhaseRunning, got.Status.Phase)
+	require.NotNil(t, got.Status.ChildRef)
+	assert.Equal(t, childNameFor, got.Status.ChildRef.Name)
+	assert.Equal(t, []string{childNameFor, childNameFor}, roots, "the plan root is written on both passes (it is idempotent)")
+	assert.Len(t, fa.lineageWrites, 1, "lineage is written once the child is released")
+}

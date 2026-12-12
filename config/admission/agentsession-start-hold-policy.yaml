@@ -1,0 +1,82 @@
+# Only the operator may set, change or remove the operator start hold on an
+# AgentSession.
+#
+# Why this exists. The operator stamps the annotation
+# agentprimitives.authzed.com/operator-start-hold on the CREATE of a session it
+# builds from another object (a delegated child, a restart, continuation or
+# takeover child). While it is present the operator withholds the session's
+# runner. The operator writes the child's memory (its plan-gate root, the
+# copied transcript, lineage) and sweeps its stale tuples only AFTER that
+# create, and treats a session carrying its own hold value as proof that it
+# made the session: those writes are keyed by the session's name, and the
+# memory kinds involved are append-only, so writing them into a session the
+# operator did not make could never be undone. The hold is released once
+# they are in.
+#
+# That proof holds only if nobody else can write the annotation. Anyone able
+# to create an AgentSession could otherwise create one carrying a forged hold
+# under a name the operator is about to use, and have the operator's writes
+# land in it; and anyone able to update one could release a hold early (its
+# runner would boot before its memory is seeded) or hold a session that was
+# never the operator's to hold. So a CREATE carrying the annotation, and an
+# UPDATE that adds, changes or removes it, is refused unless the caller is the
+# operator's service account. Every write that leaves it as it was is not
+# evaluated at all (matchConditions).
+#
+# A ValidatingAdmissionPolicy and not a webhook, for the reason the finalizer
+# policy beside this one gives: it runs inside the apiserver and fails closed
+# without making every AgentSession write depend on the operator pod.
+#
+# The service-account name is spelled out because CEL cannot read kustomize's
+# namespace. It must match config/manager/serviceaccount.yaml.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["agentprimitives.authzed.com"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        # The main resource only. A status write cannot change
+        # metadata.annotations, so agentsessions/status is not matched.
+        resources: ["agentsessions"]
+  matchConditions:
+    # True only for a write that touches the hold: present on a CREATE, or
+    # different between the old and new object on an UPDATE (added, changed or
+    # removed). oldObject is null on CREATE, so the operation is tested first.
+    - name: touches-operator-start-hold
+      # On an UPDATE: present on one side only (added or removed), or present
+      # on both with different values (changed). The value comparison runs
+      # only when the first disjunct is false, i.e. when presence is equal.
+      expression: >-
+        request.operation == 'CREATE' ?
+        (has(object.metadata.annotations) &&
+        'agentprimitives.authzed.com/operator-start-hold' in object.metadata.annotations) :
+        ((has(object.metadata.annotations) &&
+        'agentprimitives.authzed.com/operator-start-hold' in object.metadata.annotations) !=
+        (has(oldObject.metadata.annotations) &&
+        'agentprimitives.authzed.com/operator-start-hold' in oldObject.metadata.annotations) ||
+        (has(object.metadata.annotations) &&
+        'agentprimitives.authzed.com/operator-start-hold' in object.metadata.annotations &&
+        object.metadata.annotations['agentprimitives.authzed.com/operator-start-hold'] !=
+        oldObject.metadata.annotations['agentprimitives.authzed.com/operator-start-hold']))
+  validations:
+    - expression: >-
+        request.userInfo.username ==
+        'system:serviceaccount:agentprimitives-system:spicebox-operator'
+      reason: Forbidden
+      messageExpression: >-
+        'only the agentprimitives operator may set, change or remove the
+        agentprimitives.authzed.com/operator-start-hold annotation; '
+        + request.userInfo.username + ' may not.'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-start-hold.agentprimitives.authzed.com
+  validationActions: ["Deny"]

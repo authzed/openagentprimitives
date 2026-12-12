@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -1021,50 +1020,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	child := r.buildChild(&sr, parent, root, childSessionName)
 
-	// The child inherits its PORTION of the parent's plan as its own plan-gate
-	// root (the phase the parent was in when it delegated), projected to the
-	// child's scope. Written BEFORE Create, deliberately: the child's runner
-	// reads its plan-gate log ONCE at startup, and it starts as soon as the
-	// child AgentSession CR exists — so a write after Create races the runner
-	// and loses, leaving a plan-gated child with no root that fails every
-	// permissioned call with "requires an approved plan" and cannot recover
-	// (a child has no update_plan). Writing to the child's memory scope before
-	// the CR exists is safe: the scope is a key, not a live object, and an
-	// orphan root from a failed Create below is never read. The func is
-	// idempotent, so an AlreadyExists retry does not append a second root.
-	// Injected (mirroring Grader) so this package keeps no fold dependency. A
-	// parent that ran no plan gate leaves the log empty and nothing is written.
-	// NOT fatal: a missing root fails the child's gate CLOSED, the safe
-	// direction; logged, never swallowed.
-	if r.DeriveChildPlanRoot != nil {
-		if err := r.DeriveChildPlanRoot(ctx,
-			authz.SessionRef{Namespace: parent.Namespace, Name: parent.Name},
-			authz.SessionRef{Namespace: child.Namespace, Name: child.Name}); err != nil {
-			log.FromContext(ctx).Info("subagentrequest: derive child plan-gate root failed; "+
-				"the child starts without an inherited ceiling and its gate fails closed until it re-plans",
-				"parent", parent.Namespace+"/"+parent.Name, "child", child.Namespace+"/"+child.Name,
-				"err", err.Error())
-		}
-	}
-
-	if r.SlotSweeper != nil {
-		swept, err := r.sweepAbsentChild(ctx, child)
-		if err != nil {
-			// Fail closed: creating the child over a predecessor's unswept
-			// authority is the leak the sweep exists to prevent. Retried.
-			return ctrl.Result{}, err
-		}
-		if swept {
-			controllerutil.AddFinalizer(child, v1.FinalizerAgentSession)
-		}
-	}
-
 	// A child sr already controls (found by resolveChildName) is resumed, not
 	// created again: for one an older operator named past today's limit, a
 	// Create is Invalid rather than AlreadyExists (resolveChildName's doc).
 	var createErr error
+	created := false
 	if !childExists {
 		createErr = r.Create(ctx, child)
+		created = createErr == nil
 	}
 	if apierrors.IsAlreadyExists(createErr) {
 		// Normally this request's own child, from a retry after a pass that
@@ -1074,14 +1037,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// the check above is adopted only if this request controls it. The
 		// read is uncached so a lagging cache cannot vouch for it.
 		//
-		// Refusing here cannot undo the plan root written above: it is already
-		// in that session's scope, and plan_gate_audit is append-only. That is
-		// the cost of writing the root before the CR (see above), and it is as
-		// small as that order allows: resolveChildName's uncached read is the
-		// last thing before the write, and reconciles of this controller are
-		// serialized, so no other delegation can create a child in between.
-		// Only a session created outside this controller, under exactly this
-		// name, during the plan-root write and the sweep, reaches this branch.
+		// Nothing has been written for the child yet at this point: the plan
+		// root and the tuple sweep come only after this check, so refusing
+		// leaves the other session exactly as it was.
 		_, conflict, err := r.childAt(ctx, &sr, child.Name)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -1110,6 +1068,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				fmt.Sprintf("creating the child session was rejected: %s", err))
 		}
 		return ctrl.Result{}, fmt.Errorf("create child session: %w", err)
+	}
+	// The child exists and is this request's own: created just now, or
+	// confirmed above as controlled by sr. Only now is anything written for
+	// it (finishHeldChild's doc says why), and only while it is still held.
+	if err := r.finishHeldChild(ctx, &sr, parent, child, created); err != nil {
+		return ctrl.Result{}, err
 	}
 	// The `agent` Channel a conversational child talks over. nil for
 	// single_turn, which stays headless (buildAgentChannel's doc).
@@ -1195,31 +1159,85 @@ type SlotSweeper interface {
 	DeleteDataSlotGrants(ctx context.Context, ns, name string) error
 }
 
-// sweepAbsentChild sweeps the child's name when the child does not exist yet,
-// reporting whether it swept. An existing child — an AlreadyExists retry — is
-// never swept: it may already hold the grants this controller wrote for it.
-// Read uncached when an APIReader is wired, so a lagging cache cannot report a
-// live child absent.
-func (r *Reconciler) sweepAbsentChild(ctx context.Context, child *v1.AgentSession) (bool, error) {
-	reader := client.Reader(r.Client)
-	if r.APIReader != nil {
-		reader = r.APIReader
+// childStartHold is the operator start hold a child of sr carries from its
+// create until finishHeldChild has written what its runner reads at startup.
+// Keyed by the request's UID, so only this request treats a held child as its
+// own.
+func childStartHold(sr *v1.SubagentRequest) string {
+	return v1.OperatorStartHoldFor("SubagentRequest", sr.UID)
+}
+
+// finishHeldChild does, for a child that is still held from starting, what has
+// to be in place before its runner boots, and then releases it:
+//
+//   - sweeps the child's name of a dead predecessor's slot and data-slot
+//     tuples (slot tuples are keyed by name, not UID). The child is created
+//     with the AgentSession finalizer pre-stamped when a SlotSweeper is wired,
+//     so its own first reconcile skips the admission sweep and this one is
+//     the sweep.
+//   - writes the child's plan-gate root: its PORTION of the parent's plan (the
+//     phase the parent was in when it delegated), projected to the child's
+//     scope. The child's runner reads its plan-gate log ONCE at startup, and a
+//     plan-gated child with no root fails every permissioned call with
+//     "requires an approved plan" and cannot recover (a child has no
+//     update_plan). NOT fatal: a missing root fails the child's gate CLOSED,
+//     the safe direction; logged, never swallowed.
+//
+// Both happen only after the create, because before it the child's name is
+// not yet proven to be this request's: the memory scope and the tuples are
+// keyed by name, an unrelated session can take the name between any check and
+// the create, and plan_gate_audit is append-only. The hold is what makes the
+// write-after-create order safe: it keeps the child's runner from starting
+// until the root is in, and only the operator can set it, so a child held for
+// this request is one this request created.
+//
+// A child that is not held for this request is left alone: one released on an
+// earlier pass (its root is in, its runner may be running, and sweeping it
+// would strip grants this controller already wrote), or one an operator on an
+// older release created, which wrote both before its create. Every step is
+// idempotent, so a pass interrupted between the create and the release is
+// finished by the next reconcile. created reports whether this pass made the
+// child; the read that decides the rest is skipped for it.
+func (r *Reconciler) finishHeldChild(ctx context.Context, sr *v1.SubagentRequest, parent, child *v1.AgentSession, created bool) error {
+	current := child
+	if !created {
+		var live v1.AgentSession
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(child), &live); err != nil {
+			return fmt.Errorf("subagentrequest: read child %s/%s: %w", child.Namespace, child.Name, err)
+		}
+		current = &live
 	}
-	var existing v1.AgentSession
-	err := reader.Get(ctx, client.ObjectKeyFromObject(child), &existing)
-	if err == nil {
-		return false, nil
+	if !v1.HeldBy(current, childStartHold(sr)) {
+		return nil
 	}
-	if !apierrors.IsNotFound(err) {
-		return false, fmt.Errorf("subagentrequest: check child %s/%s before sweep: %w", child.Namespace, child.Name, err)
+	if r.SlotSweeper != nil {
+		// Fail closed: releasing the child over a predecessor's unswept
+		// authority is the leak the sweep exists to prevent. Retried.
+		if err := r.SlotSweeper.DeleteSlotGrants(ctx, current.Namespace, current.Name); err != nil {
+			return fmt.Errorf("subagentrequest: sweep stale slot tuples for child %s/%s: %w", current.Namespace, current.Name, err)
+		}
+		if err := r.SlotSweeper.DeleteDataSlotGrants(ctx, current.Namespace, current.Name); err != nil {
+			return fmt.Errorf("subagentrequest: sweep stale data-slot grants for child %s/%s: %w", current.Namespace, current.Name, err)
+		}
 	}
-	if err := r.SlotSweeper.DeleteSlotGrants(ctx, child.Namespace, child.Name); err != nil {
-		return false, fmt.Errorf("subagentrequest: sweep stale slot tuples for child %s/%s: %w", child.Namespace, child.Name, err)
+	if r.DeriveChildPlanRoot != nil {
+		if err := r.DeriveChildPlanRoot(ctx,
+			authz.SessionRef{Namespace: parent.Namespace, Name: parent.Name},
+			authz.SessionRef{Namespace: current.Namespace, Name: current.Name}); err != nil {
+			log.FromContext(ctx).Info("subagentrequest: derive child plan-gate root failed; "+
+				"the child starts without an inherited ceiling and its gate fails closed until it re-plans",
+				"parent", parent.Namespace+"/"+parent.Name, "child", current.Namespace+"/"+current.Name,
+				"err", err.Error())
+		}
 	}
-	if err := r.SlotSweeper.DeleteDataSlotGrants(ctx, child.Namespace, child.Name); err != nil {
-		return false, fmt.Errorf("subagentrequest: sweep stale data-slot grants for child %s/%s: %w", child.Namespace, child.Name, err)
+	// Released last, so a hold still present always means the steps above may
+	// be incomplete.
+	base := current.DeepCopy()
+	delete(current.Annotations, v1.AnnotationOperatorStartHold)
+	if err := r.Patch(ctx, current, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("subagentrequest: release child %s/%s: %w", current.Namespace, current.Name, err)
 	}
-	return true, nil
+	return nil
 }
 
 func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSession, name string) *v1.AgentSession {
@@ -1318,7 +1336,8 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 			// child MUST act as the same human (CheckMonotonicIdentity), and the
 			// owner resolver reads this annotation to decide ownership; deriving
 			// it any other way would let the two disagree.
-			Annotations: startedByAnnotations(parent),
+			Annotations: childAnnotations(sr, parent),
+			Finalizers:  childFinalizers(r.SlotSweeper != nil),
 			// Owner-ref to the REQUEST, not the parent session: the request is
 			// what this child answers, and GC'ing the child with the request
 			// keeps the lifetimes aligned.
@@ -2429,6 +2448,32 @@ func isTerminalAgentSessionPhase(phase string) bool {
 // copied together or not at all. A cron/service parent has none, and a
 // child of one correctly gets none either: agentsession#started_by is
 // user-only in the schema.
+// childAnnotations is the annotation set a delegated child is created with:
+// its parent's starter, carried verbatim (startedByAnnotations), and the
+// operator start hold that keeps its runner from booting until
+// finishHeldChild has written its plan-gate root.
+func childAnnotations(sr *v1.SubagentRequest, parent *v1.AgentSession) map[string]string {
+	out := startedByAnnotations(parent)
+	if out == nil {
+		out = map[string]string{}
+	}
+	out[v1.AnnotationOperatorStartHold] = childStartHold(sr)
+	return out
+}
+
+// childFinalizers is the finalizer a delegated child is created with. When
+// this controller sweeps the child's name itself (finishHeldChild, while the
+// child is held), the AgentSession finalizer is pre-stamped so the child's own
+// first reconcile skips the admission sweep, which would otherwise run again
+// after this controller had started writing the child's grants. Only the
+// operator may create a session that way (the finalizer admission policy).
+func childFinalizers(controllerSweeps bool) []string {
+	if !controllerSweeps {
+		return nil
+	}
+	return []string{v1.FinalizerAgentSession}
+}
+
 func startedByAnnotations(parent *v1.AgentSession) map[string]string {
 	out := map[string]string{}
 	for _, k := range []string{

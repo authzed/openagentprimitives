@@ -44,25 +44,26 @@ func (noopSnap) RestoreDone(_ context.Context, _ workspace.SnapshotHandle, _ wor
 	return true, nil
 }
 
-// TestReconcileRestart_SeedsChildMemoryBeforeChildSessionExists pins the
+// TestReconcileRestart_SeedsChildMemoryBeforeReleasingTheChild pins the
 // ordering invariant that keeps the restart fork from racing the child's
-// runner.
+// runner, and from writing into a session it did not make.
 //
-// A forked child's memory must be fully seeded (parent prefix copied +
-// the edited inbox turn appended) BEFORE the child AgentSession CR is
-// created — because the CR is what lets a runner start, and a
-// zero-latency runner (the in-process e2e factory; under load, a real
-// pod) reads its memory, finds it empty, and writes its own turn-0 from
+// A forked child's memory must be fully seeded (parent prefix copied + the
+// edited inbox turn appended) before the child's runner can start, because a
+// zero-latency runner (the in-process e2e factory; under load, a real pod)
+// reads its memory, finds it empty, and writes its own turn-0 from
 // Spec.Prompt. Since `turn` is an append-only kind with deterministic IDs
-// (turn-000000-inbox), the reconciler's prefix copy then collides on that
-// ID with ErrAppendOnlyConflict and the whole fork aborts — leaving the
-// child with no inbox turn and no lineage edges (the symptom that made
-// TestRestartFromHere_FullFlow flaky).
+// (turn-000000-inbox), the reconciler's prefix copy then collides on that ID
+// with ErrAppendOnlyConflict and the whole fork aborts.
 //
-// The interceptor captures the child memory state at the exact moment the
-// child CR is created; if seeding happens after creation, the assertion
-// fails deterministically.
-func TestReconcileRestart_SeedsChildMemoryBeforeChildSessionExists(t *testing.T) {
+// It must equally NOT be written before the child CR is created: the memory
+// scope is addressed by name alone, so a write ahead of the create lands in
+// whatever session holds the name by then. So the child is created first,
+// carrying the operator start hold (which withholds its runner), the seed is
+// written, and only then is the hold released. The interceptor captures the
+// child memory at the create (must be empty, and the create must carry the
+// hold) and at the release (must be seeded).
+func TestReconcileRestart_SeedsChildMemoryBeforeReleasingTheChild(t *testing.T) {
 	ctx := memory.WithSystemApproval(context.Background(), "test")
 	const ns = "default"
 	const parentName = "parent-restart"
@@ -82,8 +83,19 @@ func TestReconcileRestart_SeedsChildMemoryBeforeChildSessionExists(t *testing.T)
 		Content: []memory.ContentBlock{{Type: "text", Text: "first question"}},
 	}))
 
-	childInboxSeededAtCreate := false
-	sawChildCreate := false
+	childInbox := func(ctx context.Context) bool {
+		turns, _ := turn.NewAppender(mem, childScope).ReadAll(ctx)
+		for _, tn := range turns {
+			if tn.Role == "inbox" {
+				return true
+			}
+		}
+		return false
+	}
+	var (
+		sawChildCreate, createdHeld, memoryEmptyAtCreate bool
+		sawRelease, seededAtRelease                      bool
+	)
 
 	base := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -93,14 +105,20 @@ func TestReconcileRestart_SeedsChildMemoryBeforeChildSessionExists(t *testing.T)
 		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if s, ok := obj.(*spiceboxv1alpha1.AgentSession); ok && s.Name == childName {
 				sawChildCreate = true
-				turns, _ := turn.NewAppender(mem, childScope).ReadAll(ctx)
-				for _, tn := range turns {
-					if tn.Role == "inbox" {
-						childInboxSeededAtCreate = true
-					}
-				}
+				_, createdHeld = spiceboxv1alpha1.OperatorStartHold(s)
+				all, qerr := mem.Query(ctx, memory.Query{Scope: childScope})
+				memoryEmptyAtCreate = qerr == nil && len(all.Entries) == 0
 			}
 			return cl.Create(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if s, ok := obj.(*spiceboxv1alpha1.AgentSession); ok && s.Name == childName {
+				if _, held := spiceboxv1alpha1.OperatorStartHold(s); !held {
+					sawRelease = true
+					seededAtRelease = childInbox(ctx)
+				}
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
 		},
 	})
 
@@ -148,9 +166,17 @@ func TestReconcileRestart_SeedsChildMemoryBeforeChildSessionExists(t *testing.T)
 	require.NoError(t, err, "fork must complete without an append-only conflict")
 
 	require.True(t, sawChildCreate, "child session must have been created")
-	assert.True(t, childInboxSeededAtCreate,
-		"child memory inbox turn must be seeded BEFORE the child CR is created — "+
+	assert.True(t, createdHeld, "the child must be created held, so its runner cannot start before the seed")
+	assert.True(t, memoryEmptyAtCreate, "nothing may be written to the child's scope before its CR is created")
+	require.True(t, sawRelease, "the child must be released once seeded")
+	assert.True(t, seededAtRelease,
+		"child memory inbox turn must be seeded BEFORE the hold is released — "+
 			"otherwise the child runner races the prefix copy and the fork aborts")
+
+	var child spiceboxv1alpha1.AgentSession
+	require.NoError(t, base.Get(ctx, client.ObjectKey{Namespace: ns, Name: childName}, &child))
+	_, held := spiceboxv1alpha1.OperatorStartHold(&child)
+	assert.False(t, held, "the child must end released")
 
 	// End state: the child carries the edited inbox turn.
 	childTurns, err := turn.NewAppender(mem, childScope).ReadAll(ctx)
