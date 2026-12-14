@@ -7,7 +7,18 @@
 // The runner Role grants artifactrenders create with no resourceNames, so a
 // compromised runner can write any spec and any ownerReference it likes. This
 // webhook binds a runner-created render to the runner's own session and
-// refuses spec.payloadRef from runners outright:
+// refuses spec.payloadRef from runners outright.
+//
+// The binding is exact: a runner-created render carries exactly ONE
+// ownerReference, and it is the runner's own AgentSession by name AND by the
+// live session's UID. A second AgentSession owner is refused rather than
+// ignored — every "is this render mine?" check reads the owner through
+// v1alpha1.SoleAgentSessionOwner, so a render naming two sessions would
+// otherwise be admitted here while a sibling counted it as its own. Owners of
+// any OTHER kind are refused too: no runner path stamps one, and an owner the
+// runner chose is a garbage-collection hook into an object it does not own.
+//
+// On payloadRef:
 //
 //   - Every runner path (artifact_prepare, the MCP-UI widget persist) builds
 //     the render with inline spec.payload. The one writer of payloadRef is
@@ -16,16 +27,22 @@
 //     artifact, in any namespace: the operator would read it into a render
 //     the attacker's own token may fetch, and delete it on finalize.
 //
-// The artifactrender controller re-checks payloadRef's scope before it reads
-// or deletes, so a webhook that is down or unregistered is not a bypass.
+// The artifactrender controller independently re-checks payloadRef before it
+// reads or deletes it — the sole AgentSession owner, that owner's UID against
+// the live session, and the session's key prefix — so a webhook that is down
+// or unregistered does not let a runner reach another session's artifacts.
 package artifactrender
 
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -46,12 +63,22 @@ const (
 )
 
 // Webhook validates ArtifactRender create/update admission requests.
-type Webhook struct{ decoder admission.Decoder }
+type Webhook struct {
+	// reader looks up the runner's own AgentSession so the ownerReference's
+	// UID can be matched against the live object. The operator passes its
+	// uncached API reader: a session deleted and recreated under the same name
+	// has a new UID, and a stale cache would vouch for the old one.
+	reader  client.Reader
+	decoder admission.Decoder
+}
 
-// New constructs the webhook with the scheme decoder.
-func New(d admission.Decoder) *Webhook { return &Webhook{decoder: d} }
+// New constructs the webhook. reader must be non-nil; a nil reader denies
+// every runner request rather than skipping the UID check.
+func New(reader client.Reader, d admission.Decoder) *Webhook {
+	return &Webhook{reader: reader, decoder: d}
+}
 
-func (w *Webhook) Handle(_ context.Context, req admission.Request) admission.Response {
+func (w *Webhook) Handle(ctx context.Context, req admission.Request) admission.Response {
 	// DELETE carries no object to check.
 	if req.Operation != admissionv1.Create && req.Operation != admissionv1.Update {
 		return admission.Allowed("")
@@ -84,10 +111,8 @@ func (w *Webhook) Handle(_ context.Context, req admission.Request) admission.Res
 			" was requested by the runner of " + ns + "/" + session +
 			": a session may only render artifacts in its own namespace")
 	}
-	if owner := AgentSessionOwnerName(&cr); owner != session {
-		return admission.Denied("ArtifactRender claims AgentSession " + req.Namespace + "/" + owner +
-			" as its owner but the request is from the runner of " + ns + "/" + session +
-			": a session may only render artifacts as itself")
+	if resp, ok := w.checkOwner(ctx, &cr, ns, session); !ok {
+		return resp
 	}
 	if cr.Spec.PayloadRef != "" {
 		return admission.Denied("ArtifactRender.spec.payloadRef may not be set by a session runner: " +
@@ -96,17 +121,44 @@ func (w *Webhook) Handle(_ context.Context, req admission.Request) admission.Res
 	return admission.Allowed("")
 }
 
-// AgentSessionOwnerName returns the name of cr's AgentSession ownerReference
-// in this API group, or "" when there is none. Exported so the artifactrender
-// controller scopes spec.payloadRef by the same owner this webhook binds.
-func AgentSessionOwnerName(cr *spiceboxv1alpha1.ArtifactRender) string {
-	group := spiceboxv1alpha1.SchemeBuilder.GroupVersion.Group
-	for _, o := range cr.OwnerReferences {
-		if o.Kind == "AgentSession" && strings.HasPrefix(o.APIVersion, group+"/") {
-			return o.Name
-		}
+// checkOwner enforces the one-owner rule for a render created by the runner of
+// ns/session: exactly one ownerReference, an AgentSession in this API group,
+// named session, carrying the live session's UID. ok is false with the
+// response to return when any part fails; it fails closed when the live
+// session cannot be read.
+func (w *Webhook) checkOwner(ctx context.Context, cr *spiceboxv1alpha1.ArtifactRender, ns, session string) (admission.Response, bool) {
+	deny := func(why string) (admission.Response, bool) {
+		return admission.Denied("ArtifactRender from the runner of " + ns + "/" + session + " " + why +
+			": a session may only render artifacts as itself, so its render must carry exactly one ownerReference, to its own AgentSession"), false
 	}
-	return ""
+	owner, ok := spiceboxv1alpha1.SoleAgentSessionOwner(cr.OwnerReferences)
+	switch {
+	case len(cr.OwnerReferences) != 1:
+		return deny("carries " + strconv.Itoa(len(cr.OwnerReferences)) + " ownerReferences")
+	case !ok:
+		return deny("has no AgentSession ownerReference in " + spiceboxv1alpha1.SchemeBuilder.GroupVersion.Group)
+	case owner.Name != session:
+		return deny("claims AgentSession " + ns + "/" + owner.Name + " as its owner")
+	}
+	if w.reader == nil {
+		logf.FromContext(ctx).Info("artifactrender webhook: no reader configured, denying runner request",
+			"namespace", ns, "session", session)
+		return deny("cannot be checked: the webhook has no way to read the live AgentSession")
+	}
+	var live spiceboxv1alpha1.AgentSession
+	if err := w.reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: session}, &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return deny("claims AgentSession " + ns + "/" + session + ", which does not exist")
+		}
+		logf.FromContext(ctx).Info("artifactrender webhook: reading the runner's AgentSession failed, denying",
+			"namespace", ns, "session", session, "err", err.Error())
+		return admission.Errored(http.StatusInternalServerError, err), false
+	}
+	if owner.UID != live.UID {
+		return deny("names AgentSession " + ns + "/" + session + " with UID " + string(owner.UID) +
+			", which is not the live session's UID " + string(live.UID))
+	}
+	return admission.Response{}, true
 }
 
 // runnerSession splits a per-session runner ServiceAccount's authenticated

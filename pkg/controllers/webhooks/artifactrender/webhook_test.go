@@ -11,16 +11,31 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
 
+// liveUID is the UID of the live AgentSession ns1/sess that newWebhook seeds;
+// render stamps it on the owner ref so the default shape is the runner's own.
+const liveUID types.UID = "uid-1"
+
 func newWebhook(t *testing.T) *Webhook {
 	t.Helper()
 	s := runtime.NewScheme()
 	require.NoError(t, spiceboxv1alpha1.AddToScheme(s))
-	return New(admission.NewDecoder(s))
+	live := func(name string, uid types.UID) *spiceboxv1alpha1.AgentSession {
+		return &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns1", UID: uid}}
+	}
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(live("sess", liveUID), live("victim", "uid-victim")).Build()
+	return New(c, admission.NewDecoder(s))
+}
+
+func sessionRef(apiVersion, name string, uid types.UID) metav1.OwnerReference {
+	return metav1.OwnerReference{APIVersion: apiVersion, Kind: "AgentSession", Name: name, UID: uid}
 }
 
 // render builds the shape every runner path creates — inline payload, owned by
@@ -30,10 +45,9 @@ func render(ns, owner string, mut func(*spiceboxv1alpha1.ArtifactRender)) *spice
 		TypeMeta: metav1.TypeMeta{APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "ArtifactRender"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ar-1", Namespace: ns,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(),
-				Kind:       "AgentSession", Name: owner, UID: "uid-1",
-			}},
+			OwnerReferences: []metav1.OwnerReference{
+				sessionRef(spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), owner, liveUID),
+			},
 		},
 		Spec: spiceboxv1alpha1.ArtifactRenderSpec{Kind: "html", Payload: []byte("<h1>hi</h1>")},
 	}
@@ -66,6 +80,12 @@ func runnerOf(ns, session string) string {
 // not set payloadRef at all; every other principal passes through to RBAC.
 func TestWebhook(t *testing.T) {
 	const foreignRef = "mem://ns1/victim/workshop-draft/abc.oap"
+	gv := spiceboxv1alpha1.SchemeBuilder.GroupVersion.String()
+	own := sessionRef(gv, "sess", liveUID)
+	sibling := sessionRef(gv, "victim", "uid-victim")
+	withOwners := func(refs ...metav1.OwnerReference) func(*spiceboxv1alpha1.ArtifactRender) {
+		return func(cr *spiceboxv1alpha1.ArtifactRender) { cr.OwnerReferences = refs }
+	}
 
 	cases := []struct {
 		name     string
@@ -98,6 +118,44 @@ func TestWebhook(t *testing.T) {
 		{
 			name: "runner names a sibling session as owner: denied",
 			op:   admissionv1.Create, cr: render("ns1", "victim", nil),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner adds a sibling as a second AgentSession owner after its own: denied",
+			op:   admissionv1.Create, cr: render("ns1", "sess", withOwners(own, sibling)),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner adds a sibling as a second AgentSession owner before its own: denied",
+			op:   admissionv1.Create, cr: render("ns1", "sess", withOwners(sibling, own)),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name:     "runner adds a foreign-group AgentSession owner beside its own: denied",
+			op:       admissionv1.Create,
+			cr:       render("ns1", "sess", withOwners(own, sessionRef("other.io/v1", "victim", "uid-victim"))),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner names the sibling as sole owner with the sibling's real UID: denied",
+			op:   admissionv1.Create, cr: render("ns1", "sess", withOwners(sibling)),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner's own session name with a UID that is not the live session's: denied",
+			op:   admissionv1.Create, cr: render("ns1", "sess", withOwners(sessionRef(gv, "sess", "uid-stale"))),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner's own session is not live: denied",
+			op:   admissionv1.Create, cr: render("ns1", "gone", withOwners(sessionRef(gv, "gone", liveUID))),
+			username: runnerOf("ns1", "gone"), allowed: false,
+		},
+		{
+			name: "runner adds an owner of another kind beside its own session: denied",
+			op:   admissionv1.Create,
+			cr: render("ns1", "sess", withOwners(own,
+				metav1.OwnerReference{APIVersion: gv, Kind: "SubagentRequest", Name: "sr", UID: "uid-sr"})),
 			username: runnerOf("ns1", "sess"), allowed: false,
 		},
 		{
@@ -146,4 +204,14 @@ func TestWebhook(t *testing.T) {
 			assert.Equal(t, tc.allowed, resp.Allowed, "response: %+v", resp.Result)
 		})
 	}
+}
+
+// A nil reader cannot establish the owner's UID, so the webhook must deny a
+// runner rather than skip the check.
+func TestWebhook_NilReaderDeniesRunner(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(s))
+	w := New(nil, admission.NewDecoder(s))
+	resp := w.Handle(context.Background(), request(t, admissionv1.Create, render("ns1", "sess", nil), runnerOf("ns1", "sess")))
+	assert.False(t, resp.Allowed, "response: %+v", resp.Result)
 }

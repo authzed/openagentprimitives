@@ -1475,11 +1475,16 @@ const (
 	// input is greppable separately from an internal renderer fault.
 	ReasonArtifactRenderMalformedInput = "MalformedInput"
 	// ReasonArtifactRenderPayloadRefOutOfScope: spec.payloadRef does not
-	// resolve under the owning AgentSession's artifact key prefix, or the
-	// render has no AgentSession owner to scope it to. A refusal, not a
+	// resolve under the owning AgentSession's artifact key prefix, the render
+	// does not have exactly one AgentSession owner to scope it to, or that
+	// owner's UID is not the live session's. A refusal, not a
 	// fault: the operator will not read another session's artifacts on a
 	// render's behalf.
 	ReasonArtifactRenderPayloadRefOutOfScope = "PayloadRefOutOfScope"
+	// ReasonArtifactRenderPayloadRefVerified: PayloadRefInScope=True. The
+	// render's sole AgentSession owner matched the live session by UID and
+	// spec.payloadRef resolves under that session's key prefix.
+	ReasonArtifactRenderPayloadRefVerified = "PayloadRefVerified"
 )
 
 // IdentitiesNamespace is the fixed namespace that holds cluster-scoped

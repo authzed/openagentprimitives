@@ -16,6 +16,7 @@ import (
 	"path"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -27,7 +28,6 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelassets/registry"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
-	arwebhook "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/artifactrender"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 )
 
@@ -49,6 +49,7 @@ func toCRWarnings(ws []channelassets.Warning) []spiceboxv1alpha1.SanitizerWarnin
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=artifactrenders,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=artifactrenders/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=artifactrenders/finalizers,verbs=update
+// +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions,verbs=get;list;watch
 
 // defaultMaxOutputAbsolute is the operator-side cap that backstops every
 // renderer's MaxInputSize / MaxOutputSize. 10 MiB matches the figure
@@ -124,9 +125,24 @@ func (r *Reconciler) runRender(ctx context.Context, cr *spiceboxv1alpha1.Artifac
 	}
 
 	if cr.Spec.PayloadRef != "" {
-		if err := r.payloadRefInScope(cr); err != nil {
-			return r.markFailed(ctx, cr, spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope, err.Error())
+		verdict, err := r.payloadRefInScope(ctx, cr)
+		if err != nil {
+			// Not a refusal: the owning session could not be read. Nothing is
+			// read; the error requeues the render and is logged here with the
+			// render's identity so the stall is findable.
+			log.FromContext(ctx).Info("artifactrender: cannot verify payloadRef owner, not reading it",
+				"namespace", cr.Namespace, "name", cr.Name, "err", err.Error())
+			return ctrl.Result{}, err
 		}
+		if verdict != nil {
+			log.FromContext(ctx).Info("artifactrender: refusing out-of-scope payloadRef",
+				"namespace", cr.Namespace, "name", cr.Name, "payloadRef", cr.Spec.PayloadRef, "reason", verdict.Error())
+			conditions.SetFalse(cr, &cr.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope,
+				spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope, verdict.Error())
+			return r.markFailed(ctx, cr, spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope, verdict.Error())
+		}
+		conditions.SetTrue(cr, &cr.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope,
+			spiceboxv1alpha1.ReasonArtifactRenderPayloadRefVerified)
 	}
 	payload, err := r.readPayload(ctx, cr)
 	if err != nil {
@@ -215,8 +231,11 @@ func (r *Reconciler) readPayload(ctx context.Context, cr *spiceboxv1alpha1.Artif
 		return cr.Spec.Payload, nil
 	}
 	if cr.Spec.PayloadRef != "" {
-		if err := r.payloadRefInScope(cr); err != nil {
-			return nil, err
+		// runRender verified the ref (owner, owner UID, key prefix) and
+		// recorded it on this generation before calling here; refuse to read
+		// on any path that did not.
+		if !payloadRefVerified(cr) {
+			return nil, errors.New("spec.payloadRef has not been verified against its owning session")
 		}
 		rc, err := r.Store.Get(ctx, artifactstore.Ref(cr.Spec.PayloadRef))
 		if err != nil {
@@ -239,31 +258,107 @@ func (r *Reconciler) absoluteCap() int64 {
 	return r.MaxOutputAbsolute
 }
 
-// payloadRefInScope refuses a Spec.PayloadRef that does not resolve under the
-// owning AgentSession's "<ns>/<session>/" key prefix.
+// payloadRefInScope decides whether spec.payloadRef may be read or deleted on
+// this render's behalf. verdict is non-nil with the reason when the ref is
+// refused; err is non-nil only when the owning session could not be read, in
+// which case nothing is decided and the caller must not touch the ref.
 //
-// r.Store is the operator's unrestricted store and Spec.PayloadRef is written
+// r.Store is the operator's unrestricted store and spec.payloadRef is written
 // by whoever created the CR. Without this check a session runner — whose Role
 // grants artifactrenders create — could name another session's (or another
 // namespace's) artifact, have it rendered into an output its own token may
 // fetch, and have it deleted on finalize. The admission webhook refuses
-// payloadRef from runners outright; this re-check runs unconditionally so a
-// webhook that is down or unregistered is not a bypass.
+// payloadRef from runners outright; this check runs regardless, so a webhook
+// that is down or unregistered is not a bypass:
 //
-// The scope is the AgentSession ownerReference: the webhook binds a
-// runner-created render's owner to the runner's own session, and the one
-// legitimate payloadRef writer (the workshop draft route) owns the render by
-// the session it stores the payload under. A render with no AgentSession
-// owner is refused, since there is then no session to scope the ref to.
-func (r *Reconciler) payloadRefInScope(cr *spiceboxv1alpha1.ArtifactRender) error {
-	owner := arwebhook.AgentSessionOwnerName(cr)
-	if owner == "" {
-		return fmt.Errorf("spec.payloadRef refused: ArtifactRender %s/%s has no AgentSession owner to scope it to", cr.Namespace, cr.Name)
+//   - The render must have exactly one AgentSession owner
+//     (v1alpha1.SoleAgentSessionOwner). Two owners belong to neither.
+//   - That owner's UID must be the live AgentSession's. The ownerReference is
+//     written by the creator, so a name alone is only a claim; the UID binds
+//     it to the session the API server actually holds under that name.
+//   - The ref must resolve under that session's "<ns>/<session>/" prefix.
+//
+// The one legitimate payloadRef writer (the workshop draft route) stamps the
+// live session's UID and stores the payload under its prefix, so it passes.
+//
+// An owner that no longer exists is refused here. finalize handles that case
+// itself, because a render is normally finalized AFTER its session is gone.
+func (r *Reconciler) payloadRefInScope(ctx context.Context, cr *spiceboxv1alpha1.ArtifactRender) (verdict, err error) {
+	owner, verdict := payloadRefOwner(r.Store, cr)
+	if verdict != nil {
+		return verdict, nil
 	}
-	if err := artifactstore.RequireSessionScope(r.Store, cr.Namespace, owner, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
-		return fmt.Errorf("spec.payloadRef refused, a render may only read its owning session's artifacts: %w", err)
+	var live spiceboxv1alpha1.AgentSession
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: owner.Name}, &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("spec.payloadRef refused: owning AgentSession %s/%s does not exist", cr.Namespace, owner.Name), nil
+		}
+		return nil, fmt.Errorf("read owning AgentSession %s/%s: %w", cr.Namespace, owner.Name, err)
 	}
-	return nil
+	if live.UID != owner.UID {
+		return fmt.Errorf("spec.payloadRef refused: ownerReference names AgentSession %s/%s with UID %q, but the live session's UID is %q",
+			cr.Namespace, owner.Name, owner.UID, live.UID), nil
+	}
+	return nil, nil
+}
+
+// payloadRefOwner is the part of the scope check that needs no API read: the
+// sole AgentSession owner and the key prefix. verdict is non-nil when either
+// fails.
+func payloadRefOwner(store artifactstore.Store, cr *spiceboxv1alpha1.ArtifactRender) (metav1.OwnerReference, error) {
+	owner, ok := spiceboxv1alpha1.SoleAgentSessionOwner(cr.OwnerReferences)
+	if !ok {
+		return metav1.OwnerReference{}, fmt.Errorf("spec.payloadRef refused: ArtifactRender %s/%s does not have exactly one AgentSession owner to scope it to", cr.Namespace, cr.Name)
+	}
+	if err := artifactstore.RequireSessionScope(store, cr.Namespace, owner.Name, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
+		return metav1.OwnerReference{}, fmt.Errorf("spec.payloadRef refused, a render may only read its owning session's artifacts: %w", err)
+	}
+	return owner, nil
+}
+
+// payloadRefVerified reports whether runRender verified spec.payloadRef
+// against the live owning session for the CURRENT generation. A spec change
+// bumps the generation and invalidates it.
+func payloadRefVerified(cr *spiceboxv1alpha1.ArtifactRender) bool {
+	c := conditions.Find(cr.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope)
+	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == cr.Generation
+}
+
+// mayDeletePayloadRef decides whether finalize may delete spec.payloadRef.
+//
+// A render is usually finalized because its session was deleted and the
+// ownerReference cascade reaped it, so the owning session is normally GONE by
+// now and its UID cannot be compared. In that case the render's own record is
+// used instead: runRender set PayloadRefInScope=True on this generation only
+// after matching the owner's UID against the live session, and neither the
+// spec nor that status is writable by a runner (the runner Role grants create
+// but no update and no status write). A render that never passed that check —
+// refused, or never rendered — keeps its payloadRef bytes: deleting nothing is
+// the fail-closed direction, and the key prefix is the owning session's own.
+//
+// When the session IS still there, its UID is checked live, exactly as on the
+// render path.
+func (r *Reconciler) mayDeletePayloadRef(ctx context.Context, cr *spiceboxv1alpha1.ArtifactRender) (verdict, err error) {
+	owner, verdict := payloadRefOwner(r.Store, cr)
+	if verdict != nil {
+		return verdict, nil
+	}
+	var live spiceboxv1alpha1.AgentSession
+	switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: owner.Name}, &live); {
+	case err == nil:
+		if live.UID != owner.UID {
+			return fmt.Errorf("ownerReference names AgentSession %s/%s with UID %q, but the live session's UID is %q",
+				cr.Namespace, owner.Name, owner.UID, live.UID), nil
+		}
+		return nil, nil
+	case apierrors.IsNotFound(err):
+		if !payloadRefVerified(cr) {
+			return fmt.Errorf("owning AgentSession %s/%s is gone and this render never verified its payloadRef against it", cr.Namespace, owner.Name), nil
+		}
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("read owning AgentSession %s/%s: %w", cr.Namespace, owner.Name, err)
+	}
 }
 
 // finalize deletes the rendered output bytes from the artifactstore
@@ -279,14 +374,24 @@ func (r *Reconciler) finalize(ctx context.Context, cr *spiceboxv1alpha1.Artifact
 	}
 	if cr.Spec.PayloadRef != "" {
 		// An out-of-scope payloadRef is never deleted: it names bytes this
-		// render does not own. It is logged and skipped rather than returned,
-		// so the finalizer still comes off and the CR does not wedge in
-		// Terminating — the refusal was already surfaced as Failed on render.
-		if err := r.payloadRefInScope(cr); err != nil {
+		// render cannot show it owns. It is logged and skipped rather than
+		// returned, so the finalizer still comes off and the CR does not wedge
+		// in Terminating — the refusal was already surfaced as Failed (and
+		// PayloadRefInScope=False) on render. A failed READ of the owning
+		// session decides nothing, so it is returned and retried.
+		verdict, err := r.mayDeletePayloadRef(ctx, cr)
+		switch {
+		case err != nil:
+			log.FromContext(ctx).Info("artifactrender finalize: cannot verify payloadRef owner, retrying",
+				"namespace", cr.Namespace, "name", cr.Name, "err", err.Error())
+			return ctrl.Result{}, err
+		case verdict != nil:
 			log.FromContext(ctx).Info("artifactrender finalize: not deleting out-of-scope payloadRef",
-				"namespace", cr.Namespace, "name", cr.Name, "payloadRef", cr.Spec.PayloadRef, "err", err.Error())
-		} else if err := r.Store.Delete(ctx, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
-			return ctrl.Result{}, fmt.Errorf("delete payload bytes: %w", err)
+				"namespace", cr.Namespace, "name", cr.Name, "payloadRef", cr.Spec.PayloadRef, "reason", verdict.Error())
+		default:
+			if err := r.Store.Delete(ctx, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
+				return ctrl.Result{}, fmt.Errorf("delete payload bytes: %w", err)
+			}
 		}
 	}
 	controllerutil.RemoveFinalizer(cr, spiceboxv1alpha1.FinalizerArtifactRender)

@@ -284,10 +284,10 @@ const (
 )
 
 // fetchOwnedReadyCR fetches the {ns}/{render} ArtifactRender CR and validates it
-// identically for every caller: owned by {sess} — an ownerReference with
-// Kind=AgentSession must have Name=sess, and a CR with NO AgentSession owner is
-// also refused, since these routes serve session-owned renders only — and
-// Phase=Ready. It never writes to the response; callers decide what a non-OK
+// identically for every caller: owned by {sess} — the CR must carry exactly
+// one AgentSession ownerReference (v1alpha1.SoleAgentSessionOwner) and it must
+// have Name=sess; a CR with none, or with two, is refused, since these routes
+// serve renders owned by one session only — and Phase=Ready. It never writes to the response; callers decide what a non-OK
 // outcome means for them.
 func (h *handler) fetchOwnedReadyCR(ctx context.Context, ns, sess, render string) (spiceboxv1alpha1.ArtifactRender, crOutcome) {
 	var cr spiceboxv1alpha1.ArtifactRender
@@ -298,16 +298,7 @@ func (h *handler) fetchOwnedReadyCR(ctx context.Context, ns, sess, render string
 		return cr, crOutcomeLookupFailed
 	}
 
-	sawAgentSession := false
-	for _, or := range cr.OwnerReferences {
-		if or.Kind == "AgentSession" {
-			sawAgentSession = true
-			if or.Name != sess {
-				return cr, crOutcomeForbidden
-			}
-		}
-	}
-	if !sawAgentSession {
+	if owner, ok := spiceboxv1alpha1.SoleAgentSessionOwner(cr.OwnerReferences); !ok || owner.Name != sess {
 		return cr, crOutcomeForbidden
 	}
 
