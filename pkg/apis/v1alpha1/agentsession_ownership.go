@@ -105,7 +105,16 @@ var operatorOwnedStatusFields = map[string]bool{
 	// sibling operator-owned resolvedSidecarToolboxes array.
 	"sidecarReachability": true,
 	"progress":            true,
-	"runDuration":         true,
+	// delegatedUsage is written by the SubagentRequest CONTROLLER, the one
+	// party that charges a goal run for its finished children (once per
+	// request, keyed by it). The runner only reads it back for its budget
+	// check; channelsd's approval surface never touches it.
+	"delegatedUsage": true,
+	// outstandingAllotments is written by the SubagentRequest CONTROLLER
+	// beside delegatedUsage: added at a child's admission, removed in the
+	// write that charges it. The runner only reads it.
+	"outstandingAllotments": true,
+	"runDuration":           true,
 	// enforcedMaxDuration is written by the runner's StatusPatcher in the same
 	// patch as runDuration and read by the operator's maxDuration backstop.
 	"enforcedMaxDuration": true,

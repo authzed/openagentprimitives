@@ -1922,6 +1922,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		Provider: f.LLM,
 		Memory:   runner.LocalMemoryAdapter(memSigned, memKey),
 		Status:   status,
+		// Mirrors internal/cmd/runner: a goal run reads what its children
+		// were charged before every budget check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(sess, status),
 		// EnvelopeSigner signs every envelope this Loop publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field.
@@ -1956,7 +1959,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// from every e2e scenario — including the delegation ones that exist to
 		// prove the ceiling is enforced.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(tools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),
