@@ -548,6 +548,20 @@ func TestRunnerCannotForgeSessionIdentity(t *testing.T) {
 			},
 		},
 		{
+			name: "runner erases its status.outstandingAllotments: denied (its budget would stop counting children still running)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.OutstandingAllotments = []spiceboxv1alpha1.OutstandingAllotment{{Request: "req-running"}}
+			},
+		},
+		{
+			name: "runner erases its status.delegatedUsage: denied (its next child would be given limits its earlier children spent)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.DelegatedUsage = []spiceboxv1alpha1.DelegatedUsageCharge{{Request: "req-running"}}
+			},
+		},
+		{
 			// The escalation is that this gate refuses in EVERY mode, including
 			// logging. Clearing the flag switches off a control an operator
 			// deliberately cannot switch off, from inside the process it

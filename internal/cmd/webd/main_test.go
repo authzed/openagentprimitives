@@ -1199,7 +1199,7 @@ func TestNeedsSessionlessLogin(t *testing.T) {
 // in_progress), so WatchSessionStatus MUST subscribe to it and flip Paused — else
 // a viewer connected through completion never clears the "working" animation.
 func TestWatchSessionStatus_TurnActivityClearsWorking(t *testing.T) {
-	srv := natstest.RunServer(&natsserver.Options{Port: -1})
+	srv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer srv.Shutdown()
 	subConn, err := natsgo.Connect(srv.ClientURL())
 	require.NoError(t, err)
@@ -1293,7 +1293,7 @@ func TestWatchMessages_NilNATS_DegradesToNoChatStream(t *testing.T) {
 // channel WatchMessages returns, with Role/Text/Author/Via populated from the
 // envelope payload and At stamped at receive time.
 func TestWatchMessages_UserMessageAndUserEcho(t *testing.T) {
-	srv := natstest.RunServer(&natsserver.Options{Port: -1})
+	srv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer srv.Shutdown()
 	subConn, err := natsgo.Connect(srv.ClientURL())
 	require.NoError(t, err)

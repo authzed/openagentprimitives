@@ -1557,6 +1557,7 @@ func run(cfg *config) {
 
 	if err := (&workspacesource.Reconciler{
 		Client:                    mgr.GetClient(),
+		APIReader:                 mgr.GetAPIReader(), // live re-check before starting a refresh Job; the cache can trail the last status write
 		BaseStorageClass:          cfg.workspaceBaseStorageClass,
 		BaseSize:                  cfg.workspaceBaseSize,
 		MaterializeImage:          cfg.materializeImage,
@@ -2691,6 +2692,7 @@ func run(cfg *config) {
 		GoalValidator: goalValidator,
 		Client:        mgr.GetClient(),
 		APIReader:     mgr.GetAPIReader(),
+		Recorder:      mgr.GetEventRecorderFor("agentsession-controller"),
 		// On local/desktop clusters, images are loaded by mutable tag and are not
 		// pullable by digest, so the per-session SidecarToolbox by-digest launch
 		// rewrite must be skipped (mirrors `oap install --no-digest-pin`).

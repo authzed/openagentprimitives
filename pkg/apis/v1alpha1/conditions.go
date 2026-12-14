@@ -318,23 +318,46 @@ const (
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and any pinned members it names keep working.
 	AgentClassConditionSubagentSelectorEffective = "SubagentSelectorEffective"
-	// AgentClassConditionSubagentsPinned is True when settings do not require
-	// digest-pinned delegation (the question does not apply) OR every class
-	// named in spec.subagents carries a pin. False when they do require it
-	// and at least one named entry has none: every delegation to that member
-	// is refused, while it is still published on status.resolvedSubagents
-	// and listed for the agent, because the entry is the author's own and is
-	// fixed by adding a pin, not by hiding it. Purely diagnostic, same as
+	// AgentClassConditionSubagentsPinned is True when the digest pin check
+	// would refuse no class named in spec.subagents. False when it would
+	// refuse at least one, with the message saying which and why: the entry
+	// has no pin and settings require digest-pinned delegation, the class is
+	// named more than once with different pins, or the entry is pinned and
+	// the class's installed digest is unrecorded or different. Every
+	// delegation to such a member is refused; the answer comes from
+	// AgentClassSpec.CheckSubagentPin, the check delegation itself enforces. Lacking a pin does not hide the member from
+	// status.resolvedSubagents the way it hides a selector match, because the
+	// entry is the author's own and is fixed by adding a pin; a member that is
+	// left off for another reason (identityMode ask or dynamic, or the class
+	// being invalid) is still named in the message. Purely diagnostic, same as
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and its pinned members keep working.
 	AgentClassConditionSubagentsPinned = "SubagentsPinned"
+	// AgentClassConditionAgentIdentityInUse is True when spec.agentIdentity is
+	// empty, names an AgentIdentity with no credentials, or something the
+	// class offers draws on it (AgentClassSpec.ConsumesAgentIdentity: a
+	// SidecarToolbox, or, outside identityMode userPassthrough, an MCPServer
+	// or a ToolBundle without its own agentIdentity). False when the class
+	// names an AgentIdentity that carries credentials but no tool consumes
+	// them — usually a tool ref dropped from the class while the identity
+	// stayed bound. Purely diagnostic, same as CapabilitiesValid: does NOT
+	// block readiness. The monitoring watcher posts the False transition to
+	// role=monitoring Channels.
+	AgentClassConditionAgentIdentityInUse = "AgentIdentityInUse"
 )
 
 // AgentClass reasons.
 const (
-	ReasonConfigMapMissing            = "ConfigMapMissing"
-	ReasonConfigMapKeyMissing         = "ConfigMapKeyMissing"
-	ReasonToolspecMissing             = "ToolspecMissing"
+	ReasonConfigMapMissing    = "ConfigMapMissing"
+	ReasonConfigMapKeyMissing = "ConfigMapKeyMissing"
+	ReasonToolspecMissing     = "ToolspecMissing"
+	// ReasonAgentIdentityMissing: an AgentIdentity a spec names does not
+	// exist. On an AgentClass's Valid condition, one its spec or a ToolBundle
+	// names. Also on an AgentSession's AgentIdentityResolved=False while the
+	// identity the runner would read (the session's own spec.agentIdentity,
+	// else its class's) is missing; the operator keeps requeueing, so that
+	// session starts once the identity is created, and the message names the
+	// identity and which spec named it.
 	ReasonAgentIdentityMissing        = "AgentIdentityMissing"
 	ReasonAgentIdentityBindingMissing = "AgentIdentityBindingMissing"
 	// ReasonAgentIdentityInvalid fires when the AgentClass's bound
@@ -501,6 +524,35 @@ const (
 	// ReasonSubagentsUnpinned is set when settings require digest-pinned
 	// delegation and spec.subagents names one or more classes without a pin.
 	ReasonSubagentsUnpinned = "SubagentsUnpinned"
+	// ReasonSubagentPinsConflicting is set when spec.subagents names a class
+	// more than once with different digest pins. A contradictory roster pins
+	// nothing, so delegation to that class is refused whether or not settings
+	// require pins.
+	ReasonSubagentPinsConflicting = "SubagentPinsConflicting"
+	// ReasonSubagentDigestsUnrecorded is set when spec.subagents pins a class
+	// that has no recorded install digest, so there is nothing to compare the
+	// pin with and delegation to it is refused.
+	ReasonSubagentDigestsUnrecorded = "SubagentDigestsUnrecorded"
+	// ReasonSubagentDigestsMismatched is set when spec.subagents pins a class
+	// whose installed digest is not the pinned one.
+	ReasonSubagentDigestsMismatched = "SubagentDigestsMismatched"
+	// ReasonSubagentPinsRefused is set when the named classes the digest pin
+	// check refuses have more than one kind of problem between them, or when
+	// the only problem is a pinned class that does not exist; the message
+	// says which class has which. (The second case is not reached today: a
+	// named class that does not exist marks the class invalid first.)
+	ReasonSubagentPinsRefused = "SubagentPinsRefused"
+
+	// ReasonAgentIdentityInUse is the Reason on
+	// AgentClassConditionAgentIdentityInUse when status=True.
+	ReasonAgentIdentityInUse = "AgentIdentityInUse"
+	// ReasonAgentIdentityUnused is set when the class names an AgentIdentity
+	// carrying credentials but offers no tool that consumes any of them.
+	ReasonAgentIdentityUnused = "AgentIdentityUnused"
+
+	// ReasonAgentIdentityResolved is the Reason on an AgentSession's
+	// AgentIdentityResolved=True once an identity it waited on exists.
+	ReasonAgentIdentityResolved = "AgentIdentityResolved"
 )
 
 // AgentSession condition types.
@@ -550,6 +602,18 @@ const (
 	// taint or a volume-affinity conflict too) with the scheduler's raw text:
 	// this one is the policy decision layered on the capacity-shaped subset.
 	AgentSessionConditionCapacityHold = "CapacityHold"
+	// AgentSessionConditionAgentIdentityResolved is False
+	// (ReasonAgentIdentityMissing) while the AgentIdentity the runner would
+	// read — the session's own spec.agentIdentity, else its class's — does not
+	// exist, so the operator holds the session before building its runner's
+	// Role and keeps requeueing; True (ReasonAgentIdentityResolved) once it
+	// exists again. Absent for a session that never waited on one.
+	//
+	// A condition of its own, not RunnerReady: RunnerReady's presence is read
+	// as "a runner was already started" (podAlreadyStarted), which would let a
+	// session that waited here skip the start gates — fatal settings, image
+	// pins — that bind every session not yet started.
+	AgentSessionConditionAgentIdentityResolved = "AgentIdentityResolved"
 )
 
 // AgentSessionConditionCapacityHold reasons.
@@ -1046,6 +1110,12 @@ const (
 	// bounds behind it, so goal runs are never forked or continued.
 	ReasonGoalExecutionNoRestart = "GoalExecutionNoRestart"
 
+	// ReasonRestartTargetConflict is the reason for RestartDenied=True when the
+	// name the continuation's child must have is already held by a session that
+	// is not a fork of this one. That session is never adopted as the child:
+	// the restart is refused and the person can ask again.
+	ReasonRestartTargetConflict = "RestartTargetConflict"
+
 	// ReasonRestartAttemptPending is the reason for
 	// AgentSessionConditionRestartDenied=False: the operator has picked up a new
 	// PendingRestart and cleared the previous attempt's verdict before running
@@ -1370,6 +1440,14 @@ const (
 	ReasonAgentSessionMCPAllowlistDrift         = "MCPAllowlistDrift"
 	ReasonAgentSessionMCPConstraintCompileError = "MCPConstraintCompileError"
 )
+
+// ReasonAgentSessionBundleIdentityResolutionFailed is set on the AgentSession
+// Failed condition when the runner cannot read the AgentIdentity a ToolBundle
+// resolves its credentials from (AgentClassSpec.BundleAgentIdentity): the
+// identity does not exist, or the runner is not allowed to read it. Fatal at
+// start, like MCPAuthResolutionFailed, so the session reports why instead of
+// its runner pod restarting on the same error.
+const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
 
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token

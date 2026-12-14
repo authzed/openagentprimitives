@@ -240,7 +240,7 @@ func newLiveFixture(t *testing.T, subject string) *liveFixture {
 	t.Helper()
 	const ns, name = "wsl", "sess-live"
 
-	natsSrv := natstest.RunServer(&natsserver.Options{Port: -1})
+	natsSrv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	t.Cleanup(natsSrv.Shutdown)
 	subConn, err := nats.Connect(natsSrv.ClientURL())
 	require.NoError(t, err)
