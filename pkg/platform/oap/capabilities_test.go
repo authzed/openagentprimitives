@@ -1,10 +1,12 @@
 package oap
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const capabilitiesYAML = `
@@ -90,8 +92,8 @@ func TestSummarizeCapabilities(t *testing.T) {
 	assert.Equal(t, []string{"browser (ghcr.io/example/browser:1)", "scripted (built from an inline script)"}, c.SidecarToolboxes)
 	assert.Equal(t, []string{"gh"}, c.Toolspecs)
 	assert.Equal(t, []string{
-		"toolbox browser: docs.example.com",
-		"sandbox open: allowlist (api.example.com)",
+		"toolbox browser: docs.example.com (recorded, not enforced per host)",
+		"sandbox open: allowlist (api.example.com, recorded, not enforced per host)",
 		"credential bot/tracker-token: tracker.example.com",
 	}, c.Network, "a sandbox class with mode none grants no egress and is not listed")
 	assert.Equal(t, []string{"bot/tracker-token (static)"}, c.Credentials)
@@ -289,7 +291,7 @@ func summarizeBundle(t *testing.T, root *Bundle) (Capabilities, error) {
 		nodes = append(nodes, SummaryNode{Path: path, Bundle: b, CRs: crs, Children: children})
 		return nil
 	}))
-	return SummarizeCapabilities(nodes)
+	return SummarizeCapabilities(nodes, nil)
 }
 
 func TestSummarizeCapabilities_ExistingResources(t *testing.T) {
@@ -441,4 +443,112 @@ func TestSummarizeCapabilities_DelegationModes(t *testing.T) {
 			assert.Equal(t, tc.wantRules, c.SubagentRules)
 		})
 	}
+}
+
+// liveClasses is a LiveLookup over SpiceboxClasses as they are on the cluster.
+func liveClasses(t *testing.T, classes map[string]string) LiveLookup {
+	t.Helper()
+	return func(kind, name string) (*unstructured.Unstructured, bool, error) {
+		spec, ok := classes[name]
+		if kind != "SpiceboxClass" || !ok {
+			return nil, false, nil
+		}
+		crs, err := (&Bundle{Manifests: []byte("apiVersion: agentprimitives.authzed.com/v1alpha1\nkind: SpiceboxClass\nmetadata: {name: " + name + "}\nspec: " + spec + "\n")}).CRs()
+		require.NoError(t, err)
+		return crs[0], true, nil
+	}
+}
+
+func classCR(t *testing.T, name, spec string) *unstructured.Unstructured {
+	t.Helper()
+	crs, err := (&Bundle{Manifests: []byte("apiVersion: agentprimitives.authzed.com/v1alpha1\nkind: SpiceboxClass\nmetadata: {name: " + name + "}\nspec: " + spec + "\n")}).CRs()
+	require.NoError(t, err)
+	return crs[0]
+}
+
+// A bundled copy of a shared cluster resource that already exists is not
+// applied: the live one is what the agent gets, so the summary must describe
+// the live one, never the bundle's spec.
+func TestSummarizeCapabilities_KeptOnClusterShowsLiveSettings(t *testing.T) {
+	b := dependencyBundle(t, "demo-agent")
+	crs, err := b.CRs()
+	require.NoError(t, err)
+	b.Manifest.Requires.ClusterDeps = []RequiredClusterDep{{Kind: "SpiceboxClass", Name: "shared"}}
+	node := SummaryNode{Bundle: b, CRs: crs, OnCluster: []*unstructured.Unstructured{classCR(t, "shared", "{network: {mode: none}}")}}
+
+	t.Run("bundle says no network, live class allows egress: the live egress is shown, marked as on the cluster", func(t *testing.T) {
+		c, err := SummarizeCapabilities([]SummaryNode{node}, liveClasses(t, map[string]string{"shared": "{network: {mode: allowlist, allowedHosts: [api.example.com]}}"}))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"sandbox shared (already on your cluster): allowlist (api.example.com, recorded, not enforced per host)"}, c.Network)
+		assert.Equal(t, []string{"SpiceboxClass/shared"}, c.ClusterDeps)
+	})
+	t.Run("live class unreadable: refused, never guessed from the bundle", func(t *testing.T) {
+		boom := errors.New("apiserver unavailable")
+		_, err := SummarizeCapabilities([]SummaryNode{node}, func(string, string) (*unstructured.Unstructured, bool, error) { return nil, false, boom })
+		require.ErrorIs(t, err, boom)
+	})
+	t.Run("live class gone since planning: refused", func(t *testing.T) {
+		_, err := SummarizeCapabilities([]SummaryNode{node}, liveClasses(t, nil))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "SpiceboxClass")
+	})
+	t.Run("no way to read the cluster: refused", func(t *testing.T) {
+		_, err := SummarizeCapabilities([]SummaryNode{node}, nil)
+		require.Error(t, err)
+	})
+}
+
+func TestSummarizeCapabilities_SidecarToolboxOnExistingClass(t *testing.T) {
+	toolbox := func(class string) string {
+		return "---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: SidecarToolbox\nmetadata: {name: browser}\n" +
+			"spec: {source: {image: ghcr.io/example/browser:1}, sandbox: {class: " + class + "}}\n"
+	}
+	live := liveClasses(t, map[string]string{"egress": "{network: {mode: allowlist}}"})
+	cases := []struct {
+		name         string
+		manifests    string
+		wantExisting []string
+		wantNetwork  []string
+	}{
+		{
+			name:         "class already on the cluster: listed as existing, with its live network mode",
+			manifests:    toolbox("egress"),
+			wantExisting: []string{"sandbox class egress"},
+			wantNetwork:  []string{"sandbox egress (already on your cluster): allowlist"},
+		},
+		{
+			name:         "class not on the cluster: listed as missing, no network claimed",
+			manifests:    toolbox("nowhere"),
+			wantExisting: []string{"sandbox class nowhere (not on your cluster)"},
+		},
+		{
+			name: "class the bundle brings: not listed as existing; the bundled class's own entry covers it",
+			manifests: toolbox("open") + "---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: SpiceboxClass\nmetadata: {name: open}\n" +
+				"spec: {network: {mode: allowlist}}\n",
+			wantNetwork: []string{"sandbox open: allowlist"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := dependencyBundle(t, "demo-agent")
+			b.Manifests = append(b.Manifests, []byte(tc.manifests)...)
+			crs, err := b.CRs()
+			require.NoError(t, err)
+			c, err := SummarizeCapabilities([]SummaryNode{{Bundle: b, CRs: crs}}, live)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantExisting, c.Existing)
+			assert.Equal(t, tc.wantNetwork, c.Network)
+		})
+	}
+}
+
+func TestSummarizeCapabilities_ToolBundleClassShowsLiveNetwork(t *testing.T) {
+	b := dependencyBundle(t, "demo-agent")
+	b.Manifests = []byte(delegatingClassYAML("demo-agent", "  toolBundles: [{name: gh, class: egress, toolspecs: [gh]}]\n"))
+	crs, err := b.CRs()
+	require.NoError(t, err)
+	c, err := SummarizeCapabilities([]SummaryNode{{Bundle: b, CRs: crs}}, liveClasses(t, map[string]string{"egress": "{network: {mode: allowlist}}"}))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sandbox class egress", "sandbox tool gh"}, c.Existing)
+	assert.Equal(t, []string{"sandbox egress (already on your cluster): allowlist"}, c.Network)
 }

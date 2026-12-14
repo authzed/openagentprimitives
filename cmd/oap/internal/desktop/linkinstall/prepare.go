@@ -118,8 +118,15 @@ type Planned struct {
 	// Nodes are the planned CRs, as oap.SummarizeCapabilities reads them.
 	Nodes []oap.SummaryNode
 	// TakesOver names objects already on the cluster the install would adopt
-	// (overwrite now, delete on uninstall), as "Kind/name".
+	// (overwrite now, delete on uninstall), as "Kind/name". Never a Secret:
+	// an install link refuses to take one over (its data would be
+	// overwritten), so the caller refuses such a plan instead. The dialog
+	// lists every entry, uncapped, so nothing taken over goes unnamed.
 	TakesOver []string
+	// Lookup reads what the agent gets from the cluster rather than the
+	// bundle (a kept shared resource, an existing sandbox class); the summary
+	// uses it so it shows live settings. Required.
+	Lookup oap.LiveLookup
 	// Install is the caller's executable plan, handed back untouched.
 	Install any
 }
@@ -232,7 +239,10 @@ func Prepare(ctx context.Context, ref string, d Deps) ([]byte, Prompt, error) {
 	if err != nil {
 		return nil, Prompt{}, fmt.Errorf("%q: %w: %w", ref, ErrPlan, err)
 	}
-	caps, err := oap.SummarizeCapabilities(plan.Nodes)
+	if plan.Lookup == nil {
+		return nil, Prompt{}, fmt.Errorf("%q: %w: no way to read the cluster for the summary", ref, ErrPlan)
+	}
+	caps, err := oap.SummarizeCapabilities(plan.Nodes, plan.Lookup)
 	if err != nil {
 		return nil, Prompt{}, fmt.Errorf("%q: %w: %w", ref, ErrUnreadableBundle, err)
 	}
@@ -318,7 +328,7 @@ func DialogText(p Prompt) (title, message string) {
 		fmt.Fprintf(&b, "Replaces installed: %s\n", replacementText(*p.Replaces))
 	}
 	if len(p.Plan.TakesOver) > 0 {
-		fmt.Fprintf(&b, "Takes over, overwriting now and deleting on uninstall: %s\n", itemList(p.Plan.TakesOver, maxCapabilityRunes))
+		fmt.Fprintf(&b, "Takes over, overwriting now and deleting on uninstall: %s\n", itemListAll(p.Plan.TakesOver, maxCapabilityRunes))
 	}
 	b.WriteString("\n")
 	writeCapabilities(&b, p.Capabilities)
@@ -376,9 +386,19 @@ func replacementText(r Replacement) string {
 // quotes and backslashes escaped, so no item can read as two items or as
 // the count that ends the list.
 func itemList(items []string, maxRunes int) string {
+	return itemListUpTo(items, maxRunes, maxCapabilityItems)
+}
+
+// itemListAll is itemList without the item cap, for a list where every
+// entry must be named: what the install takes over.
+func itemListAll(items []string, maxRunes int) string {
+	return itemListUpTo(items, maxRunes, len(items))
+}
+
+func itemListUpTo(items []string, maxRunes, maxItems int) string {
 	shown := items
-	if len(shown) > maxCapabilityItems {
-		shown = shown[:maxCapabilityItems]
+	if len(shown) > maxItems {
+		shown = shown[:maxItems]
 	}
 	parts := make([]string, len(shown))
 	for i, item := range shown {

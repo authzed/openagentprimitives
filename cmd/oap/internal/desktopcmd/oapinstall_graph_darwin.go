@@ -65,12 +65,29 @@ func dialogAdoptDecision(rootName string) adoptHook {
 	}
 }
 
+// errLinkSecretTakeover refuses an install link that would take over an
+// existing Secret. Adopting one overwrites its data, which the summary line
+// in an approval dialog is not the place to agree to: the file picker and
+// the CLI ask about each Secret explicitly.
+type errLinkSecretTakeover struct{ name string }
+
+func (e *errLinkSecretTakeover) Error() string {
+	return fmt.Sprintf("the install would take over the existing Secret %s, which an install link never does", e.name)
+}
+
 // recordedAdoptDecision accepts every conflict while recording each in
 // takesOver, for an install link: the approval dialog that follows lists
-// them, so approving it is approving the takeover, and declining it executes
-// nothing. One dialog, not an adopt prompt for an install not yet approved.
+// them all, so approving it is approving the takeover, and declining it
+// executes nothing. One dialog, not an adopt prompt for an install not yet
+// approved. A Secret is the exception: the plan is refused, with nothing
+// recorded and no dialog shown.
 func recordedAdoptDecision(rootName string, takesOver *[]string) adoptHook {
 	return func(_ context.Context, node install.NodeContext, conflicts []install.Conflict) ([]string, error) {
+		for _, c := range conflicts {
+			if c.Secret {
+				return nil, &errLinkSecretTakeover{name: c.String()}
+			}
+		}
 		for _, c := range conflicts {
 			entry := c.String()
 			if len(node.Path) > 0 {

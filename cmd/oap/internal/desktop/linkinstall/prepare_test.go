@@ -106,7 +106,7 @@ func (f *fakes) deps(sources []desktop.InstallSource) Deps {
 				return *f.planned, nil
 			}
 			nodes, err := shippedNodes(b)
-			return Planned{Nodes: nodes}, err
+			return Planned{Nodes: nodes, Lookup: noLiveResources}, err
 		},
 		Confirm: func(p Prompt) (bool, error) {
 			f.calls = append(f.calls, "confirm")
@@ -431,15 +431,16 @@ func TestPrepare_ShowsAndReturnsThePlan(t *testing.T) {
 			Bundle: &oap.Bundle{Manifest: &oap.Manifest{Agent: oap.Agent{Name: "demo-class", Version: "1.2.0"}}},
 			CRs:    mustCRs(t, "apiVersion: agentprimitives.authzed.com/v1alpha1\nkind: MCPServer\nmetadata: {name: tracker}\nspec: {server: {url: https://answered.example.com/mcp}}\n"),
 		}},
-		TakesOver: []string{"Secret/demo-token"},
+		TakesOver: []string{"MCPServer agents/tracker"},
 		Install:   handle,
+		Lookup:    noLiveResources,
 	}
 	f := &fakes{raw: raw, pullDigest: digestA, confirm: true, planned: &planned}
 	_, p, err := Prepare(context.Background(), unpinnedRef, f.deps(acme))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tracker (https://answered.example.com/mcp)"}, f.prompt.Capabilities.MCPServers, "the dialog summarizes the plan, not the bundle")
 	assert.Same(t, handle, p.Plan.Install, "the approved plan is the one handed back to execute")
-	assert.Equal(t, []string{"Secret/demo-token"}, f.prompt.Plan.TakesOver)
+	assert.Equal(t, []string{"MCPServer agents/tracker"}, f.prompt.Plan.TakesOver)
 	require.NotNil(t, f.plannedFor)
 	assert.Equal(t, "demo-class", f.plannedFor.Manifest.Agent.Name)
 }
@@ -496,9 +497,25 @@ func TestDialogText_ItemsCannotReadAsSeveral(t *testing.T) {
 		"an item holding the separator or a quote is quoted, so it reads as one item and never as the count")
 }
 
-func TestDialogText_TakesOver(t *testing.T) {
-	_, msg := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA, Plan: Planned{TakesOver: []string{"Secret/demo-token", "AgentIdentity/bot"}}})
-	assert.Contains(t, strings.Split(msg, "\n"), "Takes over, overwriting now and deleting on uninstall: Secret/demo-token; AgentIdentity/bot")
+func TestDialogText_TakesOverNamesEveryObject(t *testing.T) {
+	takes := []string{"AgentIdentity agents/bot", "MCPServer agents/a", "MCPServer agents/b", "MCPServer agents/c",
+		"MCPServer agents/d", "MCPServer agents/e", "worker: SidecarToolbox agents/f"}
+	_, msg := DialogText(Prompt{Ref: unpinnedRef, Digest: digestA, Plan: Planned{TakesOver: takes}})
+	assert.Contains(t, strings.Split(msg, "\n"), "Takes over, overwriting now and deleting on uninstall: "+strings.Join(takes, "; "),
+		"every object taken over is named, past the five-item cap other lines use")
+	assert.NotContains(t, msg, "more", "no count stands in for an unnamed object")
+}
+
+func TestPrepare_RefusesWithoutALiveLookup(t *testing.T) {
+	f := &fakes{raw: bundleBytes(t), pullDigest: digestA, confirm: true, planned: &Planned{}}
+	_, _, err := Prepare(context.Background(), unpinnedRef, f.deps([]desktop.InstallSource{{Prefix: "ghcr.io/acme/agents/"}}))
+	require.ErrorIs(t, err, ErrPlan)
+	assert.NotContains(t, f.calls, "confirm", "a summary that cannot read the cluster is never shown")
+}
+
+// noLiveResources is a LiveLookup over an empty cluster.
+func noLiveResources(string, string) (*unstructured.Unstructured, bool, error) {
+	return nil, false, nil
 }
 
 func TestDialogText_NewCapabilityLines(t *testing.T) {
@@ -559,7 +576,7 @@ func delegationDialogLines(t *testing.T, classes string) []string {
 	}
 	nodes, err := shippedNodes(b)
 	require.NoError(t, err)
-	caps, err := oap.SummarizeCapabilities(nodes)
+	caps, err := oap.SummarizeCapabilities(nodes, noLiveResources)
 	require.NoError(t, err)
 	_, msg := DialogText(Prompt{Ref: "ghcr.io/acme/agents/demo-agent:1", Digest: digestA, Bundle: b, Capabilities: caps})
 	parts := strings.Split(msg, "\n\n")

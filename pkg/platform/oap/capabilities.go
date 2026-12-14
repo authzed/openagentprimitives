@@ -116,7 +116,17 @@ type SummaryNode struct {
 	// Children maps each agent embedded under this one, by the name its CRs
 	// call it (its installed AgentClass name), to its Path.
 	Children map[string]DependencyPath
+	// OnCluster are bundled CRs the install does NOT apply because a live
+	// copy is kept instead: a declared shared cluster resource that already
+	// exists. The agent gets the live one, so the summary reads that, through
+	// the LiveLookup, and never these bundled specs.
+	OnCluster []*unstructured.Unstructured
 }
+
+// LiveLookup reads a resource as it is now on the cluster, by Kind and name
+// (the install's namespace for a namespaced kind). found is false when it
+// does not exist; an error means it could not be read.
+type LiveLookup func(kind, name string) (obj *unstructured.Unstructured, found bool, err error)
 
 // SummarizeCapabilities collects what installing nodes would grant, in node
 // order (parents first, so the root's own grants lead). It must be given the
@@ -124,7 +134,13 @@ type SummaryNode struct {
 // bundle as shipped. A CR that does not decode as its declared kind is an
 // error: a prompt that silently skipped it would understate what the user is
 // approving.
-func SummarizeCapabilities(nodes []SummaryNode) (Capabilities, error) {
+//
+// live reads what the agent gets from the cluster rather than the bundle: a
+// kept shared resource (SummaryNode.OnCluster) and a sandbox class a toolbox
+// or tool bundle runs on. A kept resource that cannot be read, or has gone,
+// is an error, never a guess from the bundle. With a nil live a kept
+// resource is an error too, and a referenced class is listed by name only.
+func SummarizeCapabilities(nodes []SummaryNode, live LiveLookup) (Capabilities, error) {
 	var c Capabilities
 	// Everything the install brings, so a reference to it is not reported as
 	// something already on the cluster.
@@ -163,10 +179,15 @@ func SummarizeCapabilities(nodes []SummaryNode) (Capabilities, error) {
 		for _, ch := range m.Requires.Channels {
 			c.Channels = append(c.Channels, fmt.Sprintf("%s (%s, %s)", ch.Name, ch.Kind, ch.Role))
 		}
-		r := refs{brought: brought, shared: shared, children: n.Children, childModes: childModes}
+		r := refs{brought: brought, shared: shared, children: n.Children, childModes: childModes, live: live}
 		for _, cr := range n.CRs {
 			if err := c.addCR(cr, r); err != nil {
 				return Capabilities{}, fmt.Errorf("summarize %s: %s %q: %w", where, cr.GetKind(), cr.GetName(), err)
+			}
+		}
+		for _, kept := range n.OnCluster {
+			if err := c.addOnCluster(kept.GetKind(), kept.GetName(), r); err != nil {
+				return Capabilities{}, fmt.Errorf("summarize %s: %s %q kept as it is on the cluster: %w", where, kept.GetKind(), kept.GetName(), err)
 			}
 		}
 	}
@@ -188,6 +209,42 @@ type refs struct {
 	brought, shared map[string]bool
 	children        map[string]DependencyPath
 	childModes      map[string][]string
+	live            LiveLookup
+	// onCluster marks a CR read live from the cluster, not from the bundle.
+	onCluster bool
+}
+
+// onClusterMark follows the name of anything summarized from the cluster.
+const onClusterMark = " (already on your cluster)"
+
+// notEnforcedPerHost follows every sandbox or toolbox host list. Egress is
+// enforced at L3/L4 only (see the session NetworkPolicies): the hosts are
+// recorded for a DNS-aware policy controller to use, so a list must not
+// read as stricter than the egress actually allowed.
+const notEnforcedPerHost = "recorded, not enforced per host"
+
+// addOnCluster summarizes the live copy of a kept resource. It existed when
+// the install was planned; one that cannot be read or has since gone is an
+// error, because the bundle's spec is not what the agent would get.
+func (c *Capabilities) addOnCluster(kind, name string, r refs) error {
+	if r.live == nil {
+		return fmt.Errorf("no way to read the live resource")
+	}
+	obj, found, err := r.live(kind, name)
+	if err != nil {
+		return fmt.Errorf("read the live resource: %w", err)
+	}
+	if !found {
+		return fmt.Errorf("the live resource is gone")
+	}
+	r.onCluster = true
+	return c.addCR(obj, r)
+}
+
+func (c *Capabilities) addNetwork(entry string) {
+	if !slices.Contains(c.Network, entry) {
+		c.Network = append(c.Network, entry)
+	}
 }
 
 // addCR records cr's grants. Skill (inline instructions) and SpiceboxToolkit
@@ -201,13 +258,18 @@ func (c *Capabilities) addCR(cr *unstructured.Unstructured, r refs) error {
 		return nil
 	}
 	name := cr.GetName()
+	if r.onCluster {
+		name += onClusterMark
+	}
 	switch cr.GetKind() {
 	case "AgentClass":
 		var o spiceboxv1alpha1.AgentClass
 		if err := fromUnstructured(cr, &o); err != nil {
 			return err
 		}
-		c.addExisting(&o.Spec, r)
+		if err := c.addExisting(&o.Spec, r); err != nil {
+			return err
+		}
 		return c.addDelegation(&o.Spec, r)
 	case "SkillSource":
 		var o spiceboxv1alpha1.SkillSource
@@ -232,7 +294,12 @@ func (c *Capabilities) addCR(cr *unstructured.Unstructured, r refs) error {
 		}
 		c.SidecarToolboxes = append(c.SidecarToolboxes, fmt.Sprintf("%s (%s)", name, image))
 		if hosts := o.Spec.Sandbox.Network.AllowedHosts; len(hosts) > 0 {
-			c.Network = append(c.Network, fmt.Sprintf("toolbox %s: %s", name, strings.Join(hosts, ", ")))
+			c.addNetwork(fmt.Sprintf("toolbox %s: %s (%s)", name, strings.Join(hosts, ", "), notEnforcedPerHost))
+		}
+		// The class sets the toolbox's network mode; one the bundle does not
+		// bring is read live.
+		if err := c.addSandboxClassRef(o.Spec.Sandbox.Class, r); err != nil {
+			return err
 		}
 	case "SpiceboxToolspec":
 		c.Toolspecs = append(c.Toolspecs, name)
@@ -244,9 +311,9 @@ func (c *Capabilities) addCR(cr *unstructured.Unstructured, r refs) error {
 		if mode := o.Spec.Network.Mode; mode != "" && mode != spiceboxv1alpha1.NetworkModeNone {
 			grant := fmt.Sprintf("sandbox %s: %s", name, mode)
 			if hosts := o.Spec.Network.AllowedHosts; len(hosts) > 0 {
-				grant += " (" + strings.Join(hosts, ", ") + ")"
+				grant += " (" + strings.Join(hosts, ", ") + ", " + notEnforcedPerHost + ")"
 			}
-			c.Network = append(c.Network, grant)
+			c.addNetwork(grant)
 		}
 	case "AgentIdentity":
 		var o spiceboxv1alpha1.AgentIdentity
@@ -256,7 +323,7 @@ func (c *Capabilities) addCR(cr *unstructured.Unstructured, r refs) error {
 		for _, cred := range o.Spec.Credentials {
 			c.Credentials = append(c.Credentials, fmt.Sprintf("%s/%s (%s)", name, cred.Name, cred.Type))
 			if len(cred.AllowedHosts) > 0 {
-				c.Network = append(c.Network, fmt.Sprintf("credential %s/%s: %s", name, cred.Name, strings.Join(cred.AllowedHosts, ", ")))
+				c.addNetwork(fmt.Sprintf("credential %s/%s: %s", name, cred.Name, strings.Join(cred.AllowedHosts, ", ")))
 			}
 		}
 	}
@@ -286,35 +353,74 @@ var existingKinds = map[string]string{
 // identity, MCP server, toolbox, sandbox class or tool, or workspace source
 // already on the cluster. Without it, a bundle holding nothing but an
 // AgentClass that names an admin identity would read as granting nothing.
-func (c *Capabilities) addExisting(spec *spiceboxv1alpha1.AgentClassSpec, r refs) {
-	add := func(what, name string) {
-		if name == "" {
-			return
-		}
-		key := existingKinds[what] + "/" + name
-		entry := what + " " + name
-		if r.brought[key] || r.shared[key] || slices.Contains(c.Existing, entry) {
-			return
-		}
-		c.Existing = append(c.Existing, entry)
-	}
-	add("identity", spec.AgentIdentity)
+func (c *Capabilities) addExisting(spec *spiceboxv1alpha1.AgentClassSpec, r refs) error {
+	c.addExistingRef("identity", spec.AgentIdentity, r)
 	for _, m := range spec.MCPServers {
-		add("MCP server", m.Ref)
+		c.addExistingRef("MCP server", m.Ref, r)
 	}
 	for _, t := range spec.SidecarToolboxes {
-		add("sidecar toolbox", t.Ref)
+		c.addExistingRef("sidecar toolbox", t.Ref, r)
 	}
 	for _, tb := range spec.ToolBundles {
-		add("identity", tb.AgentIdentity)
-		add("sandbox class", tb.Class)
+		c.addExistingRef("identity", tb.AgentIdentity, r)
+		if err := c.addSandboxClassRef(tb.Class, r); err != nil {
+			return err
+		}
 		for _, ts := range tb.Toolspecs {
-			add("sandbox tool", ts)
+			c.addExistingRef("sandbox tool", ts, r)
 		}
 	}
 	if spec.WorkspaceSource != nil {
-		add("workspace source", spec.WorkspaceSource.Ref)
+		c.addExistingRef("workspace source", spec.WorkspaceSource.Ref, r)
 	}
+	return nil
+}
+
+// addExistingRef lists a reference to what the install does not bring,
+// once, unless it is a shared resource already listed in ClusterDeps.
+func (c *Capabilities) addExistingRef(what, name string, r refs) {
+	c.addExistingEntry(what, name, "", r)
+}
+
+func (c *Capabilities) addExistingEntry(what, name, note string, r refs) {
+	if name == "" {
+		return
+	}
+	key := existingKinds[what] + "/" + name
+	entry := what + " " + name + note
+	if r.brought[key] || r.shared[key] || slices.Contains(c.Existing, entry) {
+		return
+	}
+	c.Existing = append(c.Existing, entry)
+}
+
+// addSandboxClassRef records a sandbox class a toolbox or tool bundle runs
+// on. One the install brings is covered by its own SpiceboxClass entry. Any
+// other is the live class: listed as already on the cluster (unless it is a
+// declared shared resource, already listed), with its live network mode,
+// read through r.live. A class that is not there is said to be missing
+// rather than given a network it may never have; one that cannot be read is
+// an error.
+func (c *Capabilities) addSandboxClassRef(name string, r refs) error {
+	if name == "" || r.brought["SpiceboxClass/"+name] {
+		return nil
+	}
+	if r.live == nil {
+		c.addExistingRef("sandbox class", name, r)
+		return nil
+	}
+	obj, found, err := r.live("SpiceboxClass", name)
+	if err != nil {
+		return fmt.Errorf("read sandbox class %q on the cluster: %w", name, err)
+	}
+	if !found {
+		c.addExistingEntry("sandbox class", name, " (not on your cluster)", r)
+		return nil
+	}
+	c.addExistingRef("sandbox class", name, r)
+	live := r
+	live.onCluster = true
+	return c.addCR(obj, live)
 }
 
 // modeWords are the delegation modes beyond single_turn, in the order they

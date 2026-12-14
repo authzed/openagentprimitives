@@ -341,7 +341,10 @@ func (s *desktopState) planLinkInstall(ref string) func(context.Context, *oap.Bu
 		if err != nil {
 			return linkinstall.Planned{}, err
 		}
-		return linkinstall.Planned{Nodes: dp.plan.SummaryNodes(), TakesOver: takesOver, Install: dp}, nil
+		return linkinstall.Planned{
+			Nodes: dp.plan.SummaryNodes(), TakesOver: takesOver, Install: dp,
+			Lookup: dp.workflow.LiveLookup(ctx),
+		}, nil
 	}
 }
 
@@ -402,6 +405,7 @@ func installedAgentClass(ctx context.Context, c client.Reader, key client.Object
 func linkFailureMessage(ref string, err error) (msg string, show bool) {
 	var verr *linkVerifyError
 	var badSource *linkinstall.InvalidSourceError
+	var secretTakeover *errLinkSecretTakeover
 	switch {
 	case errors.Is(err, linkinstall.ErrCancelled):
 		return "", false
@@ -426,6 +430,9 @@ func linkFailureMessage(ref string, err error) (msg string, show bool) {
 		return "Start OAP Desktop's cluster from the menu bar, then click the link again.", true
 	case errors.Is(err, linkinstall.ErrUnreadableBundle):
 		return fmt.Sprintf("Couldn't read what %s would install, so it wasn't installed — see logs.", ref), true
+	case errors.As(err, &secretTakeover):
+		return fmt.Sprintf("%s would overwrite the existing %s, which an install link never does, so it wasn't installed. Install it from Install agent from .oap… or the CLI, which ask before taking over a Secret.",
+			ref, desktop.FlattenDialogText(secretTakeover.name, maxDialogTitleRunes)), true
 	case errors.Is(err, errNeedsConfig):
 		return fmt.Sprintf("%s needs settings answered before it can be installed, so it wasn't installed. Install it from the dashboard instead.", ref), true
 	case errors.Is(err, linkinstall.ErrPlan):
