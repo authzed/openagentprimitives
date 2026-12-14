@@ -280,7 +280,11 @@ func CopyMemoryPrefix(ctx context.Context, m memory.Memory, src, dst memory.Scop
 	if len(seeded.Entries) > 0 {
 		got, err := turn.EntryToTurn(seeded.Entries[0])
 		if err != nil {
-			return fmt.Errorf("CopyMemoryPrefix: read existing inbox turn in %s: %w", dst.ID, err)
+			// A row that will not decode is certainly not this child's seed
+			// (CopyMemoryPrefix writes it through the appender), and a turn row
+			// can never be deleted, so retrying could only loop. Refused like
+			// any other history, with the decode error carried along.
+			return fmt.Errorf("CopyMemoryPrefix: %w: %s, turn %d does not decode: %w", errChildScopeHasHistory, dst.ID, cutTurn+1, err)
 		}
 		if !isSeedInboxTurn(got, newUserText, seededAt) {
 			return fmt.Errorf("CopyMemoryPrefix: %w: %s, turn %d", errChildScopeHasHistory, dst.ID, cutTurn+1)
@@ -319,17 +323,20 @@ func inboxTurnTime(seededAt time.Time) time.Time {
 // isSeedInboxTurn reports whether t is the inbox turn CopyMemoryPrefix writes
 // for the child created at seededAt: newUserText as its only text block, as
 // the appender stores it (storedText), stamped with that creation time to the
-// second. With a zero seededAt nothing identifies the child, so only the text
-// is compared; the apiserver always sets a creation time.
+// second. With a zero seededAt nothing identifies the child, so no existing
+// turn can be proven its own and the answer is false: the restart is refused
+// rather than released into history that may be a predecessor's. The apiserver
+// always sets a creation time, so this only bites a child that never went
+// through it.
 func isSeedInboxTurn(t memory.Turn, newUserText string, seededAt time.Time) bool {
+	if seededAt.IsZero() {
+		return false
+	}
 	if len(t.Content) != 1 || t.Content[0].Type != "text" {
 		return false
 	}
 	if got := t.Content[0].Text; got != newUserText && got != storedText(newUserText) {
 		return false
-	}
-	if seededAt.IsZero() {
-		return true
 	}
 	return t.CreatedAt.UTC().Truncate(time.Second).Equal(inboxTurnTime(seededAt))
 }
@@ -337,7 +344,10 @@ func isSeedInboxTurn(t memory.Turn, newUserText string, seededAt time.Time) bool
 // storedText is s as the turn appender stores it: characters the memory store
 // cannot hold (NUL, in practice) replaced with U+FFFD by memory.StorableJSON.
 // A turn read back carries the replaced text, so a comparison against the
-// text as typed must also accept this form.
+// text as typed must also accept this form. The error fallbacks cannot be
+// reached for a Go string (it always marshals, and the replacement keeps the
+// JSON valid); returning s there only means the stored form is not matched,
+// which refuses the restart visibly.
 func storedText(s string) string {
 	raw, err := json.Marshal(s)
 	if err != nil {
@@ -879,6 +889,9 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 				// Deleted since the create found it. Retried: the next pass
 				// sees it absent and creates it again.
 				return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: child %s/%s was deleted during the restart", sess.Namespace, pr.TargetSessionName)
+			}
+			if !isForkOf(child, sess) {
+				return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, child.Spec.ForkedFrom)
 			}
 		}
 	}

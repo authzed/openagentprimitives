@@ -2,6 +2,7 @@ package agentsession_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -342,50 +343,75 @@ func TestReconcileRestart_MarkedChildCompletes(t *testing.T) {
 // A pass that released the child and then failed later in the tail requeues,
 // and the informer may not have seen the release yet: the cached child still
 // shows the hold. Deciding from that copy would sweep the slot grants and pin
-// of a child that is already running. The restart re-reads the child uncached
-// (APIReader) and, finding it released, neither sweeps nor reseeds it.
+// of a child that is already running. The restart decides from an uncached
+// read (APIReader) and, finding the child released, neither sweeps nor
+// reseeds it. Covered on both routes to the child: the uncached lookup
+// finding it, and the uncached lookup missing it so the create hits
+// AlreadyExists and gets the stale cached copy back.
 func TestReconcileRestart_StaleCachedHoldDoesNotSweepAReleasedChild(t *testing.T) {
-	ctx := memory.WithSystemApproval(context.Background(), "test")
-	const parentName, childName = "parent-stale", "parent-stale-fkabc123"
-	var f *restartFixture
-	f = newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{
-		// The cached client serves the child as it was before the release.
-		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if err := cl.Get(ctx, key, obj, opts...); err != nil {
-				return err
-			}
-			if s, ok := obj.(*spiceboxv1alpha1.AgentSession); ok && key.Name == childName {
-				if s.Annotations == nil {
-					s.Annotations = map[string]string{}
-				}
-				s.Annotations[spiceboxv1alpha1.AnnotationOperatorStartHold] = spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", f.parent.UID)
-			}
-			return nil
-		},
-	})
-	f.r.APIReader = f.base
-
-	// The child an earlier pass created, seeded and released: marked, not held.
-	mark := spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", f.parent.UID)
-	require.NoError(t, f.base.Create(ctx, &spiceboxv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: childName, Namespace: "default", UID: "uid-child",
-			Annotations: map[string]string{spiceboxv1alpha1.AnnotationOperatorCreatedBy: mark},
-		},
-		Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo", ForkedFrom: parentName,
-			Prompt: spiceboxv1alpha1.PromptSource{Inline: "edited question"}},
-	}))
-
-	_, _, err := f.r.ReconcileRestart(ctx, f.parent)
-	require.NoError(t, err)
-
-	for _, s := range f.sweeper.swept {
-		assert.NotContains(t, s, childName, "a released child's grants and pin must not be swept on a stale cached hold")
+	cases := []struct {
+		name                string
+		uncachedMissesFirst bool
+	}{
+		{name: "uncached lookup finds the released child: no sweep, no reseed, tail completes"},
+		{name: "uncached lookup misses, create hits AlreadyExists with a stale cached copy: re-read, no sweep, no reseed, tail completes",
+			uncachedMissesFirst: true},
 	}
-	assert.Zero(t, f.childScopeEntries(t, ctx, childName), "a released child is not reseeded")
-	var parent spiceboxv1alpha1.AgentSession
-	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
-	assert.Equal(t, childName, parent.Status.SupersededBy, "the restart tail still completes")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			const parentName, childName = "parent-stale", "parent-stale-fkabc123"
+			var f *restartFixture
+			f = newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{
+				// The cached client serves the child as it was before the release.
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := cl.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if s, ok := obj.(*spiceboxv1alpha1.AgentSession); ok && key.Name == childName {
+						if s.Annotations == nil {
+							s.Annotations = map[string]string{}
+						}
+						s.Annotations[spiceboxv1alpha1.AnnotationOperatorStartHold] = spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", f.parent.UID)
+					}
+					return nil
+				},
+			})
+			missed := false
+			f.r.APIReader = interceptor.NewClient(f.base, interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if tc.uncachedMissesFirst && key.Name == childName && !missed {
+						missed = true
+						return apierrors.NewNotFound(spiceboxv1alpha1.SchemeGroupVersion.WithResource("agentsessions").GroupResource(), key.Name)
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			// The child an earlier pass created, seeded and released: marked, not held.
+			mark := spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", f.parent.UID)
+			require.NoError(t, f.base.Create(ctx, &spiceboxv1alpha1.AgentSession{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: childName, Namespace: "default", UID: "uid-child",
+					Annotations: map[string]string{spiceboxv1alpha1.AnnotationOperatorCreatedBy: mark},
+				},
+				Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo", ForkedFrom: parentName,
+					Prompt: spiceboxv1alpha1.PromptSource{Inline: "edited question"}},
+			}))
+
+			_, _, err := f.r.ReconcileRestart(ctx, f.parent)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.uncachedMissesFirst, missed, "the route under test was taken")
+			for _, s := range f.sweeper.swept {
+				assert.NotContains(t, s, childName, "a released child's grants and pin must not be swept on a stale cached hold")
+			}
+			assert.Zero(t, f.childScopeEntries(t, ctx, childName), "a released child is not reseeded")
+			var parent spiceboxv1alpha1.AgentSession
+			require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+			assert.Equal(t, childName, parent.Status.SupersededBy, "the restart tail still completes")
+		})
+	}
 }
 
 // A restart child's name is derived from (parent, cut, text), and a session's
@@ -400,11 +426,14 @@ func TestReconcileRestart_PredecessorHistoryAtTheCutRefusesTheRestart(t *testing
 		name string
 		text string
 		at   time.Time
+		raw  json.RawMessage // when set, planted as the row's content instead of a turn
 	}{
 		{name: "same text, stamped by a predecessor created earlier: refused, held child deleted, scope untouched",
 			text: "edited question", at: time.Unix(99, 0)},
 		{name: "different text: refused, held child deleted, scope untouched",
 			text: "something else", at: time.Unix(99, 0)},
+		{name: "a row that does not decode as a turn: refused (not looped), held child deleted, scope untouched",
+			at: time.Unix(99, 0), raw: json.RawMessage(`["not", "a", "turn"]`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -412,10 +441,16 @@ func TestReconcileRestart_PredecessorHistoryAtTheCutRefusesTheRestart(t *testing
 			const parentName, childName = "parent-reuse", "parent-reuse-fkabc123"
 			f := newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{})
 			childScope := memory.Scope{Kind: "session", ID: "default/" + childName}
-			require.NoError(t, turn.NewAppender(f.mem, childScope).Append(ctx, memory.Turn{
-				Index: 1, Role: "inbox", CreatedAt: tc.at,
-				Content: []memory.ContentBlock{{Type: "text", Text: tc.text}},
-			}))
+			if tc.raw != nil {
+				_, err := f.mem.Put(ctx, memory.Entry{Scope: childScope, Kind: turn.KindName,
+					ID: turn.EntryID(1, "inbox"), CreatedAt: tc.at, Content: tc.raw})
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, turn.NewAppender(f.mem, childScope).Append(ctx, memory.Turn{
+					Index: 1, Role: "inbox", CreatedAt: tc.at,
+					Content: []memory.ContentBlock{{Type: "text", Text: tc.text}},
+				}))
+			}
 			before := f.childScopeEntries(t, ctx, childName)
 
 			_, _, err := f.r.ReconcileRestart(ctx, f.parent)

@@ -268,7 +268,7 @@ func TestSessionWatcherReportsEveryRestartDeniedReason(t *testing.T) {
 		{spiceboxv1alpha1.ReasonAgentSessionNotAnAllowedStarter, "You aren't allowed to start this agent."},
 		{"RestartMarkerUnsigned", "This continuation could not be verified."},
 		{spiceboxv1alpha1.ReasonRestartMarkerUnverified, "This continuation could not be verified."},
-		{spiceboxv1alpha1.ReasonRestartTargetConflict, "This session couldn't be continued because the name its continuation needs is already in use. Please try again."},
+		{spiceboxv1alpha1.ReasonRestartTargetConflict, "This session couldn't be continued because the name its continuation needs is already in use. Send a different message to continue."},
 	}
 	for _, tc := range cases {
 		t.Run(tc.reason+": its message reaches the thread", func(t *testing.T) {
