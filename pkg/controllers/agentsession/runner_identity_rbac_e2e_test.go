@@ -25,6 +25,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/runner"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
+	"github.com/authzed/openagentprimitives/pkg/controllers/agentstatus"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
 )
 
@@ -555,6 +556,21 @@ func waitOnMissingSessionIdentity(t *testing.T, env *testenv.Env, r *agentsessio
 	return reconcile
 }
 
+// assertIdentityWaitEnded asserts that a session whose missing identity has
+// since appeared no longer reports the wait, and that the startup surfaces
+// (agentstatus.FirstNotReadyGate, read by channelsd's caption and webd's
+// couldn't-start notice) name the gate really holding it.
+func assertIdentityWaitEnded(t *testing.T, got *spiceboxv1alpha1.AgentSession, wantReason string) {
+	t.Helper()
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	require.NotNil(t, cond, "the session waited, so it carries AgentIdentityResolved")
+	assert.Equal(t, metav1.ConditionTrue, cond.Status, "the wait ends once the identity exists, even when a later gate refuses: %s", cond.Message)
+	assert.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityResolved, cond.Reason)
+	reason, _, ok := agentstatus.FirstNotReadyGate(got)
+	assert.True(t, ok, "a refused session reports a not-ready gate")
+	assert.Equal(t, wantReason, reason, "the startup surfaces name the refusal, not the identity that now exists")
+}
+
 // TestMissingSessionAgentIdentityWaitKeepsStartGates covers what the wait must
 // NOT do: count as a started runner. A session waiting on its identity has no
 // runner, so a start gate that tightens during the wait — settings that make
@@ -591,6 +607,7 @@ func TestMissingSessionAgentIdentityWaitKeepsStartGates(t *testing.T) {
 		require.NotNil(t, sa)
 		assert.Equal(t, metav1.ConditionFalse, sa.Status)
 		assert.Equal(t, "ModelForbidden", sa.Reason)
+		assertIdentityWaitEnded(t, &got, "ModelForbidden")
 		// The gate returns before the RBAC step: had the wait counted as a
 		// started runner, the gate would be skipped and the runner's Role
 		// built the moment the identity appeared.
@@ -624,9 +641,38 @@ func TestMissingSessionAgentIdentityWaitKeepsStartGates(t *testing.T) {
 		require.NotNil(t, sa)
 		assert.Equal(t, metav1.ConditionFalse, sa.Status)
 		assert.Equal(t, spiceboxv1alpha1.ReasonAgentSessionImagePinDrifted, sa.Reason)
+		assertIdentityWaitEnded(t, &got, spiceboxv1alpha1.ReasonAgentSessionImagePinDrifted)
 		err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatepin-runner"}, &rbacv1.Role{})
 		assert.True(t, apierrors.IsNotFound(err), "the start path must stop at the pin gate, before the runner's Role; got: %v", err)
 		err = env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gatepin-runner"}, &corev1.Pod{})
 		assert.True(t, apierrors.IsNotFound(err), "no runner pod for a session the pin gate blocks; got: %v", err)
 	})
+}
+
+// TestMissingAgentIdentityWaitEndsWhenNoLongerRead covers the other way a
+// wait ends: the identity never appears, but the class changes so the runner
+// no longer reads one (here, the class drops its only ToolBundle). The step-3
+// lookup is then skipped entirely, so the condition must be cleared before it,
+// or the session would say "does not exist" for an identity it no longer
+// needs.
+func TestMissingAgentIdentityWaitEndsWhenNoLongerRead(t *testing.T) {
+	env := testenv.Shared(t)
+	ctx := context.Background()
+	r := newReconciler(t, env)
+	reconcile := waitOnMissingSessionIdentity(t, env, r, "dropsbundle", nil)
+
+	var ac spiceboxv1alpha1.AgentClass
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "dropsbundle-class"}, &ac))
+	ac.Spec.ToolBundles = nil
+	require.NoError(t, env.Client.Update(ctx, &ac), "the class drops the bundle that read the identity")
+	require.Empty(t, ac.Spec.RunnerAgentIdentity(&spiceboxv1alpha1.AgentSession{Spec: spiceboxv1alpha1.AgentSessionSpec{AgentIdentity: "dropsbundle-id"}},
+		spiceboxv1alpha1.IdentityModeAgent), "precondition: the runner now reads no identity")
+	reconcile(1)
+
+	var got spiceboxv1alpha1.AgentSession
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "dropsbundle"}, &got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status, "a wait on an identity the runner no longer reads is over: %s", cond.Message)
+	assert.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityResolved, cond.Reason)
 }

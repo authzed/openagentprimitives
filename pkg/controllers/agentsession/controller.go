@@ -1566,6 +1566,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	r.setTrueCondition(&sess, spiceboxv1alpha1.AgentSessionConditionClassResolved,
 		spiceboxv1alpha1.ReasonAllReferencesResolve, "")
 
+	// End a missing-identity wait (step 3) as soon as it is over, here and not
+	// only at step 3: every gate between here and there can return first.
+	if err := r.clearAgentIdentityWait(ctx, &sess, &ac); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// 1b. The start gate. Every entry path lands here; nothing below this line
 	// may cost a pod for a session its class's allowlist refuses.
 	// `halted || err != nil`, not `halted` alone: the gate's indeterminate arm
@@ -3768,6 +3774,42 @@ func (r *Reconciler) surfaceAgentIdentityMissing(ctx context.Context, sess *spic
 	logger.Info("agentsession: AgentIdentity the runner reads does not exist; requeuing before building per-session RBAC",
 		"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identity, "namedBy", namedBy)
 	return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
+}
+
+// clearAgentIdentityWait sets AgentIdentityResolved=True once the wait that
+// surfaceAgentIdentityMissing reported is over: the identity the runner would
+// read now exists, or the runner no longer reads one (the class dropped its
+// identity, or the tools that read it). It is a no-op unless the condition is
+// False, so a session that never waited pays nothing.
+//
+// It runs right after the class resolves, ahead of the start, settings and
+// image-pin gates, not only at step 3 where the wait is detected. Any of those
+// gates can return before step 3, and a stale False would keep saying "does
+// not exist" after the identity was created. notReadyGates ranks this
+// condition above SettingsAccepted, so the startup caption and webd's
+// couldn't-start notice would then name a missing identity instead of the
+// refusal that is really holding the session.
+//
+// A still-missing identity is left for step 3 to report, which also rewrites
+// the message if the name changed. The write is persisted at once, because
+// not every gate below persists status before it returns.
+func (r *Reconciler) clearAgentIdentityWait(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ac *spiceboxv1alpha1.AgentClass) error {
+	c := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	if c == nil || c.Status != metav1.ConditionFalse {
+		return nil
+	}
+	if name := ac.Spec.RunnerAgentIdentity(sess, ResolveEffectiveIdentityMode(sess, ac)); name != "" {
+		var ai spiceboxv1alpha1.AgentIdentity
+		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: name}, &ai); err != nil {
+			if errors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("get AgentIdentity %s to end the missing-identity wait: %w", name, err)
+		}
+	}
+	r.setTrueCondition(sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
+		spiceboxv1alpha1.ReasonAgentIdentityResolved, "")
+	return r.applyStatus(ctx, sess)
 }
 
 // maxRunnerRefusalMessage bounds how much of a refusal's text is copied onto

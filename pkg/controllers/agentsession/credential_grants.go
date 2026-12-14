@@ -611,10 +611,10 @@ func (r *Reconciler) sessionRuntimeIdentity(
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: identityName}, &ai); err != nil {
 		if apierrors.IsNotFound(err) {
 			// The RBAC step surfaces a missing runner identity on the session
-			// (RunnerReady=False/AgentIdentityMissing) and requeues until it
-			// exists; it runs first, so reaching here means the identity
-			// vanished in between. Leave the authoritative report to that step
-			// and the runner rather than failing the session from here.
+			// (AgentIdentityResolved=False/AgentIdentityMissing) and requeues
+			// until it exists; it runs first, so reaching here means the
+			// identity vanished in between. Leave the authoritative report to
+			// that step and the runner rather than failing the session from here.
 			log.FromContext(ctx).Info("token grant: session-level AgentIdentity not found; resolving no session-level grants (the RBAC step and the runner report it)",
 				"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identityName)
 			return credresolve.RuntimeIdentity{}, nil, mode, nil
