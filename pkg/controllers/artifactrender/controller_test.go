@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -197,4 +198,121 @@ func bigBytes(n int) []byte {
 func seedStore(s *blobstore.Store, content string) artifactstore.Ref {
 	ref, _ := s.Put(context.Background(), "test", strings.NewReader(content))
 	return ref
+}
+
+// ownedRender is a render owned by AgentSession ns/owner reading payloadRef,
+// in the shape the workshop draft route — the one legitimate payloadRef
+// writer — creates.
+func ownedRender(name, ns, owner, payloadRef string) *spiceboxv1alpha1.ArtifactRender {
+	cr := &spiceboxv1alpha1.ArtifactRender{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: ns,
+			Finalizers: []string{spiceboxv1alpha1.FinalizerArtifactRender},
+		},
+		Spec: spiceboxv1alpha1.ArtifactRenderSpec{Kind: "html", PayloadRef: payloadRef, TimeoutSeconds: 30},
+	}
+	if owner != "" {
+		cr.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+			Kind:       "AgentSession", Name: owner, UID: "uid-" + types.UID(owner),
+		}}
+	}
+	return cr
+}
+
+// The operator reads spec.payloadRef with its own unrestricted store, and a
+// session runner can create an ArtifactRender with any spec. Unscoped, a
+// runner could name another session's artifact (in any namespace), have it
+// rendered into an output its own token may fetch, and have it deleted on
+// finalize. The controller must refuse to read anything outside the owning
+// session's key prefix, whatever admission let through.
+func TestReconcile_PayloadRefScope(t *testing.T) {
+	cases := []struct {
+		name       string
+		owner      string
+		key        string
+		wantPhase  spiceboxv1alpha1.ArtifactRenderPhase
+		wantReason string
+	}{
+		{
+			name: "owning session's own artifact: Ready", owner: "sess",
+			key: "ns1/sess/workshop-draft-render/a.html", wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseReady,
+		},
+		{
+			name: "sibling session's artifact: Failed/PayloadRefOutOfScope", owner: "sess",
+			key: "ns1/victim/workshop-draft/secret.html", wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed,
+			wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
+		},
+		{
+			name: "another namespace's artifact: Failed/PayloadRefOutOfScope", owner: "sess",
+			key: "ns2/sess/out/secret.html", wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed,
+			wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
+		},
+		{
+			name: "no AgentSession owner to scope to: Failed/PayloadRefOutOfScope", owner: "",
+			key: "ns1/sess/out/a.html", wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed,
+			wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := blobstore.NewMem()
+			ref, err := store.Put(ctx, tc.key, strings.NewReader("<h1>secret</h1>"))
+			require.NoError(t, err)
+
+			cr := ownedRender("ar-scope", "ns1", tc.owner, string(ref))
+			c := fake.NewClientBuilder().WithScheme(testfixtures.NewScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build()
+			r := &artifactrender.Reconciler{Client: c, Store: store, MaxOutputAbsolute: 10 << 20}
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "ar-scope", Namespace: "ns1"}})
+			require.NoError(t, err)
+
+			got := &spiceboxv1alpha1.ArtifactRender{}
+			require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "ar-scope", Namespace: "ns1"}, got))
+			assert.Equal(t, tc.wantPhase, got.Status.Phase, "phase; status=%+v", got.Status)
+			assert.Equal(t, tc.wantReason, got.Status.FailureReason, "FailureReason")
+			if tc.wantReason != "" {
+				assert.Empty(t, got.Status.OutputRef, "a refused payload must never be materialized as output")
+			}
+		})
+	}
+}
+
+// Finalize deletes spec.payloadRef. An out-of-scope ref must survive — it is
+// another session's artifact — and the finalizer must still come off so the
+// render does not wedge in Terminating. An in-scope ref is deleted as before.
+func TestReconcile_FinalizeOnlyDeletesInScopePayloadRef(t *testing.T) {
+	cases := []struct {
+		name        string
+		key         string
+		wantDeleted bool
+	}{
+		{name: "owning session's payload: deleted", key: "ns1/sess/workshop-draft-render/a.oap", wantDeleted: true},
+		{name: "sibling session's artifact: left in place", key: "ns1/victim/workshop-draft/b.oap", wantDeleted: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := blobstore.NewMem()
+			ref, err := store.Put(ctx, tc.key, strings.NewReader("bytes"))
+			require.NoError(t, err)
+
+			now := metav1.Now()
+			cr := ownedRender("ar-fin", "ns1", "sess", string(ref))
+			cr.DeletionTimestamp = &now
+			c := fake.NewClientBuilder().WithScheme(testfixtures.NewScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build()
+			r := &artifactrender.Reconciler{Client: c, Store: store, MaxOutputAbsolute: 10 << 20}
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "ar-fin", Namespace: "ns1"}})
+			require.NoError(t, err, "finalize must not error (and wedge) on an out-of-scope ref")
+
+			exists, err := store.Exists(ctx, ref)
+			require.NoError(t, err)
+			assert.Equal(t, !tc.wantDeleted, exists, "payload bytes present after finalize")
+
+			// The fake client removes an object once its last finalizer is
+			// dropped while a deletion timestamp is set.
+			err = c.Get(ctx, types.NamespacedName{Name: "ar-fin", Namespace: "ns1"}, &spiceboxv1alpha1.ArtifactRender{})
+			assert.True(t, apierrors.IsNotFound(err), "finalizer must be removed so the render is deleted; got %v", err)
+		})
+	}
 }

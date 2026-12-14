@@ -20,12 +20,14 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelassets/registry"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
+	arwebhook "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/artifactrender"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 )
 
@@ -121,6 +123,11 @@ func (r *Reconciler) runRender(ctx context.Context, cr *spiceboxv1alpha1.Artifac
 				cr.Spec.Kind, renderer.ExecutionMode()))
 	}
 
+	if cr.Spec.PayloadRef != "" {
+		if err := r.payloadRefInScope(cr); err != nil {
+			return r.markFailed(ctx, cr, spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope, err.Error())
+		}
+	}
 	payload, err := r.readPayload(ctx, cr)
 	if err != nil {
 		return r.markFailed(ctx, cr, spiceboxv1alpha1.ReasonArtifactRenderInternalError,
@@ -208,6 +215,9 @@ func (r *Reconciler) readPayload(ctx context.Context, cr *spiceboxv1alpha1.Artif
 		return cr.Spec.Payload, nil
 	}
 	if cr.Spec.PayloadRef != "" {
+		if err := r.payloadRefInScope(cr); err != nil {
+			return nil, err
+		}
 		rc, err := r.Store.Get(ctx, artifactstore.Ref(cr.Spec.PayloadRef))
 		if err != nil {
 			return nil, fmt.Errorf("artifactstore.Get: %w", err)
@@ -229,6 +239,33 @@ func (r *Reconciler) absoluteCap() int64 {
 	return r.MaxOutputAbsolute
 }
 
+// payloadRefInScope refuses a Spec.PayloadRef that does not resolve under the
+// owning AgentSession's "<ns>/<session>/" key prefix.
+//
+// r.Store is the operator's unrestricted store and Spec.PayloadRef is written
+// by whoever created the CR. Without this check a session runner — whose Role
+// grants artifactrenders create — could name another session's (or another
+// namespace's) artifact, have it rendered into an output its own token may
+// fetch, and have it deleted on finalize. The admission webhook refuses
+// payloadRef from runners outright; this re-check runs unconditionally so a
+// webhook that is down or unregistered is not a bypass.
+//
+// The scope is the AgentSession ownerReference: the webhook binds a
+// runner-created render's owner to the runner's own session, and the one
+// legitimate payloadRef writer (the workshop draft route) owns the render by
+// the session it stores the payload under. A render with no AgentSession
+// owner is refused, since there is then no session to scope the ref to.
+func (r *Reconciler) payloadRefInScope(cr *spiceboxv1alpha1.ArtifactRender) error {
+	owner := arwebhook.AgentSessionOwnerName(cr)
+	if owner == "" {
+		return fmt.Errorf("spec.payloadRef refused: ArtifactRender %s/%s has no AgentSession owner to scope it to", cr.Namespace, cr.Name)
+	}
+	if err := artifactstore.RequireSessionScope(r.Store, cr.Namespace, owner, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
+		return fmt.Errorf("spec.payloadRef refused, a render may only read its owning session's artifacts: %w", err)
+	}
+	return nil
+}
+
 // finalize deletes the rendered output bytes from the artifactstore
 // (and PayloadRef bytes if any), then drops the finalizer.
 func (r *Reconciler) finalize(ctx context.Context, cr *spiceboxv1alpha1.ArtifactRender) (ctrl.Result, error) {
@@ -241,7 +278,14 @@ func (r *Reconciler) finalize(ctx context.Context, cr *spiceboxv1alpha1.Artifact
 		}
 	}
 	if cr.Spec.PayloadRef != "" {
-		if err := r.Store.Delete(ctx, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
+		// An out-of-scope payloadRef is never deleted: it names bytes this
+		// render does not own. It is logged and skipped rather than returned,
+		// so the finalizer still comes off and the CR does not wedge in
+		// Terminating — the refusal was already surfaced as Failed on render.
+		if err := r.payloadRefInScope(cr); err != nil {
+			log.FromContext(ctx).Info("artifactrender finalize: not deleting out-of-scope payloadRef",
+				"namespace", cr.Namespace, "name", cr.Name, "payloadRef", cr.Spec.PayloadRef, "err", err.Error())
+		} else if err := r.Store.Delete(ctx, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("delete payload bytes: %w", err)
 		}
 	}

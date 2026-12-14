@@ -1443,6 +1443,12 @@ const (
 	// it would render as literal source). Distinct from RendererError so a bad
 	// input is greppable separately from an internal renderer fault.
 	ReasonArtifactRenderMalformedInput = "MalformedInput"
+	// ReasonArtifactRenderPayloadRefOutOfScope: spec.payloadRef does not
+	// resolve under the owning AgentSession's artifact key prefix, or the
+	// render has no AgentSession owner to scope it to. A refusal, not a
+	// fault: the operator will not read another session's artifacts on a
+	// render's behalf.
+	ReasonArtifactRenderPayloadRefOutOfScope = "PayloadRefOutOfScope"
 )
 
 // IdentitiesNamespace is the fixed namespace that holds cluster-scoped
