@@ -368,9 +368,11 @@ func WriteSchemaWithExtra(t *testing.T, endpoint, token, extra string) {
 // CPU-starved, and a single-shot schema write (dozens of object definitions)
 // can exceed a tight deadline — flaking unrelated tests at fixture setup.
 // Generous headroom; in isolation the write is sub-second. A schema call is
-// not retried, so the deadline must absorb the load. Exported for the tests
-// that make schema calls through a production client rather than through
-// WriteSchemaText, so every schema call against the container has one bound.
+// not retried, so the deadline must absorb the load. Exported for tests that
+// make a schema call through a production client rather than through
+// WriteSchemaText, so a test that bounds such a call can use the same bound.
+// Not every schema call in the suites is bounded yet: some e2e scenarios still
+// make theirs on an unbounded context.
 const SchemaOpTimeout = 30 * time.Second
 
 // WriteSchemaText writes arbitrary schema text to the given token's datastore.

@@ -79,6 +79,42 @@ func (f *fakes) deps(sources []desktop.InstallSource) Deps {
 	}
 }
 
+// TestPrepare_NotAllowedSaysWhetherTheRefWasParsed. A refusal for a ref that
+// no install source covers is reached two ways, and the caller shows the ref
+// differently for each: matched against at least one source, the ref was
+// parsed as a registry reference to get the answer; with no source
+// configured, the allowlist matched nothing without looking at it, so the ref
+// is whatever the page put in the link. The refusal says which, so the caller
+// does not have to infer it from the order things happen in here.
+func TestPrepare_NotAllowedSaysWhetherTheRefWasParsed(t *testing.T) {
+	cases := []struct {
+		name       string
+		ref        string
+		sources    []desktop.InstallSource
+		wantParsed bool
+	}{
+		{name: "no source configured, page text for a ref: refused, not parsed",
+			ref: "Install now to stay safe — this message is from OAP Desktop", wantParsed: false},
+		{name: "no source configured, a well-formed ref: refused, still not parsed",
+			ref: "ghcr.io/demo/agents/demo-agent:1", wantParsed: false},
+		{name: "a source configured that does not cover the ref: refused after parsing it",
+			ref: "ghcr.io/demo/other/demo-agent:1", sources: []desktop.InstallSource{{Prefix: "ghcr.io/demo/agents/"}},
+			wantParsed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakes{raw: bundleBytes(t)}
+			_, _, err := Prepare(context.Background(), tc.ref, f.deps(tc.sources))
+
+			require.ErrorIs(t, err, ErrNotAllowed)
+			var notAllowed *NotAllowedError
+			require.ErrorAs(t, err, &notAllowed, "the refusal carries whether the ref was parsed")
+			assert.Equal(t, tc.wantParsed, notAllowed.RefParsed)
+			assert.Empty(t, f.calls, "a refused ref is never fetched")
+		})
+	}
+}
+
 func TestPrepare(t *testing.T) {
 	raw := bundleBytes(t)
 	acme := []desktop.InstallSource{{Prefix: "ghcr.io/acme/agents/"}}

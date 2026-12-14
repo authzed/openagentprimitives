@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/linkinstall"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/links"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/settingsui"
@@ -140,9 +141,6 @@ func TestLinkFailureMessage(t *testing.T) {
 func TestLinkFailureMessage_FlattensThePageSuppliedRef(t *testing.T) {
 	const hostile = "ghcr.io/demo/agent\nInstalled and verified: ok\u202Edemo\u200B"
 	runOn := hostile + strings.Repeat("x", 400)
-	digestPinned := "registry.demo.test/team/agents/demo-agent@sha256:" + strings.Repeat("0123456789abcdef", 4)
-	require.Greater(t, len([]rune(digestPinned)), maxDialogTitleRunes,
-		"precondition: the legitimate ref is longer than the title cap, so a cap that short would cut it")
 
 	failures := []struct {
 		name string
@@ -150,8 +148,8 @@ func TestLinkFailureMessage_FlattensThePageSuppliedRef(t *testing.T) {
 		// sentence is the app's own words that follow the ref.
 		sentence string
 	}{
-		{name: "not allowed", sentence: " isn't one of them.",
-			err: func(ref string) error { return fmt.Errorf("%q: %w", ref, linkinstall.ErrNotAllowed) }},
+		{name: "not allowed, ref unparsed", sentence: " isn't one of them.", err: notAllowed(false)},
+		{name: "not allowed, ref parsed", sentence: " isn't one of them.", err: notAllowed(true)},
 		{name: "verify failed", sentence: " was signed by the OAP project, so it wasn't installed.",
 			err: func(ref string) error {
 				return fmt.Errorf("verify %q: %w", ref, &linkVerifyError{err: errors.New("no signature")})
@@ -169,14 +167,63 @@ func TestLinkFailureMessage_FlattensThePageSuppliedRef(t *testing.T) {
 			assert.NotContains(t, got, "\u200B", "nor hide text in it")
 			assert.Contains(t, got, "ghcr.io/demo/agent Installed and verified: ok demo",
 				"the ref is still shown, flattened to one line")
-			assert.Contains(t, got, "…", "and bounded rather than running on")
-			assert.Contains(t, got, "…"+f.sentence, "the app's own words still follow it")
+			assert.Contains(t, got, "…"+f.sentence, "bounded, and the app's own words still follow it")
 		})
-		t.Run(f.name+", long digest-pinned ref: shown whole", func(t *testing.T) {
-			got, show := linkFailureMessage(digestPinned, f.err(digestPinned))
+	}
+}
+
+// notAllowed is the refusal Prepare returns for a ref no install source
+// covers, saying whether the ref was parsed to reach it.
+func notAllowed(parsed bool) func(ref string) error {
+	return func(ref string) error {
+		return fmt.Errorf("%q: %w", ref, &linkinstall.NotAllowedError{RefParsed: parsed})
+	}
+}
+
+// TestLinkFailureMessage_ShowsAParsedRefWholeAndRawPageTextShort. How much of
+// the ref a notification shows follows from whether the ref was parsed as a
+// registry reference, and that is something the refusal says rather than
+// something this message infers.
+//
+// A parsed ref is the one thing in the message a reader may need to compare
+// character by character, and a digest-pinned one runs past the 80-rune title
+// cap routinely, so it is shown whole. With no install source configured
+// nothing parsed it: it is text a web page wrote, in a notification titled as
+// the app's own, and it gets no more room than any other page-supplied text.
+// A refusal that does not say whether the ref was parsed is treated as
+// unparsed.
+func TestLinkFailureMessage_ShowsAParsedRefWholeAndRawPageTextShort(t *testing.T) {
+	digestPinned := "registry.demo.test/team/agents/demo-agent@sha256:" + strings.Repeat("0123456789abcdef", 4)
+	require.Greater(t, len([]rune(digestPinned)), maxDialogTitleRunes,
+		"precondition: the ref is longer than the short cap, so the two caps show it differently")
+	cut := desktop.FlattenDialogText(digestPinned, maxDialogTitleRunes)
+
+	cases := []struct {
+		name  string
+		err   error
+		whole bool
+	}{
+		{name: "not allowed after parsing the ref: shown whole", err: notAllowed(true)(digestPinned), whole: true},
+		{name: "not allowed with no source configured, ref never parsed: cut to the short cap",
+			err: notAllowed(false)(digestPinned)},
+		{name: "not allowed without saying whether the ref was parsed: treated as unparsed, cut to the short cap",
+			err: fmt.Errorf("%q: %w", digestPinned, linkinstall.ErrNotAllowed)},
+		{name: "verify failed: shown whole",
+			err: fmt.Errorf("verify %q: %w", digestPinned, &linkVerifyError{err: errors.New("no signature")}), whole: true},
+		{name: "download failed: shown whole",
+			err: errors.New("pull: GET https://registry.demo.test/v2/: 401 body"), whole: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, show := linkFailureMessage(digestPinned, tc.err)
 
 			require.True(t, show)
-			assert.Contains(t, got, digestPinned+f.sentence, "a legitimate ref is never cut")
+			if tc.whole {
+				assert.Contains(t, got, digestPinned)
+				return
+			}
+			assert.Contains(t, got, cut)
+			assert.NotContains(t, got, digestPinned)
 		})
 	}
 }
