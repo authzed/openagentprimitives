@@ -484,38 +484,75 @@ type ToolBundle struct {
 	StageSkills []string `json:"stageSkills,omitempty"`
 }
 
-// BundleAgentIdentity returns the name of the AgentIdentity bundle b draws its
-// credentials from when the session runs as the agent: the bundle's own
-// agentIdentity when it names one, the class's otherwise. Empty means the
-// bundle has no identity at all.
+// agentIdentityFor is the one statement of the AgentIdentity override rule:
+// a ToolBundle's own agentIdentity wins, else the session's
+// spec.agentIdentity, else the class's spec.agentIdentity. b is nil when the
+// question is about the session as a whole (MCPServers, SidecarToolboxes)
+// rather than one bundle. Empty means there is no identity at all.
 //
-// This is the one statement of the override rule. The runner resolves each
-// bundle's credential descriptors from the identity this names, and the
-// per-session Role grants the runner `get` on the names
-// BundleAgentIdentityOverrides returns, so the read and the grant cannot name
-// different identities.
-func (s *AgentClassSpec) BundleAgentIdentity(b ToolBundle) string {
-	if b.AgentIdentity != "" || s == nil {
+// Every reader and every grant derives from it through SessionAgentIdentity
+// and BundleAgentIdentity: the runner's reads, the per-session Role's
+// agentidentities grant, the operator stamping each bundle's
+// SpiceboxSession, and the operator's sidecar and token-grant resolution. Do
+// not restate the precedence anywhere else; a copy that drops a tier is how a
+// session's runner ends up reading an identity its Role never granted.
+func (s *AgentClassSpec) agentIdentityFor(sess *AgentSession, b *ToolBundle) string {
+	if b != nil && b.AgentIdentity != "" {
 		return b.AgentIdentity
+	}
+	if sess != nil && sess.Spec.AgentIdentity != "" {
+		return sess.Spec.AgentIdentity
+	}
+	if s == nil {
+		return ""
 	}
 	return s.AgentIdentity
 }
 
-// BundleAgentIdentityOverrides returns every AgentIdentity a ToolBundle of
-// this class names for itself, each once, sorted. Bundles that inherit the
-// class's identity contribute nothing; spec.agentIdentity is the caller's to
-// account for.
+// SessionAgentIdentity returns the AgentIdentity sess runs as when it runs as
+// the agent and no ToolBundle is involved: the session's own
+// spec.agentIdentity when it names one, the class's otherwise. MCPServer auth
+// and SidecarToolbox credentials resolve from this identity.
+func (s *AgentClassSpec) SessionAgentIdentity(sess *AgentSession) string {
+	return s.agentIdentityFor(sess, nil)
+}
+
+// BundleAgentIdentity returns the AgentIdentity bundle b draws its credentials
+// from when sess runs as the agent: the bundle's own agentIdentity, else
+// SessionAgentIdentity.
+func (s *AgentClassSpec) BundleAgentIdentity(sess *AgentSession, b ToolBundle) string {
+	return s.agentIdentityFor(sess, &b)
+}
+
+// RunnerAgentIdentity returns the session-level AgentIdentity the runner reads
+// at start under effectiveMode (the RESOLVED identity mode), or "" when it
+// reads none: no identity read under userPassthrough, where the runner reads
+// the session's SessionUserIdentity instead, and none when no tool resolves
+// credentials in the runner (ResolvesCredentialsInRunner). The runner's read
+// and the per-session Role's grant both come from here.
+func (s *AgentClassSpec) RunnerAgentIdentity(sess *AgentSession, effectiveMode string) string {
+	if effectiveMode == IdentityModeUserPassthrough || !s.ResolvesCredentialsInRunner() {
+		return ""
+	}
+	return s.SessionAgentIdentity(sess)
+}
+
+// RunnerBundleAgentIdentities returns every AgentIdentity the runner reads to
+// resolve a ToolBundle's credential descriptors under effectiveMode: none
+// under userPassthrough, where every bundle draws on the session's
+// SessionUserIdentity, and otherwise BundleAgentIdentity for each bundle,
+// each name once, sorted.
 //
 // Sorted and deduplicated so the per-session Role built from it is identical
 // across reconciles whatever order the bundles are listed in.
-func (s *AgentClassSpec) BundleAgentIdentityOverrides() []string {
-	if s == nil {
+func (s *AgentClassSpec) RunnerBundleAgentIdentities(sess *AgentSession, effectiveMode string) []string {
+	if s == nil || effectiveMode == IdentityModeUserPassthrough {
 		return nil
 	}
 	var names []string
 	for _, b := range s.ToolBundles {
-		if b.AgentIdentity != "" {
-			names = append(names, b.AgentIdentity)
+		if name := s.BundleAgentIdentity(sess, b); name != "" {
+			names = append(names, name)
 		}
 	}
 	slices.Sort(names)
@@ -2006,11 +2043,12 @@ func (s *AgentClassSpec) GetOwnerCeiling() *OwnerCeiling {
 // ResolvesCredentialsInRunner reports whether any tool this class offers
 // resolves its upstream credential inside the runner: MCPServers (auth
 // headers) and ToolBundles (sandbox env). Only then does the runner read the
-// class's AgentIdentity, and only then does the per-session Role grant it.
-// SidecarToolboxes resolve controller-side and do not count.
+// session-level AgentIdentity (SessionAgentIdentity), and only then does the
+// per-session Role grant it. SidecarToolboxes resolve controller-side and do
+// not count.
 //
 // The runner and the AgentSession controller MUST both gate on this one
-// predicate. When they disagreed, a sidecar-only class's runner read an
+// predicate, through RunnerAgentIdentity. When they disagreed, a sidecar-only class's runner read an
 // AgentIdentity its Role never granted, and every session failed with
 // MCPAuthResolutionFailed.
 func (s *AgentClassSpec) ResolvesCredentialsInRunner() bool {
@@ -2030,6 +2068,11 @@ func (s *AgentClassSpec) ResolvesCredentialsInRunner() bool {
 //   - A ToolBundle that names no agentIdentity of its own, under the same
 //     userPassthrough exception. A bundle naming its own identity never
 //     touches the class one.
+//
+// Known limitation: any SidecarToolbox counts, although a sidecar draws on
+// the identity only when its toolbox declares an upstream credential
+// (spec.upstreamAuth envVar and provider). A class whose sidecars declare
+// none can therefore miss the warning; it never raises a false one.
 //
 // It feeds only the diagnostic AgentIdentityInUse condition and gates
 // nothing. It is deliberately NOT ResolvesCredentialsInRunner, which decides

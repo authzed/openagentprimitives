@@ -797,14 +797,16 @@ func run(cfg *config) error {
 	// the AgentSession, in the same namespace). The operator's D4 gate creates
 	// it before the runner pod is spawned, so its absence is session-fatal.
 	//
-	// identityMode=agent (or unset): load the class-level AgentIdentity. An
-	// absent agentIdentity field means no credentials; leave the identity
-	// zero-valued so credresolve.Descriptors resolves no descriptors (a kind
-	// with no requirements yields an empty slice; one with requirements errors).
-	// The load is skipped when no tool resolves credentials runner-side
-	// (AgentClassSpec.ResolvesCredentialsInRunner): nothing below would read
-	// it, and the per-session Role grants `get` on it under that same predicate,
-	// so reading it anyway is forbidden and fails the session.
+	// identityMode=agent (or unset): load the session-level AgentIdentity —
+	// the session's own spec.agentIdentity, else the class's
+	// (AgentClassSpec.RunnerAgentIdentity). An absent name means no
+	// credentials; leave the identity zero-valued so credresolve.Descriptors
+	// resolves no descriptors (a kind with no requirements yields an empty
+	// slice; one with requirements errors). The load is skipped when no tool
+	// resolves credentials runner-side (AgentClassSpec.ResolvesCredentialsInRunner):
+	// nothing below would read it, and the per-session Role grants `get` on
+	// exactly the name RunnerAgentIdentity returns, so reading anything else
+	// is forbidden and fails the session.
 	//
 	// identityMode=ask|dynamic: resolve an EFFECTIVE mode. On first boot the
 	// choice is not yet made (status.effectiveIdentityMode empty), so boot on a
@@ -840,11 +842,11 @@ func run(cfg *config) error {
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // effectiveMode=agent (static agent/unset, ask|dynamic provisional, or re-spawn→agent)
-		if class.Spec.AgentIdentity != "" && class.Spec.ResolvesCredentialsInRunner() {
+		if identityName := class.Spec.RunnerAgentIdentity(&sess, effectiveMode); identityName != "" {
 			var agentIdentity spiceboxv1alpha1.AgentIdentity
-			if err := c.Get(rootCtx, client.ObjectKey{Namespace: ns, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
+			if err := c.Get(rootCtx, client.ObjectKey{Namespace: ns, Name: identityName}, &agentIdentity); err != nil {
 				if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionMCPAuthResolutionFailed,
-					fmt.Sprintf("get AgentIdentity %q: %s", class.Spec.AgentIdentity, err.Error())); werr != nil {
+					fmt.Sprintf("get AgentIdentity %q: %s", identityName, err.Error())); werr != nil {
 					return werr
 				}
 				return nil
@@ -906,10 +908,14 @@ func run(cfg *config) error {
 		// uses, so the two cannot drift. For identityMode=userPassthrough every
 		// bundle reuses the single session-scoped runtimeIdentity computed above
 		// from the SessionUserIdentity; for identityMode=agent the helper loads
-		// the bundle/class AgentIdentity.
-		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(rootCtx, c, ns, runtimeIdentity, &class, bundleCfg, effectiveMode)
+		// the identity AgentClassSpec.BundleAgentIdentity names (bundle, else
+		// session, else class) and a failed read fails the session.
+		bundleRuntimeIdentity, failed, err := resolveBundleRuntimeIdentity(rootCtx, c, ns, runtimeIdentity, &sess, &class, bundleCfg, effectiveMode, failSession)
 		if err != nil {
 			return err
+		}
+		if failed {
+			return nil
 		}
 
 		// Resolve each referenced toolspec.
