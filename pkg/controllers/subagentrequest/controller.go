@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/handoff"
@@ -209,12 +210,15 @@ type LineageWriter interface {
 // channelsd's own applyWake writes), which also lives in metadata, not
 // status.
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions,verbs=get;list;watch;create;delete;patch
-// `agentsessions/status` carries exactly `update`, for one write:
-// refuseExchange clears status.parentExchange.pending on a child whose question
-// this delegation's mode has no budget left to carry. Nothing else here writes
-// a child's status — completion propagation READS it and writes only the
-// request's own. A marker is this controller's statement of need, not a copy of
-// the operator's union, so the verb is claimed where the write is.
+// `agentsessions/status` carries exactly `update`, for two kinds of write:
+// refuseExchange clears status.parentExchange.pending on a child whose
+// question this delegation's mode has no budget left to carry, and
+// holdAllotment and settleGoalRun keep a goal run's books
+// (status.outstandingAllotments and status.delegatedUsage). Nothing else here
+// writes a session's status — completion propagation READS the child's and
+// writes only the request's own. A marker is this controller's statement of
+// need, not a copy of the operator's union, so the verb is claimed where the
+// write is.
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions/status,verbs=update
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentclasses,verbs=get;list;watch
 // `channels` carries exactly create AND delete, the two verbs this reconciler
@@ -237,13 +241,17 @@ type LineageWriter interface {
 
 type Reconciler struct {
 	client.Client
-	// APIReader bypasses the informer cache for the one read where a stale
+	// APIReader bypasses the informer cache for the reads where a stale
 	// answer changes the outcome: notifyAttendedParent's Get of the watching
 	// parent, which decides whether that parent is still live enough to be
-	// told its child ended. A cache that still shows Running for a parent
+	// told its child ended (a cache that still shows Running for a parent
 	// that finished seconds ago would put the line in a transcript nobody
-	// will ever read. Falls back to Client when nil (unit-test convenience,
-	// mirroring pkg/controllers/workshop's APIReader).
+	// will ever read); and a goal run's budget reads (its sibling requests,
+	// the run's own status, and the run read to charge a finished child),
+	// where a stale answer would hand a child a share already spent or
+	// charge a child against an out-of-date status. Falls back to Client
+	// when nil (unit-test convenience, mirroring pkg/controllers/workshop's
+	// APIReader).
 	APIReader          client.Reader
 	Scheme             *runtime.Scheme
 	Authz              LineageWriter
@@ -468,8 +476,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.deny(ctx, &sr, "ParentMissing",
 			fmt.Sprintf("the delegating session %q no longer exists", sr.Spec.Parent.Name))
 	}
-	if parent.Spec.GoalExecution != nil {
-		return r.deny(ctx, &sr, "GoalExecutionDelegationDenied", "A bounded goal session cannot delegate; request a separately reviewed execution instead.")
+	// A goal run delegates as its agent does anywhere else, with the goal's
+	// own rules on top. Attended mode is refused outright: it hands the child
+	// to a person, and a scheduled run has nobody there. The child's gates are
+	// checked once its class is loaded (below).
+	goalRun := parent.Spec.GoalExecution != nil
+	if goalRun && sr.EffectiveMode() != v1.SubagentModeSingleTurn {
+		return r.deny(ctx, &sr, "GoalRunModeRefused",
+			fmt.Sprintf("a goal run delegates in %s mode only: the run waits for its child to finish, so everything the child spends is charged to the run's approved limits before the run goes on",
+				v1.SubagentModeSingleTurn))
 	}
 	if parentClass == nil {
 		return r.deny(ctx, &sr, "ParentClassMissing",
@@ -692,6 +707,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.deny(ctx, &sr, v1.ReasonRosterInvalid, err.Error())
 	}
 
+	// 3a. A goal run's child must be gated as strictly as the goal's own class.
+	// The child inherits the run's approved plan phase; these are the rules
+	// that make that inheritance a bound rather than a suggestion — an agent
+	// with a logging plan gate, auto-approve, or a skill on a moving branch
+	// could act past what the goal's managers reviewed.
+	if goalRun {
+		if err := goals.CheckExecutionGuards(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
+		if err := goals.CheckSkillsCommitPinned(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
+		// The child's approvals go to the goal's managers, so its class must
+		// let them own it: an ownerCeiling that would win (fixed, starterOnly)
+		// leaves the child with no owner at all, and the run waiting out its
+		// delegate call on approvals nobody can give.
+		if err := goals.CheckRunsOwnedByManagers(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
+	}
+
 	// 4. An ask/dynamic child class is refused delegation IN EVERY MODE,
 	// including the conversational ones that now have a channel of their own.
 	//
@@ -779,6 +818,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				fmt.Sprintf("could not resolve the delegation tree's root to check its agent ceiling: %s", err))
 		}
 		return ctrl.Result{}, fmt.Errorf("resolve delegation root: %w", err)
+	}
+	// A goal run's child does not delegate again. The goal rules (the child's
+	// gates, its allotment from the run's limits, charging its usage back)
+	// hold one level below the run; a grandchild would escape all of them
+	// while its approvals still went to the goal's managers.
+	if !goalRun && root.Spec.GoalExecution != nil {
+		return r.deny(ctx, &sr, "GoalRunNestedDelegationRefused",
+			fmt.Sprintf("%q works for a goal run, and an agent a goal run delegated to cannot delegate again", parent.Name))
 	}
 	var rootClass v1.AgentClass
 	if err := r.Get(ctx, types.NamespacedName{Namespace: root.Namespace, Name: root.Spec.Class}, &rootClass); err != nil {
@@ -870,9 +917,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// this would undercount every tree by exactly one.
 		//
 		// A child THIS SAME REQUEST already created on an earlier pass is
-		// excluded from the count. childName derives it from the request
-		// rather than minting it, which is what makes the exclusion exact
-		// rather than a guess. Reconcile only reaches this check with
+		// excluded from the count. It is recognised by its controller owner
+		// reference (controlledByRequest), which every child this controller
+		// creates carries, so the exclusion is exact whatever the child ended
+		// up being named. Reconcile only reaches this check with
 		// sr.Status.ChildRef == nil -- true on a genuine first pass, but ALSO
 		// true on a retry whose final status write (the one that persists
 		// ChildRef, at the bottom of this function) failed after the child and
@@ -886,9 +934,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// ceiling existed, the identical retry was safe (Create returned
 		// AlreadyExists and was ignored).
 		count := 1 // the root itself; ListClosure returns descendants only
-		ownChildName := childName(&sr)
 		for i := range closure {
-			if closure[i].Namespace == sr.Namespace && closure[i].Name == ownChildName {
+			if controlledByRequest(&closure[i], &sr) {
 				continue
 			}
 			count++
@@ -902,7 +949,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// left as-is; only this new half is phase-filtered.
 		//
 		// The identical own-child-from-a-retry exclusion above applies here
-		// too, keyed off the same (sr.Namespace, ownChildName) pair: a
+		// too, by the same controller owner reference: a
 		// cross-namespace SubagentRequest's child is always created IN
 		// sr.Namespace (buildChild has to -- OwnerReferences are
 		// namespace-local), which for a workshop delegation IS the workshop
@@ -910,7 +957,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// child was already committed must not count that same child against
 		// itself here any more than it may in the root's own namespace.
 		for i := range workshopMembers {
-			if workshopMembers[i].Namespace == sr.Namespace && workshopMembers[i].Name == ownChildName {
+			if controlledByRequest(&workshopMembers[i], &sr) {
 				continue
 			}
 			if isTerminalAgentSessionPhase(workshopMembers[i].Status.Phase) {
@@ -961,10 +1008,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// status write -- the identical shape the tree-ceiling exclusion
 		// above guards against, and for the same reason: it must not deny
 		// itself against a child it already created.
-		ownChildName := childName(&sr)
 		for i := range closure {
 			member := &closure[i]
-			if member.Namespace == sr.Namespace && member.Name == ownChildName {
+			if controlledByRequest(member, &sr) {
 				continue
 			}
 			if member.Labels[v1.LabelAttendedParentName] == "" {
@@ -1013,7 +1059,72 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return res, err
 	}
 
-	child := r.buildChild(&sr, parent, root)
+	childSessionName, childExists, conflict, err := r.resolveChildName(ctx, &sr)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflict != "" {
+		return r.refuseChildNameConflict(ctx, &sr, childSessionName, conflict)
+	}
+	child := r.buildChild(&sr, parent, root, childSessionName)
+
+	// A goal run's child starts with a share of what the run has left of its
+	// effective limits after the run's reserve (goalrun_budget.go), so what
+	// it spends stays inside them and the run can still report. The share is
+	// held against the run (status.outstandingAllotments) BEFORE the child is
+	// created, so the run's own budget check counts the child from the start
+	// (goalrun_books.go). The run is re-read past the cache AFTER its
+	// siblings are listed, so a sibling settled in between is counted twice
+	// at worst, never missed.
+	var allotted *v1.BudgetConfig
+	if goalRun {
+		siblings, err := r.siblingRequests(ctx, &sr)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		var run v1.AgentSession
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: parent.Name}, &run); err != nil {
+			return ctrl.Result{}, fmt.Errorf("read the goal run for its child's budget: %w", err)
+		}
+		// The run's books are keyed by request name, and a request being
+		// admitted has no child yet, so nothing of its own can be charged: a
+		// charge under its name belongs to an earlier request of the same
+		// name, since reclaimed. Admitting it would let settleGoalRun find
+		// that charge and skip this child's, so its spend would never count.
+		// Refused as a retryable failure: a fresh delegate call gets a fresh
+		// generated name.
+		if run.Status.HasDelegatedCharge(sr.Name) {
+			return r.fail(ctx, &sr, "GoalRunRequestNameReused",
+				fmt.Sprintf("goal run %s already has a charge recorded for a delegation named %s; delegate again under a new name",
+					run.Name, sr.Name))
+		}
+		var b v1.BudgetConfig
+		if held := run.Status.OutstandingFor(sr.Name); held != nil {
+			// A retry of this admission: the share was already cut and held.
+			b = *held
+		} else {
+			b, err = childBudgetFromRun(&run, sr.Name, siblings, r.clock())
+			switch {
+			case errors.Is(err, errRunBudgetUnresolved):
+				log.FromContext(ctx).Info("subagentrequest: the goal run's effective budget is not resolved yet; waiting before cutting its child's share",
+					"request", sr.Namespace+"/"+sr.Name, "run", run.Namespace+"/"+run.Name)
+				return ctrl.Result{RequeueAfter: goalRunBudgetWait}, nil
+			case errors.Is(err, errRunBudgetExhausted):
+				return r.deny(ctx, &sr, "GoalRunBudgetExhausted", err.Error())
+			case err != nil:
+				return ctrl.Result{}, err
+			}
+		}
+		if err := r.holdAllotment(ctx, &sr, &run, b); err != nil {
+			return ctrl.Result{}, err
+		}
+		child.Spec.Budget = &b
+		allotted = &b
+		if child.Annotations == nil {
+			child.Annotations = map[string]string{}
+		}
+		child.Annotations[v1.AnnotationGoalRunChild] = parent.Name
+	}
 
 	// The child inherits its PORTION of the parent's plan as its own plan-gate
 	// root (the phase the parent was in when it delegated), projected to the
@@ -1053,14 +1164,46 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
-	if err := r.Create(ctx, child); err != nil && !apierrors.IsAlreadyExists(err) {
+	// A child sr already controls (found by resolveChildName) is resumed, not
+	// created again: for one an older operator named past today's limit, a
+	// Create is Invalid rather than AlreadyExists (resolveChildName's doc).
+	var createErr error
+	if !childExists {
+		createErr = r.Create(ctx, child)
+	}
+	if apierrors.IsAlreadyExists(createErr) {
+		// Normally this request's own child, from a retry after a pass that
+		// created it and then failed. But the name is a function of the
+		// request's name, and a shortened one (an older runner's long request)
+		// can equal another request's: a session that appeared under it since
+		// the check above is adopted only if this request controls it. The
+		// read is uncached so a lagging cache cannot vouch for it.
+		//
+		// Refusing here cannot undo the plan root written above: it is already
+		// in that session's scope, and plan_gate_audit is append-only. That is
+		// the cost of writing the root before the CR (see above), and it is as
+		// small as that order allows: resolveChildName's uncached read is the
+		// last thing before the write, and reconciles of this controller are
+		// serialized, so no other delegation can create a child in between.
+		// Only a session created outside this controller, under exactly this
+		// name, during the plan-root write and the sweep, reaches this branch.
+		_, conflict, err := r.childAt(ctx, &sr, child.Name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if conflict != "" {
+			return r.refuseChildNameConflict(ctx, &sr, child.Name, conflict)
+		}
+		createErr = nil
+	}
+	if err := createErr; err != nil {
 		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
 			// Same hang shape loadParent's ParentClassMissing case exists to
 			// fix, one CRD later: wrapping and returning ANY Create error here
 			// backs off exponentially and retries forever, but neither of
 			// these is something a retry can fix. IsInvalid is a permanently
 			// malformed object -- e.g. a hand-written request whose name
-			// leaves sr.Name+"-child" past the 63 characters a session name
+			// leaves sr.Name+"-child" past the characters a new session name
 			// may have (v1.AgentSessionNameMaxLength); IsForbidden is
 			// an RBAC denial of the controller's own identity, not a
 			// transient API hiccup. Route both through fail() so the request
@@ -1135,6 +1278,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	sr.Status.ChildRef = &v1.NamespacedRef{Namespace: child.Namespace, Name: child.Name}
+	sr.Status.AllottedBudget = allotted
 	sr.Status.BoundDataSlots = bound
 	// APPENDED, never assigned: the pre-create gate records its own refusals
 	// (a slot whose grade could not be computed) on this same object, and
@@ -1184,7 +1328,7 @@ func (r *Reconciler) sweepAbsentChild(ctx context.Context, child *v1.AgentSessio
 	return true, nil
 }
 
-func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSession) *v1.AgentSession {
+func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSession, name string) *v1.AgentSession {
 	// The child's tree root is the parent's root if the parent carries one,
 	// and the parent's own name otherwise (a parent without the label IS a
 	// root). Computed once here, from the parent alone -- no API call, no walk
@@ -1233,7 +1377,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 		// request before reaching here (ReasonAttendedRootNotChannelAttached)
 		// rather than build a child that could never be attended in fact.
 		if rb := v1.OutboundBinding(root); rb != nil {
-			prefix := channelevents.SubjectPrefix(sr.Namespace, childName(sr))
+			prefix := channelevents.SubjectPrefix(sr.Namespace, name)
 			inputChannel = attendedChildBinding(rb, prefix)
 			outputChannel = attendedChildBinding(rb, prefix)
 		}
@@ -1251,7 +1395,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 		labels[v1.LabelAttendedParentName] = sr.Spec.Parent.Name
 	default:
 		if channelName := agentChannelNameFor(sr); channelName != "" {
-			key := agentChannelKey(childName(sr))
+			key := agentChannelKey(name)
 			inputChannel = &v1.ChannelBinding{
 				Name: channelName,
 				Kind: agent.KindName,
@@ -1263,7 +1407,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 				// reaches another session (pkg/agent/tool/meta/capability's
 				// respondToUserSkip), and it is the only tool that reads them.
 				Capabilities:      agent.Kind{}.Capabilities(),
-				NATSSubjectPrefix: channelevents.SubjectPrefix(sr.Namespace, childName(sr)),
+				NATSSubjectPrefix: channelevents.SubjectPrefix(sr.Namespace, name),
 			}
 			labels[v1.LabelChannelName] = channelName
 			labels[v1.LabelChannelKind] = agent.KindName
@@ -1274,7 +1418,7 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 	return &v1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: sr.Namespace,
-			Name:      childName(sr),
+			Name:      name,
 			Labels:    labels,
 			// The child inherits the parent's starter verbatim. A passthrough
 			// child MUST act as the same human (CheckMonotonicIdentity), and the
@@ -1316,8 +1460,8 @@ func (r *Reconciler) buildChild(sr *v1.SubagentRequest, parent, root *v1.AgentSe
 // connect on the ROOT's own session subjects -- two live runners sharing one
 // session's inbound/outbound NATS traffic, not a channel choice. Every
 // caller must derive subjectPrefix the same way buildChild always has for a
-// channel-bound child: channelevents.SubjectPrefix(sr.Namespace,
-// childName(sr)).
+// channel-bound child: channelevents.SubjectPrefix(sr.Namespace, <the
+// child's name>).
 //
 // External is cloned, not aliased, so a future in-place mutation of the
 // copy (there is none today -- every consumer reassigns the field rather
@@ -1336,9 +1480,94 @@ func attendedChildBinding(rb *v1.ChannelBinding, subjectPrefix string) *v1.Chann
 // property the tree-ceiling exclusion above depends on to be exact rather than
 // approximate.
 //
-// Within AgentSessionNameMaxLength for every request the delegate tool
-// creates: SubagentRequestGenerateName leaves room for the suffix.
-func childName(sr *v1.SubagentRequest) string { return sr.Name + v1.DelegatedChildNameSuffix }
+// Within AgentSessionNameMaxLength for every request: one the delegate tool
+// creates today leaves room for the suffix and is named exactly
+// "<request>-child"; one created by a runner on an older release, before the
+// limit was lowered, is shortened to fit (v1.DelegatedChildName) rather than
+// having its child refused.
+func childName(sr *v1.SubagentRequest) string { return v1.DelegatedChildName(sr.Name) }
+
+// controlledByRequest reports whether sr is obj's controller: the owner
+// reference buildChild puts on every child, matched on kind, name and UID.
+// The name is compared as well as the UID so an owner with no UID (a
+// request object built without one) can never match a different request.
+func controlledByRequest(obj metav1.Object, sr *v1.SubagentRequest) bool {
+	owner := metav1.GetControllerOf(obj)
+	return owner != nil &&
+		owner.APIVersion == v1.SchemeGroupVersion.String() &&
+		owner.Kind == "SubagentRequest" &&
+		owner.Name == sr.Name &&
+		owner.UID == sr.UID
+}
+
+// childAt reads the session named name, uncached when an APIReader is wired.
+// It reports whether one exists that sr controls, and, when one exists that
+// sr does NOT control, a description of who does (conflict); both are zero
+// when no session has the name.
+func (r *Reconciler) childAt(ctx context.Context, sr *v1.SubagentRequest, name string) (owned bool, conflict string, err error) {
+	var existing v1.AgentSession
+	switch err := r.reader().Get(ctx, types.NamespacedName{Namespace: sr.Namespace, Name: name}, &existing); {
+	case apierrors.IsNotFound(err):
+		return false, "", nil
+	case err != nil:
+		return false, "", fmt.Errorf("look up child session %s/%s: %w", sr.Namespace, name, err)
+	}
+	if controlledByRequest(&existing, sr) {
+		return true, "", nil
+	}
+	if owner := metav1.GetControllerOf(&existing); owner != nil {
+		return false, owner.Kind + " " + owner.Name, nil
+	}
+	return false, "no controller", nil
+}
+
+// resolveChildName is the name sr's child is created, or found again, under,
+// and whether a session sr controls already exists under it (exists), in
+// which case Reconcile resumes that session and does not Create it again.
+//
+// Normally childName(sr). Two cases need a read first, and both are about the
+// child's name no longer being simply "<request>-child":
+//
+//   - A request named by a runner on an older release can be long enough that
+//     an operator on that release created "<request>-child" past today's
+//     session-name limit, then failed before recording it in ChildRef. That
+//     child is resumed under its own name when sr controls it, rather than a
+//     second child being created under the shortened one. It MUST NOT be
+//     re-Created: the apiserver validates a Create before it looks for an
+//     existing object, so the CRD's name limit makes that Create Invalid,
+//     never AlreadyExists, and Reconcile would fail the request whose child
+//     is already running.
+//   - The shortened name (v1.DelegatedChildName) is a prefix and a hash, which
+//     can be the plain child name of a different, shorter request. A session
+//     already under the name that sr does not control is never adopted: the
+//     returned conflict names its controller, and the request is refused
+//     before anything (plan root, lineage, ChildRef) is written for it.
+func (r *Reconciler) resolveChildName(ctx context.Context, sr *v1.SubagentRequest) (name string, exists bool, conflict string, err error) {
+	name = childName(sr)
+	if legacy := sr.Name + v1.DelegatedChildNameSuffix; legacy != name {
+		owned, _, err := r.childAt(ctx, sr, legacy)
+		if err != nil {
+			return "", false, "", err
+		}
+		if owned {
+			return legacy, true, "", nil
+		}
+	}
+	if exists, conflict, err = r.childAt(ctx, sr, name); err != nil {
+		return "", false, "", err
+	}
+	return name, exists, conflict, nil
+}
+
+// refuseChildNameConflict fails sr because a session it does not control
+// already holds the name its child must have. Logged as well as recorded on
+// the request, so the refusal is findable from either side.
+func (r *Reconciler) refuseChildNameConflict(ctx context.Context, sr *v1.SubagentRequest, name, controller string) (ctrl.Result, error) {
+	log.FromContext(ctx).Info("subagentrequest: child session name is held by a session this request does not control; refusing rather than adopting it",
+		"request", sr.Namespace+"/"+sr.Name, "child", sr.Namespace+"/"+name, "controlledBy", controller)
+	return r.fail(ctx, sr, "ChildNameConflict",
+		fmt.Sprintf("the child session name %q is already held by a session this request does not control (%s); start the delegation again", name, controller))
+}
 
 // agentChannelNameFor is the name of the `agent` Channel a conversational
 // child talks over, and "" for a mode that gets no Channel at all. One
@@ -1521,6 +1750,13 @@ func (r *Reconciler) resolve(
 				"parent", sr.Spec.Parent.Namespace+"/"+sr.Spec.Parent.Name, "phase", phase, "err", err.Error())
 		}
 	}
+	// A goal run's books are settled before the terminal write: the child's
+	// allotment is released and, if it ran, its usage charged
+	// (goalrun_books.go). Every terminal phase passes here, so no admitted
+	// child's allotment is left held once its request has resolved.
+	if err := r.settleGoalRun(ctx, sr); err != nil {
+		return ctrl.Result{}, err
+	}
 	sr.Status.Phase = phase
 	sr.Status.FailureReason = reason
 	sr.Status.Determination = msg
@@ -1597,8 +1833,11 @@ func (r *Reconciler) reconcileChild(ctx context.Context, sr *v1.SubagentRequest)
 		// success recorded without the clock would be a delegation nothing ever
 		// reclaims. No FailureReason — this is the one terminal phase that is
 		// not a refusal.
+		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
 		return r.resolve(ctx, sr, v1.SubagentRequestPhaseSucceeded, "", determination)
 	case v1.AgentSessionPhaseFailed:
+		// A failed child's usage is charged too: the work was spent either way.
+		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
 		reason := child.Status.FailureReason
 		msg := fmt.Sprintf("child %s failed", child.Name)
 		if reason != "" {
@@ -2016,6 +2255,30 @@ func childRefText(sr *v1.SubagentRequest) string {
 		return "none"
 	}
 	return sr.Status.ChildRef.Namespace + "/" + sr.Status.ChildRef.Name
+}
+
+// goalRunBudgetWait is how long a goal run's delegation waits for the run's
+// effective budget to be resolved before trying again.
+const goalRunBudgetWait = 5 * time.Second
+
+// siblingRequests lists the other SubagentRequests of sr's parent, in sr's
+// namespace (where a delegation's requests live). Read past the cache: a
+// sibling's allotment is written as it starts, and a cache that has not seen
+// that write yet would hand this delegation the same remainder.
+func (r *Reconciler) siblingRequests(ctx context.Context, sr *v1.SubagentRequest) ([]v1.SubagentRequest, error) {
+	var list v1.SubagentRequestList
+	if err := r.reader().List(ctx, &list, client.InNamespace(sr.Namespace)); err != nil {
+		return nil, fmt.Errorf("list subagent requests for the goal run's budget: %w", err)
+	}
+	var out []v1.SubagentRequest
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Name == sr.Name || o.Spec.Parent != sr.Spec.Parent {
+			continue
+		}
+		out = append(out, *o)
+	}
+	return out, nil
 }
 
 // clock is the reconciler's time source, injectable so the parent-reply bound
