@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -248,4 +249,40 @@ func (r *staticSenderResolver) SubChannelSenderFor(_ context.Context, _ *spicebo
 
 func (r *staticSenderResolver) StreamDeltaSinkFor(_ context.Context, _ *spiceboxv1alpha1.AgentSession) (channelkinds.StreamDeltaSink, error) {
 	return nil, nil
+}
+
+// The relay carries the operator's requester-facing message for EVERY reason a
+// continuation can be refused with, not a chosen few: buildRestartDeniedNotice
+// is keyed on the condition, never on its reason, so a reason added on the
+// operator side reaches the thread with no per-reason entry here. Each reason
+// the operator writes today is listed so a future per-reason branch that
+// forgets one fails here instead of dropping that refusal silently.
+func TestSessionWatcherReportsEveryRestartDeniedReason(t *testing.T) {
+	cases := []struct {
+		reason  string
+		message string
+	}{
+		{spiceboxv1alpha1.ReasonForkNotAuthorized, "Only the session owner can continue this conversation."},
+		{spiceboxv1alpha1.ReasonGoalExecutionNoRestart, "This session ran a goal and can't be continued."},
+		{spiceboxv1alpha1.ReasonAgentClassMissing, "The agent behind this session no longer exists."},
+		{spiceboxv1alpha1.ReasonAgentSessionNotAnAllowedStarter, "You aren't allowed to start this agent."},
+		{"RestartMarkerUnsigned", "This continuation could not be verified."},
+		{spiceboxv1alpha1.ReasonRestartMarkerUnverified, "This continuation could not be verified."},
+		{spiceboxv1alpha1.ReasonRestartTargetConflict, "This session couldn't be continued because the name its continuation needs is already in use. Please try again."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason+": its message reaches the thread", func(t *testing.T) {
+			sess := deniedSession("s-"+strings.ToLower(tc.reason), types.UID("uid-"+tc.reason), tc.reason, tc.message)
+			cli := fake.NewClientBuilder().WithScheme(makeScheme()).WithObjects(sess).
+				WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}).Build()
+			pub := &publishRecorder{}
+
+			deniedWatcher(cli, pub).reconcile(context.Background(), testr.New(t))
+
+			got := pub.interactions(t, "default", sess.Name)
+			require.Len(t, got, 1, "the refusal must be reported, not dropped")
+			require.NotNil(t, got[0].Excerpt)
+			assert.Equal(t, tc.message, got[0].Excerpt.Content)
+		})
+	}
 }
