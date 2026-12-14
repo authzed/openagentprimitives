@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -262,6 +263,9 @@ func TestReconcileRestart_ForgedForkedFromGetsNoPermissionsOrSupersededBy(t *tes
 	c := meta.FindStatusCondition(parent.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRestartDenied)
 	require.NotNil(t, c)
 	assert.Equal(t, spiceboxv1alpha1.ReasonRestartTargetConflict, c.Reason)
+	// The name is derived from the message text, so the same text would be
+	// refused again: the person is told a different message is what works.
+	assert.Contains(t, c.Message, "send a different message")
 }
 
 // The restart's own child, which carries the operator's creator mark for this
@@ -285,4 +289,106 @@ func TestReconcileRestart_MarkedChildCompletes(t *testing.T) {
 	var parent spiceboxv1alpha1.AgentSession
 	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
 	assert.Equal(t, childName, parent.Status.SupersededBy)
+}
+
+// A pass that released the child and then failed later in the tail requeues,
+// and the informer may not have seen the release yet: the cached child still
+// shows the hold. Deciding from that copy would sweep the slot grants and pin
+// of a child that is already running. The restart re-reads the child uncached
+// (APIReader) and, finding it released, neither sweeps nor reseeds it.
+func TestReconcileRestart_StaleCachedHoldDoesNotSweepAReleasedChild(t *testing.T) {
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	const parentName, childName = "parent-stale", "parent-stale-fkabc123"
+	var f *restartFixture
+	f = newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{
+		// The cached client serves the child as it was before the release.
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if s, ok := obj.(*spiceboxv1alpha1.AgentSession); ok && key.Name == childName {
+				if s.Annotations == nil {
+					s.Annotations = map[string]string{}
+				}
+				s.Annotations[spiceboxv1alpha1.AnnotationOperatorStartHold] = spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", f.parent.UID)
+			}
+			return nil
+		},
+	})
+	f.r.APIReader = f.base
+
+	// The child an earlier pass created, seeded and released: marked, not held.
+	mark := spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", f.parent.UID)
+	require.NoError(t, f.base.Create(ctx, &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: childName, Namespace: "default", UID: "uid-child",
+			Annotations: map[string]string{spiceboxv1alpha1.AnnotationOperatorCreatedBy: mark},
+		},
+		Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "demo", ForkedFrom: parentName,
+			Prompt: spiceboxv1alpha1.PromptSource{Inline: "edited question"}},
+	}))
+
+	_, _, err := f.r.ReconcileRestart(ctx, f.parent)
+	require.NoError(t, err)
+
+	for _, s := range f.sweeper.swept {
+		assert.NotContains(t, s, childName, "a released child's grants and pin must not be swept on a stale cached hold")
+	}
+	assert.Zero(t, f.childScopeEntries(t, ctx, childName), "a released child is not reseeded")
+	var parent spiceboxv1alpha1.AgentSession
+	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+	assert.Equal(t, childName, parent.Status.SupersededBy, "the restart tail still completes")
+}
+
+// A restart child's name is derived from (parent, cut, text), and a session's
+// memory outlives the session. So a deleted predecessor under the same name
+// can have left an inbox turn at the cut. Only this restart's own inbox turn
+// (same text, same marker time) proves the seed already ran. Anything else
+// refuses the restart visibly and deletes the held child it just created,
+// rather than releasing the child into the predecessor's history.
+func TestReconcileRestart_PredecessorHistoryAtTheCutRefusesTheRestart(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		at   time.Time
+	}{
+		{name: "same text, earlier marker time: refused, held child deleted, scope untouched",
+			text: "edited question", at: time.Unix(99, 0)},
+		{name: "different text, same marker time: refused, held child deleted, scope untouched",
+			text: "something else", at: time.Unix(1, 0)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			const parentName, childName = "parent-reuse", "parent-reuse-fkabc123"
+			f := newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{})
+			childScope := memory.Scope{Kind: "session", ID: "default/" + childName}
+			require.NoError(t, turn.NewAppender(f.mem, childScope).Append(ctx, memory.Turn{
+				Index: 1, Role: "inbox", CreatedAt: tc.at,
+				Content: []memory.ContentBlock{{Type: "text", Text: tc.text}},
+			}))
+			before := f.childScopeEntries(t, ctx, childName)
+
+			_, _, err := f.r.ReconcileRestart(ctx, f.parent)
+			require.NoError(t, err, "a refusal is a verdict, not an error to retry")
+
+			assert.Equal(t, before, f.childScopeEntries(t, ctx, childName), "nothing is written into the predecessor's scope")
+			var child spiceboxv1alpha1.AgentSession
+			err = f.base.Get(ctx, client.ObjectKey{Namespace: "default", Name: childName}, &child)
+			if err == nil {
+				assert.False(t, child.DeletionTimestamp.IsZero(), "the held child is deleted")
+			} else {
+				assert.True(t, apierrors.IsNotFound(err), "the held child is deleted: %v", err)
+			}
+			var parent spiceboxv1alpha1.AgentSession
+			require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+			assert.Empty(t, parent.Status.SupersededBy)
+			assert.Nil(t, parent.Status.PendingRestart, "the marker is cleared, so the restart does not loop")
+			assert.Empty(t, f.granter.interactParts, "no permission is copied")
+			c := meta.FindStatusCondition(parent.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRestartDenied)
+			require.NotNil(t, c)
+			assert.Equal(t, spiceboxv1alpha1.ReasonRestartTargetConflict, c.Reason)
+			assert.Contains(t, c.Message, "Send a different message")
+		})
+	}
 }

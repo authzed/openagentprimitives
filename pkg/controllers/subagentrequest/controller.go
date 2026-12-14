@@ -2446,12 +2446,6 @@ func isTerminalAgentSessionPhase(phase string) bool {
 	return phase == v1.AgentSessionPhaseSucceeded || phase == v1.AgentSessionPhaseFailed
 }
 
-// startedByAnnotations copies the parent's starter identity onto the child.
-// The three annotations are a MATCHED SET — the canonical id is stored
-// prefixed ("user:<canonical>") while the others are raw — so they are
-// copied together or not at all. A cron/service parent has none, and a
-// child of one correctly gets none either: agentsession#started_by is
-// user-only in the schema.
 // childAnnotations is the annotation set a delegated child is created with:
 // its parent's starter, carried verbatim (startedByAnnotations), the operator
 // start hold that keeps its runner from booting until finishHeldChild has
@@ -2483,6 +2477,12 @@ func childFinalizers(controllerSweeps bool) []string {
 	return []string{v1.FinalizerAgentSession}
 }
 
+// startedByAnnotations copies the parent's starter identity onto the child.
+// The three annotations are a MATCHED SET — the canonical id is stored
+// prefixed ("user:<canonical>") while the others are raw — so they are
+// copied together or not at all. A cron/service parent has none, and a
+// child of one correctly gets none either: agentsession#started_by is
+// user-only in the schema.
 func startedByAnnotations(parent *v1.AgentSession) map[string]string {
 	out := map[string]string{}
 	for _, k := range []string{
