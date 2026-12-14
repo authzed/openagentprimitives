@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/handoff"
@@ -208,12 +209,15 @@ type LineageWriter interface {
 // channelsd's own applyWake writes), which also lives in metadata, not
 // status.
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions,verbs=get;list;watch;create;delete;patch
-// `agentsessions/status` carries exactly `update`, for one write:
-// refuseExchange clears status.parentExchange.pending on a child whose question
-// this delegation's mode has no budget left to carry. Nothing else here writes
-// a child's status — completion propagation READS it and writes only the
-// request's own. A marker is this controller's statement of need, not a copy of
-// the operator's union, so the verb is claimed where the write is.
+// `agentsessions/status` carries exactly `update`, for two kinds of write:
+// refuseExchange clears status.parentExchange.pending on a child whose
+// question this delegation's mode has no budget left to carry, and
+// holdAllotment and settleGoalRun keep a goal run's books
+// (status.outstandingAllotments and status.delegatedUsage). Nothing else here
+// writes a session's status — completion propagation READS the child's and
+// writes only the request's own. A marker is this controller's statement of
+// need, not a copy of the operator's union, so the verb is claimed where the
+// write is.
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions/status,verbs=update
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentclasses,verbs=get;list;watch
 // `channels` carries exactly create AND delete, the two verbs this reconciler
@@ -236,13 +240,17 @@ type LineageWriter interface {
 
 type Reconciler struct {
 	client.Client
-	// APIReader bypasses the informer cache for the one read where a stale
+	// APIReader bypasses the informer cache for the reads where a stale
 	// answer changes the outcome: notifyAttendedParent's Get of the watching
 	// parent, which decides whether that parent is still live enough to be
-	// told its child ended. A cache that still shows Running for a parent
+	// told its child ended (a cache that still shows Running for a parent
 	// that finished seconds ago would put the line in a transcript nobody
-	// will ever read. Falls back to Client when nil (unit-test convenience,
-	// mirroring pkg/controllers/workshop's APIReader).
+	// will ever read); and a goal run's budget reads (its sibling requests,
+	// the run's own status, and the run read to charge a finished child),
+	// where a stale answer would hand a child a share already spent or
+	// charge a child against an out-of-date status. Falls back to Client
+	// when nil (unit-test convenience, mirroring pkg/controllers/workshop's
+	// APIReader).
 	APIReader          client.Reader
 	Scheme             *runtime.Scheme
 	Authz              LineageWriter
@@ -467,8 +475,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.deny(ctx, &sr, "ParentMissing",
 			fmt.Sprintf("the delegating session %q no longer exists", sr.Spec.Parent.Name))
 	}
-	if parent.Spec.GoalExecution != nil {
-		return r.deny(ctx, &sr, "GoalExecutionDelegationDenied", "A bounded goal session cannot delegate; request a separately reviewed execution instead.")
+	// A goal run delegates as its agent does anywhere else, with the goal's
+	// own rules on top. Attended mode is refused outright: it hands the child
+	// to a person, and a scheduled run has nobody there. The child's gates are
+	// checked once its class is loaded (below).
+	goalRun := parent.Spec.GoalExecution != nil
+	if goalRun && sr.EffectiveMode() != v1.SubagentModeSingleTurn {
+		return r.deny(ctx, &sr, "GoalRunModeRefused",
+			fmt.Sprintf("a goal run delegates in %s mode only: the run waits for its child to finish, so everything the child spends is charged to the run's approved limits before the run goes on",
+				v1.SubagentModeSingleTurn))
 	}
 	if parentClass == nil {
 		return r.deny(ctx, &sr, "ParentClassMissing",
@@ -691,6 +706,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.deny(ctx, &sr, v1.ReasonRosterInvalid, err.Error())
 	}
 
+	// 3a. A goal run's child must be gated as strictly as the goal's own class.
+	// The child inherits the run's approved plan phase; these are the rules
+	// that make that inheritance a bound rather than a suggestion — an agent
+	// with a logging plan gate, auto-approve, or a skill on a moving branch
+	// could act past what the goal's managers reviewed.
+	if goalRun {
+		if err := goals.CheckExecutionGuards(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
+		if err := goals.CheckSkillsCommitPinned(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
+		// The child's approvals go to the goal's managers, so its class must
+		// let them own it: an ownerCeiling that would win (fixed, starterOnly)
+		// leaves the child with no owner at all, and the run waiting out its
+		// delegate call on approvals nobody can give.
+		if err := goals.CheckRunsOwnedByManagers(childClass); err != nil {
+			return r.deny(ctx, &sr, "GoalRunChildNotGated",
+				fmt.Sprintf("a goal run can only delegate to an agent gated like the goal's own: %q fails: %v", childClass.Name, err))
+		}
+	}
+
 	// 4. An ask/dynamic child class is refused delegation IN EVERY MODE,
 	// including the conversational ones that now have a channel of their own.
 	//
@@ -778,6 +817,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				fmt.Sprintf("could not resolve the delegation tree's root to check its agent ceiling: %s", err))
 		}
 		return ctrl.Result{}, fmt.Errorf("resolve delegation root: %w", err)
+	}
+	// A goal run's child does not delegate again. The goal rules (the child's
+	// gates, its allotment from the run's limits, charging its usage back)
+	// hold one level below the run; a grandchild would escape all of them
+	// while its approvals still went to the goal's managers.
+	if !goalRun && root.Spec.GoalExecution != nil {
+		return r.deny(ctx, &sr, "GoalRunNestedDelegationRefused",
+			fmt.Sprintf("%q works for a goal run, and an agent a goal run delegated to cannot delegate again", parent.Name))
 	}
 	var rootClass v1.AgentClass
 	if err := r.Get(ctx, types.NamespacedName{Namespace: root.Namespace, Name: root.Spec.Class}, &rootClass); err != nil {
@@ -1021,6 +1068,71 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	child := r.buildChild(&sr, parent, root, childSessionName)
 
+	// A goal run's child starts with a share of what the run has left of its
+	// effective limits after the run's reserve (goalrun_budget.go), so what
+	// it spends stays inside them and the run can still report. The share is
+	// held against the run (status.outstandingAllotments) BEFORE the child is
+	// created, so the run's own budget check counts the child from the start
+	// (goalrun_books.go). The run is re-read past the cache AFTER its
+	// siblings are listed, so a sibling settled in between is counted twice
+	// at worst, never missed.
+	var allotted *v1.BudgetConfig
+	if goalRun {
+		siblings, err := r.siblingRequests(ctx, &sr)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		var run v1.AgentSession
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: parent.Name}, &run); err != nil {
+			return ctrl.Result{}, fmt.Errorf("read the goal run for its child's budget: %w", err)
+		}
+		// The run's books are keyed by request name, and a request being
+		// admitted has no child yet, so nothing of its own can be charged: a
+		// charge under its name belongs to an earlier request of the same
+		// name, since reclaimed. Admitting it would let settleGoalRun find
+		// that charge and skip this child's, so its spend would never count.
+		// Refused as a retryable failure: a fresh delegate call gets a fresh
+		// generated name.
+		if run.Status.HasDelegatedCharge(sr.Name) {
+			return r.fail(ctx, &sr, "GoalRunRequestNameReused",
+				fmt.Sprintf("goal run %s already has a charge recorded for a delegation named %s; delegate again under a new name",
+					run.Name, sr.Name))
+		}
+		var b v1.BudgetConfig
+		if held := run.Status.OutstandingFor(sr.Name); held != nil {
+			// A retry of this admission: the share was already cut and held.
+			b = *held
+		} else {
+			b, err = childBudgetFromRun(&run, sr.Name, siblings, r.clock())
+			switch {
+			case errors.Is(err, errRunBudgetUnresolved):
+				log.FromContext(ctx).Info("subagentrequest: the goal run's effective budget is not resolved yet; waiting before cutting its child's share",
+					"request", sr.Namespace+"/"+sr.Name, "run", run.Namespace+"/"+run.Name)
+				return ctrl.Result{RequeueAfter: goalRunBudgetWait}, nil
+			case errors.Is(err, errRunBudgetExhausted):
+				return r.deny(ctx, &sr, "GoalRunBudgetExhausted", err.Error())
+			case err != nil:
+				return ctrl.Result{}, err
+			}
+		}
+		if err := r.holdAllotment(ctx, &sr, &run, b); err != nil {
+			return ctrl.Result{}, err
+		}
+		child.Spec.Budget = &b
+		allotted = &b
+		if child.Annotations == nil {
+			child.Annotations = map[string]string{}
+		}
+		child.Annotations[v1.AnnotationGoalRunChild] = parent.Name
+	}
+	// The plan-gate root and the tuple sweep are NOT written here, before the
+	// create: they come after it, for a child proven to be this request's
+	// (finishHeldChild). The allotment above is different: it is held against
+	// the run, not written into the child, and a request refused before its
+	// child exists (a name conflict, a rejected create) releases it uncharged
+	// when fail() settles the run's books (settleGoalRun: no childRef, no
+	// usage, so the held entry is removed and nothing is charged).
+
 	// A child sr already controls (found by resolveChildName) is resumed, not
 	// created again: for one an older operator named past today's limit, a
 	// Create is Invalid rather than AlreadyExists (resolveChildName's doc).
@@ -1138,6 +1250,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	sr.Status.ChildRef = &v1.NamespacedRef{Namespace: child.Namespace, Name: child.Name}
+	sr.Status.AllottedBudget = allotted
 	sr.Status.BoundDataSlots = bound
 	// APPENDED, never assigned: the pre-create gate records its own refusals
 	// (a slot whose grade could not be computed) on this same object, and
@@ -1667,6 +1780,13 @@ func (r *Reconciler) resolve(
 				"parent", sr.Spec.Parent.Namespace+"/"+sr.Spec.Parent.Name, "phase", phase, "err", err.Error())
 		}
 	}
+	// A goal run's books are settled before the terminal write: the child's
+	// allotment is released and, if it ran, its usage charged
+	// (goalrun_books.go). Every terminal phase passes here, so no admitted
+	// child's allotment is left held once its request has resolved.
+	if err := r.settleGoalRun(ctx, sr); err != nil {
+		return ctrl.Result{}, err
+	}
 	sr.Status.Phase = phase
 	sr.Status.FailureReason = reason
 	sr.Status.Determination = msg
@@ -1743,8 +1863,11 @@ func (r *Reconciler) reconcileChild(ctx context.Context, sr *v1.SubagentRequest)
 		// success recorded without the clock would be a delegation nothing ever
 		// reclaims. No FailureReason — this is the one terminal phase that is
 		// not a refusal.
+		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
 		return r.resolve(ctx, sr, v1.SubagentRequestPhaseSucceeded, "", determination)
 	case v1.AgentSessionPhaseFailed:
+		// A failed child's usage is charged too: the work was spent either way.
+		sr.Status.ChildUsage = child.Status.Progress.DeepCopy()
 		reason := child.Status.FailureReason
 		msg := fmt.Sprintf("child %s failed", child.Name)
 		if reason != "" {
@@ -2162,6 +2285,30 @@ func childRefText(sr *v1.SubagentRequest) string {
 		return "none"
 	}
 	return sr.Status.ChildRef.Namespace + "/" + sr.Status.ChildRef.Name
+}
+
+// goalRunBudgetWait is how long a goal run's delegation waits for the run's
+// effective budget to be resolved before trying again.
+const goalRunBudgetWait = 5 * time.Second
+
+// siblingRequests lists the other SubagentRequests of sr's parent, in sr's
+// namespace (where a delegation's requests live). Read past the cache: a
+// sibling's allotment is written as it starts, and a cache that has not seen
+// that write yet would hand this delegation the same remainder.
+func (r *Reconciler) siblingRequests(ctx context.Context, sr *v1.SubagentRequest) ([]v1.SubagentRequest, error) {
+	var list v1.SubagentRequestList
+	if err := r.reader().List(ctx, &list, client.InNamespace(sr.Namespace)); err != nil {
+		return nil, fmt.Errorf("list subagent requests for the goal run's budget: %w", err)
+	}
+	var out []v1.SubagentRequest
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Name == sr.Name || o.Spec.Parent != sr.Spec.Parent {
+			continue
+		}
+		out = append(out, *o)
+	}
+	return out, nil
 }
 
 // clock is the reconciler's time source, injectable so the parent-reply bound

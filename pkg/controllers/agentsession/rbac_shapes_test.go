@@ -331,6 +331,50 @@ func TestBuildRunnerRBACRuleSetPerSessionShape(t *testing.T) {
 			},
 		},
 		{
+			name: "bundle inherits the class identity: the class's is pinned",
+			sess: shapeSession(nil, nil),
+			ac: func() *spiceboxv1alpha1.AgentClass {
+				ac := bundleClass("", "")
+				ac.Spec.AgentIdentity = "class-id"
+				return ac
+			}(),
+			extra: []string{
+				wantRule(rbacShapesGroup, "agentidentities", []string{"class-id"}, "get"),
+			},
+		},
+		{
+			name: "session overrides the class identity, bundle inherits: the session's is pinned, the class's is not",
+			sess: func() *spiceboxv1alpha1.AgentSession {
+				s := shapeSession(nil, nil)
+				s.Spec.AgentIdentity = "session-id"
+				return s
+			}(),
+			ac: func() *spiceboxv1alpha1.AgentClass {
+				ac := bundleClass("", "")
+				ac.Spec.AgentIdentity = "class-id"
+				return ac
+			}(),
+			extra: []string{
+				wantRule(rbacShapesGroup, "agentidentities", []string{"session-id"}, "get"),
+			},
+		},
+		{
+			name: "bundle names its own, session overrides the class: the bundle's is pinned for that bundle",
+			sess: func() *spiceboxv1alpha1.AgentSession {
+				s := shapeSession(nil, nil)
+				s.Spec.AgentIdentity = "session-id"
+				return s
+			}(),
+			ac: func() *spiceboxv1alpha1.AgentClass {
+				ac := bundleClass("", "bundle-id")
+				ac.Spec.AgentIdentity = "class-id"
+				return ac
+			}(),
+			extra: []string{
+				wantRule(rbacShapesGroup, "agentidentities", []string{"bundle-id"}, "get"),
+			},
+		},
+		{
 			name: "userPassthrough class: a bundle's identity is never read, so it is not pinned",
 			sess: shapeSession(nil, nil),
 			ac:   bundleClass(spiceboxv1alpha1.IdentityModeUserPassthrough, "bundle-id"),
