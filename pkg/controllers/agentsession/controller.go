@@ -1296,9 +1296,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	//     deterministic hash (deterministicForkName / deterministicInheritName in
 	//     restart_publish.go), so repeating a restart after the child was
 	//     deleted reuses it. ReconcileRestart therefore runs this same sweep on
-	//     the target name itself, just before it creates the child — the
-	//     operator still owns the sweep for these children, it just runs it
-	//     earlier, ahead of the copy. A TAKEOVER child is not pre-stamped: it
+	//     the target name itself, right after it creates the child and while
+	//     the child is still held from starting — the operator still owns the
+	//     sweep for these children, it just runs it from the restart, ahead of
+	//     the copy. A TAKEOVER child is not pre-stamped: it
 	//     copies no grants, so it takes this sweep like any other new session.
 	//
 	// That skip is unforgeable only because config/admission/

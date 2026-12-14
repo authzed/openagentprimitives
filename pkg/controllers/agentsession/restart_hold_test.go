@@ -41,6 +41,9 @@ func (s *sweepRecorder) DeleteDataSlotGrants(_ context.Context, ns, name string)
 
 // restartFixture is a parent with a signed restart marker naming childName,
 // one turn of transcript, and the reconciler wired with a recording sweeper.
+// The client stamps a creation time and UID on every create that lacks them,
+// as the apiserver does: the restart keys its seed on the child's creation
+// time.
 type restartFixture struct {
 	base    client.WithWatch
 	c       client.Client
@@ -51,7 +54,7 @@ type restartFixture struct {
 	r       *agentsession.Reconciler
 }
 
-func newRestartFixture(t *testing.T, ctx context.Context, parentName, childName string, funcs interceptor.Funcs) *restartFixture {
+func newRestartFixture(t *testing.T, ctx context.Context, parentName, childName string, funcs interceptor.Funcs, markerOpts ...func(*spiceboxv1alpha1.PendingRestart)) *restartFixture {
 	t.Helper()
 	const ns = "default"
 	scheme := runtime.NewScheme()
@@ -61,7 +64,9 @@ func newRestartFixture(t *testing.T, ctx context.Context, parentName, childName 
 		Index: 0, Role: "inbox", CreatedAt: time.Unix(0, 0),
 		Content: []memory.ContentBlock{{Type: "text", Text: "first question"}},
 	}))
-	base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}).Build()
+	base := interceptor.NewClient(
+		fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}).Build(),
+		interceptor.Funcs{Create: stampLikeAPIServer})
 	c := interceptor.NewClient(base, funcs)
 
 	parent := &spiceboxv1alpha1.AgentSession{
@@ -78,6 +83,9 @@ func newRestartFixture(t *testing.T, ctx context.Context, parentName, childName 
 				RequestedAt: metav1.NewTime(time.Unix(1, 0)), TargetSessionName: childName,
 			},
 		},
+	}
+	for _, opt := range markerOpts {
+		opt(parent.Status.PendingRestart)
 	}
 	armSignedRestart(t, parent)
 	require.NoError(t, base.Create(ctx, parent.DeepCopy()))
@@ -99,6 +107,18 @@ func newRestartFixture(t *testing.T, ctx context.Context, parentName, childName 
 			SpiceDBDeleter:    sweeper,
 		},
 	}
+}
+
+// stampLikeAPIServer sets the creation time and UID a create without them
+// would get from the apiserver, which the fake client leaves empty.
+func stampLikeAPIServer(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	if ts := obj.GetCreationTimestamp(); ts.IsZero() {
+		obj.SetCreationTimestamp(metav1.NewTime(time.Now().Truncate(time.Second)))
+	}
+	if obj.GetUID() == "" {
+		obj.SetUID(types.UID("uid-" + obj.GetName()))
+	}
+	return cl.Create(ctx, obj, opts...)
 }
 
 func (f *restartFixture) childScopeEntries(t *testing.T, ctx context.Context, childName string) int {
@@ -181,53 +201,81 @@ func TestReconcileRestart_SessionTakingTheNameBeforeTheCreateGetsNoWrites(t *tes
 // marker is still there) finishes the seed, which is idempotent, and releases
 // the child: nothing is stranded and nothing is written twice. Simulated by
 // failing the release patch once.
+//
+// The retry must recognise the first pass's inbox turn as this child's own
+// even when it is not byte-for-byte what the retry would write: when the text
+// held a character the store cannot hold (stored as U+FFFD), and when the
+// person re-submitted the same restart in between, which re-arms the marker
+// with a new time but derives the same child.
 func TestReconcileRestart_CrashBetweenCreateAndReleaseIsFinishedNextTime(t *testing.T) {
-	ctx := memory.WithSystemApproval(context.Background(), "test")
-	const parentName, childName = "parent-crash", "parent-crash-fkabc123"
-	failRelease := true
-	f := newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{
-		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			if s, ok := obj.(*spiceboxv1alpha1.AgentSession); ok && s.Name == childName && failRelease {
-				if _, held := spiceboxv1alpha1.OperatorStartHold(s); !held {
-					failRelease = false
-					return assert.AnError
+	cases := []struct {
+		name       string
+		text       string
+		rearmAfter bool
+	}{
+		{name: "plain text: the retry finishes the seed and releases the child", text: "edited question"},
+		{name: "text with a NUL, stored as U+FFFD: the retry still finds its own seed", text: "edited\x00question"},
+		{name: "marker re-armed with a new time before the retry: same child, its seed still found", text: "edited question", rearmAfter: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			const parentName, childName = "parent-crash", "parent-crash-fkabc123"
+			failRelease := true
+			f := newRestartFixture(t, ctx, parentName, childName, interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if s, ok := obj.(*spiceboxv1alpha1.AgentSession); ok && s.Name == childName && failRelease {
+						if _, held := spiceboxv1alpha1.OperatorStartHold(s); !held {
+							failRelease = false
+							return assert.AnError
+						}
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}, func(pr *spiceboxv1alpha1.PendingRestart) { pr.NewUserText = tc.text })
+
+			_, _, err := f.r.ReconcileRestart(ctx, f.parent)
+			require.Error(t, err, "the first pass dies at the release")
+
+			var child spiceboxv1alpha1.AgentSession
+			require.NoError(t, f.base.Get(ctx, client.ObjectKey{Namespace: "default", Name: childName}, &child))
+			_, held := spiceboxv1alpha1.OperatorStartHold(&child)
+			require.True(t, held, "the child is left held, so its runner has not started")
+			seeded := f.childScopeEntries(t, ctx, childName)
+			require.Positive(t, seeded)
+
+			var parent spiceboxv1alpha1.AgentSession
+			require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+			require.NotNil(t, parent.Status.PendingRestart, "the marker survives the crash")
+			if tc.rearmAfter {
+				parent.Status.PendingRestart.RequestedAt = metav1.NewTime(time.Unix(500, 0))
+				armSignedRestart(t, &parent)
+				require.NoError(t, f.base.Status().Update(ctx, &parent))
+				require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+			}
+			_, _, err = f.r.ReconcileRestart(ctx, &parent)
+			require.NoError(t, err, "the next pass finishes the restart")
+
+			require.NoError(t, f.base.Get(ctx, client.ObjectKey{Namespace: "default", Name: childName}, &child))
+			assert.True(t, child.DeletionTimestamp.IsZero(), "the restart's own child is not deleted")
+			_, held = spiceboxv1alpha1.OperatorStartHold(&child)
+			assert.False(t, held, "the child is released")
+			assert.Equal(t, seeded, f.childScopeEntries(t, ctx, childName), "finishing the seed writes nothing twice")
+			turns, err := turn.NewAppender(f.mem, memory.Scope{Kind: "session", ID: "default/" + childName}).ReadAll(ctx)
+			require.NoError(t, err)
+			inbox := 0
+			for _, tn := range turns {
+				if tn.Role == "inbox" && tn.Index == 1 {
+					inbox++
 				}
 			}
-			return cl.Patch(ctx, obj, patch, opts...)
-		},
-	})
-
-	_, _, err := f.r.ReconcileRestart(ctx, f.parent)
-	require.Error(t, err, "the first pass dies at the release")
-
-	var child spiceboxv1alpha1.AgentSession
-	require.NoError(t, f.base.Get(ctx, client.ObjectKey{Namespace: "default", Name: childName}, &child))
-	_, held := spiceboxv1alpha1.OperatorStartHold(&child)
-	require.True(t, held, "the child is left held, so its runner has not started")
-	seeded := f.childScopeEntries(t, ctx, childName)
-	require.Positive(t, seeded)
-
-	var parent spiceboxv1alpha1.AgentSession
-	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
-	require.NotNil(t, parent.Status.PendingRestart, "the marker survives the crash")
-	_, _, err = f.r.ReconcileRestart(ctx, &parent)
-	require.NoError(t, err, "the next pass finishes the restart")
-
-	require.NoError(t, f.base.Get(ctx, client.ObjectKey{Namespace: "default", Name: childName}, &child))
-	_, held = spiceboxv1alpha1.OperatorStartHold(&child)
-	assert.False(t, held, "the child is released")
-	assert.Equal(t, seeded, f.childScopeEntries(t, ctx, childName), "finishing the seed writes nothing twice")
-	turns, err := turn.NewAppender(f.mem, memory.Scope{Kind: "session", ID: "default/" + childName}).ReadAll(ctx)
-	require.NoError(t, err)
-	inbox := 0
-	for _, tn := range turns {
-		if tn.Role == "inbox" && tn.Index == 1 {
-			inbox++
-		}
+			assert.Equal(t, 1, inbox, "one inbox turn, keyed by the child")
+			require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
+			assert.Equal(t, childName, parent.Status.SupersededBy)
+			assert.Nil(t, meta.FindStatusCondition(parent.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionRestartDenied),
+				"the retry is not refused")
+		})
 	}
-	assert.Equal(t, 1, inbox, "one inbox turn, keyed by the marker")
-	require.NoError(t, f.base.Get(ctx, client.ObjectKeyFromObject(f.parent), &parent))
-	assert.Equal(t, childName, parent.Status.SupersededBy)
 }
 
 // A session forging spec.forkedFrom to name the parent, created by someone
@@ -342,8 +390,9 @@ func TestReconcileRestart_StaleCachedHoldDoesNotSweepAReleasedChild(t *testing.T
 
 // A restart child's name is derived from (parent, cut, text), and a session's
 // memory outlives the session. So a deleted predecessor under the same name
-// can have left an inbox turn at the cut. Only this restart's own inbox turn
-// (same text, same marker time) proves the seed already ran. Anything else
+// can have left an inbox turn at the cut, with the same text. Only this
+// child's own inbox turn (stamped with its creation time) proves the seed
+// already ran. Anything else
 // refuses the restart visibly and deletes the held child it just created,
 // rather than releasing the child into the predecessor's history.
 func TestReconcileRestart_PredecessorHistoryAtTheCutRefusesTheRestart(t *testing.T) {
@@ -352,10 +401,10 @@ func TestReconcileRestart_PredecessorHistoryAtTheCutRefusesTheRestart(t *testing
 		text string
 		at   time.Time
 	}{
-		{name: "same text, earlier marker time: refused, held child deleted, scope untouched",
+		{name: "same text, stamped by a predecessor created earlier: refused, held child deleted, scope untouched",
 			text: "edited question", at: time.Unix(99, 0)},
-		{name: "different text, same marker time: refused, held child deleted, scope untouched",
-			text: "something else", at: time.Unix(1, 0)},
+		{name: "different text: refused, held child deleted, scope untouched",
+			text: "something else", at: time.Unix(99, 0)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
