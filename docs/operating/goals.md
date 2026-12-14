@@ -199,7 +199,9 @@ delegates, so the manager approves the hand-off along with the rest of the run.
   approved, lowered to any tighter budget the agent's class or the cluster sets,
   which are the limits the run is actually held to. From the moment it starts,
   its whole allotment counts against the run, even if the run stops waiting for
-  it; when it finishes, what it actually used replaces the allotment.
+  it; when it finishes, what it actually used replaces the allotment. If it is
+  deleted before it finishes, its whole allotment stays charged, since what it
+  used can no longer be read.
 - It is given half of what the run has left after a reserve the run keeps so it
   can still report (one turn, and a tenth of its remaining tokens and run time,
   at least 2,000 tokens and one minute). Halves round up, so a run with one turn

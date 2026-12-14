@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -373,13 +374,15 @@ func TestReconcile_GoalRunChildIsChargedOnce(t *testing.T) {
 			wantMarker: true,
 		},
 		{
-			name: "a child that vanished: its allotment is released, nothing charged, not marked",
+			name: "a child that vanished before its usage was read: its whole allotment is charged, once, and marked",
 			parent: func(t *testing.T) *v1.AgentSession {
 				s := goalRunSession(t, "run-1", "demo-lead")
-				s.Status.OutstandingAllotments = []v1.OutstandingAllotment{{Request: "req-u", Budget: v1.BudgetConfig{MaxTurns: 6}}}
+				s.Status.OutstandingAllotments = []v1.OutstandingAllotment{{Request: "req-u", Budget: v1.BudgetConfig{MaxTurns: 6, MaxTokens: 6000}}}
 				return s
 			},
-			wantPhase: v1.SubagentRequestPhaseFailed,
+			wantPhase:   v1.SubagentRequestPhaseFailed,
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-u", Usage: v1.AgentSessionProgress{TurnCount: 6, InputTokens: 6000}}},
+			wantMarker:  true,
 		},
 		{
 			name:      "an ordinary session's child: not charged, not marked",
@@ -540,4 +543,98 @@ func TestReconcile_GoalRunAdmissionRetryReusesTheHeldShare(t *testing.T) {
 	var got v1.AgentSession
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "run-1"}, &got))
 	assert.Equal(t, []v1.OutstandingAllotment{{Request: "req-run", Budget: held}}, got.Status.OutstandingAllotments)
+}
+
+// A request whose name already has a charge on the run (an earlier request of
+// the same name, since reclaimed) is refused before anything is held: admitted,
+// it would find that charge when it settled and never be charged itself.
+func TestReconcile_GoalRunRequestNameReusedIsRefused(t *testing.T) {
+	run := goalRunSession(t, "run-1", "demo-lead")
+	earlier := []v1.DelegatedUsageCharge{{Request: "req-run", Usage: v1.AgentSessionProgress{TurnCount: 2, InputTokens: 900}}}
+	run.Status.DelegatedUsage = earlier
+	r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"), run,
+		request(t, "req-run", "run-1", "demo-researcher"))
+	ctx := context.Background()
+
+	reconcileOnce(t, r, "req-run")
+
+	var got v1.SubagentRequest
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "req-run"}, &got))
+	assert.Equal(t, v1.SubagentRequestPhaseFailed, got.Status.Phase, "retryable: a new delegate call gets a new name")
+	assert.Equal(t, "GoalRunRequestNameReused", got.Status.FailureReason)
+	assert.False(t, got.Status.ChargedToParent, "the earlier request's charge is not this one's")
+	assert.Nil(t, got.Status.ChildRef)
+	var child v1.AgentSession
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "req-run-child"}, &child)), "no child is created")
+	var gotRun v1.AgentSession
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "run-1"}, &gotRun))
+	assert.Equal(t, earlier, gotRun.Status.DelegatedUsage, "the earlier charge is left as it was")
+	assert.Empty(t, gotRun.Status.OutstandingAllotments, "nothing is held")
+}
+
+// settleGoalRun charges a child that ran, releases a request that never
+// started one, and marks only a request whose own charge the run holds.
+func TestSettleGoalRun(t *testing.T) {
+	held := v1.BudgetConfig{MaxTurns: 4, MaxTokens: 3000}
+	heldUsage := v1.AgentSessionProgress{TurnCount: 4, InputTokens: 3000}
+	childRef := &v1.NamespacedRef{Namespace: "ns", Name: "req-x-child"}
+	cases := []struct {
+		name        string
+		outstanding []v1.OutstandingAllotment
+		charges     []v1.DelegatedUsageCharge
+		childRef    *v1.NamespacedRef
+		allotted    *v1.BudgetConfig
+		wantCharges []v1.DelegatedUsageCharge
+		wantMarker  bool
+	}{
+		{
+			name:        "a child that ran and vanished: its held allotment becomes its charge, marked",
+			outstanding: []v1.OutstandingAllotment{{Request: "req-x", Budget: held}},
+			childRef:    childRef,
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-x", Usage: heldUsage}},
+			wantMarker:  true,
+		},
+		{
+			name:        "a vanished child admitted before the run kept books: charged its recorded allotment, marked",
+			childRef:    childRef,
+			allotted:    &held,
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-x", Usage: heldUsage}},
+			wantMarker:  true,
+		},
+		{
+			name:        "a retry after the vanished child's charge was written: not charged again, marked",
+			charges:     []v1.DelegatedUsageCharge{{Request: "req-x", Usage: heldUsage}},
+			childRef:    childRef,
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-x", Usage: heldUsage}},
+			wantMarker:  true,
+		},
+		{
+			name:        "a request that never started a child: its allotment is released, nothing charged, not marked",
+			outstanding: []v1.OutstandingAllotment{{Request: "req-x", Budget: held}},
+		},
+		{
+			name:        "a request without a child under a name an earlier request was charged for: not marked",
+			charges:     []v1.DelegatedUsageCharge{{Request: "req-x", Usage: heldUsage}},
+			wantCharges: []v1.DelegatedUsageCharge{{Request: "req-x", Usage: heldUsage}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run := goalRunSession(t, "run-1", "demo-lead")
+			run.Status.OutstandingAllotments = tc.outstanding
+			run.Status.DelegatedUsage = tc.charges
+			r, c := newReconciler(t, run)
+			sr := request(t, "req-x", "run-1", "demo-researcher")
+			sr.Status.ChildRef = tc.childRef
+			sr.Status.AllottedBudget = tc.allotted
+
+			require.NoError(t, r.settleGoalRun(context.Background(), sr))
+
+			assert.Equal(t, tc.wantMarker, sr.Status.ChargedToParent)
+			var got v1.AgentSession
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "run-1"}, &got))
+			assert.Equal(t, tc.wantCharges, got.Status.DelegatedUsage)
+			assert.Empty(t, got.Status.OutstandingAllotments, "a settled request holds nothing against the run")
+		})
+	}
 }

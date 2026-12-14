@@ -1086,6 +1086,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: parent.Name}, &run); err != nil {
 			return ctrl.Result{}, fmt.Errorf("read the goal run for its child's budget: %w", err)
 		}
+		// The run's books are keyed by request name, and a request being
+		// admitted has no child yet, so nothing of its own can be charged: a
+		// charge under its name belongs to an earlier request of the same
+		// name, since reclaimed. Admitting it would let settleGoalRun find
+		// that charge and skip this child's, so its spend would never count.
+		// Refused as a retryable failure: a fresh delegate call gets a fresh
+		// generated name.
+		if run.Status.HasDelegatedCharge(sr.Name) {
+			return r.fail(ctx, &sr, "GoalRunRequestNameReused",
+				fmt.Sprintf("goal run %s already has a charge recorded for a delegation named %s; delegate again under a new name",
+					run.Name, sr.Name))
+		}
 		var b v1.BudgetConfig
 		if held := run.Status.OutstandingFor(sr.Name); held != nil {
 			// A retry of this admission: the share was already cut and held.
