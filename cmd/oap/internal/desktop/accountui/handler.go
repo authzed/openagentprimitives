@@ -35,12 +35,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ID       string `json:"id"`
 			Label    string `json:"label"`
 			SignedIn bool   `json:"signedIn"`
+			// PlanNoticeAcknowledged is whether the one-time "You're using
+			// your ChatGPT plan" welcome was dismissed for this account.
+			PlanNoticeAcknowledged bool `json:"planNoticeAcknowledged"`
 		}
 		accounts, e := h.Client.Store.Accounts(r.Context())
 		err = e
 		visible := []publicAccount{}
 		for _, a := range accounts {
-			visible = append(visible, publicAccount{a.ClientID, a.Email + " · " + a.ClientID, a.RefreshToken != ""})
+			visible = append(visible, publicAccount{a.ClientID, a.Email + " · " + a.ClientID, a.RefreshToken != "", a.PlanNoticeAcknowledged})
 		}
 		sort.Slice(visible, func(i, j int) bool { return visible[i].ID < visible[j].ID })
 		result = visible
@@ -50,6 +53,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result, err = h.Client.Models(r.Context(), r.URL.Query().Get("account"))
+	case "/accounts/acknowledge-plan":
+		// Records the "Got it" on the first-sign-in ChatGPT plan welcome.
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		var input struct {
+			Account string `json:"account"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&input) != nil || input.Account == "" {
+			http.Error(w, "Invalid account request", 400)
+			return
+		}
+		err = h.Client.AcknowledgePlanNotice(r.Context(), input.Account)
+		result = map[string]string{"status": "acknowledged"}
 	case "/accounts/login", "/accounts/logout":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", 405)

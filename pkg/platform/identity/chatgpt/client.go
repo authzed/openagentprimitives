@@ -236,9 +236,11 @@ func (c *Client) Login(ctx context.Context, selected string, open func(string) e
 	account = Account{ClientID: issued, Subject: id.Subject, Email: claims.Email}
 	applyToken(&account, token)
 	err = c.Store.transaction(ctx, func(st *state) error {
-		if old, ok := st.Accounts[issued]; ok && old.Subject != account.Subject {
+		old, ok := st.Accounts[issued]
+		if ok && old.Subject != account.Subject {
 			return fmt.Errorf("chatgpt: account registration identity changed")
 		}
+		account.PlanNoticeAcknowledged = old.PlanNoticeAcknowledged
 		st.Accounts[issued] = account
 		return nil
 	})
@@ -307,6 +309,23 @@ func (c *Client) SignOut(ctx context.Context, id string) error {
 		return nil
 	}
 	return c.revoke(ctx, revoked)
+}
+
+// AcknowledgePlanNotice records that the user dismissed the first-sign-in
+// ChatGPT plan welcome for this registration, so it is not shown again. It is
+// kept in the credential store, beside the registration it describes, because
+// the desktop's setup and settings pages are separate loopback origins: browser
+// storage in one is invisible to the other and is lost with the webview's data.
+func (c *Client) AcknowledgePlanNotice(ctx context.Context, id string) error {
+	return c.Store.transaction(ctx, func(st *state) error {
+		a, ok := st.Accounts[id]
+		if !ok {
+			return fmt.Errorf("chatgpt: unknown account")
+		}
+		a.PlanNoticeAcknowledged = true
+		st.Accounts[id] = a
+		return nil
+	})
 }
 
 func (c *Client) revoke(ctx context.Context, a Account) error {

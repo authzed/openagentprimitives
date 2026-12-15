@@ -23,6 +23,11 @@ type Account struct {
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	Scope        string    `json:"scope,omitempty"`
 	ExpiresAt    time.Time `json:"expires_at"`
+	// PlanNoticeAcknowledged records that the user dismissed the one-time
+	// "You're using your ChatGPT plan" welcome for this registration. OpenAI's
+	// guidelines say to show it only on the first sign-in, so it survives
+	// sign-out and re-authorization of the same registration.
+	PlanNoticeAcknowledged bool `json:"plan_notice_acknowledged,omitempty"`
 }
 
 type state struct {

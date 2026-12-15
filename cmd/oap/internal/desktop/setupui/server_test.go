@@ -528,3 +528,41 @@ func TestServer_InstallingWrongMethod(t *testing.T) {
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
 }
+
+// TestServer_ChatGPTPlanUX pins the copy and assets OpenAI's Sign in with
+// ChatGPT guidelines require on the setup page
+// (https://developers.openai.com/siwc/ui-ux-guidelines,
+// https://developers.openai.com/siwc/website): the branded button with the
+// tracking attribute and the approved logo, the "Using ChatGPT plan"
+// indicator with its "Manage usage" link, and the first-sign-in welcome.
+func TestServer_ChatGPTPlanUX(t *testing.T) {
+	_, base := startServer(t, setupui.NewTimeline(nil), nil)
+
+	resp, err := http.Get(base + "/")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	html := string(body)
+
+	button := regexp.MustCompile(`(?s)<button[^>]*id="account-login"[^>]*>.*?</button>`).FindString(html)
+	require.NotEmpty(t, button)
+	assert.Contains(t, button, "data-oai-siwc-button")
+	assert.Contains(t, button, `src="/chatgpt-logo-black.svg"`)
+	assert.Contains(t, button, "Continue with ChatGPT")
+
+	assert.Contains(t, html, `Using ChatGPT plan<a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">Manage usage</a>`)
+	assert.Contains(t, html, "You’re using your ChatGPT plan")
+	assert.Contains(t, html, "Eligible usage in this app uses your ChatGPT plan. Manage usage in your ChatGPT settings.")
+	assert.Contains(t, html, `id="plan-welcome-ack" class="primary">Got it</button>`)
+	assert.Contains(t, html, "/accounts/acknowledge-plan")
+
+	logo, err := http.Get(base + "/chatgpt-logo-black.svg")
+	require.NoError(t, err)
+	defer logo.Body.Close()
+	assert.Equal(t, http.StatusOK, logo.StatusCode)
+	assert.Equal(t, "image/svg+xml", logo.Header.Get("Content-Type"))
+	svg, err := io.ReadAll(logo.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(svg), "<svg")
+}

@@ -379,6 +379,37 @@
 
   #open-dashboard-btn { min-width: 200px; }
 
+  /* Sign in with ChatGPT, per OpenAI's branding guidance
+     (https://developers.openai.com/siwc/website): the approved label and
+     unmodified logo in the white button format, which reads on this page's
+     dark background. */
+  button.siwc-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    background: #fff;
+    color: #000;
+    width: 100%;
+  }
+  button.siwc-button:disabled { opacity: 0.5; cursor: default; }
+  button.siwc-button img { width: 21px; height: 21px; }
+
+  /* "Using ChatGPT plan" near the model selector and the first-sign-in
+     welcome, per https://developers.openai.com/siwc/ui-ux-guidelines. */
+  .plan-indicator { font-size: 12px; color: var(--text-dim); }
+  .plan-indicator a { margin-left: 6px; }
+  dialog#plan-welcome {
+    max-width: 360px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+    background: var(--bg, #fff);
+    color: inherit;
+  }
+  dialog#plan-welcome h2 { margin: 0 0 8px; font-size: 16px; }
+  dialog#plan-welcome p { margin: 0 0 16px; font-size: 13px; }
+
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
@@ -422,11 +453,11 @@
           <div class="field" id="account-field" hidden>
             <label for="account-select">ChatGPT account</label>
             <select id="account-select"><option value="">Add an account</option></select>
-            <button type="button" id="account-login" data-oai-siwc-button>Continue with ChatGPT</button>
+            <button type="button" id="account-login" class="siwc-button" data-oai-siwc-button><img src="/chatgpt-logo-black.svg" alt="" aria-hidden="true">Continue with ChatGPT</button>
             <button type="button" id="account-logout">Sign out of selected account</button>
             <label for="account-model">Available model</label>
             <select id="account-model"></select>
-            <p class="field-hint">Uses your eligible ChatGPT plan and its app usage limits. <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage in ChatGPT</a>.</p>
+            <p class="plan-indicator" id="plan-indicator">Using ChatGPT plan<a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">Manage usage</a></p>
           </div>
           <div class="field" id="model-field">
             <label for="model-input">Model <span class="field-optional">(optional)</span></label>
@@ -734,14 +765,37 @@
       models.forEach(function (m) { $("account-model").add(new Option(m.display_name, m.slug)); });
     });
   }
+  // knownAccounts is the last /accounts answer, for the welcome check.
+  var knownAccounts = [];
+  // maybeShowPlanWelcome shows OpenAI's first-sign-in welcome for ChatGPT
+  // plan usage (https://developers.openai.com/siwc/ui-ux-guidelines, "Confirm
+  // ChatGPT plan use after the first sign-in") when the selected account is
+  // signed in and its "Got it" has not been recorded. The acknowledgment is
+  // kept in the desktop's credential store, not browser storage, so the
+  // settings window (a different origin) honors it too.
+  function maybeShowPlanWelcome() {
+    var id = $("account-select").value;
+    var a = knownAccounts.find(function (x) { return x.id === id; });
+    var dialog = $("plan-welcome");
+    if (a && a.signedIn && !a.planNoticeAcknowledged && !dialog.open) dialog.showModal();
+  }
   function loadAccounts(selected) {
     return accountRequest("/accounts").then(function (accounts) {
+      knownAccounts = accounts;
       $("account-select").replaceChildren(new Option("Add an account", ""));
       accounts.forEach(function (a) { $("account-select").add(new Option(a.label + (a.signedIn ? "" : " (signed out)"), a.id)); });
       $("account-select").value = selected || "";
+      maybeShowPlanWelcome();
       return loadAccountModels();
     });
   }
+  $("plan-welcome-ack").addEventListener("click", function () {
+    var id = $("account-select").value;
+    $("plan-welcome").close();
+    accountRequest("/accounts/acknowledge-plan", id).then(function () {
+      knownAccounts.forEach(function (a) { if (a.id === id) a.planNoticeAcknowledged = true; });
+    }).catch(function (e) { setConfigError(e.message); });
+  });
   $("provider-select").addEventListener("change", function () {
     var useAccount = accountAuth();
     $("account-field").hidden = !useAccount;
@@ -749,7 +803,7 @@
     $("model-field").hidden = useAccount;
     if (useAccount) loadAccounts($("account-select").value).catch(function(e) { setConfigError(e.message); });
   });
-  $("account-select").addEventListener("change", function () { loadAccountModels().catch(function(e) { setConfigError(e.message); }); });
+  $("account-select").addEventListener("change", function () { maybeShowPlanWelcome(); loadAccountModels().catch(function(e) { setConfigError(e.message); }); });
   $("account-login").addEventListener("click", function () {
     var button = this; button.disabled = true; setConfigError("");
     accountRequest("/accounts/login", $("account-select").value).then(function (r) { return loadAccounts(r.account); })
@@ -849,5 +903,10 @@
     });
 })();
 </script>
+<dialog id="plan-welcome" aria-labelledby="plan-welcome-title">
+  <h2 id="plan-welcome-title">You’re using your ChatGPT plan</h2>
+  <p>Eligible usage in this app uses your ChatGPT plan. Manage usage in your ChatGPT settings.</p>
+  <button type="button" id="plan-welcome-ack" class="primary">Got it</button>
+</dialog>
 </body>
 </html>

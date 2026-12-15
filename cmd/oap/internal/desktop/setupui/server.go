@@ -20,7 +20,12 @@ import (
 // inside a webview. See static/index.html for the page's own notes on how it
 // consumes the routes below.
 //
-//go:embed static/index.html static/installing.html static/relay.js static/relay.css
+// chatgpt-logo-black.svg is OpenAI's approved Sign in with ChatGPT button
+// logo (the variant for the white button format), unmodified, from
+// https://developers.openai.com/assets/siwc/sign-in-buttons/chatgpt-logo-black.svg
+// (see https://developers.openai.com/siwc/website).
+//
+//go:embed static/index.html static/installing.html static/relay.js static/relay.css static/chatgpt-logo-black.svg
 var staticFS embed.FS
 
 // OnConfigFunc is invoked with a validated desktop.Config when the setup
@@ -143,6 +148,7 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("/installing", s.serveStatic("static/installing.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("/relay.js", s.serveStatic("static/relay.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("/relay.css", s.serveStatic("static/relay.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("/chatgpt-logo-black.svg", s.serveStatic("static/chatgpt-logo-black.svg", "image/svg+xml"))
 
 	srv := &http.Server{Handler: desktop.LoopbackGuard(mux)}
 	safehttp.HardenServer(srv)

@@ -60,6 +60,12 @@ func TestLoginValidatesIdentityAndPersistsPrivateRegistration(t *testing.T) {
 			c := New(t.TempDir())
 			c.tokenURL = server.URL + "/token"
 			c.jwksURL = server.URL + "/jwks"
+			if !tc.wantError {
+				// A registration the user already signed in with and whose
+				// plan welcome they dismissed: signing in again must not
+				// bring the welcome back.
+				seedAccount(t, c, Account{ClientID: "oaiapp_test", Subject: "subject-one", PlanNoticeAcknowledged: true})
+			}
 			got, err := c.Login(context.Background(), "", func(raw string) error {
 				u, e := url.Parse(raw)
 				if e != nil {
@@ -99,6 +105,7 @@ func TestLoginValidatesIdentityAndPersistsPrivateRegistration(t *testing.T) {
 			assert.Equal(t, got.ClientID, saved[0].ClientID)
 			assert.Equal(t, got.RefreshToken, saved[0].RefreshToken)
 			assert.WithinDuration(t, got.ExpiresAt, saved[0].ExpiresAt, time.Millisecond)
+			assert.True(t, saved[0].PlanNoticeAcknowledged, "a later sign-in keeps the dismissed plan welcome dismissed")
 			info, e := os.Stat(filepath.Join(c.Store.Dir, "accounts.json"))
 			require.NoError(t, e)
 			assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
@@ -312,4 +319,14 @@ func TestSignOutRevocationDoesNotBlockOtherAccountRefresh(t *testing.T) {
 	assert.Equal(t, "one-refresh", revokedToken.Load(), "the refresh token captured before clearing is the one revoked")
 	_, err = c.Access(context.Background(), "one")
 	assert.Error(t, err, "a signed-out account cannot produce an access token")
+}
+
+func TestAcknowledgePlanNoticeSurvivesSignOut(t *testing.T) {
+	c := New(t.TempDir())
+	seedAccount(t, c, Account{ClientID: "oaiapp_test", Subject: "one"})
+	assert.False(t, storedAccount(t, c, "oaiapp_test").PlanNoticeAcknowledged)
+	require.NoError(t, c.AcknowledgePlanNotice(context.Background(), "oaiapp_test"))
+	require.NoError(t, c.SignOut(context.Background(), "oaiapp_test"))
+	assert.True(t, storedAccount(t, c, "oaiapp_test").PlanNoticeAcknowledged, "the welcome is per registration, not per sign-in")
+	assert.Error(t, c.AcknowledgePlanNotice(context.Background(), "unknown"))
 }

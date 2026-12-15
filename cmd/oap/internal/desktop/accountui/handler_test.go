@@ -43,6 +43,24 @@ func TestAccountsListIsRedacted(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, "oaiapp_one", got[0]["id"])
 	assert.Equal(t, true, got[0]["signedIn"])
+	assert.Equal(t, false, got[0]["planNoticeAcknowledged"])
+}
+
+// TestAcknowledgePlan pins the durable "Got it" on the first-sign-in ChatGPT
+// plan welcome: once posted, the account list reports it, so neither the
+// setup page nor settings shows the welcome again.
+func TestAcknowledgePlan(t *testing.T) {
+	h := handlerWithAccount(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/accounts/acknowledge-plan", strings.NewReader(`{"account":"oaiapp_one"}`)))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts", nil))
+	var got []map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got, 1)
+	assert.Equal(t, true, got[0]["planNoticeAcknowledged"])
 }
 
 func TestAccountsMethodAndRequestChecks(t *testing.T) {
@@ -54,6 +72,9 @@ func TestAccountsMethodAndRequestChecks(t *testing.T) {
 		{name: "login by GET: 405", method: http.MethodGet, path: "/accounts/login", want: http.StatusMethodNotAllowed},
 		{name: "logout with malformed body: 400", method: http.MethodPost, path: "/accounts/logout", body: "{", want: http.StatusBadRequest},
 		{name: "login with no browser opener: 503", method: http.MethodPost, path: "/accounts/login", body: `{"account":""}`, want: http.StatusServiceUnavailable},
+		{name: "acknowledge by GET: 405", method: http.MethodGet, path: "/accounts/acknowledge-plan", want: http.StatusMethodNotAllowed},
+		{name: "acknowledge with no account: 400", method: http.MethodPost, path: "/accounts/acknowledge-plan", body: `{}`, want: http.StatusBadRequest},
+		{name: "acknowledge an unknown account: error, nothing recorded", method: http.MethodPost, path: "/accounts/acknowledge-plan", body: `{"account":"nope"}`, want: http.StatusBadGateway},
 		{name: "unknown path: 404", method: http.MethodGet, path: "/accounts/other", want: http.StatusNotFound},
 	}
 	for _, tc := range cases {
