@@ -16,8 +16,6 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
-	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
-	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
 )
 
 // A session name is derived from (channel, key), and a session's memory scope
@@ -217,6 +215,121 @@ func TestFreshMint_ReusedNameWithRetainedTranscript(t *testing.T) {
 	}
 }
 
+// The realistic shape of a message sent while its session is being deleted:
+// the session still carries its channel labels while its finalizer runs, so
+// the label lookup finds it. It must not be routed into (it will never serve
+// another turn); the message starts the conversation's next session instead.
+func TestDeliver_SessionBeingDeletedIsNotRoutedInto(t *testing.T) {
+	const key = "dm:U1"
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		phase      string
+		seedTurns  bool
+		wantNewGen int
+	}{
+		{name: "running session being deleted, transcript written: minted under the next generation", phase: spiceboxv1alpha1.AgentSessionPhaseRunning, seedTurns: true, wantNewGen: 2},
+		{name: "running session being deleted, nothing written yet: minted under the next generation", phase: spiceboxv1alpha1.AgentSessionPhaseRunning, wantNewGen: 2},
+		{name: "succeeded session being deleted by GC: minted fresh under the next generation, not forked from it", phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded, seedTurns: true, wantNewGen: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := newChannel("c1")
+			now := metav1.Now()
+			old := &spiceboxv1alpha1.AgentSession{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: makeSessionName(ch, key), Namespace: ch.Namespace,
+					Labels: map[string]string{
+						spiceboxv1alpha1.LabelChannelName: ch.Name,
+						spiceboxv1alpha1.LabelChannelKey:  channelkey.LabelValue(key),
+					},
+					DeletionTimestamp: &now,
+					Finalizers:        []string{spiceboxv1alpha1.FinalizerAgentSession},
+				},
+				Spec:   spiceboxv1alpha1.AgentSessionSpec{Class: "ac1"},
+				Status: spiceboxv1alpha1.AgentSessionStatus{Phase: tc.phase},
+			}
+			p, _, mem, _, cli := newPipeline(t, ch, old)
+			if tc.seedTurns {
+				mem.seeded[ch.Namespace+"/"+old.Name] = []MemTurn{
+					{Index: 0, Role: "user", Content: []MemContent{{Type: "text", Text: "old question"}}},
+				}
+			}
+
+			dec, err := p.Deliver(ctx, channelkinds.InboundEvent{
+				Channel:     ch,
+				ExternalIDs: channelkinds.ExternalIdentity{Kind: "fake", ExternalID: "U1", Email: "a@example.com"},
+				ChannelKey:  key,
+				MessageText: "hello again",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, channelkinds.OutcomeRouted, dec.Outcome)
+			want := generationName(ch, key, tc.wantNewGen)
+			assert.Equal(t, want, dec.Session.Name, "the inbound must reach a session that will serve it")
+
+			var got spiceboxv1alpha1.AgentSession
+			require.NoError(t, cli.Get(ctx, client.ObjectKey{Namespace: ch.Namespace, Name: want}, &got))
+			assert.Equal(t, "hello again", got.Spec.Prompt.Inline, "the inbound is the new session's opening prompt")
+			assert.Empty(t, got.Spec.InputChannel.InheritFrom, "a session being deleted is not a predecessor to inherit from")
+			for _, a := range mem.appends {
+				assert.NotEqual(t, old.Name, a.name, "nothing may be written into the scope of the session being deleted")
+			}
+		})
+	}
+}
+
+// A walk that finds a free name keeps looking past it, through names that are
+// still held, for a live session another replica already minted for this
+// conversation — the case where that replica walked while an earlier name was
+// still held by a session being deleted, and this one walks after it is gone.
+func TestFreshSessionName_LooksPastAFreeNameForALiveSuccessor(t *testing.T) {
+	const key = "dm:U1"
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		// heldScopes are generations whose scope holds a deleted session's records.
+		heldScopes []int
+		// liveAt is a generation holding a live session; labelled says whether it
+		// carries this conversation's channel labels.
+		liveAt   int
+		labelled bool
+		want     int
+	}{
+		{name: "nothing past the free name: the free name", want: 1},
+		{name: "labelled live session right after the free name: joined", liveAt: 2, labelled: true, want: 2},
+		{name: "labelled live session past a held name: joined", heldScopes: []int{2}, liveAt: 3, labelled: true, want: 3},
+		{name: "unlabelled live session after the free name: not joined, the free name", liveAt: 2, want: 1},
+		{name: "a free name before the live session stops the look-ahead: the first free name", liveAt: 3, labelled: true, want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := newChannel("c1")
+			objs := []client.Object{ch}
+			if tc.liveAt != 0 {
+				s := &spiceboxv1alpha1.AgentSession{
+					ObjectMeta: metav1.ObjectMeta{Name: generationName(ch, key, tc.liveAt), Namespace: ch.Namespace},
+					Spec:       spiceboxv1alpha1.AgentSessionSpec{Class: "ac1"},
+				}
+				if tc.labelled {
+					s.Labels = map[string]string{
+						spiceboxv1alpha1.LabelChannelName: ch.Name,
+						spiceboxv1alpha1.LabelChannelKey:  channelkey.LabelValue(key),
+					}
+				}
+				objs = append(objs, s)
+			}
+			p, _, mem, _, _ := newPipeline(t, objs...)
+			mem.seededOther = map[string]bool{}
+			for _, g := range tc.heldScopes {
+				mem.seededOther[ch.Namespace+"/"+generationName(ch, key, g)] = true
+			}
+
+			got, err := p.freshSessionName(ctx, ch, key)
+			require.NoError(t, err)
+			assert.Equal(t, generationName(ch, key, tc.want), got)
+		})
+	}
+}
+
 // The follow-up half: a session minted under a successor name must still be
 // the one the NEXT message in the same conversation reaches. Routing is by the
 // correlation labels, never by recomputing the name, so this pins that the
@@ -258,17 +371,16 @@ func TestFreshMint_SuccessorNameReceivesTheFollowUp(t *testing.T) {
 	assert.Equal(t, "and a follow-up", mem.appends[0].turn.Content[0].Text)
 }
 
-// The longest name the walk can mint must still leave room for the Jobs named
-// after a session, each of which must fit a 63-byte label value: the workspace
-// Jobs ("ws-apply-<name>", fixed in RBAC by exact name, so it must fit raw) and
-// the overlay cut ("ws-overlay-<name>-workspace", bounded by its builder).
-func TestSessionNameGeneration_LongestNameFitsAJobName(t *testing.T) {
+// The longest name the walk can mint must be one a new session may have
+// (AgentSessionNameMaxLength, which leaves room for the workspace Jobs named
+// after it), and so must a continuation of it.
+func TestSessionNameGeneration_LongestNameFitsTheSessionNameLimit(t *testing.T) {
 	ch := newChannel(strings.Repeat("c", 80)) // truncated to 40 by makeSessionName
 	name := sessionNameGeneration(makeSessionName(ch, "dm:U1"), maxSessionNameGenerations)
-	assert.LessOrEqual(t, len("ws-apply-"+name), 63, "longest successor name %q", name)
-	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	overlay := workspace.OverlayCutJobName(workspace.PVCRef{Name: podspec.WorkspaceClaimName(sess)})
-	assert.LessOrEqual(t, len(overlay), 63, "overlay-cut Job for the longest successor name: %q", overlay)
+	assert.LessOrEqual(t, len(name), spiceboxv1alpha1.AgentSessionNameMaxLength, "longest successor name %q", name)
+	assert.LessOrEqual(t, len(spiceboxv1alpha1.WorkspaceApplyJobNamePrefix+name), 63, "apply Job for %q", name)
+	child := deterministicInheritName(name, "a follow-up")
+	assert.LessOrEqual(t, len(child), spiceboxv1alpha1.AgentSessionNameMaxLength, "continuation of the longest successor: %q", child)
 }
 
 // allGenerations lists every generation freshSessionName may walk.

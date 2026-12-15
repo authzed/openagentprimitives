@@ -702,7 +702,9 @@ type Expect struct {
 
 	// RequestNotContains asserts something appears NOWHERE in the request — not
 	// in the system prompt, and in no message: no text, no tool input, no tool
-	// result, however far back.
+	// result, however far back. Document blocks and tool definitions are not
+	// scanned, and tool input is matched as raw JSON, so a value with a
+	// character JSON escapes (a quote, <, >, &) may not be found there.
 	// LastToolResultNotContains says one result was clean; this says a value
 	// is not in the model's context at all, which is the claim to make when the
 	// question is whether another session's conversation leaked into this one.
