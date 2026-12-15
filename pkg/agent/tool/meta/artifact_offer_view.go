@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
@@ -288,7 +289,7 @@ func (t *artifactOfferViewTool) generatePreviewForRevision(ctx context.Context, 
 			Name: sess.Name, UID: sess.AgentSessionUID, Controller: &tval, BlockOwnerDeletion: &tval,
 		}}
 	}
-	if err := t.cfg.Client.Create(ctx, cr); err != nil {
+	if err := outage.Default.Create(ctx, t.cfg.Client, cr); err != nil {
 		return fmt.Errorf("artifact_offer_view: create preview CR: %w", err)
 	}
 

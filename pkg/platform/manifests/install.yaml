@@ -11724,7 +11724,10 @@ spec:
           status:
             properties:
               conditions:
-                description: Conditions carries Ready; see ArtifactRenderConditionReady.
+                description: |-
+                  Conditions carries Ready and, for a render with spec.payloadRef,
+                  PayloadRefInScope; see ArtifactRenderConditionReady and
+                  ArtifactRenderConditionPayloadRefInScope.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -32853,5 +32856,32 @@ webhooks:
     - UPDATE
     resources:
     - toolcalls
+    scope: Namespaced
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    caBundle: ""
+    service:
+      name: spicebox-webhook
+      namespace: agentprimitives-system
+      path: /validate-artifactrender
+      port: 443
+  failurePolicy: Fail
+  matchConditions:
+  - expression: request.userInfo.username.startsWith('system:serviceaccount:') &&
+      request.userInfo.username.endsWith('-runner-sa')
+    name: only-session-runner-serviceaccounts
+  name: artifactrender.agentprimitives.authzed.com
+  rules:
+  - apiGroups:
+    - agentprimitives.authzed.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - artifactrenders
     scope: Namespaced
   sideEffects: None

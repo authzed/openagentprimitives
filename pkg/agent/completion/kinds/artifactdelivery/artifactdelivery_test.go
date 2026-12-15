@@ -167,6 +167,20 @@ func TestArtifactDelivered_IgnoresNotReadyAndOtherSessions(t *testing.T) {
 			name: "unowned Ready render: not ours to deliver",
 			cr:   render(t, "ar-orphan", spiceboxv1alpha1.ArtifactRenderPhaseReady, ""),
 		},
+		{
+			// Another runner can stamp this session as a SECOND owner on its
+			// own render. A render naming two sessions belongs to neither, so
+			// it can neither block nor satisfy this session's completion.
+			name: "Ready render owned by this session AND another: ambiguous, not ours to deliver",
+			cr: func() *spiceboxv1alpha1.ArtifactRender {
+				cr := render(t, "ar-two-owners", spiceboxv1alpha1.ArtifactRenderPhaseReady, sessUID)
+				cr.OwnerReferences = append([]metav1.OwnerReference{{
+					APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+					Kind:       "AgentSession", Name: "attacker", UID: "uid-attacker",
+				}}, cr.OwnerReferences...)
+				return cr
+			}(),
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
