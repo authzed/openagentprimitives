@@ -1143,22 +1143,24 @@ type Loop struct {
 	// is frozen at the initiator or empty. Attribution for display must not
 	// inherit an authorization mode's gating.
 	//
-	// An authorless drained turn (a notice: subagent-ended, Workshop, restart)
-	// leaves it at the previous human, so its fail-closed readers
+	// An authorless drained turn (a notice: subagent-ended, Workshop, a
+	// restart notice) leaves it at the previous human, so its fail-closed readers
 	// (CurrentSpeakerCanInteract, the speaker profile) keep their meaning;
-	// lastInboundAuthorless records that the newest turn had no Author instead.
+	// lastInboundAuthorless records that the newest batch had no Author instead.
 	//
 	// Survives a restart: Run seeds it from the transcript (lastInboundSpeaker)
 	// before the first call, so after a resume those readers see the speaker
 	// whose turn was already placed rather than failing closed on nobody.
 	lastInboundAuthor identity.Subject
 
-	// lastInboundAuthorless is true when the most recently drained inbound turn
-	// carried no Author — "nobody is speaking right now, though someone did
-	// earlier". Display only: llmPathRequester reads it so a notice-driven
-	// call's approval card names nobody rather than the last human. Written
-	// alongside lastInboundAuthor (drainInbox, the turn-0 placement, and Run's
-	// resume seed), under the same Run-goroutine ordering.
+	// lastInboundAuthorless is true when the most recently drained inbound
+	// batch carried no authored turn at all — "nobody is speaking right now,
+	// though someone did earlier". Display only: llmPathRequester reads it so a
+	// notice-driven call's approval card names nobody rather than the last
+	// human. Written by drainInbox and Run's resume seed (lastInboundSpeaker),
+	// under the same Run-goroutine ordering as lastInboundAuthor. The turn-0
+	// placement leaves it at the seed's false: a session's first turn is never
+	// a notice.
 	lastInboundAuthorless bool
 
 	// turnRef is the channelsd InboundRef of the inbound that started the

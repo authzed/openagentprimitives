@@ -1370,13 +1370,15 @@ func currentTurnAuthorIdentity(author identity.Subject) *channelevents.ExternalI
 // The card gets NO row (the zero identity) in two cases, because the starter
 // did not ask and naming them would lend their credibility just the same:
 //
-//   - The most recently drained turn had no Author (lastInboundAuthorless): a
-//     notice nobody sent woke the agent (subagent-ended, Workshop, restart).
-//     The previous human is still lastInboundAuthor, but they did not ask for
-//     THIS call either, so the card names nobody rather than them.
+//   - The most recently drained batch had no authored turn
+//     (lastInboundAuthorless): only notices nobody sent woke the agent
+//     (subagent-ended, Workshop, a restart notice from inboxwake). The previous
+//     human is still lastInboundAuthor, but they did not ask for THIS call
+//     either, so the card names nobody rather than them. A restart-from-here,
+//     continuation or takeover message is NOT such a notice: the operator
+//     seeds it with the requesting person as its Author (CopyMemoryPrefix).
 //   - The recorded speaker is not an addressable person (an agent-authored
-//     turn, a raw passthrough). That one is logged: a card with no requester
-//     is otherwise invisible to an operator.
+//     turn, a raw passthrough).
 //
 // Only when no inbound turn is recorded at all (a kubectl- or cron-started
 // session, whose first turn has no Author) does it fall back to the session's
@@ -1384,33 +1386,45 @@ func currentTurnAuthorIdentity(author identity.Subject) *channelevents.ExternalI
 // matched pair. Both fields survive a runner restart: Run seeds them from the
 // transcript (lastInboundSpeaker) before the first call can be made.
 //
+// Every card drawn without a requester is logged with the reason: a card that
+// names nobody is otherwise invisible to an operator.
+//
 // Concurrency: called only from buildToolCallApprovalAsk's non-app-tool
 // branch, which runs on a dispatch goroutine Run joins (wg.Wait) before it
 // writes lastInboundAuthor again — the ordering CurrentSpeakerCanInteract
 // documents. The app-tool path (handleAppToolCallReq) runs on a goroutine Run
 // does not join, and names its widget viewer instead.
 func (l *Loop) llmPathRequester() channelevents.ExternalIdentity {
+	id, reason := l.resolveLLMPathRequester()
+	if reason != "" {
+		// The subject's TYPE only, never the subject: see
+		// CurrentSpeakerCanInteract for why.
+		slog.Default().Info("approval card: no Requested by row",
+			"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name,
+			"subjectType", l.lastInboundAuthor.ObjectType(), "reason", reason)
+	}
+	return id
+}
+
+// resolveLLMPathRequester is llmPathRequester without the logging: the
+// identity, or the zero identity and why there is none.
+func (l *Loop) resolveLLMPathRequester() (channelevents.ExternalIdentity, string) {
 	kind := identity.Kind(l.AddressableChannelKind())
 	if l.lastInboundAuthorless {
-		return channelevents.ExternalIdentity{}
+		return channelevents.ExternalIdentity{}, "newest inbound batch had no author"
 	}
 	if !l.lastInboundAuthor.Empty() {
-		id, reason := speakerRequesterIdentity(l.lastInboundAuthor, kind)
-		if reason != "" {
-			// The subject's TYPE only, never the subject: see
-			// CurrentSpeakerCanInteract for why.
-			slog.Default().Info("approval card: current speaker not addressable; no Requested by row",
-				"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name,
-				"subjectType", l.lastInboundAuthor.ObjectType(), "reason", reason)
-		}
-		return id
+		return speakerRequesterIdentity(l.lastInboundAuthor, kind)
 	}
 	var ext, email string
 	if l.AgentSession != nil {
 		ext = l.AgentSession.Annotations[spiceboxv1alpha1.AnnotationStartedByExternalID]
 		email = l.AgentSession.Annotations[spiceboxv1alpha1.AnnotationStartedByEmail]
 	}
-	return channelevents.ExternalIdentity{Kind: kind, ExternalID: identity.RawExternalID(ext), Email: identity.Email(email)}
+	if ext == "" && email == "" {
+		return channelevents.ExternalIdentity{}, "no speaker and no started-by identity"
+	}
+	return channelevents.ExternalIdentity{Kind: kind, ExternalID: identity.RawExternalID(ext), Email: identity.Email(email)}, ""
 }
 
 // speakerRequesterIdentity turns a turn author's subject into the identity the

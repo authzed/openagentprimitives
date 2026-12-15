@@ -344,6 +344,16 @@ func (l *Loop) CurrentUserTurnIndex() int {
 // identity. The write path already resolves a verified canonical subject; the
 // read path should consult a first-class session-identity/participant record
 // rather than re-deriving "who is this for" by scanning turns.
+func highestUserTurnIndex(prior []memory.Turn) int {
+	idx := -1
+	for _, t := range prior {
+		if t.Role == "user" && !t.Author.Empty() && t.Index > idx {
+			idx = t.Index
+		}
+	}
+	return idx
+}
+
 // lastInboundSpeaker reconstructs, from a resumed transcript, the
 // lastInboundAuthor / lastInboundAuthorless pair the previous runner held: it
 // replays the same writes the turn-0 placement and drainInbox made, in the
@@ -356,6 +366,14 @@ func (l *Loop) CurrentUserTurnIndex() int {
 // drained in ascending Index order, so the highest consumed one is the newest.
 // Turn 0 (the initial prompt) is placed directly by Run, never via the inbox,
 // so it is read from the user turn at Index 0.
+//
+// One deliberate difference from the live runner: drainInbox decides
+// lastInboundAuthorless per drained BATCH (a notice queued behind Bob's
+// message still names Bob), and the transcript records no batch boundaries,
+// so the replay decides it from the newest consumed turn alone. The two can
+// only disagree in one direction: a resumed runner shows no "Requested by"
+// row where the live one would have named the batch's human. It never names
+// someone the live runner would not.
 func lastInboundSpeaker(prior []memory.Turn) (author identity.Subject, authorless bool) {
 	done := map[int]bool{}
 	var consumed []memory.Turn
@@ -380,14 +398,4 @@ func lastInboundSpeaker(prior []memory.Turn) (author identity.Subject, authorles
 		authorless = t.Author.Empty()
 	}
 	return author, authorless
-}
-
-func highestUserTurnIndex(prior []memory.Turn) int {
-	idx := -1
-	for _, t := range prior {
-		if t.Role == "user" && !t.Author.Empty() && t.Index > idx {
-			idx = t.Index
-		}
-	}
-	return idx
 }
