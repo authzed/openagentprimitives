@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/term"
+
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/cliout"
 	"github.com/authzed/openagentprimitives/pkg/cli/tui"
 )
@@ -41,15 +43,16 @@ func (g *Globals) Table(out io.Writer, headers ...string) *tui.Table {
 	return tui.NewTable(g.Theme(out), headers...)
 }
 
-// StdinIsInteractive reports whether f is a character device, i.e. a real
-// terminal rather than a pipe or a redirected file. Commands use it to decide
-// whether prompting the user is even possible.
+// StdinIsInteractive reports whether f is a real terminal rather than a pipe,
+// a redirected file, or the null device. Commands use it to decide whether
+// prompting the user is even possible.
+//
+// term.IsTerminal rather than a test for a character device: /dev/null is a
+// character device too, so `oap ... </dev/null` — the usual way a script says
+// nobody is here — read as somebody at a terminal, and the questions were then
+// put to a stream that answers every one of them with end-of-input.
 func StdinIsInteractive(f *os.File) bool {
-	stat, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (stat.Mode() & os.ModeCharDevice) != 0
+	return f != nil && term.IsTerminal(int(f.Fd()))
 }
 
 // Confirm returns the operator's y/N answer. assumeYes short-circuits to true;

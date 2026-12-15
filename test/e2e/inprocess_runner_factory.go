@@ -89,6 +89,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	agentsession "github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
@@ -1008,7 +1009,7 @@ func (f *InProcessRunnerFactory) ensurePrefsServer() bool {
 				mux.Handle("/session-events/", f.EventServer)
 			}
 		} else if f.SpiceDB != nil {
-			svc := &goalcore.Service{Store: goalinmem.New()}
+			svc := &goalcore.Service{Store: goalinmem.New(), GroupLinks: chregistry.GroupMemberLinks}
 			var keys provenance.PublisherKeyLookup
 			if f.Tokens != nil {
 				keys = f.Tokens
@@ -1553,6 +1554,14 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 				return nil
 			}
 			return func(ctx context.Context, r goalcore.Request) (goalcore.Response, error) {
+				// Stamped here, never by the tool, mirroring
+				// internal/cmd/runner/main.go's GoalsCaller: the turn's
+				// originating inbound is runner state. A group-scope request
+				// without it is refused ("request names no turn").
+				r.TurnRef = ""
+				if loop != nil {
+					r.TurnRef = loop.TurnRef()
+				}
 				return c.Goals(ctx, sess.Namespace, sess.Name, r)
 			}
 		}(),
@@ -1725,11 +1734,24 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		Logger:       logr.FromSlogHandler(slog.Default().Handler()),
 	})
 	tools := assembled.Tools
+	// groupGoalRun mirrors internal/cmd/runner/main.go: the run's exact terms
+	// come from authorize_execution, a group run keeps the class's catalog
+	// (BoundedGoalToolsForTerms), acts as its own session (GroupGoalRun) and
+	// binds standing-plan approvals (PlanGateBindsStanding).
+	groupGoalRun := false
 	if sess.Spec.GoalExecution != nil {
 		call := func(ctx context.Context, req goalcore.Request) (goalcore.Response, error) {
 			return f.preferencesClientFor(sess).Goals(ctx, sess.Namespace, sess.Name, req)
 		}
-		tools = meta.BoundedGoalTools(tools, sess.Spec.GoalExecution.ConsentDigest, func(ctx context.Context) error {
+		authority, err := call(context.Background(), goalcore.Request{Operation: "authorize_execution"})
+		if err != nil {
+			return nil, fmt.Errorf("inprocess: read goal execution terms: %w", err)
+		}
+		if authority.ExecutionTerms == nil {
+			return nil, fmt.Errorf("inprocess: goal execution terms unavailable")
+		}
+		groupGoalRun = authority.ExecutionTerms.Group != nil
+		tools = meta.BoundedGoalToolsForTerms(tools, sess.Spec.GoalExecution.ConsentDigest, *authority.ExecutionTerms, func(ctx context.Context) error {
 			_, err := call(ctx, goalcore.Request{Operation: "authorize_execution"})
 			return err
 		}, call)
@@ -1785,6 +1807,8 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		runner.WithAuthoredExamples(runner.AuthoredExamplesOf(class)),
 		runner.WithPlanningNotes(runner.PlanningNotesOf(class)),
 		runner.WithUserProfileActive(profileActive),
+		runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)),
+		runner.WithDocsURL(runner.DocsURLOf(slog.Default(), class)),
 	}
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -1898,6 +1922,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		Provider: f.LLM,
 		Memory:   runner.LocalMemoryAdapter(memSigned, memKey),
 		Status:   status,
+		// Mirrors internal/cmd/runner: a goal run reads what its children
+		// were charged before every budget check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(sess, status),
 		// EnvelopeSigner signs every envelope this Loop publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field.
@@ -1932,7 +1959,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// from every e2e scenario — including the delegation ones that exist to
 		// prove the ceiling is enforced.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(tools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),
@@ -1958,6 +1985,19 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 			})
 		}(),
 		PlanGateMaxCardHandles: runner.PlanGateMaxCardHandles(sess.Status.EffectiveSettings),
+		PlanGateBindsStanding:  groupGoalRun,
+		GroupGoalRun:           groupGoalRun,
+		// Mirror internal/cmd/runner/main.go: a group run reports blocked
+		// itself when an approval it raised expires undecided.
+		GroupRunReport: func() func(context.Context, goalcore.RunProposal) error {
+			if !groupGoalRun {
+				return nil
+			}
+			return func(ctx context.Context, p goalcore.RunProposal) error {
+				_, err := f.preferencesClientFor(sess).Goals(ctx, sess.Namespace, sess.Name, goalcore.Request{Operation: "report_execution_result", Proposal: p})
+				return err
+			}
+		}(),
 
 		System:            composedSystem,
 		UserPrompt:        userPrompt,
@@ -2273,9 +2313,11 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// envelopes into the per-session orchestrator's Deliver.
 		loop.Approval = approval.New()
 		loop.StartedByCanonical = spiceboxv1alpha1.ResolveStartedByCanonical(sess)
+		loop.StarterMention = sess.Annotations[spiceboxv1alpha1.AnnotationStarterMention]
 		if sess.Spec.InputChannel != nil {
 			loop.ChannelKind = sess.Spec.InputChannel.Kind
 		}
+		loop.HasSessionOpening = outputbind.HasSessionOpening(sess)
 		loop.GuardianGrantWriter = f.SpiceDB.Writer(grants.Source)
 		loop.SlotRevoker = f.SpiceDB.Relations()
 		// RelationsWithFloor mirrors cmd/runner/main.go: advance the session
@@ -2891,10 +2933,15 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // identityMode=agent (or unset)
+		// Read exactly the identity the production runner reads
+		// (AgentClassSpec.RunnerAgentIdentity: the session's own, else the
+		// class's, and none when no tool resolves credentials runner-side),
+		// which is also the one the per-session Role grants. Reading another
+		// here would let the harness pass where production fails.
 		var agentIdentity spiceboxv1alpha1.AgentIdentity
-		if class.Spec.AgentIdentity != "" {
-			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
-				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", class.Spec.AgentIdentity, err)
+		if identityName := class.Spec.RunnerAgentIdentity(sess, spiceboxv1alpha1.IdentityModeAgent); identityName != "" {
+			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: identityName}, &agentIdentity); err != nil {
+				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", identityName, err)
 			}
 			runtimeIdentity = runner.RuntimeIdentityFromAgentIdentity(&agentIdentity)
 		}
@@ -3410,13 +3457,13 @@ func (f *InProcessRunnerFactory) buildSandboxTools(
 		// Resolve the per-bundle RuntimeIdentity through the SAME shared helper
 		// internal/cmd/runner/main.go uses, so the harness exercises the real
 		// credential-source decision (passthrough → session-ns projected Secret;
-		// agent → bundle/class AgentIdentity) rather than a hardcoded
+		// agent → bundle/session/class AgentIdentity) rather than a hardcoded
 		// agent-identity path.
 		// Pass the RESOLVED effective mode (Task 10): a userPassthrough re-spawn of
 		// an ask|dynamic class must resolve per-bundle credentials from the
 		// SessionUserIdentity, not the class AgentIdentity. Static classes are
 		// unaffected (effMode == class.Spec.IdentityMode for them).
-		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, class, bundleCfg, effMode)
+		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, sess, class, bundleCfg, effMode)
 		if err != nil {
 			return nil, nil, fmt.Errorf("buildSandboxTools: %w", err)
 		}

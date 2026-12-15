@@ -112,7 +112,7 @@ func TestBuildPipeline_PreToolCallOrder(t *testing.T) {
 	setScopeEnabled(l, true)
 	setMCPTools(l, true)
 	reg := l.buildPipelineRegistry()
-	assert.Equal(t, []string{"mcp_trust", "tool_call_authz", "scope"}, hookNames(reg.Hooks(pipeline.PreToolCall)))
+	assert.Equal(t, []string{"mcp_trust", "undispatchable_call", "tool_call_authz", "scope"}, hookNames(reg.Hooks(pipeline.PreToolCall)))
 }
 
 func TestBuildPipeline_PostToolCallOrder(t *testing.T) {

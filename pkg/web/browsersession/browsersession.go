@@ -17,7 +17,6 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
-	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -216,7 +215,7 @@ func Create(ctx context.Context, d Deps, p Params) (_ Created, retErr error) {
 			Kind:       "Channel",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      sessionName + "-chan",
+			Name:      sessionName + spiceboxv1alpha1.SessionChannelNameSuffix,
 			Namespace: p.Namespace,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(),
@@ -230,7 +229,7 @@ func Create(ctx context.Context, d Deps, p Params) (_ Created, retErr error) {
 			Role:           spiceboxv1alpha1.ChannelRoleBoth,
 			AgentClass:     ac.Name,
 			SessionScope:   "user",
-			CredentialsRef: spiceboxv1alpha1.ChannelCredentialsRef{SecretName: sessionName + "-chan-creds"},
+			CredentialsRef: spiceboxv1alpha1.ChannelCredentialsRef{SecretName: sessionName + spiceboxv1alpha1.SessionChannelNameSuffix + "-creds"},
 		},
 	}
 	if err := k8s.Create(ctx, ch); err != nil {
@@ -360,10 +359,12 @@ func DeriveIdentity(subject identity.Subject) (channelkinds.ExternalIdentity, id
 	return ext, principal, nil
 }
 
-// NewSessionName returns "<agentClass>-<8 hex>". Exported so a caller that
-// must reserve the name before creating can generate the same shape.
+// NewSessionName returns "<agentClass>-<8 hex>", with the class's name bounded
+// so the result is always a name a session may carry
+// (spiceboxv1alpha1.NewClassSessionName). Exported so a caller that must
+// reserve the name before creating can generate the same shape.
 func NewSessionName(agentClass string) string {
-	return fmt.Sprintf("%s-%s", agentClass, uuid.New().String()[:8])
+	return spiceboxv1alpha1.NewClassSessionName(agentClass)
 }
 
 // AgentClassReady reports whether ac carries Valid=True. Exported because a

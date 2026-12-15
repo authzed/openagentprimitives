@@ -9,6 +9,8 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/hooks"
 	"github.com/authzed/openagentprimitives/pkg/authz/toolguard"
 	"github.com/authzed/openagentprimitives/pkg/authz/trifecta"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/plangateaudit"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
 )
 
@@ -46,6 +48,16 @@ func init() {
 		return out
 	}})
 
+	// undispatchable_call is unconditional: it is registered in every tool-call
+	// mode and every plan-gate mode, because each gate behind it activates on
+	// its own setting and any of them can be the one that would otherwise act
+	// on a call that cannot run. Registered HERE, directly after content_guard,
+	// on purpose — the two share an order value and the registry keeps ties in
+	// registration order; see hooks.OrderUndispatchableCall.
+	RegisterHook(HookFactory{Name: "undispatchable_call", Order: hooks.OrderUndispatchableCall, Build: func(l *Loop) []pipeline.Hook {
+		return []pipeline.Hook{hooks.NewUndispatchableCall(l.toolCallAuthzDeps())}
+	}})
+
 	// plan_gate activates on its OWN resolved mode, independent of
 	// toolCalls.mode. Wiring it behind ToolCallAuthz would make it evaporate
 	// silently whenever tool-call authz is permissive or disabled.
@@ -62,6 +74,10 @@ func init() {
 		var slotPinner authz.SlotPinner
 		if sp, ok := l.SlotBinder.(authz.SlotPinner); ok {
 			slotPinner = sp
+		}
+		var bindStanding func(context.Context, plangateaudit.Content, identity.Principal) error
+		if l.PlanGateBindsStanding {
+			bindStanding = newRunnerHost(l, hostSession{Namespace: l.SessionKey.Namespace, Name: l.SessionKey.Name, Class: l.AgentName}).bindApprovedPhase
 		}
 		return []pipeline.Hook{hooks.NewPlanGate(hooks.PlanGateDeps{
 			Mode:        l.PlanGateMode,
@@ -104,6 +120,7 @@ func init() {
 			CurrentPlan:    l.ActiveFrozenPlanNow,
 			Records:        l.PlanGateRecords,
 			DeriveApproval: l.PlanApprovalDeriver,
+			BindStanding:   bindStanding,
 			Recorder:       planGateRecorder{l: l},
 			Logger:         slog.Default(),
 			// Advisory: used only to render a slot MOVE on the card. The MovePin

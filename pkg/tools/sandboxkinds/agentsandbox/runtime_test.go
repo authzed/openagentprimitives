@@ -3,10 +3,14 @@ package agentsandbox_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +20,7 @@ import (
 	runtimepkg "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandboxextv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -181,8 +186,43 @@ func sessionWithSharedWorkspace(t *testing.T, c client.Client) *v1alpha1.Spicebo
 // exercising the nil-guard on the emit path.
 func newTestRuntime(t *testing.T) (sandboxkinds.Runtime, client.Client) {
 	t.Helper()
-	rt, c, _ := newRuntime(t, nil)
+	rt, c, _ := newRuntime(t, nil, logr.Discard())
 	return rt, c
+}
+
+// newTestRuntimeWithLogs is newTestRuntime plus a recorder standing in for the
+// operator's log, for the decisions whose only trace is a log line.
+func newTestRuntimeWithLogs(t *testing.T) (sandboxkinds.Runtime, client.Client, *logRecorder) {
+	t.Helper()
+	logs := &logRecorder{}
+	rt, c, _ := newRuntime(t, nil, funcr.New(logs.write, funcr.Options{}))
+	return rt, c, logs
+}
+
+// logRecorder captures the lines a Runtime logs, each rendered as funcr does:
+// the message and its key/value pairs in one string.
+type logRecorder struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logRecorder) write(_, args string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, args)
+}
+
+// containing returns the recorded lines that include substr.
+func (l *logRecorder) containing(substr string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, line := range l.lines {
+		if strings.Contains(line, substr) {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // newTestRuntimeWithMonitoring is newTestRuntime plus a recorder standing in
@@ -190,19 +230,19 @@ func newTestRuntime(t *testing.T) (sandboxkinds.Runtime, client.Client) {
 func newTestRuntimeWithMonitoring(t *testing.T) (sandboxkinds.Runtime, client.Client, *monitoringRecorder) {
 	t.Helper()
 	mon := &monitoringRecorder{}
-	rt, c, _ := newRuntime(t, mon.publish)
+	rt, c, _ := newRuntime(t, mon.publish, logr.Discard())
 	return rt, c, mon
 }
 
 func newRuntime(
-	t *testing.T, publish channelevents.PublishFunc,
+	t *testing.T, publish channelevents.PublishFunc, logger logr.Logger,
 ) (sandboxkinds.Runtime, client.Client, *runtimepkg.Scheme) {
 	t.Helper()
 	s := newScheme(t) // defined in kind_test.go — same package
 	c := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapperWithSandbox(t, s)).
 		WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &sandboxextv1beta1.SandboxClaim{}).Build()
 	rt, err := agentsandbox.Kind{}.NewRuntime(sandboxkinds.Deps{
-		Client: c, ExecFor: execfake.New().For, MonitoringPublish: publish,
+		Client: c, ExecFor: execfake.New().For, MonitoringPublish: publish, Logger: logger,
 	})
 	require.NoError(t, err)
 	return rt, c, s
@@ -573,6 +613,60 @@ func TestEnsure_WithoutAWarmPoolCreatesTheSandboxDirectly(t *testing.T) {
 	assert.Len(t, listSandboxes(t, c), 1, "the cold path still creates the Sandbox directly")
 }
 
+// A session named too long for a hostname is kept out of its class's warm
+// pool, and that is logged. A class with no pool has nothing to be kept out of:
+// its sessions start cold whatever they are named, so the line must not appear
+// for them, or it reports a decision nobody made on every long-named session of
+// every class that never asked for pre-warming.
+func TestEnsure_LongNameWithoutAWarmPoolLogsNoSkip(t *testing.T) {
+	rt, c, logs := newTestRuntimeWithLogs(t)
+	sess := newSession("subreq-" + strings.Repeat("a", validation.DNS1123LabelMaxLength))
+	require.NotEmpty(t, podspec.HostnameFor(podspec.PodNameFor(sess)), "fixture pod name must need a bounded hostname")
+
+	h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: testClass()})
+	require.NoError(t, err)
+
+	assert.False(t, h.Prewarmed)
+	assert.Empty(t, listClaims(t, c))
+	assert.Empty(t, logs.containing("not claiming a pre-warmed sandbox"),
+		"no pool exists for the class, so there was no warm start to give up")
+}
+
+// The pool lookup behind that log line exists for the log alone: a long-named
+// session does not claim whatever the lookup says. So a lookup that fails for
+// any reason other than "no such pool" must neither fail the session nor go
+// unreported: the session starts cold and the skip is logged with the error.
+func TestEnsure_LongNameWithAFailingPoolLookupStillStartsCold(t *testing.T) {
+	s := newScheme(t)
+	c := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapperWithSandbox(t, s)).
+		WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &sandboxextv1beta1.SandboxClaim{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*sandboxextv1beta1.SandboxWarmPool); ok {
+					return errors.New("warm pool lookup refused for the test")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	logs := &logRecorder{}
+	rt, err := agentsandbox.Kind{}.NewRuntime(sandboxkinds.Deps{
+		Client: c, ExecFor: execfake.New().For, Logger: funcr.New(logs.write, funcr.Options{}),
+	})
+	require.NoError(t, err)
+	sess := newSession("subreq-" + strings.Repeat("a", validation.DNS1123LabelMaxLength))
+	require.NotEmpty(t, podspec.HostnameFor(podspec.PodNameFor(sess)), "fixture pod name must need a bounded hostname")
+
+	h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: testClass()})
+	require.NoError(t, err, "a failed lookup made only to decide a log line must not fail the session")
+
+	assert.False(t, h.Prewarmed)
+	assert.Empty(t, listClaims(t, c))
+	skips := logs.containing("not claiming a pre-warmed sandbox")
+	require.Len(t, skips, 1, "the skip is still reported, once")
+	assert.Contains(t, skips[0], "warmPoolLookupErr")
+	assert.Contains(t, skips[0], "warm pool lookup refused for the test")
+}
+
 // Case 2: eligibility is decided by comparing the session's rendered PodSpec
 // against podspec.BuildClassSpec(class), never by a hand-written list of
 // session-specific features. A shared workspace adds a volume + mount + a
@@ -627,6 +721,144 @@ func TestEnsure_EligibleSessionClaimsAgainstTheClassWarmPool(t *testing.T) {
 	assert.Empty(t, listSandboxes(t, c),
 		"adoption creates no Sandbox of its own — the agent-sandbox controller hands one "+
 			"over from the pool and names it itself")
+}
+
+// A SandboxClaim's name is the name of the pod the agent-sandbox claim
+// controller cold-starts when the class's pool has nothing ready to hand over,
+// and that pod is built from the pool's class-only template: nothing AP writes
+// can give it a hostname. So a session whose "<session>-pod" passes 63 bytes
+// must never claim, or an empty pool would boot it under the kubelet-truncated
+// hostname podspec.HostnameFor exists to prevent. It gets the direct Sandbox,
+// whose pod template carries the bounded hostname, at the cost of a warm start.
+//
+// The pool's CONTENTS never enter the decision, which is why every row runs
+// against both an empty pool and one holding a ready sandbox and must answer
+// the same: whether a sandbox is ready cannot be known before the claim is
+// written, so a rule that read it would be racy. A name that fits is untouched
+// in both, a claim exactly as before.
+//
+// Staying out of the pool is logged, and only then: it is the one cold start
+// here that turns on the session's name, so the log line is the only way an
+// operator who provisioned the pool learns why it was not used.
+func TestEnsure_SessionClaimsOnlyUnderANameThatFitsAHostname(t *testing.T) {
+	const skipLogged = "not claiming a pre-warmed sandbox"
+	const podSuffixLen = len("-pod")
+	// The longest session name whose pod name is still a DNS label, and the
+	// shortest one past it.
+	fitsName := "subreq-" + strings.Repeat("a", validation.DNS1123LabelMaxLength-podSuffixLen-len("subreq-"))
+	longName := fitsName + "b"
+	childName := "subreq-chat-fixture-agent-0123abcd-x7k2p-child-of-a-longer-parent"
+	require.Len(t, fitsName+"-pod", validation.DNS1123LabelMaxLength)
+	require.Greater(t, len(childName+"-pod"), validation.DNS1123LabelMaxLength)
+
+	type row struct {
+		name            string
+		sessionName     string
+		sharedWorkspace bool
+		wantClaim       bool
+		wantSkipLogged  bool
+	}
+	rows := []row{
+		{name: "short name, class shape: claims", sessionName: "demo-session", wantClaim: true},
+		{name: "pod name of exactly 63 bytes, class shape: claims", sessionName: fitsName, wantClaim: true},
+		{
+			name:        "pod name of 64 bytes, class shape: direct Sandbox with a bounded hostname, logged",
+			sessionName: longName, wantSkipLogged: true,
+		},
+		{
+			name:        "delegated-child name, class shape: direct Sandbox with a bounded hostname, logged",
+			sessionName: childName, wantSkipLogged: true,
+		},
+		{
+			name:        "short name, shared workspace: direct Sandbox, the spec differs from the class",
+			sessionName: "demo-session", sharedWorkspace: true,
+		},
+		{
+			name:        "delegated-child name, shared workspace: direct Sandbox with a bounded hostname, logged",
+			sessionName: childName, sharedWorkspace: true, wantSkipLogged: true,
+		},
+	}
+	pools := []struct {
+		name  string
+		ready bool
+	}{
+		{name: "empty pool"},
+		{name: "pool holding a ready sandbox", ready: true},
+	}
+
+	for _, tc := range rows {
+		for _, pool := range pools {
+			t.Run(tc.name+" ("+pool.name+")", func(t *testing.T) {
+				rt, c, logs := newTestRuntimeWithLogs(t)
+				class := warmPoolFor(t, rt, "demo-class")
+				if pool.ready {
+					createAdoptedSandbox(t, c, adoptedSandboxName, []metav1.Condition{
+						cond(string(sandboxv1beta1.SandboxConditionReady), metav1.ConditionTrue, "DependenciesReady"),
+					}, adoptedSandboxName)
+				}
+				sess := newSession(tc.sessionName)
+				if tc.sharedWorkspace {
+					sess = sessionWithSharedWorkspace(t, c)
+					sess.Name = tc.sessionName
+				}
+				podName := podspec.PodNameFor(sess)
+
+				h, err := rt.Ensure(t.Context(), sandboxkinds.EnsureRequest{Session: sess, Class: class})
+				require.NoError(t, err)
+
+				assert.Equal(t, tc.wantClaim, h.Prewarmed)
+				skips := logs.containing(skipLogged)
+				if tc.wantSkipLogged {
+					require.Len(t, skips, 1, "staying out of the pool over the name must be logged, once")
+					assert.Contains(t, skips[0], `"session"="`+sess.Namespace+"/"+sess.Name+`"`)
+					assert.Contains(t, skips[0], `"class"="`+sess.Spec.Class+`"`)
+					assert.Contains(t, skips[0], fmt.Sprintf(`"podNameLength"=%d`, len(podName)))
+				} else {
+					assert.Empty(t, skips, "a session whose name fits was not kept out of the pool over its name")
+				}
+				var direct sandboxv1beta1.Sandbox
+				derr := c.Get(t.Context(), types.NamespacedName{Namespace: sess.Namespace, Name: podName}, &direct)
+
+				if tc.wantClaim {
+					claims := listClaims(t, c)
+					require.Len(t, claims, 1, "a session that may adopt claims against the class's warm pool")
+					assert.Equal(t, podName, claims[0].Name, "the claim keeps the session's predictable name")
+					assert.Empty(t, validation.IsDNS1123Label(claims[0].Name),
+						"a pod cold-started under the claim's name must get a usable hostname from the name alone")
+					assert.True(t, apierrors.IsNotFound(derr), "adoption creates no Sandbox of its own, got %v", derr)
+					return
+				}
+
+				assert.Empty(t, listClaims(t, c),
+					"no claim: an exhausted pool would cold-start a pod under the claim's name with no hostname")
+				require.NoError(t, derr, "the session takes the direct Sandbox instead")
+				hostname := direct.Spec.PodTemplate.Spec.Hostname
+				assert.Equal(t, podspec.HostnameFor(podName), hostname,
+					"the direct Sandbox's pod IS named for the session, so it carries that name's hostname")
+				if hostname == "" {
+					hostname = podName
+				}
+				assert.Empty(t, validation.IsDNS1123Label(hostname), "the pod must boot under a hostname that fits a DNS label")
+
+				// The agent-sandbox controller builds the pod from the Sandbox's
+				// pod template, metadata included, so that is where the keys
+				// tying a shortened hostname to its pod must be; the label is on
+				// the Sandbox itself too, so it can be selected by hostname.
+				template := direct.Spec.PodTemplate
+				for k, v := range template.ObjectMeta.Labels {
+					assert.Empty(t, validation.IsValidLabelValue(v), "pod label %s=%q must be a valid label value", k, v)
+				}
+				if template.Spec.Hostname == "" {
+					assert.NotContains(t, template.ObjectMeta.Labels, v1alpha1.LabelPodHostname)
+					assert.NotContains(t, template.ObjectMeta.Annotations, v1alpha1.AnnotationPodHostnameSource)
+					return
+				}
+				assert.Equal(t, template.Spec.Hostname, template.ObjectMeta.Labels[v1alpha1.LabelPodHostname])
+				assert.Equal(t, template.Spec.Hostname, direct.Labels[v1alpha1.LabelPodHostname])
+				assert.Equal(t, podName, template.ObjectMeta.Annotations[v1alpha1.AnnotationPodHostnameSource])
+			})
+		}
+	}
 }
 
 // SECURITY. AP's per-session sandbox NetworkPolicy selects the sandbox POD by

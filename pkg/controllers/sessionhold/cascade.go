@@ -14,6 +14,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 // cascadeName deterministically names the SessionHold this controller creates
@@ -75,7 +76,13 @@ func (r *Reconciler) cascadeHold(ctx context.Context, originating *spiceboxv1alp
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      cascadeName(originating, child),
 				Namespace: child.Namespace,
-				Labels:    map[string]string{spiceboxv1alpha1.LabelCascadeOf: originating.Name},
+				// The originating hold's name when it fits a label value, its
+				// shortened form otherwise: a hold is named for its session
+				// ("plangate-denial-streak-<session>-<n>"), so the name passes
+				// 63 bytes for a session named with about 38 or more, and the
+				// API server would refuse the cascaded hold outright.
+				// releaseCascade selects on the same derivation.
+				Labels: map[string]string{spiceboxv1alpha1.LabelCascadeOf: boundedname.LabelValue(originating.Name)},
 				// Owner-ref'd to the CHILD -- its own session, not the root and not
 				// originating. This is load-bearing for GC: a hold owner-ref'd to the
 				// wrong session would either never be cleaned up when its actual
@@ -103,10 +110,12 @@ func (r *Reconciler) cascadeHold(ctx context.Context, originating *spiceboxv1alp
 }
 
 // releaseCascade releases every SessionHold this controller cascaded from
-// originating (holds labelled v1alpha1.LabelCascadeOf == originating.Name) —
-// called from Decide once the originating hold's own release has been
-// decided, so ONE approval clears the whole subtree instead of requiring a
-// separate click per descendant.
+// originating (holds labelled v1alpha1.LabelCascadeOf ==
+// boundedname.LabelValue(originating.Name): the hold's name itself when it
+// fits a label value, a shortened form of it when it does not, and the same
+// expression cascadeHold stamps) — called from Decide once the originating
+// hold's own release has been decided, so ONE approval clears the whole
+// subtree instead of requiring a separate click per descendant.
 //
 // *** THIS IS THE ANTI-ONE-WAY-DOOR STEP; READ THIS BEFORE THE REST OF THE
 // FILE. *** A cascaded hold is owner-ref'd to its own child session (see
@@ -162,7 +171,7 @@ func (r *Reconciler) releaseCascade(ctx context.Context, originating *spiceboxv1
 		// field makes that a structural guarantee rather than a convention two
 		// call sites merely happen to follow.
 		client.InNamespace(originating.Spec.SessionRef.Namespace),
-		client.MatchingLabels{spiceboxv1alpha1.LabelCascadeOf: originating.Name},
+		client.MatchingLabels{spiceboxv1alpha1.LabelCascadeOf: boundedname.LabelValue(originating.Name)},
 	); err != nil {
 		return fmt.Errorf("sessionhold: releaseCascade: list cascaded holds for %s: %w", originating.Name, err)
 	}

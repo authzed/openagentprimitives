@@ -158,6 +158,29 @@ func BuildChildSession(parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alph
 			}
 		}
 	}
+	// Asides the parent noted and never showed its agent (messages in the
+	// thread that were addressed to someone else) still belong to this
+	// conversation when the child resumes it in the same thread, whoever now
+	// owns it, so the cursor is carried and the child seeds them as background
+	// on its next inbound. A branching fork starts a new thread, where the
+	// parent's cursor names messages that are not in it.
+	//
+	// This is the fallback, not the usual route. channelsd seeds the asides
+	// into the parent's transcript before it writes the fork trigger, so they
+	// arrive with the copied history, ahead of the forking message, and the
+	// cursor is already gone by the time this runs. What is still here is
+	// whatever that could not seed, or declined to — it appends nothing to a
+	// parent the idle sweep archived — and it reaches the child one message
+	// late.
+	//
+	// A takeover that inherits no history carries no cursor either. That child
+	// is fresh on purpose — it follows a policy halt — and the cursor would
+	// have it read back part of the conversation it was deliberately not
+	// handed.
+	inheritsHistory := pr.Mode != spiceboxv1alpha1.PendingRestartModeTakeover || pr.InheritHistory
+	if v := parent.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS]; v != "" && !branchesThread && inheritsHistory {
+		childAnnotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] = v
+	}
 	// Stamp the forked-from-thread annotation when the parent had a Slack thread
 	// binding AND this fork branches into a new thread. The Slack sender reads it
 	// to post a forward-link notice in the parent thread and an ephemeral in the
@@ -180,10 +203,11 @@ func BuildChildSession(parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alph
 	}
 	// Pre-stamped — for every mode EXCEPT takeover — so the child's first
 	// reconcile skips the admission sweep: ReconcileRestart copies the parent's
-	// slot grants AND pin onto this (ns, name) right after creating it
+	// slot grants AND pin onto this (ns, name) once the child is seeded
 	// (restart.go step 6c), and a sweep on the child's first reconcile would
-	// wipe them. ReconcileRestart sweeps the target name itself just before
-	// creating the child, so the skip does not leave a reused name unswept.
+	// wipe them. ReconcileRestart sweeps the target name itself right after
+	// creating the child, while the child is still held from starting
+	// (restartChildHold), so the skip does not leave a reused name unswept.
 	// Only the operator and channelsd service accounts may add this finalizer
 	// (config/admission/agentsession-finalizer-policy.yaml); the operator
 	// creates this child, so the policy admits it.
@@ -196,6 +220,15 @@ func BuildChildSession(parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alph
 	if pr.Mode != spiceboxv1alpha1.PendingRestartModeTakeover {
 		finalizers = []string{spiceboxv1alpha1.FinalizerAgentSession}
 	}
+	// Held from starting until ReconcileRestart has seeded it: the child's
+	// memory (copied transcript, inbox turn, lineage) is written only after
+	// this create proves the child is the one this restart made, and the
+	// runner must not boot before it is there.
+	childAnnotations[spiceboxv1alpha1.AnnotationOperatorStartHold] = restartChildHold(parent)
+	// And marked, for good, as this parent's restart child: the restart tail
+	// confers the parent's permissions and its supersededBy link only on a
+	// session carrying this mark (spiceboxv1alpha1.AnnotationOperatorCreatedBy).
+	childAnnotations[spiceboxv1alpha1.AnnotationOperatorCreatedBy] = restartChildHold(parent)
 	return &spiceboxv1alpha1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        pr.TargetSessionName,
@@ -249,4 +282,12 @@ func forkChildBinding(cb *spiceboxv1alpha1.ChannelBinding, parentName, childSubj
 		copied.External = ext
 	}
 	return &copied
+}
+
+// restartChildHold is the operator start hold a restart, continuation or
+// takeover child of parent carries until ReconcileRestart has seeded it.
+// Keyed by the parent's UID, so only that parent's restart treats a held
+// child as its own.
+func restartChildHold(parent *spiceboxv1alpha1.AgentSession) string {
+	return spiceboxv1alpha1.OperatorStartHoldFor("AgentSession", parent.UID)
 }

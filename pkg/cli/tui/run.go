@@ -128,6 +128,11 @@ func RunWith(ctx context.Context, screens []Screen, opts Options, st *State) (*S
 	if driver == nil {
 		driver = DriverFor(opts.driverParams(screens))
 	}
+	// Recorded from the driver that will actually present, for the same reason
+	// the mode above is recorded from the options: a screen deciding whether a
+	// multi-line answer can be taken must not be able to disagree with the
+	// driver about it.
+	st.SetBool(KeyMultilineInput, readsMultiline(driver))
 
 	for _, scr := range screens {
 		if err := ctx.Err(); err != nil {

@@ -156,13 +156,14 @@ func newIntegrationConn(t *testing.T) (*grpc.ClientConn, string) {
 	)
 	require.NoError(t, err, "dial spicedb")
 	t.Cleanup(func() { _ = conn.Close() })
-	// Write base schema (slice-2 — includes `use expiration` + caveat).
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = v1.NewSchemaServiceClient(conn).WriteSchema(ctx, &v1.WriteSchemaRequest{
-		Schema: slice2BaseSchema,
-	})
-	require.NoError(t, err, "write base schema")
+	// Write base schema (slice-2 — includes `use expiration` + caveat) through
+	// the harness rather than with a deadline of our own. This used to be 5s,
+	// and a first write to a fresh datastore on a CPU-starved shared container
+	// can take longer than that — failing every test here at fixture setup
+	// with DeadlineExceeded, unrelated to what the test checks.
+	// WriteSchemaText's deadline is sized for exactly that, and keeping it in
+	// one place is what stops each package re-learning it.
+	testspicedb.WriteSchemaText(t, endpoint, token, slice2BaseSchema)
 	return conn, token
 }
 
@@ -386,7 +387,7 @@ func TestIntegration_RunAllConvergesAgainstRealSpiceDB(t *testing.T) {
 	pairs := []guardianschema.GrantPair{{ResourceType: "conv_doc", Permission: "read"}}
 	frags := []guardianschema.IdentifiedFragment{{Fragment: fragment}}
 
-	first, err := guardianschema.RunAll(ctx, io, frags, nil, pairs, nil)
+	first, err := guardianschema.RunAll(ctx, io, frags, nil, pairs, nil, nil)
 	require.NoError(t, err, "RunAll pass 1")
 	assert.True(t, first.Changed, "pass 1 must write: the grant relation is not in the base schema yet")
 
@@ -397,7 +398,7 @@ func TestIntegration_RunAllConvergesAgainstRealSpiceDB(t *testing.T) {
 	// Re-run with identical inputs. Every pass after the first must be a no-op
 	// against what the server actually returns.
 	for pass := 2; pass <= 4; pass++ {
-		res, err := guardianschema.RunAll(ctx, io, frags, nil, pairs, nil)
+		res, err := guardianschema.RunAll(ctx, io, frags, nil, pairs, nil, nil)
 		require.NoErrorf(t, err, "RunAll pass %d", pass)
 		assert.Falsef(t, res.Changed,
 			"pass %d rewrote the schema; the loop never converges and the controller rewrites SpiceDB on every reconcile", pass)

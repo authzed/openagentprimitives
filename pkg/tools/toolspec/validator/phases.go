@@ -70,9 +70,10 @@ func checkBinaryVersion(d *Decision, tk *toolkit.Toolkit, sp *spec.Spec, inv Inv
 	return true, nil
 }
 
-// checkAllowSubcommands enforces the spec's allow-list of subcommands.
+// checkAllowSubcommands enforces the spec's allow-list of subcommands, through
+// the one predicate every other reader of that list shares.
 func checkAllowSubcommands(d *Decision, sp *spec.Spec, call *parser.Call) bool {
-	if !containsString(sp.AllowSubcommands, call.Subcommand) {
+	if !spec.AllowsSubcommandNamed(sp.AllowSubcommands, call.Subcommand) {
 		msg := fmt.Sprintf("%q is not in allowSubcommands (%v)", call.Subcommand, sp.AllowSubcommands)
 		addTrace(d, "allowSubcommands", StatusFail, msg, "")
 		failedOn(d, "allowSubcommands", msg)

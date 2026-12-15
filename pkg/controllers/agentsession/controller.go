@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -42,6 +43,7 @@ import (
 	imagepin "github.com/authzed/openagentprimitives/pkg/authz/pinning/kinds/image"
 	"github.com/authzed/openagentprimitives/pkg/authz/revocation"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/triggeranswer"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
@@ -155,7 +157,7 @@ import (
 // reaped by GC.
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=events,verbs=list
+// +kubebuilder:rbac:groups="",resources=events,verbs=list;create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete
 // The runner ServiceAccount's Role grants create;delete on toolcalls for
 // sandbox tool dispatch, and K8s privilege-escalation prevention requires the
@@ -204,11 +206,11 @@ const mcpAgentIdentityRequeueAfter = 5 * time.Second
 const detectorReadyDeadline = 5 * time.Minute
 
 // sidecarTerminalRequeue is the reflection interval for a separate-pod sidecar
-// wedged in a terminal state while the runner is live. The session is
-// deliberately NOT failed then (the agent is told instead), which would
-// otherwise hold the 2s not-ready cadence for the rest of the session's life.
-// The pod is owned and watched, so a real recovery still wakes the reconciler
-// immediately; this only bounds the idle polling in between.
+// wedged in a terminal state once the runner has started. The session is
+// deliberately NOT failed then (the agent is told instead), and the sidecar does
+// not gate the rest of the reconcile, so this only re-checks the pod at a
+// relaxed cadence. The pod is owned and watched, so a real recovery still wakes
+// the reconciler immediately.
 const sidecarTerminalRequeue = 30 * time.Second
 
 // bundleReadyDeadline bounds how long a session may sit in
@@ -568,12 +570,31 @@ type GoalSessionValidator interface {
 	GoalSessionConcluded(context.Context, *spiceboxv1alpha1.AgentSession) (concluded bool, verdict GoalRunVerdict, err error)
 	ValidateGoalSession(context.Context, *spiceboxv1alpha1.AgentSession) error
 	ConstrainGoalSettings(context.Context, *spiceboxv1alpha1.AgentSession, *spiceboxv1alpha1.EffectiveSettings) error
+	// GoalSessionOwners reports who owns a goal run session when its goal,
+	// not its Channel, decides that: a group goal's run. The zero value means
+	// the ordinary channel-policy resolution applies (a private goal's run).
+	// An error means the owners cannot be established, and the session is
+	// left ownerless (fail closed).
+	GoalSessionOwners(context.Context, *spiceboxv1alpha1.AgentSession) (GoalRunOwners, error)
+}
+
+// GoalRunOwners are the SpiceDB subjects a goal decides for its run session:
+// Owner on agentsession#owner (who approves the run's asks) and Participant
+// on agentsession#participant (who may see and talk in it).
+type GoalRunOwners struct {
+	Owner       string
+	Participant string
 }
 
 type Reconciler struct {
 	GoalValidator GoalSessionValidator
 	Client        client.Client
 	APIReader     client.Reader
+
+	// Recorder emits Kubernetes Events for start-blocking problems a person
+	// must fix (a missing AgentIdentity). Optional: nil emits none, and the
+	// condition written alongside every Event still carries the same text.
+	Recorder record.EventRecorder
 
 	// UsesLocalDevImages mirrors the resolved cloud kind's
 	// InstallProfile().UsesLocalDevImages(): true on local/desktop clusters,
@@ -642,6 +663,13 @@ type Reconciler struct {
 	// stranding CPU, while the AgentSession itself stays for inspection. 0 or
 	// negative disables reaping. From --failed-sandbox-reap-grace (1m).
 	FailedSandboxReapGrace time.Duration
+
+	// TriggerStatusAPIBaseURL returns the provider API host the operator
+	// answers a failed session's trigger through (see reconcileFailedTrigger).
+	// Nil, or "", means each kind's real default, which is what production
+	// uses. A getter because the e2e harness stands its fixture provider up
+	// after the manager starts; mirrors the runner's TriggerStatusAPIBaseURL.
+	TriggerStatusAPIBaseURL func() string
 
 	// CapacityHoldTimeout is how long a session whose bundle/detector pods are
 	// Pending on a cluster capacity shortfall is HELD — waiting for room rather
@@ -1002,13 +1030,14 @@ func sessionsForUserIdentityChange(items []spiceboxv1alpha1.AgentSession, subjec
 //
 // This is intentionally namespace-scoped rather than matched against a
 // specific session field: the identity that actually drives
-// reconcileCredentialGrants is the AgentClass's class-level default
-// (sessionRuntimeIdentity in credential_grants.go resolves
-// ac.Spec.AgentIdentity, in sess.Namespace — it does not consult
-// sess.Spec.AgentIdentity). Precisely matching "sessions bound to this
-// AgentIdentity" would require loading each session's AgentClass inside the
-// map func. Since AgentIdentity changes are rare (rotation/revocation, not a
-// per-turn event) and reconcileCredentialGrants is idempotent (a no-op write
+// reconcileCredentialGrants depends on the session's AgentClass as well as
+// the session (sessionRuntimeIdentity in credential_grants.go resolves
+// AgentClassSpec.SessionAgentIdentity: the session's own spec.agentIdentity,
+// else the class's, in sess.Namespace, and bundles may name their own).
+// Precisely matching "sessions bound to this AgentIdentity" would require
+// loading each session's AgentClass inside the map func. Since AgentIdentity
+// changes are rare (rotation/revocation, not a per-turn event) and
+// reconcileCredentialGrants is idempotent (a no-op write
 // when the desired grant set is unchanged — see applyGrantDiff), a
 // namespace-wide over-enqueue on every non-terminal session is correct and
 // far simpler than threading class resolution through the watch. Terminal
@@ -1274,9 +1303,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	//     deterministic hash (deterministicForkName / deterministicInheritName in
 	//     restart_publish.go), so repeating a restart after the child was
 	//     deleted reuses it. ReconcileRestart therefore runs this same sweep on
-	//     the target name itself, just before it creates the child — the
-	//     operator still owns the sweep for these children, it just runs it
-	//     earlier, ahead of the copy. A TAKEOVER child is not pre-stamped: it
+	//     the target name itself, right after it creates the child and while
+	//     the child is still held from starting — the operator still owns the
+	//     sweep for these children, it just runs it from the restart, ahead of
+	//     the copy. A TAKEOVER child is not pre-stamped: it
 	//     copies no grants, so it takes this sweep like any other new session.
 	//
 	// That skip is unforgeable only because config/admission/
@@ -1396,6 +1426,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
+	// Answer the trigger of a Failed session that nobody answered — whichever
+	// party wrote Failed (the runner's own budget/halt paths, the retry TTL, a
+	// pod failure). Above the reap short-circuit, which every later reconcile
+	// of a terminal session stops at. A transient provider failure asks for a
+	// retry, which is NOT returned here: the reap, session GC and storage
+	// reclaim below must still run in this pass, so the delay is folded into
+	// the terminal block's requeue instead. See failedtrigger.go.
+	triggerRetry := r.reconcileFailedTrigger(ctx, &sess)
+
 	// Reap a terminal session's pods once eligible: Succeeded immediately, Failed
 	// after the configured grace so a crash stays debuggable. Otherwise the
 	// bundle SpiceboxSessions, runner pod and detector/cosidecar pods sit Running
@@ -1448,6 +1487,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if gcAfter > 0 && (reclaimAfter == 0 || gcAfter < reclaimAfter) {
 			reclaimAfter = gcAfter
 		}
+		// And the failed-trigger retry, for the same reason: every branch
+		// below already threads reclaimAfter into its requeue, including the
+		// reap itself, which would otherwise return no requeue and lose it.
+		if triggerRetry > 0 && (reclaimAfter == 0 || triggerRetry < reclaimAfter) {
+			reclaimAfter = triggerRetry
+		}
 		switch action, remaining := terminalReapAction(sess.Status.Phase, sess.Status.FinishedAt, sess.CreationTimestamp, r.FailedSandboxReapGrace, r.now()); action {
 		case reapActionRequeue:
 			if reclaimAfter > 0 && reclaimAfter < remaining {
@@ -1483,6 +1528,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{RequeueAfter: requeue}, r.applyStatus(ctx, &sess)
 	}
 
+	// maxDuration backstop: a Running session whose runner-reported run-time is
+	// well past the cap that runner holds has a runner that stopped enforcing it.
+	// Fail it so the terminal path reaps the runner. Here, above the class and
+	// settings gates, because its inputs are all on the session's own status and
+	// a wedged runner must not stay Running just because its class went
+	// Valid=False. reconcileHold has not run yet this pass, so the held-session
+	// guard is reconcileRunDuration's own activeHoldFor lookup. See maxduration.go.
+	if failed, err := r.reconcileRunDuration(ctx, &sess); err != nil {
+		return ctrl.Result{}, err
+	} else if failed {
+		// Phase → Failed; the status watch re-reconciles into the reap path.
+		return ctrl.Result{}, nil
+	}
+
 	// 1. Resolve AgentClass + gate on Valid=True.
 	var ac spiceboxv1alpha1.AgentClass
 	acKey := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Spec.Class}
@@ -1507,6 +1566,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	r.setTrueCondition(&sess, spiceboxv1alpha1.AgentSessionConditionClassResolved,
 		spiceboxv1alpha1.ReasonAllReferencesResolve, "")
+
+	// End a missing-identity wait (step 3) as soon as it is over, here and not
+	// only at step 3: every gate between here and there can return first.
+	if err := r.clearAgentIdentityWait(ctx, &sess, &ac); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// 1b. The start gate. Every entry path lands here; nothing below this line
 	// may cost a pod for a session its class's allowlist refuses.
@@ -1770,13 +1835,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			var earliestBundleStart time.Time
 			bundleSessionStatuses := make([]spiceboxv1alpha1.ResolvedBundle, 0, len(ac.Spec.ToolBundles))
 			for _, b := range ac.Spec.ToolBundles {
-				identity := b.AgentIdentity
-				if identity == "" {
-					identity = sess.Spec.AgentIdentity
-				}
-				if identity == "" {
-					identity = ac.Spec.AgentIdentity
-				}
+				identity := ac.Spec.BundleAgentIdentity(&sess, b)
 
 				if err := r.ensureSandboxNetworkPolicy(ctx, &sess, b); err != nil {
 					return ctrl.Result{}, err
@@ -2085,29 +2144,34 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// 3. RBAC + memory-token Secret. Token is generated once and stored.
 
-	// Resolve the tool credential pin set. When the AgentClass references tools
-	// that resolve credentials runner-side — MCPServers or sandbox toolBundles —
-	// and names an AgentIdentity, the runner reads that identity and its
-	// credential-backed Secrets, so the per-session Role pins
-	// agentidentities/secrets `get` to exactly those names. A not-yet-created
-	// AgentIdentity requeues rather than falling back to an unpinned Role.
-	// SidecarToolboxes resolve creds controller-side and do not drive this pin.
+	// Resolve the tool credential pin set. The runner reads exactly the
+	// identity AgentClassSpec.RunnerAgentIdentity names — the session's own
+	// spec.agentIdentity, else the class's, only when a tool resolves
+	// credentials runner-side (MCPServers or sandbox toolBundles) and never
+	// under userPassthrough, where it reads the SessionUserIdentity instead —
+	// plus that identity's credential-backed Secrets, so the per-session Role
+	// pins agentidentities/secrets `get` to exactly those names. A
+	// not-yet-created AgentIdentity requeues rather than falling back to an
+	// unpinned Role. SidecarToolboxes resolve creds controller-side and do not
+	// drive this pin.
 	mcpAgentIdentityName := ""
 	var mcpSecretNames []string
-	if (len(ac.Spec.MCPServers) > 0 || len(ac.Spec.ToolBundles) > 0) && ac.Spec.AgentIdentity != "" {
+	if runnerIdentity := ac.Spec.RunnerAgentIdentity(&sess, ResolveEffectiveIdentityMode(&sess, &ac)); runnerIdentity != "" {
 		var ai spiceboxv1alpha1.AgentIdentity
-		aiKey := types.NamespacedName{Namespace: sess.Namespace, Name: ac.Spec.AgentIdentity}
+		aiKey := types.NamespacedName{Namespace: sess.Namespace, Name: runnerIdentity}
 		if err := r.Client.Get(ctx, aiKey, &ai); err != nil {
 			if errors.IsNotFound(err) {
-				log.FromContext(ctx).Info(
-					"tool AgentIdentity not found yet; requeuing before building per-session RBAC",
-					"session", sess.Namespace+"/"+sess.Name,
-					"agentIdentity", ac.Spec.AgentIdentity)
-				return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
+				return r.surfaceAgentIdentityMissing(ctx, &sess, runnerIdentity)
 			}
-			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", ac.Spec.AgentIdentity, err)
+			return ctrl.Result{}, fmt.Errorf("get tool AgentIdentity %s: %w", runnerIdentity, err)
 		}
-		mcpAgentIdentityName = ac.Spec.AgentIdentity
+		// Clear a missing-identity report from an earlier pass. Only when one
+		// was written: a session that never waited carries no condition.
+		if conditions.Find(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved) != nil {
+			r.setTrueCondition(&sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
+				spiceboxv1alpha1.ReasonAgentIdentityResolved, "")
+		}
+		mcpAgentIdentityName = runnerIdentity
 		mcpSecretNames = collectCredentialSecretNames(ctx, &ai)
 	}
 
@@ -2474,20 +2538,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	resolvedSidecars := make([]spiceboxv1alpha1.ResolvedSidecarToolbox, 0, len(ac.Spec.SidecarToolboxes))
 	anyAwaitingSecret := false
-	// sidecarSecretRequeue, when nonzero, is the requeue interval while a
-	// separate-pod sidecar still awaits its secret-output. It does NOT hold the
-	// runner — it only re-triggers this reconcile so the sidecar pod is created
-	// once the runner has produced the gating secret.
-	var sidecarSecretRequeue time.Duration
+	// sidecarRequeue, when nonzero, is the requeue interval the reconcile ends
+	// with on behalf of a separate-pod sidecar that does NOT hold the runner: one
+	// still awaiting its secret-output (re-triggered so the sidecar pod is
+	// created once the runner has produced the gating secret), or one that has
+	// terminally failed (re-checked at a relaxed cadence).
+	var sidecarRequeue time.Duration
 	// sidecarPodNotReady marks a satisfied separate-pod sidecar whose pod exists
-	// but has not reported a Ready PodIP yet, so the reconcile requeues to
-	// reflect the IP on a later pass. NOT a boot failure.
+	// and is still starting (no Ready PodIP yet, no terminal failure), or whose
+	// stale pod was just deleted for a token rotation, so the reconcile requeues
+	// to reflect the IP on a later pass. NOT a boot failure.
 	sidecarPodNotReady := false
 	// sidecarTerminalFailure marks a separate-pod sidecar wedged unrecoverably
-	// while the runner is already live, so the runner surfaces the failure rather
-	// than the session failing. It only slows the requeue — a pod that will not
-	// recover does not deserve a 2s poll for the rest of the session — and the
-	// pod stays watched, so a genuine recovery is still picked up promptly.
+	// after the runner has started, so the runner surfaces the failure rather
+	// than the session failing. Such a sidecar must not gate anything — waiting
+	// on a pod that will not recover would strand the session — so it only sets
+	// a relaxed requeue, and the pod stays watched, so a genuine recovery is
+	// still picked up promptly.
 	sidecarTerminalFailure := false
 	// pendingObservedPins collects per-sidecar ObservedPin records built while the
 	// original tb.Spec is still available, before the by-digest rewrite. They are
@@ -2740,12 +2807,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 						"session", sess.Namespace+"/"+sess.Name,
 						"sidecar", rt.Ref, "pod", rt.SidecarPodName)
 				} else if podIP == "" {
-					// Pod created but not Ready yet; requeue and reflect the
-					// PodIP on a later pass. Not a boot failure.
-					sidecarPodNotReady = true
-					log.FromContext(ctx).Info("sidecar pod not Ready yet; awaiting PodIP",
-						"session", sess.Namespace+"/"+sess.Name,
-						"sidecar", rt.Ref, "pod", rt.SidecarPodName)
+					// Pod created but not Ready yet. A failed pod — terminally
+					// wedged, or not-Ready past sidecarReadyDeadline — was recorded
+					// above and is not waited on, so only a pod that is still
+					// starting holds here: requeue and reflect the PodIP on a later
+					// pass. Not a boot failure.
+					if podState.Failure == nil {
+						sidecarPodNotReady = true
+						log.FromContext(ctx).Info("sidecar pod not Ready yet; awaiting PodIP",
+							"session", sess.Namespace+"/"+sess.Name,
+							"sidecar", rt.Ref, "pod", rt.SidecarPodName)
+					}
 				} else {
 					rt.SidecarPodIP = podIP
 				}
@@ -2838,21 +2910,31 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if uerr := r.applyStatus(ctx, &sess); uerr != nil {
 			return ctrl.Result{}, uerr
 		}
-		sidecarSecretRequeue = 5 * time.Second
+		sidecarRequeue = 5 * time.Second
 	}
-	// A satisfied separate-pod sidecar whose pod exists but is not Ready, or whose
+	// A separate-pod sidecar that terminally failed after the runner started
+	// must NOT hold the reconcile either. Its failure is already on the status
+	// snapshot for the runner to surface, and the pod will not recover on its
+	// own, so returning here would park the session for good: a pending wake
+	// (handled below) would never be consumed, and because a pending wake also
+	// suppresses the idle sweep, the session would never sleep or archive
+	// either. FALL THROUGH, so the wake is consumed and the runner is (re)created;
+	// just re-check the pod at a relaxed cadence. The shorter AwaitingSecret
+	// interval set above wins when both apply.
+	if sidecarTerminalFailure && sidecarRequeue == 0 {
+		sidecarRequeue = sidecarTerminalRequeue
+	}
+	// A satisfied separate-pod sidecar whose pod is still starting, or whose
 	// stale pod was just deleted for a token rotation: persist the snapshot
 	// assigned above (SidecarPodName plus the NEW SecretTokenHash) and requeue.
 	// The next pass reflects the PodIP once Ready or recreates the replacement,
-	// and the persisted hash keeps the rotation from being re-detected. The runner
-	// pod may still be created meanwhile — it tolerates an unresolved
-	// SidecarPodIP.
-	if sidecarPodNotReady {
-		requeue := 2 * time.Second
-		if sidecarTerminalFailure {
-			requeue = sidecarTerminalRequeue
-		}
-		return ctrl.Result{RequeueAfter: requeue}, r.applyStatus(ctx, &sess)
+	// and the persisted hash keeps the rotation from being re-detected. This
+	// holds the runner (and every step below) until the pod is Ready or is
+	// classified as terminally failed above. It does NOT hold a pending wake:
+	// consuming the wake (whose pass ends early anyway) only moves the session
+	// from Idle to Pending, and the next pass waits here.
+	if sidecarPodNotReady && !shouldWake(&sess) {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, r.applyStatus(ctx, &sess)
 	}
 
 	// 4e. Content-guard detector pods: for each enabled inspector implementing
@@ -3356,9 +3438,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	sess.Status.ObservedGeneration = sess.Generation
 	// RequeueAfter is nonzero only while a secret-gated sidecar awaits its secret,
-	// so the sidecar pod is created as soon as the runner produces it. The runner
-	// is already Running by now, so this blocks nothing.
-	return ctrl.Result{RequeueAfter: sidecarSecretRequeue}, r.applyStatus(ctx, &sess)
+	// so the sidecar pod is created as soon as the runner produces it, or while a
+	// sidecar sits terminally failed. Neither holds the runner — the sidecar step
+	// does not return early for them — so this only schedules the next look.
+	return ctrl.Result{RequeueAfter: sidecarRequeue}, r.applyStatus(ctx, &sess)
 }
 
 func (r *Reconciler) finalize(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {
@@ -3651,6 +3734,85 @@ func (r *Reconciler) setFalseCondition(sess *spiceboxv1alpha1.AgentSession, cond
 	})
 }
 
+// surfaceAgentIdentityMissing records that the AgentIdentity the runner would
+// read does not exist, then requeues so the session starts once it is created.
+//
+// Requeueing alone left the session Pending with no condition and no runner,
+// and nothing a person watching could act on — a typo in a session's
+// spec.agentIdentity looked exactly like a slow start. So the gap is written
+// as AgentIdentityResolved=False, a positive readiness gate
+// (agentstatus.notReadyGates) the startup surfaces read, and emitted as a
+// Warning Event, both naming the identity and which spec named it. The Event
+// fires only when the condition changes, not on every requeue. No fallback to
+// an unpinned Role.
+//
+// Deliberately NOT RunnerReady: any RunnerReady condition makes
+// podAlreadyStarted true, which would exempt this not-yet-started session
+// from the fatal-settings and image-pin start gates once the identity appears.
+func (r *Reconciler) surfaceAgentIdentityMissing(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, identity string) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	namedBy := "its AgentClass's spec.agentIdentity"
+	if sess.Spec.AgentIdentity != "" && sess.Spec.AgentIdentity == identity {
+		namedBy = "the session's spec.agentIdentity"
+	}
+	msg := fmt.Sprintf("AgentIdentity %q, named by %s, does not exist in namespace %s; the session starts once it is created",
+		identity, namedBy, sess.Namespace)
+
+	prior := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	changed := prior == nil || prior.Status != metav1.ConditionFalse ||
+		prior.Reason != spiceboxv1alpha1.ReasonAgentIdentityMissing || prior.Message != msg
+	r.setFalseCondition(sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
+		spiceboxv1alpha1.ReasonAgentIdentityMissing, msg)
+	if changed {
+		if err := r.applyStatus(ctx, sess); err != nil {
+			logger.Info("agentsession: writing the missing AgentIdentity onto session status failed",
+				"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identity, "err", err.Error())
+		}
+		if r.Recorder != nil {
+			r.Recorder.Event(sess, corev1.EventTypeWarning, spiceboxv1alpha1.ReasonAgentIdentityMissing, msg)
+		}
+	}
+	logger.Info("agentsession: AgentIdentity the runner reads does not exist; requeuing before building per-session RBAC",
+		"session", sess.Namespace+"/"+sess.Name, "agentIdentity", identity, "namedBy", namedBy)
+	return ctrl.Result{RequeueAfter: mcpAgentIdentityRequeueAfter}, nil
+}
+
+// clearAgentIdentityWait sets AgentIdentityResolved=True once the wait that
+// surfaceAgentIdentityMissing reported is over: the identity the runner would
+// read now exists, or the runner no longer reads one (the class dropped its
+// identity, or the tools that read it). It is a no-op unless the condition is
+// False, so a session that never waited pays nothing.
+//
+// It runs right after the class resolves, ahead of the start, settings and
+// image-pin gates, not only at step 3 where the wait is detected. Any of those
+// gates can return before step 3, and a stale False would keep saying "does
+// not exist" after the identity was created. notReadyGates ranks this
+// condition above SettingsAccepted, so the startup caption and webd's
+// couldn't-start notice would then name a missing identity instead of the
+// refusal that is really holding the session.
+//
+// A still-missing identity is left for step 3 to report, which also rewrites
+// the message if the name changed. The write is persisted at once, because
+// not every gate below persists status before it returns.
+func (r *Reconciler) clearAgentIdentityWait(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ac *spiceboxv1alpha1.AgentClass) error {
+	c := meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved)
+	if c == nil || c.Status != metav1.ConditionFalse {
+		return nil
+	}
+	if name := ac.Spec.RunnerAgentIdentity(sess, ResolveEffectiveIdentityMode(sess, ac)); name != "" {
+		var ai spiceboxv1alpha1.AgentIdentity
+		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: name}, &ai); err != nil {
+			if errors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("get AgentIdentity %s to end the missing-identity wait: %w", name, err)
+		}
+	}
+	r.setTrueCondition(sess, spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
+		spiceboxv1alpha1.ReasonAgentIdentityResolved, "")
+	return r.applyStatus(ctx, sess)
+}
+
 // maxRunnerRefusalMessage bounds how much of a refusal's text is copied onto
 // the condition and into the signed log. Generous enough for an admission
 // verdict's full sentence (a quota names every resource it demands), short
@@ -3743,12 +3905,13 @@ func (r *Reconciler) markBootFailed(ctx context.Context, sess *spiceboxv1alpha1.
 		if err := r.applyEvent(ctx, sess, lifecyclecore.ProvablyUnschedulable{}); err != nil {
 			return ctrl.Result{}, err
 		}
-		// Answer the trigger that started this session — but ONLY when no runner
-		// ever came up. podAlreadyStarted is exactly the "is there a live agent to
-		// tell" question the sidecar-pod branch above already turns on: once there
-		// is one, reporting is the agent's, and an agent that ran and finished
-		// without answering is the `trigger-status-concluded` completion
-		// requirement's business, not this one's.
+		// Answer the trigger that started this session IMMEDIATELY — but only
+		// when no runner ever came up, because "could not start" is the wording
+		// only this path knows is right. podAlreadyStarted is exactly the "is
+		// there a live agent to tell" question the sidecar-pod branch above
+		// already turns on. A session that did have a runner is not left
+		// unanswered: the Failed-session backstop (failedtrigger.go) answers it
+		// on the next reconcile, keeping any verdict its agent already posted.
 		//
 		// Inside the not-yet-terminal guard, so this is the pass that MOVES the
 		// session into Failed: a persistently failing session re-reconciles every
@@ -3756,7 +3919,7 @@ func (r *Reconciler) markBootFailed(ctx context.Context, sess *spiceboxv1alpha1.
 		// forever. After applyEvent, so a transition that could not be recorded
 		// does not publish a verdict for a session that is not failing yet.
 		if !hadLiveRunner {
-			r.concludeTriggerStatusOnBootFailure(ctx, sess, reason)
+			r.concludeTriggerStatusOnOperatorFailure(ctx, sess, reason, triggeranswer.CouldNotStartSummary(reason))
 		}
 	}
 	sess.Status.FailureReason = reason

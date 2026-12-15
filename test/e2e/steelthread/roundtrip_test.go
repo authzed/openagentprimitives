@@ -229,8 +229,9 @@ func sessionOf(t *testing.T, h *e2e.Harness) *spiceboxv1alpha1.AgentSession {
 }
 
 // gatherManifests reads the live CRs the fixture is rewritten from: the class,
-// every MCPServer it references, its AgentIdentity, and every Channel bound to
-// it. A referenced object that is missing FAILS rather than being omitted — the
+// every MCPServer it references, every AgentIdentity the session or its class
+// names (steelthread.AgentIdentityNames, shared with `oap session capture`), and
+// every Channel bound to it. A referenced object that is missing FAILS rather than being omitted — the
 // bundle would still emit, with fewer tools or no channel than the session had.
 func gatherManifests(t *testing.T, h *e2e.Harness, sess *spiceboxv1alpha1.AgentSession) steelthread.FixtureInput {
 	t.Helper()
@@ -249,11 +250,11 @@ func gatherManifests(t *testing.T, h *e2e.Harness, sess *spiceboxv1alpha1.AgentS
 		in.MCPServers = append(in.MCPServers, &server)
 	}
 
-	if class.Spec.AgentIdentity != "" {
+	for _, name := range steelthread.AgentIdentityNames(sess, &class) {
 		var identity spiceboxv1alpha1.AgentIdentity
-		require.NoError(t, h.K8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: class.Spec.AgentIdentity}, &identity),
-			"get AgentIdentity %q", class.Spec.AgentIdentity)
-		in.Identity = &identity
+		require.NoError(t, h.K8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &identity),
+			"get AgentIdentity %q", name)
+		in.Identities = append(in.Identities, &identity)
 	}
 
 	var channels spiceboxv1alpha1.ChannelList
@@ -296,8 +297,8 @@ func gatherLiveSecrets(t *testing.T, h *e2e.Harness, in steelthread.FixtureInput
 	for _, ch := range in.Channels {
 		add(ch.Spec.CredentialsRef.SecretName)
 	}
-	if in.Identity != nil {
-		for _, cred := range in.Identity.Spec.Credentials {
+	for _, identity := range in.Identities {
+		for _, cred := range identity.Spec.Credentials {
 			// Through the credkind registry rather than a switch on cred.Type,
 			// so a credential type added later is read here unchanged.
 			secret, err := credkindregistry.SecretNameFor(cred)

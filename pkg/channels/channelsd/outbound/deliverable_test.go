@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -201,4 +203,191 @@ func TestRelay_EnvelopeSpecificFailure_FallbackSuccessRestoresDeliverable(t *tes
 		c := getDeliverable(t, cli)
 		return c != nil && c.Status == metav1.ConditionTrue
 	}), "Deliverable must converge to True once the fallback send proves the channel works")
+}
+
+// pausingStatusClient pauses a Deliverable=False status patch AFTER it lands
+// and before the caller continues, so a test can run another outcome to
+// completion in exactly that window.
+type pausingStatusClient struct {
+	client.Client
+	landed, resume chan struct{}
+}
+
+func (c *pausingStatusClient) Status() client.SubResourceWriter {
+	return pausingStatusWriter{SubResourceWriter: c.Client.Status(), c: c}
+}
+
+type pausingStatusWriter struct {
+	client.SubResourceWriter
+	c *pausingStatusClient
+}
+
+func (w pausingStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	err := w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+	if ch, ok := obj.(*spiceboxv1alpha1.Channel); ok {
+		for _, c := range ch.Status.Conditions {
+			if c.Type == spiceboxv1alpha1.ChannelConditionDeliverable && c.Status == metav1.ConditionFalse {
+				close(w.c.landed)
+				<-w.c.resume
+			}
+		}
+	}
+	return err
+}
+
+// Sessions sharing a Channel are relayed concurrently, so a failure and a
+// success can record at the same time. The memo must end up agreeing with the
+// live condition; when it did not, it suppressed every later write that would
+// have corrected the condition, leaving the Channel reported deliverable while
+// it was failing (or the reverse) indefinitely.
+func TestNoteDeliveryOutcome_ConcurrentOutcomesLeaveMemoMatchingLiveCondition(t *testing.T) {
+	inner := fakeClientWithChannelStatus(t, deliverableChannel())
+	cli := &pausingStatusClient{Client: inner, landed: make(chan struct{}), resume: make(chan struct{})}
+	r := &Relay{K8s: cli, RecordDeliverability: true}
+	binding := &spiceboxv1alpha1.ChannelBinding{Name: "c1", Kind: "fake"}
+
+	failed := make(chan struct{})
+	go func() {
+		defer close(failed)
+		r.noteDeliveryOutcome(context.Background(), "default", binding, errors.New("not_in_channel"))
+	}()
+	<-cli.landed // the failure's patch has landed; its memo write has not
+
+	succeeded := make(chan struct{})
+	go func() {
+		defer close(succeeded)
+		r.noteDeliveryOutcome(context.Background(), "default", binding, nil)
+	}()
+	// Give the success every chance to run to completion inside the window. It
+	// must instead be held until the failure has recorded.
+	select {
+	case <-succeeded:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(cli.resume)
+	<-failed
+	<-succeeded
+
+	live := getDeliverable(t, inner)
+	require.NotNil(t, live, "a Deliverable condition was written")
+	r.delivMu.Lock()
+	memo := r.delivOutcomes["default/c1"]
+	r.delivMu.Unlock()
+	assert.Equal(t, live.Status == metav1.ConditionTrue, memo.ok,
+		"the memo agrees with the live condition, so the next differing outcome is still written")
+}
+
+// A Channel's status write is serialized, and sessions sharing the Channel
+// each hold a concurrency slot while they record their own outcome. Neither an
+// outcome that is already recorded nor one whose delivery has run out of time
+// may sit behind another session's write in flight.
+func TestNoteDeliveryOutcome_DoesNotWaitBehindAnotherSessionsWrite(t *testing.T) {
+	// second records one more outcome, on a context of its own, while a
+	// failure's write for the same Channel is stalled mid-flight behind a
+	// recorded success. It must return without waiting for that write.
+	second := func(t *testing.T, timeout time.Duration, sendErr error) {
+		t.Helper()
+		inner := fakeClientWithChannelStatus(t, deliverableChannel())
+		cli := &pausingStatusClient{Client: inner, landed: make(chan struct{}), resume: make(chan struct{})}
+		r := &Relay{K8s: cli, RecordDeliverability: true}
+		binding := &spiceboxv1alpha1.ChannelBinding{Name: "c1", Kind: "fake"}
+
+		// A success is on record, then a failure's write stalls mid-flight.
+		r.noteDeliveryOutcome(context.Background(), "default", binding, nil)
+		failed := make(chan struct{})
+		go func() {
+			defer close(failed)
+			r.noteDeliveryOutcome(context.Background(), "default", binding, errors.New("not_in_channel"))
+		}()
+		<-cli.landed
+
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			r.noteDeliveryOutcome(ctx, "default", binding, sendErr)
+		}()
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Error("the outcome waited behind another session's status write")
+		}
+
+		close(cli.resume)
+		<-failed
+		<-returned
+
+		live := getDeliverable(t, inner)
+		require.NotNil(t, live, "a Deliverable condition was written")
+		r.delivMu.Lock()
+		memo := r.delivOutcomes["default/c1"]
+		r.delivMu.Unlock()
+		assert.Equal(t, metav1.ConditionFalse, live.Status, "the write in flight is the one that landed")
+		assert.Equal(t, deliverableOutcome{ok: false, message: live.Message}, memo,
+			"the memo agrees with the live condition, so the next differing outcome is still written")
+	}
+
+	t.Run("outcome already recorded: returns from the memo without taking the lock", func(t *testing.T) {
+		second(t, time.Minute, nil)
+	})
+	t.Run("differing outcome on a short context: gives up at its deadline instead of waiting", func(t *testing.T) {
+		second(t, 50*time.Millisecond, errors.New("channel_not_found"))
+	})
+}
+
+// TestRelay_DeliverableWrite_StaleReadKeepsOtherWritersCondition: channelsd
+// serves the relay's Channel reads from an informer cache, so the copy the
+// Deliverable write starts from can predate another writer's condition. A merge
+// patch replaces status.conditions whole; computed from that stale copy it
+// would erase the other condition. The write must instead notice it is stale,
+// re-read, and land with both conditions intact.
+func TestRelay_DeliverableWrite_StaleReadKeepsOtherWritersCondition(t *testing.T) {
+	ctx := context.Background()
+	key := client.ObjectKey{Namespace: "default", Name: "c1"}
+	api := fakeClientWithChannelStatus(t, deliverableChannel())
+
+	// What a lagging cache still holds: the Channel before the listener
+	// recorded ScopesValid.
+	var stale spiceboxv1alpha1.Channel
+	require.NoError(t, api.Get(ctx, key, &stale), "snapshot the Channel before the other writer")
+
+	var cur spiceboxv1alpha1.Channel
+	require.NoError(t, api.Get(ctx, key, &cur))
+	base := cur.DeepCopy()
+	cur.Status.Conditions = append(cur.Status.Conditions, metav1.Condition{
+		Type:               spiceboxv1alpha1.ChannelConditionScopesValid,
+		Status:             metav1.ConditionFalse,
+		Reason:             spiceboxv1alpha1.ReasonChannelMissingScopes,
+		LastTransitionTime: metav1.Now(),
+	})
+	require.NoError(t, api.Status().Patch(ctx, &cur, client.MergeFrom(base)), "the other writer's condition")
+
+	// The first read is served stale; a conflict sends later ones to the API
+	// server, as the relay client's write tracking does.
+	staleReads := 1
+	cli := interceptor.NewClient(api.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if ch, ok := obj.(*spiceboxv1alpha1.Channel); ok && staleReads > 0 {
+				staleReads--
+				stale.DeepCopyInto(ch)
+				return nil
+			}
+			return c.Get(ctx, k, obj, opts...)
+		},
+	})
+
+	r := &Relay{K8s: cli, RecordDeliverability: true}
+	r.noteDeliveryOutcome(ctx, "default", &spiceboxv1alpha1.ChannelBinding{Name: "c1"}, errSendFailed)
+
+	var got spiceboxv1alpha1.Channel
+	require.NoError(t, api.Get(ctx, key, &got), "Get Channel after the Deliverable write")
+	types := make([]string, 0, len(got.Status.Conditions))
+	for _, c := range got.Status.Conditions {
+		types = append(types, c.Type)
+	}
+	assert.ElementsMatch(t,
+		[]string{spiceboxv1alpha1.ChannelConditionScopesValid, spiceboxv1alpha1.ChannelConditionDeliverable}, types,
+		"the Deliverable write must add its condition without erasing the one written after its stale read")
+	assert.Zero(t, staleReads, "the stale read was actually served, so the conflict path ran")
 }

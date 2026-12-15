@@ -309,6 +309,22 @@ func (l *Loop) permissionForTool(t tool.Tool, argsMap map[string]any) (authz.Per
 	return ResolvePermissionForArgs(t, argsMap)
 }
 
+// refuseUndispatchableCall asks the named tool whether this call can never be
+// dispatched (tool.CallRefuser). A tool that does not implement it, or is not
+// registered, refuses nothing here. The undispatchable_call hook consults it
+// ahead of every gate that would otherwise act on the call.
+func (l *Loop) refuseUndispatchableCall(toolName string, args map[string]any) (string, bool) {
+	t, ok := l.lookupTool(toolName)
+	if !ok {
+		return "", false
+	}
+	r, ok := t.(tool.CallRefuser)
+	if !ok {
+		return "", false
+	}
+	return r.RefuseCall(args)
+}
+
 func (l *Loop) lookupTool(name string) (tool.Tool, bool) {
 	l.toolsMu.RLock()
 	tools := l.Tools // snapshot the slice header under the lock
@@ -387,6 +403,7 @@ func (l *Loop) toolCallAuthzDeps() hooks.ToolCallAuthzDeps {
 			// deny under enforcing.
 			return l.resolveToolPermission(toolName, argsMap)
 		},
+		RefuseCall: l.refuseUndispatchableCall,
 		// BuildInputs MUST set SessionScope = scope.Scope{} (identity — scope
 		// narrowing is the Scope hook's job). Hard-deny enforcement is the Scope
 		// hook's job too (Layer-3 SpiceDB disallow is retired). Spec §8: no
@@ -1626,6 +1643,21 @@ func (l *Loop) FreezeAndRecordPhases(ctx context.Context, authored []plangate.Au
 				"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name,
 				"phase", m.PhaseIndex, "resourceType", m.ResourceType)
 			notices = append(notices, m.RefusalText())
+		}
+	}
+
+	// A group goal's run holds one instance of each slot type, as every
+	// session does, and is held to a standing plan that names at most one. A
+	// run plan naming two could be approved and then fail at its first bind,
+	// so it is refused here, before it governs anything — with the reason the
+	// agent needs to re-plan.
+	if l.GroupGoalRun {
+		if conflicts := plangate.SlotInstanceConflicts(frozen); len(conflicts) > 0 {
+			details := make([]string, 0, len(conflicts))
+			for _, c := range conflicts {
+				details = append(details, c.RefusalText())
+			}
+			return notices, fmt.Errorf("%s", strings.Join(details, " "))
 		}
 	}
 

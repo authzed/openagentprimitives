@@ -146,3 +146,22 @@ func SessionOpening(inputCh *spiceboxv1alpha1.Channel, channelKey, event string,
 	}
 	return text, true
 }
+
+// HasSessionOpening reports whether sess was created with an opening line of
+// its own — the one SessionOpening derived and the channelsd pipeline stamped
+// on it (AnnotationSessionOpening).
+//
+// It is the question every consumer of an opening line has to ask, and it is
+// asked of the SESSION, not of its input kind. A kind implementing
+// TriggerDescriber says only that it can describe SOME triggers; whether it
+// described this one depends on the Channel and the key — a bento Channel with
+// no schedule, a github key that names no pull request — and on whether the
+// session has a separate output to post the line on at all. All of that was
+// decided once, at creation, and the annotation is its record. Asking the kind
+// again by name would offer a session the tools for an opening it never got.
+//
+// A blank value counts as absent, matching SessionOpening, which never returns
+// one.
+func HasSessionOpening(sess *spiceboxv1alpha1.AgentSession) bool {
+	return sess != nil && strings.TrimSpace(sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening]) != ""
+}

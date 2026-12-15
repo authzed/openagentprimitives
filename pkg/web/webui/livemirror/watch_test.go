@@ -20,15 +20,30 @@ import (
 // NATS fixtures (same embedded nats-server + dual-conn pattern) so the
 // extraction is a verified parity move, not a rewrite.
 
-func TestWatchOutbound_DecodesRequestedKindsAndStopsAfterCancel(t *testing.T) {
-	srv := natstest.RunServer(&natsserver.Options{Port: -1})
-	defer srv.Shutdown()
+// startWatchNATS runs an embedded NATS server and returns a subscriber and a
+// publisher connection to it, all closed when the test ends.
+//
+// The server binds the loopback address, not the wildcard one it defaults to.
+// A client dials 127.0.0.1 either way, and on a machine where some other
+// process has bound 127.0.0.1 to the same ephemeral port, a wildcard-bound
+// server loses that connection to the more specific bind: the handshake then
+// ends in EOF, or waits out its deadline on a listener that never answers. It
+// is the same choice the other embedded-NATS fixtures in this repo make.
+func startWatchNATS(t *testing.T) (subConn, pubConn *natsgo.Conn) {
+	t.Helper()
+	srv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	t.Cleanup(srv.Shutdown)
 	subConn, err := natsgo.Connect(srv.ClientURL())
-	require.NoError(t, err)
-	defer subConn.Close()
-	pubConn, err := natsgo.Connect(srv.ClientURL())
-	require.NoError(t, err)
-	defer pubConn.Close()
+	require.NoError(t, err, "connect the subscriber")
+	t.Cleanup(subConn.Close)
+	pubConn, err = natsgo.Connect(srv.ClientURL())
+	require.NoError(t, err, "connect the publisher")
+	t.Cleanup(pubConn.Close)
+	return subConn, pubConn
+}
+
+func TestWatchOutbound_DecodesRequestedKindsAndStopsAfterCancel(t *testing.T) {
+	subConn, pubConn := startWatchNATS(t)
 
 	const ns, name = "default", "s1"
 	ctx, cancel := context.WithCancel(context.Background())
@@ -81,11 +96,20 @@ func TestWatchOutbound_DecodesRequestedKindsAndStopsAfterCancel(t *testing.T) {
 	}
 
 	cancel()
+	// Publish again only once the ctx-cancel goroutine has actually
+	// unsubscribed. Before that, a message can still reach the callback, whose
+	// send races ctx.Done — so the assertion below would be about scheduling,
+	// not about whether the watch stopped. A fixed sleep only made that
+	// unlikely.
+	unsubscribed := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if subConn.NumSubscriptions() == 0 {
+			unsubscribed = true
+			break
+		}
+	}
+	require.True(t, unsubscribed, "cancelling the watch must unsubscribe; %d subscriptions remain", subConn.NumSubscriptions())
 	require.NoError(t, subConn.Flush())
-	// Give the ctx-cancel goroutine a moment to unsubscribe before publishing
-	// again, so the assertion below actually exercises the "stopped" behavior
-	// rather than a race with delivery.
-	time.Sleep(50 * time.Millisecond)
 
 	require.NoError(t, channelevents.PublishOut(publish, ns, name, channelevents.KindUserMessage,
 		channelevents.OutboundUserMessagePayload{Text: "after cancel"}))
@@ -110,14 +134,7 @@ func TestWatchOutbound_DecodesRequestedKindsAndStopsAfterCancel(t *testing.T) {
 // envelope is dropped, not relabelled: a publisher and its own subject
 // disagreeing is a bug or an attack, never normal traffic.
 func TestWatchOutbound_DropsEnvelopeClaimingAnotherSession(t *testing.T) {
-	srv := natstest.RunServer(&natsserver.Options{Port: -1})
-	defer srv.Shutdown()
-	subConn, err := natsgo.Connect(srv.ClientURL())
-	require.NoError(t, err)
-	defer subConn.Close()
-	pubConn, err := natsgo.Connect(srv.ClientURL())
-	require.NoError(t, err)
-	defer pubConn.Close()
+	subConn, pubConn := startWatchNATS(t)
 
 	const ns, name = "default", "s1"
 	ctx, cancel := context.WithCancel(context.Background())

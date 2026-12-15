@@ -32,6 +32,7 @@ import (
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/derivevalidator"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
@@ -126,6 +127,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"    // register fake kind (tests/e2e)
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"  // register github kind: input-only, but its INPUT binding is what the trigger-status capability resolves
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"   // register local (TUI) kind
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/resolve"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack" // register slack kind
@@ -254,7 +256,7 @@ func main() {
 	deplogs.Silence()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	slog.SetDefault(logger)
+	installLogging(logger.Handler())
 
 	// run() owns its own context + manual SIGTERM/SIGINT handling (see below),
 	// so the root command uses Execute() rather than ExecuteContext() — the
@@ -326,6 +328,26 @@ func newCommand() *cobra.Command {
 	return cmd
 }
 
+// installLogging makes h the destination for both slog's default logger and
+// controller-runtime's global logger. Without the second half, every
+// log.FromContext call in runner-side code (respond_to_user's fallback-notice
+// failures, the dispatch loop, authz slot promotion) on a context that carries
+// no logger of its own is discarded.
+func installLogging(h slog.Handler) {
+	slog.SetDefault(slog.New(h))
+	ctrl.SetLogger(logr.FromSlogHandler(h))
+}
+
+// newRootContext returns run()'s cancellable root context, carrying a logr view
+// of h. log.FromContext prefers a context's own logger over the global one
+// installLogging sets, so this is defence in depth: nothing in this binary is
+// known to claim controller-runtime's first-write-wins global ahead of main,
+// but the lines routed here are error reports, and a context-carried logger
+// keeps them reaching stderr even if a dependency someday does.
+func newRootContext(h slog.Handler) (context.Context, context.CancelFunc) {
+	return context.WithCancel(logf.IntoContext(context.Background(), logr.FromSlogHandler(h)))
+}
+
 func run(cfg *config) error {
 	hostname := cfg.hostname
 	ns := cfg.agentSessionNamespace
@@ -383,7 +405,7 @@ func run(cfg *config) error {
 	// SIGTERM handling. The signal-consuming goroutine is started below, once
 	// the signing memory + session scope exist, so it can record an explicit
 	// Stopped lifecycle transition before cancelling the loop.
-	rootCtx, cancel := context.WithCancel(context.Background())
+	rootCtx, cancel := newRootContext(slog.Default().Handler())
 	defer cancel()
 
 	// loopRef is stored once the runner Loop is fully constructed (below). The
@@ -775,10 +797,16 @@ func run(cfg *config) error {
 	// the AgentSession, in the same namespace). The operator's D4 gate creates
 	// it before the runner pod is spawned, so its absence is session-fatal.
 	//
-	// identityMode=agent (or unset): load the class-level AgentIdentity. An
-	// absent agentIdentity field means no credentials; leave the identity
-	// zero-valued so credresolve.Descriptors resolves no descriptors (a kind
-	// with no requirements yields an empty slice; one with requirements errors).
+	// identityMode=agent (or unset): load the session-level AgentIdentity —
+	// the session's own spec.agentIdentity, else the class's
+	// (AgentClassSpec.RunnerAgentIdentity). An absent name means no
+	// credentials; leave the identity zero-valued so credresolve.Descriptors
+	// resolves no descriptors (a kind with no requirements yields an empty
+	// slice; one with requirements errors). The load is skipped when no tool
+	// resolves credentials runner-side (AgentClassSpec.ResolvesCredentialsInRunner):
+	// nothing below would read it, and the per-session Role grants `get` on
+	// exactly the name RunnerAgentIdentity returns, so reading anything else
+	// is forbidden and fails the session.
 	//
 	// identityMode=ask|dynamic: resolve an EFFECTIVE mode. On first boot the
 	// choice is not yet made (status.effectiveIdentityMode empty), so boot on a
@@ -814,11 +842,11 @@ func run(cfg *config) error {
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // effectiveMode=agent (static agent/unset, ask|dynamic provisional, or re-spawn→agent)
-		if class.Spec.AgentIdentity != "" {
+		if identityName := class.Spec.RunnerAgentIdentity(&sess, effectiveMode); identityName != "" {
 			var agentIdentity spiceboxv1alpha1.AgentIdentity
-			if err := c.Get(rootCtx, client.ObjectKey{Namespace: ns, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
+			if err := c.Get(rootCtx, client.ObjectKey{Namespace: ns, Name: identityName}, &agentIdentity); err != nil {
 				if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionMCPAuthResolutionFailed,
-					fmt.Sprintf("get AgentIdentity %q: %s", class.Spec.AgentIdentity, err.Error())); werr != nil {
+					fmt.Sprintf("get AgentIdentity %q: %s", identityName, err.Error())); werr != nil {
 					return werr
 				}
 				return nil
@@ -880,10 +908,14 @@ func run(cfg *config) error {
 		// uses, so the two cannot drift. For identityMode=userPassthrough every
 		// bundle reuses the single session-scoped runtimeIdentity computed above
 		// from the SessionUserIdentity; for identityMode=agent the helper loads
-		// the bundle/class AgentIdentity.
-		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(rootCtx, c, ns, runtimeIdentity, &class, bundleCfg, effectiveMode)
+		// the identity AgentClassSpec.BundleAgentIdentity names (bundle, else
+		// session, else class) and a failed read fails the session.
+		bundleRuntimeIdentity, failed, err := resolveBundleRuntimeIdentity(rootCtx, c, ns, runtimeIdentity, &sess, &class, bundleCfg, effectiveMode, failSession)
 		if err != nil {
 			return err
+		}
+		if failed {
+			return nil
 		}
 
 		// Resolve each referenced toolspec.
@@ -1397,59 +1429,68 @@ func run(cfg *config) error {
 		// Resolve the probe URL for this sidecar entry.
 		probeURL, ready := sidecarProbeURL(rt, os.Getenv)
 
-		if !ready {
-			if rt.AwaitingSecret {
-				// Secret not yet produced; sidecar pod doesn't exist yet. Skip
-				// silently — this is the normal AwaitingSecret steady state, not
-				// a boot failure.
-				slog.Info("sidecar toolbox awaiting secret; skipping this pass",
-					"sidecar", rt.Name)
-				continue
-			}
-			if rt.RunMode == "separate-pod" {
-				// Pod exists (AwaitingSecret==false) but IP not yet reflected in
-				// status. Poll the AgentSession until it appears.
-				slog.Info("separate-pod sidecar IP not yet reflected; polling",
-					"sidecar", rt.Name, "timeout", sidecarPodIPTimeout)
-				deadline := time.Now().Add(sidecarPodIPTimeout)
-				for time.Now().Before(deadline) {
-					select {
-					case <-rootCtx.Done():
-						return rootCtx.Err()
-					case <-time.After(sidecarPodIPPollInterval):
-					}
-					var refreshed spiceboxv1alpha1.AgentSession
-					if rerr := c.Get(rootCtx, sessKey, &refreshed); rerr != nil {
-						return fmt.Errorf("poll AgentSession for sidecar %q IP: %w", rt.Name, rerr)
-					}
-					for _, rrt := range refreshed.Status.ResolvedSidecarToolboxes {
-						if rrt.Name == rt.Name {
-							rt = rrt
-							break
-						}
-					}
-					probeURL, ready = sidecarProbeURL(rt, os.Getenv)
-					if ready {
+		// sidecarBootDecision owns the per-sidecar branch; it is re-evaluated on
+		// each refreshed snapshot while polling.
+		action := sidecarBootDecision(rt, ready)
+		if action == sidecarBootPoll {
+			// Pod exists (AwaitingSecret==false) but IP not yet reflected in
+			// status. Poll the AgentSession until it appears, or until the
+			// operator records the pod as terminally failed.
+			slog.Info("separate-pod sidecar IP not yet reflected; polling",
+				"sidecar", rt.Name, "timeout", sidecarPodIPTimeout)
+			deadline := time.Now().Add(sidecarPodIPTimeout)
+			for action == sidecarBootPoll && time.Now().Before(deadline) {
+				select {
+				case <-rootCtx.Done():
+					return rootCtx.Err()
+				case <-time.After(sidecarPodIPPollInterval):
+				}
+				var refreshed spiceboxv1alpha1.AgentSession
+				if rerr := c.Get(rootCtx, sessKey, &refreshed); rerr != nil {
+					return fmt.Errorf("poll AgentSession for sidecar %q IP: %w", rt.Name, rerr)
+				}
+				for _, rrt := range refreshed.Status.ResolvedSidecarToolboxes {
+					if rrt.Name == rt.Name {
+						rt = rrt
 						break
 					}
 				}
-				if !ready {
-					// Sidecar pod created (not AwaitingSecret) but never became
-					// Ready within the timeout — treat as boot failure.
-					if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
-						fmt.Sprintf("separate-pod sidecar %q: SidecarPodIP not reflected after %s", rt.Name, sidecarPodIPTimeout)); werr != nil {
-						return werr
-					}
-					return nil
-				}
-			} else {
-				// In-pod sidecar: MCP_PORT_* env missing — always a boot error.
+				probeURL, ready = sidecarProbeURL(rt, os.Getenv)
+				action = sidecarBootDecision(rt, ready)
+			}
+			if action == sidecarBootPoll {
+				// Sidecar pod created (not AwaitingSecret) but never became
+				// Ready within the timeout — treat as boot failure.
 				if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
-					fmt.Sprintf("runner: missing MCP_PORT env for in-pod sidecar %q", rt.Name)); werr != nil {
+					fmt.Sprintf("separate-pod sidecar %q: SidecarPodIP not reflected after %s", rt.Name, sidecarPodIPTimeout)); werr != nil {
 					return werr
 				}
 				return nil
 			}
+		}
+		switch action {
+		case sidecarBootSkip:
+			if rt.AwaitingSecret {
+				// Secret not yet produced; sidecar pod doesn't exist yet. This is
+				// the normal AwaitingSecret steady state, not a boot failure.
+				slog.Info("sidecar toolbox awaiting secret; skipping this pass",
+					"sidecar", rt.Name)
+			} else {
+				// The operator recorded this sidecar's pod as terminally failed.
+				// Boot without it: the tool refresher tells the agent at the top
+				// of the first turn (and the user, once per failure), and picks
+				// the sidecar up if its pod ever recovers.
+				slog.Info("separate-pod sidecar terminally failed; booting without it",
+					"sidecar", rt.Name, "reason", rt.PodFailure.Reason)
+			}
+			continue
+		case sidecarBootFail:
+			// In-pod sidecar: MCP_PORT_* env missing — always a boot error.
+			if werr := failSession(spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
+				fmt.Sprintf("runner: missing MCP_PORT env for in-pod sidecar %q", rt.Name)); werr != nil {
+				return werr
+			}
+			return nil
 		}
 
 		// Probe + synthesize this sidecar's tools via the single shared core
@@ -1587,7 +1628,19 @@ func run(cfg *config) error {
 
 	env := capability.RunnerEnv{
 		GoalsCaller: func(ctx context.Context, req goalmodel.Request) (goalmodel.Response, error) {
-			return memHTTP.Goals(ctx, ns, name, req)
+			// Stamped here, never by the tool: the turn's originating inbound
+			// is runner state, not something the model may choose. Before the
+			// Loop exists there is no turn, and an empty ref is refused.
+			req.TurnRef = ""
+			if l := loopRef.Load(); l != nil {
+				req.TurnRef = l.TurnRef()
+			}
+			resp, err := memHTTP.Goals(ctx, ns, name, req)
+			// The goal server answers ErrConflict with 409. Rebuild it so a
+			// tool can tell a domain refusal from a transport failure, and
+			// respond_to_user's one-reply-per-run refusal (ErrReplyHandedOff)
+			// from every other conflict.
+			return resp, httpclient.GoalConflict(err)
 		},
 		NATSPublish:      pubFn,
 		EnvelopeSigner:   envSigner,
@@ -1963,6 +2016,10 @@ func run(cfg *config) error {
 		Logger:       logr.FromSlogHandler(slog.Default().Handler()),
 	})
 	mergedTools := assembled.Tools
+	// groupGoalRun: this session runs a group goal, so a phase its standing
+	// plan covers is approved by the goal server and bound here (the plan
+	// gate's BindStanding), with the plan's approving manager as delegator.
+	groupGoalRun := false
 	if sess.Spec.GoalExecution != nil {
 		authority, err := memHTTP.Goals(rootCtx, ns, name, goalmodel.Request{Operation: "authorize_execution"})
 		if err != nil {
@@ -1971,6 +2028,7 @@ func run(cfg *config) error {
 		if authority.ExecutionTerms == nil {
 			return fmt.Errorf("goal execution terms unavailable")
 		}
+		groupGoalRun = authority.ExecutionTerms.Group != nil
 		mergedTools = meta.BoundedGoalToolsForTerms(mergedTools, sess.Spec.GoalExecution.ConsentDigest, *authority.ExecutionTerms, func(ctx context.Context) error {
 			_, err := memHTTP.Goals(ctx, ns, name, goalmodel.Request{Operation: "authorize_execution"})
 			return err
@@ -2093,6 +2151,11 @@ func run(cfg *config) error {
 	composeOpts = append(composeOpts, runner.WithAuthoredExamples(runner.AuthoredExamplesOf(&class)))
 	composeOpts = append(composeOpts, runner.WithPlanningNotes(runner.PlanningNotesOf(&class)))
 	composeOpts = append(composeOpts, runner.WithUserProfileActive(profileActive))
+	// Not a capability section: a summoning message opens with the agent's own
+	// token whether or not the class offers lookup_user_for_mention, so the
+	// warning about it cannot ride with that tool.
+	composeOpts = append(composeOpts, runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)))
+	composeOpts = append(composeOpts, runner.WithDocsURL(runner.DocsURLOf(slog.Default(), &class)))
 	composeOpts = append(composeOpts, runner.WithFineGrainedInfoLeakage(runner.FineGrainedInfoLeakageActive(&class)))
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -2220,7 +2283,11 @@ func run(cfg *config) error {
 		LifecycleMemory: memSigned,
 		KG:              httpclient.NewKGClient(memHTTP, scope),
 		Status:          statusPatcher,
-		Tools:           mergedTools,
+		// A goal run's children are charged to it by the SubagentRequest
+		// controller; the loop reads the charged total before every budget
+		// check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(&sess, statusPatcher),
+		Tools:          mergedTools,
 		// AppTools is the separate MCP-UI app-visible-only registry — NEVER
 		// merged into mergedTools/l.Tools, so buildToolDefs (which iterates
 		// l.Tools only) structurally never offers these to the LLM. See appTools
@@ -2270,7 +2337,7 @@ func run(cfg *config) error {
 		// one-phase plan over the live surface, replaced once the agent freezes
 		// phases of its own.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(mergedTools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),
@@ -2295,6 +2362,19 @@ func run(cfg *config) error {
 			return runner.GoalPlanApprovalDeriver(func(ctx context.Context, req goalmodel.Request) (goalmodel.Response, error) {
 				return memHTTP.Goals(ctx, ns, name, req)
 			})
+		}(),
+		PlanGateBindsStanding: groupGoalRun,
+		GroupGoalRun:          groupGoalRun,
+		// A group run reports blocked itself when an approval it raised
+		// expires undecided; nil for every other session.
+		GroupRunReport: func() func(context.Context, goalmodel.RunProposal) error {
+			if !groupGoalRun {
+				return nil
+			}
+			return func(ctx context.Context, p goalmodel.RunProposal) error {
+				_, err := memHTTP.Goals(ctx, ns, name, goalmodel.Request{Operation: "report_execution_result", Proposal: p})
+				return err
+			}
 		}(),
 
 		// Live CR pointers, so the loop can dispatch autofill and
@@ -2518,9 +2598,11 @@ func run(cfg *config) error {
 	// short-circuit through the IsError path instead.
 	loop.Approval = approval.New()
 	loop.StartedByCanonical = spiceboxv1alpha1.ResolveStartedByCanonical(&sess)
+	loop.StarterMention = sess.Annotations[spiceboxv1alpha1.AnnotationStarterMention]
 	if sess.Spec.InputChannel != nil {
 		loop.ChannelKind = sess.Spec.InputChannel.Kind
 	}
+	loop.HasSessionOpening = outputbind.HasSessionOpening(&sess)
 	// Same closure-over-the-stamped-value the capability.RunnerEnv.WebdBaseURL
 	// above uses (the address can arrive after this process started); consulted
 	// only when the per-turn pinned-message recompute has a concluded trigger

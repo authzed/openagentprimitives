@@ -15,12 +15,14 @@ package sessionhold_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -383,6 +385,56 @@ func TestCascade_ReleasingOriginating_ReleasesCascadedHolds(t *testing.T) {
 	// The originating hold itself released too, same as any direct release.
 	gotRoot := getHoldNamed(t, c, "cas-root-hold")
 	assert.Equal(t, spiceboxv1alpha1.SessionHoldPhaseReleased, gotRoot.Status.Phase)
+}
+
+// A hold is named for its session ("plangate-denial-streak-<session>-<n>"), so
+// its name passes the 63 bytes a label value allows for a session named with
+// about 38 or more. The cascade labels each descendant's hold with the
+// originating hold's name and releases by selecting on it: both must go
+// through the same bounded value, or the API server refuses the cascaded hold
+// and the descendants keep running under a held root.
+func TestCascade_LongHoldName_CascadesAndReleases(t *testing.T) {
+	cases := []struct {
+		name     string
+		holdName string
+	}{
+		{name: "63-byte hold name, the label limit", holdName: "plangate-denial-streak-" + strings.Repeat("a", 38) + "-1"},
+		{name: "64-byte hold name", holdName: "plangate-denial-streak-" + strings.Repeat("a", 39) + "-1"},
+		{name: "longest reachable, a 63-byte session", holdName: "plangate-denial-streak-" + strings.Repeat("a", 63) + "-12"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := treeSession("cas-root", "", "")
+			child := treeSession("cas-child-1", "cas-root", "cas-root")
+			rootHold := holdOn(tc.holdName, "cas-root", "manual", spiceboxv1alpha1.SessionHoldPhaseActive)
+			rootHold.Status.InteractionRef = "req-root"
+
+			mem := memorypkg.NewLocal(inmem.NewBackend())
+			c, r, _ := newFixture(t, mem, root, child, rootHold)
+
+			_, err := reconcileNamed(t, r, tc.holdName)
+			require.NoError(t, err, "Reconcile the originating hold to cascade")
+			holds := listHolds(t, c)
+			require.Len(t, holds, 2, "root + 1 cascaded")
+			var cascaded *spiceboxv1alpha1.SessionHold
+			for i := range holds {
+				if holds[i].Name != tc.holdName {
+					cascaded = &holds[i]
+				}
+			}
+			require.NotNil(t, cascaded)
+			assert.Empty(t, validation.IsValidLabelValue(cascaded.Labels[spiceboxv1alpha1.LabelCascadeOf]),
+				"the cascade label must be a value the API server accepts")
+			assert.Equal(t, "cascade/"+tc.holdName, cascaded.Spec.Source,
+				"spec.source still names the originating hold in full")
+
+			out, err := r.Decide(context.Background(), approveDecisionFor("cas-root", "req-root"))
+			require.NoError(t, err, "Decide")
+			assert.Equal(t, channelevents.OutcomeApproved, out.Result)
+			assert.Equal(t, spiceboxv1alpha1.SessionHoldPhaseReleased, getHoldNamed(t, c, cascaded.Name).Status.Phase,
+				"releasing the originating hold must find and release the cascaded one")
+		})
+	}
 }
 
 // --- Case 5: a hold created directly on a child is untouched -------------

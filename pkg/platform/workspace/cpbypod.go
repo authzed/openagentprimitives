@@ -162,6 +162,17 @@ const jobNameHashHexLen = 8
 // longer name keeps as much of its readable prefix as fits, then a hash of
 // the whole name; the trailing '-' a cut can leave is trimmed so the result
 // stays a valid DNS-1123 label.
+//
+// This is the same scheme as boundedname.Shorten, and deliberately NOT a call
+// to it. Shorten also collapses a run of dashes in the kept prefix (and turns
+// a dot into a dash), and a fork's qualifier is its child session's name,
+// which may hold such a run: the fork of a session named "qa--bot-..." has the
+// run inside the prefix this keeps. These Jobs are found again by recomputing
+// their name (SnapshotDone, a retried restore, a repeated GC), across operator
+// restarts and upgrades, so a scheme that named even those few differently
+// would lose track of a snapshot already taken and take or restore it again.
+// TestBoundedJobName holds the two together everywhere else, and pins the one
+// place they part. A NEW bounded name should use boundedname, not this.
 func boundedJobName(name string) string {
 	if len(name) <= validation.LabelValueMaxLength {
 		return name

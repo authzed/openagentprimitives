@@ -17,11 +17,61 @@ export const meta = {
 
 ## A closed roster, not "any agent"
 
-An AgentClass declares the exact agents it may delegate to — a **subagent roster**. It can't summon an
+An AgentClass declares the agents it may delegate to — a **subagent roster**. It can't summon an
 arbitrary agent by name; it can hand work only to a member of that reviewed list. The roster is validated as a
 DAG (no delegation cycles), and each entry can be **pinned to an exact bundle digest** (`name@sha256:…`) so the
 subagent you approved is the subagent that runs — see [supply-chain pinning](/docs/supply-chain-pinning). A cluster
 can *require* those digest pins as a ratchet, so no one loosens it below.
+
+## A front door: selecting specialists by label
+
+A "front door" agent, the one people mention for anything, should not need editing every time a specialist is
+added. Instead of naming them, it can declare a **subagent selector**: every AgentClass in its namespace whose labels
+match joins its roster. Opt-in is two-sided, and enforced: the specialist carries the label, and the front door
+selects on it. A selector must name at least one label a class has to carry (a `matchLabels` entry, or an `In` or
+`Exists` expression). One made only of `NotIn` or `DoesNotExist` would match classes nobody labelled, so it is
+refused.
+
+```yaml
+spec:
+  capabilities:
+    subagents: {}
+  subagentSelector:
+    selector:
+      matchLabels: {agentprimitives.authzed.com/delegable: "true"}
+    modes: [task]   # optional; single_turn is always allowed
+```
+
+The selector is part of the roster, not a way around it. It can't be empty, because one that matched every class
+would be "any agent" again. It never matches the front door itself, and whatever it matches is checked for
+cycles and depth like any named member. Membership is re-checked against the live class at the moment of
+delegation. If a selected member's own roster is broken (it names a class that doesn't exist, loops back, or
+runs too deep), the front door is marked invalid until that is fixed, and the message gives the path to the
+problem. The front door's agent is told whom it can reach: each member's name, description and allowed modes
+appear in its instructions, and are published on its `status.resolvedSubagents`.
+
+Selected members carry no digest pin, so a cluster that requires pins refuses them until they are named with one.
+While that requirement is on they are also left out of the agent's instructions and `status.resolvedSubagents`,
+and the front door reports `SubagentSelectorEffective=False` so the reason is visible.
+
+A member named in `subagents` without a pin is treated differently, because its author wrote that entry and can
+fix it. It is refused under the same requirement, and the class reports `SubagentsPinned=False` naming the entries
+that still need a pin. Lacking a pin does not hide it: it is listed whenever it would be otherwise.
+
+The same condition reports a pin that can't be honoured, whether or not pins are required: a class named twice with
+different digests, a pinned class with no recorded install digest, or one installed at a different digest than the
+pin. It is the check delegation itself runs, so what the condition names is exactly what would be refused.
+
+The agent is told too. A named member that would be refused still appears in its instructions, marked as unavailable
+when the session started, with the reason in a few fixed words, so it doesn't pick that member on its own and can
+say why when someone asks for it. The mark is a snapshot: if the owner fixes the pin or installs the member while
+the session runs, the agent may try it when asked, and delegation, which is always checked against the live
+roster, lets it through. The same reason is published on the member's entry in `status.resolvedSubagents` as
+`refusal`.
+
+A specialist that only runs for a list of people (`authz.session.allowedStarters`) keeps that list when it is
+delegated to. The child runs as the person who asked the front door, so someone who couldn't start the
+specialist directly can't reach it by going through the front door.
 
 ## Bounded by construction
 
@@ -30,6 +80,15 @@ delegated agent gets, and the whole delegation *tree* is bounded by a budget (`m
 of agents can't fan out without limit. A subagent is still just an [AgentSession](/docs/session-lifecycle): scoped,
 budgeted, audited, and torn down when done — the parent doesn't get to escape those rules by going through a
 child.
+
+## Delegating from a scheduled goal
+
+A [group goal's](/docs/oap-goals) scheduled run can delegate too, without anyone watching. The managers'
+standing approval covers the hand-off when the plan names it. The delegated agent stays inside that approved
+plan, must be gated as strictly as the goal's own agent, and spends from the limits the managers approved for
+the run (lowered to any tighter budget its class or the cluster sets), not a budget of its own. Each delegated
+agent is given half of what the run has left after a small reserve the run keeps to report with, so several can
+work side by side, and its whole share counts against the run until it finishes and its actual use replaces it.
 
 ## Delegation can't launder a data boundary
 

@@ -245,7 +245,11 @@ func disableLeaderElection(doc *unstructured.Unstructured) error {
 }
 
 // isInteractive reports whether stdin is a terminal (so prompting is sensible).
+//
+// It delegates to apcmd.StdinIsInteractive so `oap install` and `oap init`
+// answer the way every other command does. A test for a character device is
+// not the same question: the null device is one too, so `oap install
+// </dev/null` read as somebody at a terminal.
 func isInteractive() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	return apcmd.StdinIsInteractive(os.Stdin)
 }
