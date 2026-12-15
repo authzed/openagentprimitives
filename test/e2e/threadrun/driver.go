@@ -2189,7 +2189,7 @@ func runArtifactRenders(t *testing.T, h *e2e.Harness, store artifactstore.Store)
 	// The same reconciler internal/cmd/operator constructs, over the same store
 	// the runner's artifact tools read through. MaxOutputAbsolute left zero
 	// takes the controller's own 10 MiB default, as in production.
-	r := &artifactrender.Reconciler{Client: h.K8s, Store: store}
+	r := &artifactrender.Reconciler{Client: h.K8s, APIReader: h.K8s, Store: store}
 
 	go func() {
 		defer close(done)

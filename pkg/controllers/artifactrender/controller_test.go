@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -223,8 +224,10 @@ func ownedRender(name, payloadRef string, owners ...metav1.OwnerReference) *spic
 	return &spiceboxv1alpha1.ArtifactRender{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: "ns1", Generation: 1,
-			Finalizers:      []string{spiceboxv1alpha1.FinalizerArtifactRender},
-			OwnerReferences: owners,
+			// Well past the owner-not-found grace unless a test says otherwise.
+			CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Hour)),
+			Finalizers:        []string{spiceboxv1alpha1.FinalizerArtifactRender},
+			OwnerReferences:   owners,
 		},
 		Spec: spiceboxv1alpha1.ArtifactRenderSpec{Kind: "html", PayloadRef: payloadRef, TimeoutSeconds: 30},
 	}
@@ -394,6 +397,119 @@ func TestReconcile_FinalizeOnlyDeletesInScopePayloadRef(t *testing.T) {
 			// dropped while a deletion timestamp is set.
 			err = c.Get(ctx, types.NamespacedName{Name: "ar-fin", Namespace: "ns1"}, &spiceboxv1alpha1.ArtifactRender{})
 			assert.True(t, apierrors.IsNotFound(err), "finalizer must be removed so the render is deleted; got %v", err)
+		})
+	}
+}
+
+// A render is created by (or for) a live session, so an owning session that is
+// not found moments after the render was created is a read racing that
+// session's creation, not a verdict. Inside the grace window the render is
+// requeued and left Pending with nothing read and no condition recorded; past
+// it, the same NotFound is final (the "does not exist" row above).
+func TestReconcile_PayloadRefOwnerNotFoundRetriesWithinGrace(t *testing.T) {
+	ctx := context.Background()
+	store := blobstore.NewMem()
+	ref, err := store.Put(ctx, "ns1/fresh/workshop-draft-render/a.html", strings.NewReader("<h1>hi</h1>"))
+	require.NoError(t, err)
+
+	cr := ownedRender("ar-fresh", string(ref), sessionOwner("fresh", "uid-fresh"))
+	cr.CreationTimestamp = metav1.NewTime(time.Now())
+	c := fake.NewClientBuilder().WithScheme(testfixtures.NewScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build()
+	r := &artifactrender.Reconciler{Client: c, Store: store, MaxOutputAbsolute: 10 << 20}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "ar-fresh", Namespace: "ns1"}})
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter, "a just-created render whose owner is not found yet must be requeued")
+
+	got := &spiceboxv1alpha1.ArtifactRender{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "ar-fresh", Namespace: "ns1"}, got))
+	assert.Empty(t, got.Status.Phase, "must not go terminal inside the grace window")
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope))
+}
+
+// The owning session is read through APIReader, not the (cached) Client: a
+// stale cache must neither vouch for a deleted session's UID nor miss a
+// session created moments ago. Here only APIReader holds the session.
+func TestReconcile_PayloadRefOwnerReadThroughAPIReader(t *testing.T) {
+	ctx := context.Background()
+	store := blobstore.NewMem()
+	ref, err := store.Put(ctx, "ns1/sess/workshop-draft-render/a.html", strings.NewReader("<h1>hi</h1>"))
+	require.NoError(t, err)
+
+	cr := ownedRender("ar-reader", string(ref), sessionOwner("sess", "uid-sess"))
+	scheme := testfixtures.NewScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr).WithStatusSubresource(cr).Build()
+	apiReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(liveSession("sess")).Build()
+	r := &artifactrender.Reconciler{Client: c, APIReader: apiReader, Store: store, MaxOutputAbsolute: 10 << 20}
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "ar-reader", Namespace: "ns1"}})
+	require.NoError(t, err)
+
+	got := &spiceboxv1alpha1.ArtifactRender{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "ar-reader", Namespace: "ns1"}, got))
+	assert.Equal(t, spiceboxv1alpha1.ArtifactRenderPhaseReady, got.Status.Phase, "status=%+v", got.Status)
+}
+
+// A render that reached Ready under an operator predating the scope check has
+// no PayloadRefInScope condition, so finalize could never delete its
+// payloadRef after the session is gone. The first reconcile after upgrade
+// verifies it once and records the condition, without re-rendering; deletion
+// still never widens to a render that could not be verified.
+func TestReconcile_BackfillsPayloadRefScopeOnPreexistingRender(t *testing.T) {
+	const priorOutput = "mem://artifactrender/ns1/ar-old/out-from-before"
+	cases := []struct {
+		name        string
+		sessionLive bool
+		wantStatus  metav1.ConditionStatus
+		wantDeleted bool
+	}{
+		{name: "session live: PayloadRefInScope=True, payload deleted once the session goes", sessionLive: true, wantStatus: metav1.ConditionTrue, wantDeleted: true},
+		{name: "session already gone: PayloadRefInScope=False, payload left orphaned", sessionLive: false, wantStatus: metav1.ConditionFalse, wantDeleted: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := blobstore.NewMem()
+			ref, err := store.Put(ctx, "ns1/sess/workshop-draft-render/a.html", strings.NewReader("<h1>hi</h1>"))
+			require.NoError(t, err)
+
+			cr := ownedRender("ar-old", string(ref), sessionOwner("sess", "uid-sess"))
+			cr.Status = spiceboxv1alpha1.ArtifactRenderStatus{
+				Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputRef: priorOutput, OutputMIME: "text/html",
+			}
+			b := fake.NewClientBuilder().WithScheme(testfixtures.NewScheme(t)).WithObjects(cr).WithStatusSubresource(cr)
+			if tc.sessionLive {
+				b = b.WithObjects(liveSession("sess"))
+			}
+			c := b.Build()
+			r := &artifactrender.Reconciler{Client: c, Store: store, MaxOutputAbsolute: 10 << 20}
+			key := types.NamespacedName{Name: "ar-old", Namespace: "ns1"}
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+
+			got := &spiceboxv1alpha1.ArtifactRender{}
+			require.NoError(t, c.Get(ctx, key, got))
+			scoped := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope)
+			require.NotNil(t, scoped, "backfill must record PayloadRefInScope")
+			assert.Equal(t, tc.wantStatus, scoped.Status)
+			assert.Equal(t, spiceboxv1alpha1.ArtifactRenderPhaseReady, got.Status.Phase, "backfill must not change the phase")
+			assert.Equal(t, priorOutput, got.Status.OutputRef, "backfill must not re-render")
+			base := strings.TrimSuffix(string(ref), "ns1/sess/workshop-draft-render/a.html")
+			require.NotEqual(t, string(ref), base, "store ref must end in its key")
+			rendered, err := store.Exists(ctx, artifactstore.Ref(base+"artifactrender/ns1/ar-old/out"))
+			require.NoError(t, err)
+			assert.False(t, rendered, "backfill must not write a new output")
+
+			// The session goes, and the ownerReference cascade deletes the render.
+			if tc.sessionLive {
+				require.NoError(t, c.Delete(ctx, liveSession("sess")))
+			}
+			require.NoError(t, c.Delete(ctx, got))
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+
+			exists, err := store.Exists(ctx, ref)
+			require.NoError(t, err)
+			assert.Equal(t, !tc.wantDeleted, exists, "payload bytes present after finalize")
+			assert.True(t, apierrors.IsNotFound(c.Get(ctx, key, &spiceboxv1alpha1.ArtifactRender{})), "render must still be deleted")
 		})
 	}
 }

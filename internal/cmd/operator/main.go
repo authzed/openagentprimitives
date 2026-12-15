@@ -2476,6 +2476,7 @@ func run(cfg *config) {
 
 	if err := (&artifactrender.Reconciler{
 		Client:            mgr.GetClient(),
+		APIReader:         mgr.GetAPIReader(),
 		Store:             store,
 		MaxOutputAbsolute: 10 << 20,
 	}).SetupWithManager(mgr); err != nil {
