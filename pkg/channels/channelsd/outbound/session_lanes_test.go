@@ -160,7 +160,9 @@ func TestRelay_WedgedDeliveryReleasesItsSlotAtTheDeadline(t *testing.T) {
 
 // wedgingSender does not return from one session's first send until its
 // context ends, and records every other delivery. It closes wedging when that
-// send begins, and signals abandoned when its context ends.
+// send begins, and signals abandoned when its context ends. Either channel may
+// be nil for a test that does not watch for it: closing a nil channel panics,
+// and sending on one blocks for ever, which would hang the wedged send.
 type wedgingSender struct {
 	wedge     string
 	wedging   chan struct{}
@@ -184,10 +186,36 @@ func (s *wedgingSender) Send(ctx context.Context, sess channelkinds.SessionInfo,
 	if !wedge {
 		return channelkinds.SubChannelSendResult{}, nil
 	}
-	close(s.wedging)
+	if s.wedging != nil {
+		close(s.wedging)
+	}
 	<-ctx.Done()
-	s.abandoned <- struct{}{}
+	if s.abandoned != nil {
+		s.abandoned <- struct{}{}
+	}
 	return channelkinds.SubChannelSendResult{}, ctx.Err()
+}
+
+// TestWedgingSender_WithoutChannelsReturnsAtItsDeadline holds the fixture to
+// its own contract: a wedgingSender built without the channels a test watches
+// for still wedges and returns at its context's end, rather than panicking on
+// the close or hanging on the send.
+func TestWedgingSender_WithoutChannelsReturnsAtItsDeadline(t *testing.T) {
+	s := &wedgingSender{wedge: "demo-session"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+
+	returned := make(chan error, 1)
+	go func() {
+		_, err := s.Send(ctx, channelkinds.SessionInfo{Name: "demo-session"}, channelevents.Envelope{})
+		returned <- err
+	}()
+	select {
+	case err := <-returned:
+		assert.ErrorIs(t, err, context.DeadlineExceeded, "the wedged send ends with its context")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wedged send never returned after its context ended")
+	}
 }
 
 func (s *wedgingSender) delivered(name string) bool {
