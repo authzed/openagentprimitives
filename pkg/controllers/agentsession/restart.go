@@ -2,6 +2,7 @@ package agentsession
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -46,25 +47,148 @@ const restorePollInterval = 5 * time.Second
 // EnsureChildSession creates the deterministic child AgentSession
 // from BuildChildSession. Idempotent: on AlreadyExists, the existing
 // child is re-fetched and returned. Used by the restart reconciler.
+//
+// The child is created with the AgentSession finalizer already present, so
+// its own first reconcile skips the admission sweep that would otherwise
+// delete the slot grants and pin step 6c copies onto it. Only the operator's
+// service account may create a session that way (the finalizer admission
+// policy), which is why this create must stay on the operator's client.
 func EnsureChildSession(ctx context.Context, c client.Client, parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alpha1.PendingRestart) (*spiceboxv1alpha1.AgentSession, error) {
+	child, _, err := ensureChildSession(ctx, c, parent, pr)
+	return child, err
+}
+
+// ensureChildSession is EnsureChildSession, also reporting whether this call
+// created the child. A child it created is returned exactly as created, which
+// is authoritative; one it found on AlreadyExists came from c's (possibly
+// cached) read, which ReconcileRestart re-reads uncached before trusting its
+// hold.
+func ensureChildSession(ctx context.Context, c client.Client, parent *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alpha1.PendingRestart) (*spiceboxv1alpha1.AgentSession, bool, error) {
+	if parent.Spec.GoalExecution != nil {
+		return nil, false, fmt.Errorf("goal execution cannot create a continuation")
+	}
 	desired := BuildChildSession(parent, pr)
-	if err := c.Create(ctx, desired); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return nil, fmt.Errorf("EnsureChildSession: create: %w", err)
-		}
+	err := c.Create(ctx, desired)
+	if err == nil {
+		// This create made the child, so it is this restart's own: return it
+		// as created (hold included) rather than a cache read that may not
+		// have seen it yet.
+		return desired, true, nil
+	}
+	if !apierrors.IsAlreadyExists(err) {
+		return nil, false, fmt.Errorf("EnsureChildSession: create: %w", err)
 	}
 	var fetched spiceboxv1alpha1.AgentSession
 	if err := c.Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: pr.TargetSessionName}, &fetched); err != nil {
-		return nil, fmt.Errorf("EnsureChildSession: get after create: %w", err)
+		return nil, false, fmt.Errorf("EnsureChildSession: get after create: %w", err)
 	}
-	return &fetched, nil
+	// An AlreadyExists above is normally this restart's own child from an
+	// earlier pass. It is used only if it is a fork of this parent: a child's
+	// name can be shortened, and a shortened name is not unique to one parent.
+	if !isForkOf(&fetched, parent) {
+		return nil, false, fmt.Errorf("EnsureChildSession: %w: %s/%s is forked from %q, not %q",
+			errRestartTargetHeld, fetched.Namespace, fetched.Name, fetched.Spec.ForkedFrom, parent.Name)
+	}
+	return &fetched, false, nil
+}
+
+// errRestartTargetHeld reports that the restart child's name is held by a
+// session that is not a fork of the restarting parent.
+var errRestartTargetHeld = errors.New("restart child name is held by a session that is not a fork of this one")
+
+// isForkOf reports whether child is a fork (restart, continuation or
+// takeover) of parent: BuildChildSession records the parent in
+// spec.forkedFrom on every child it makes, and that is the durable link a
+// child found by name is checked against before it is resumed or adopted.
+func isForkOf(child, parent *spiceboxv1alpha1.AgentSession) bool {
+	return child.Spec.ForkedFrom == parent.Name
+}
+
+// targetConflictBody is what the person who asked for the continuation is
+// told when its child's name is held by an unrelated session.
+//
+// The name is derived from the message text, so the same message would find
+// the same name again; the person is told a different one gets a new name.
+const targetConflictBody = "This session couldn't be continued because the name its continuation needs is already in use. Send a different message to continue."
+
+// unmarkedChildBody is what the person is told when the child's name is held
+// by a fork of this session that carries no operator creator mark: one an
+// operator on an older release created mid-restart, or one created outside
+// the operator. The name is derived from the message text, so asking again
+// with the same text finds the same session; only different text gets a new
+// name.
+const unmarkedChildBody = "This session couldn't be continued because the name its continuation needs is held by a session the operator can't confirm it created (for example, a continuation started before an upgrade). Sending the same message again will be refused the same way; send a different message to continue."
+
+// scopeHistoryBody is what the person is told when the child's memory already
+// holds a different message at the point this continuation would add its own:
+// an earlier session under the same name, since deleted, left its history
+// behind. The name is derived from the message text, so only different text
+// gets a fresh name.
+const scopeHistoryBody = "This session couldn't be continued because an earlier continuation with the same message left history under the name this one needs. Send a different message to continue."
+
+// errChildScopeHasHistory reports that the child's memory scope already holds
+// an inbox turn at the cut that this restart did not write.
+var errChildScopeHasHistory = errors.New("child memory scope already holds a different inbox turn at the cut")
+
+// denyRestartTargetConflict refuses the restart because a session that is not
+// a fork of sess holds the child's name. Logged as well as recorded.
+func (r *Reconciler) denyRestartTargetConflict(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, target, heldBy string) (bool, ctrl.Result, error) {
+	log.FromContext(ctx).Info("ReconcileRestart: the child's name is held by a session that is not a fork of this one; refusing rather than adopting it",
+		"session", sess.Namespace+"/"+sess.Name, "child", target, "heldByForkOf", heldBy)
+	return r.denyRestart(ctx, sess, spiceboxv1alpha1.ReasonRestartTargetConflict, targetConflictBody)
+}
+
+// refuseChildWithHistory refuses the restart because the child's memory scope
+// already holds a different inbox turn at the cut (errChildScopeHasHistory),
+// and deletes the child, which this restart created and which is still held,
+// so it never started and nothing has been written for it. Left in place it
+// would stay held for good. The delete is preconditioned on the child's UID so
+// it can only remove the session this restart was looking at. Deleted before
+// the denial is recorded: the denial clears the marker, after which nothing
+// would come back for the child.
+func (r *Reconciler) refuseChildWithHistory(ctx context.Context, sess, child *spiceboxv1alpha1.AgentSession, cause error) (bool, ctrl.Result, error) {
+	log.FromContext(ctx).Info("ReconcileRestart: the child's memory already holds another session's history at the cut; deleting the held child and refusing",
+		"session", sess.Namespace+"/"+sess.Name, "child", child.Namespace+"/"+child.Name, "err", cause.Error())
+	uid := child.UID
+	if err := r.Client.Delete(ctx, child, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+		return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: delete held child %s/%s whose scope has history: %w", child.Namespace, child.Name, err)
+	}
+	return r.denyRestart(ctx, sess, spiceboxv1alpha1.ReasonRestartTargetConflict, scopeHistoryBody)
+}
+
+// resolveRestartTarget is the name the child of pr is created and found
+// under. Normally the marker's own target (RestartChildNameFromMarker returns
+// a target that fits unchanged). For a marker naming a child past the limit,
+// one exception comes first: if a fork of this parent already exists under
+// that exact name, an operator on the older release created it under the old
+// limit before it was upgraded mid-restart, and the restart resumes on that
+// child rather than seeding and creating a second one. A session under that
+// name that is NOT a fork of this parent is never resumed.
+func (r *Reconciler) resolveRestartTarget(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, pr *spiceboxv1alpha1.PendingRestart) (string, error) {
+	target := spiceboxv1alpha1.RestartChildNameFromMarker(sess.Name, pr.TargetSessionName)
+	if target == pr.TargetSessionName {
+		return target, nil
+	}
+	live := client.Reader(r.Client)
+	if r.APIReader != nil {
+		live = r.APIReader
+	}
+	existing, err := findChildSession(ctx, live, sess.Namespace, pr.TargetSessionName)
+	if err != nil {
+		return "", fmt.Errorf("ReconcileRestart: look up a child under the marker's own name: %w", err)
+	}
+	if existing != nil && isForkOf(existing, sess) {
+		return pr.TargetSessionName, nil
+	}
+	return target, nil
 }
 
 // findChildSession returns the child AgentSession, or (nil, nil) when it does
-// not exist yet. A present child means the fork's seeding phase already
-// committed, so ReconcileRestart must resume at the idempotent tail rather than
-// replaying writes into a scope the child's runner now owns.
-func findChildSession(ctx context.Context, c client.Client, ns, name string) (*spiceboxv1alpha1.AgentSession, error) {
+// not exist yet. A present child is not proof that it was seeded: the child is
+// created first and seeded while it carries the operator start hold, so
+// ReconcileRestart decides from the hold (read uncached) whether the seed
+// still has to run.
+func findChildSession(ctx context.Context, c client.Reader, ns, name string) (*spiceboxv1alpha1.AgentSession, error) {
 	var child spiceboxv1alpha1.AgentSession
 	err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &child)
 	switch {
@@ -120,13 +244,53 @@ func lastParentTurnIndex(ctx context.Context, m memory.Memory, scope memory.Scop
 }
 
 // CopyMemoryPrefix copies turns 0..cutTurn (and turn-anchored
-// entries) from src to dst, then appends an inbox turn at
-// cutTurn+1 with newUserText. The prefix copy is idempotent; the inbox
-// append is NOT (its CreatedAt is time.Now(), so a replay at the same
-// cut conflicts with ErrIndexConflict). Callers must run it at most
-// once per child scope — ReconcileRestart guarantees this by skipping
-// the seed when the child CR already exists.
-func CopyMemoryPrefix(ctx context.Context, m memory.Memory, src, dst memory.Scope, cutTurn int, newUserText string, forkMode plangate.ForkMode) error {
+// entries) from src to dst, derives the child's plan-gate root, then
+// appends an inbox turn at cutTurn+1 with newUserText, stamped seededAt:
+// the child session's own creation time, which identifies this child rather
+// than the request for it.
+//
+// Idempotent, so an interrupted seed can be finished by running it again. The
+// inbox turn is written LAST and is the seed's own record: once it is in dst,
+// the copy and the plan-gate root before it are complete, and a later call
+// returns without reading or writing anything else. That matters because the
+// parent keeps changing after the seed (the restart writes its lineage
+// out-edge into the parent's scope next), and re-copying would carry those
+// newer parent entries into the child. Before the inbox turn is in, every
+// step is safe to repeat: the prefix copy is deterministic over a parent that
+// has not changed yet, derivePlanGateRoot writes its root only when the child
+// has none, and the inbox turn is the same on every attempt (the appender
+// treats identical content as a no-op).
+//
+// Only this child's own inbox turn counts (isSeedInboxTurn). A session's
+// memory outlives the session, and a restart child's name is derived from
+// (parent, cut, text), so a deleted predecessor under the same name leaves an
+// inbox turn here with the same text. Its creation time is what tells it
+// apart; such a turn is refused with errChildScopeHasHistory before anything
+// is written. The request's own time would not do: re-submitting the same
+// restart re-arms the marker with a new time but finds the same child.
+//
+// It must only run while the child's runner is withheld (ReconcileRestart
+// runs it under the operator start hold).
+func CopyMemoryPrefix(ctx context.Context, m memory.Memory, src, dst memory.Scope, cutTurn int, newUserText string, seededAt time.Time, forkMode plangate.ForkMode) error {
+	inboxID := turn.EntryID(cutTurn+1, "inbox")
+	seeded, err := m.Query(ctx, memory.Query{Scope: dst, Kinds: []string{turn.KindName}, IDs: []string{inboxID}})
+	if err != nil {
+		return fmt.Errorf("CopyMemoryPrefix: check for an earlier seed: %w", err)
+	}
+	if len(seeded.Entries) > 0 {
+		got, err := turn.EntryToTurn(seeded.Entries[0])
+		if err != nil {
+			// A row that will not decode is certainly not this child's seed
+			// (CopyMemoryPrefix writes it through the appender), and a turn row
+			// can never be deleted, so retrying could only loop. Refused like
+			// any other history, with the decode error carried along.
+			return fmt.Errorf("CopyMemoryPrefix: %w: %s, turn %d does not decode: %w", errChildScopeHasHistory, dst.ID, cutTurn+1, err)
+		}
+		if !isSeedInboxTurn(got, newUserText, seededAt) {
+			return fmt.Errorf("CopyMemoryPrefix: %w: %s, turn %d", errChildScopeHasHistory, dst.ID, cutTurn+1)
+		}
+		return nil
+	}
 	if err := memcopy.CopyPrefix(ctx, m, src, dst, cutTurn); err != nil {
 		return fmt.Errorf("CopyMemoryPrefix: prefix copy: %w", err)
 	}
@@ -137,9 +301,80 @@ func CopyMemoryPrefix(ctx context.Context, m memory.Memory, src, dst memory.Scop
 	if err := appender.Append(ctx, memory.Turn{
 		Index: cutTurn + 1, Role: "inbox",
 		Content:   []memory.ContentBlock{{Type: "text", Text: newUserText}},
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: inboxTurnTime(seededAt),
 	}); err != nil {
 		return fmt.Errorf("CopyMemoryPrefix: append inbox: %w", err)
+	}
+	return nil
+}
+
+// inboxTurnTime is the inbox turn's timestamp: seededAt, the child's creation
+// time, to the second (the precision the apiserver records it at), so every
+// attempt at one child's seed writes the same turn. A zero time (a session
+// that has not been through the apiserver, as in unit fixtures) falls back to
+// now.
+func inboxTurnTime(seededAt time.Time) time.Time {
+	if seededAt.IsZero() {
+		return time.Now().UTC().Truncate(time.Second)
+	}
+	return seededAt.UTC().Truncate(time.Second)
+}
+
+// isSeedInboxTurn reports whether t is the inbox turn CopyMemoryPrefix writes
+// for the child created at seededAt: newUserText as its only text block, as
+// the appender stores it (storedText), stamped with that creation time to the
+// second. With a zero seededAt nothing identifies the child, so no existing
+// turn can be proven its own and the answer is false: the restart is refused
+// rather than released into history that may be a predecessor's. The apiserver
+// always sets a creation time, so this only bites a child that never went
+// through it.
+func isSeedInboxTurn(t memory.Turn, newUserText string, seededAt time.Time) bool {
+	if seededAt.IsZero() {
+		return false
+	}
+	if len(t.Content) != 1 || t.Content[0].Type != "text" {
+		return false
+	}
+	if got := t.Content[0].Text; got != newUserText && got != storedText(newUserText) {
+		return false
+	}
+	return t.CreatedAt.UTC().Truncate(time.Second).Equal(inboxTurnTime(seededAt))
+}
+
+// storedText is s as the turn appender stores it: characters the memory store
+// cannot hold (NUL, in practice) replaced with U+FFFD by memory.StorableJSON.
+// A turn read back carries the replaced text, so a comparison against the
+// text as typed must also accept this form. The error fallbacks cannot be
+// reached for a Go string (it always marshals, and the replacement keeps the
+// JSON valid); returning s there only means the stored form is not matched,
+// which refuses the restart visibly.
+func storedText(s string) string {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return s
+	}
+	clean, replaced := memory.StorableJSON(raw)
+	if replaced == 0 {
+		return s
+	}
+	var out string
+	if err := json.Unmarshal(clean, &out); err != nil {
+		return s
+	}
+	return out
+}
+
+// releaseOperatorStartHold removes the operator start hold from child, letting
+// its runner start. A merge patch of the annotation alone, so nothing else on
+// the object is rewritten; removing an already-absent hold is a no-op.
+func releaseOperatorStartHold(ctx context.Context, c client.Client, child *spiceboxv1alpha1.AgentSession) error {
+	if _, held := spiceboxv1alpha1.OperatorStartHold(child); !held {
+		return nil
+	}
+	base := child.DeepCopy()
+	delete(child.Annotations, spiceboxv1alpha1.AnnotationOperatorStartHold)
+	if err := c.Patch(ctx, child, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("release start hold on %s/%s: %w", child.Namespace, child.Name, err)
 	}
 	return nil
 }
@@ -332,6 +567,15 @@ func (r *Reconciler) clearPriorRestartDenial(ctx context.Context, sess *spicebox
 // in flight and the outer Reconcile should continue normally.
 func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (proceed bool, res ctrl.Result, err error) {
 	pr := sess.Status.PendingRestart
+	if pr != nil && sess.Spec.GoalExecution != nil {
+		// Deny, not error: an error would requeue forever without telling the
+		// person who asked, and would block the rest of the reconcile behind a
+		// marker that can never succeed. The denial clears the marker and is
+		// relayed to the thread like any other refused restart.
+		log.FromContext(ctx).Info("restart refused: goal execution sessions are never continued",
+			"session", sess.Namespace+"/"+sess.Name, "goal", sess.Spec.GoalExecution.GoalID)
+		return r.denyRestart(ctx, sess, spiceboxv1alpha1.ReasonGoalExecutionNoRestart, goalRestartBody)
+	}
 	if pr == nil {
 		return true, ctrl.Result{}, nil
 	}
@@ -375,6 +619,25 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	// runner name any victim and have the child stamped with their identity.
 	if verr := restartmarker.Verify(r.PublisherKeys, sess, pr); verr != nil {
 		return r.denyUnverifiedRestart(ctx, sess, pr, verr)
+	}
+
+	// The child's name, from here on. A marker written by a channelsd on an
+	// older release can name a child past the session-name limit, which the
+	// create would refuse on every retry. resolveRestartTarget gives the name
+	// to use instead; everything below (the child's memory scope, lineage, the
+	// sweep, the create and the lookups) reads it from this copy, so they all
+	// agree. The signed marker in status is left as it was: it was verified
+	// above and is only cleared, never rewritten.
+	target, terr := r.resolveRestartTarget(ctx, sess, pr)
+	if terr != nil {
+		return false, ctrl.Result{}, terr
+	}
+	if target != pr.TargetSessionName {
+		log.FromContext(ctx).Info("ReconcileRestart: restart marker names a child past the session-name limit; naming it to fit",
+			"session", sess.Namespace+"/"+sess.Name, "markerTarget", pr.TargetSessionName, "child", target)
+		bounded := *pr
+		bounded.TargetSessionName = target
+		pr = &bounded
 	}
 
 	// Already complete; clear the marker and signal "no further work". This is
@@ -539,54 +802,160 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	}
 	_, snapshots := AnalyzePostCut(entries, effectiveCut)
 
-	// The child's memory scope is addressable by name alone — it does NOT
-	// require the child AgentSession CR to exist. We seed it (Steps 3-4)
-	// BEFORE creating the CR (Step 5) on purpose: the CR is what lets a
-	// runner start, and a runner that boots against an unseeded scope reads
-	// empty memory and places its own turn-0 from Spec.Prompt, which then
-	// collides with the prefix copy on the append-only turn ID
-	// (ErrAppendOnlyConflict) and aborts the fork — leaving the child with
-	// no inbox turn and no lineage. Seeding first means the runner's
-	// ReadAll observes the copied prefix + inbox turn (hadInitialPrompt) and
-	// continues from there instead of racing us. Pod-boot latency hides this
-	// in production; the zero-latency in-process e2e runner does not. See
-	// restart_ordering_test.go.
+	// The child's memory scope is addressable by name alone. It is seeded
+	// after the child's CR is created but while the CR carries the operator
+	// start hold (Steps 3-5 below say why), so the runner's ReadAll observes
+	// the copied prefix + inbox turn (hadInitialPrompt) and continues from
+	// there instead of racing the seed. See restart_ordering_test.go.
 	childScope := memory.Scope{Kind: "session", ID: sess.Namespace + "/" + pr.TargetSessionName}
 
-	// Steps 3-5: seed the child's memory, then materialize its CR.
+	// Steps 3-5: materialize the child, held from starting, then seed it.
 	//
-	// The CR is the commit point. Seeding precedes it (see childScope above), so
-	// an existing child proves the seed already completed — and the seed must NOT
-	// be replayed, because the child's runner now owns that scope. A replayed
-	// inbox append lands on a turn index the runner has moved past and fails with
-	// memory.ErrIndexConflict, which aborts the reconcile before Steps 8-9. The
-	// parent then keeps an immortal PendingRestart, and channelsd's
-	// writeInheritForkTrigger short-circuits on it forever: every later reply is
-	// acked with "I'm picking it up in a new session" and the session never arrives.
+	// The CR comes FIRST and the memory writes after it, because the child's
+	// memory scope is addressed by name alone and every kind written into it
+	// (the copied transcript, the inbox turn, lineage, the plan-gate root) is
+	// append-only. Written before the create, they land in whatever session
+	// holds the name at that moment, and an unrelated session can take it
+	// between any check and the create; no later refusal can take them back.
+	// Written after, they land only in a child this restart has proven it made.
+	//
+	// The proof is the operator's creator mark and start hold
+	// (restartChildHold). BuildChildSession stamps both on the create, only the
+	// operator can set them (the start-hold admission policy), and their value
+	// is this parent's UID, so a session that carries them is this restart's
+	// own child. The hold is released once the seed is in; the creator mark
+	// stays for good. The hold also keeps the child's
+	// runner from booting until the seed is in: a runner that boots against an
+	// unseeded scope reads empty memory and places its own turn-0 from
+	// Spec.Prompt, which then collides with the prefix copy on the append-only
+	// turn ID (ErrAppendOnlyConflict) and aborts the fork. See
+	// restart_ordering_test.go.
+	//
+	// "Seeded" is decided by the hold, not by the child merely existing: the
+	// hold is removed only after every seed write has landed, so a held child
+	// is one whose seed may be incomplete (a crash between create and release)
+	// and is seeded again, and an unheld one is complete. Every seed write is
+	// idempotent, so finishing an interrupted seed never duplicates a record.
+	// A child created before the hold existed carries no creator mark either,
+	// and is refused below rather than resumed.
 	//
 	// The tail (Steps 6-9) is replay-safe on its own: the SpiceDB touches are
 	// last-writer-wins, and Snapshot/Restore no-op on AlreadyExists via
-	// deterministic Job names. So skipping only the seed lets a retry converge.
-	child, err := findChildSession(ctx, r.Client, sess.Namespace, pr.TargetSessionName)
+	// deterministic Job names.
+	//
+	// The child is read uncached (APIReader, when wired), every pass. Its hold
+	// decides whether the sweep and seed below run, and the sweep strips the
+	// name's slot grants and pin: a cached copy can still show a hold an
+	// earlier pass already released (that pass then failed later and requeued
+	// before the informer saw the release), and sweeping then would strip a
+	// running child of the grants step 6c gave it. A cached miss could likewise
+	// race a session the cache has not seen yet.
+	live := client.Reader(r.Client)
+	if r.APIReader != nil {
+		live = r.APIReader
+	}
+	child, err := findChildSession(ctx, live, sess.Namespace, pr.TargetSessionName)
 	if err != nil {
 		return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: look up child: %w", err)
 	}
+	// A session already under the child's name is resumed only if it is a
+	// fork of this parent. Anything else would have this restart's grants,
+	// supersededBy link and workspace restore pointed at an unrelated session.
+	if child != nil && !isForkOf(child, sess) {
+		return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, child.Spec.ForkedFrom)
+	}
 	if child == nil {
-		// Step 3: copy memory prefix + new inbox turn into the child scope.
-		if err := CopyMemoryPrefix(ctx, r.RestartMemory, parentScope, childScope, effectiveCut, pr.NewUserText, forkModeFor(takeover)); err != nil {
-			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: copy memory: %w", err)
+		// Step 3: create the child, held. A create that finds the name taken
+		// by a session that is not a fork of this parent is refused here,
+		// before anything has been written for it.
+		var created bool
+		child, created, err = ensureChildSession(ctx, r.Client, sess, pr)
+		if errors.Is(err, errRestartTargetHeld) {
+			log.FromContext(ctx).Info("ReconcileRestart: child create collided with an unrelated session",
+				"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+			return r.denyRestart(ctx, sess, spiceboxv1alpha1.ReasonRestartTargetConflict, targetConflictBody)
+		}
+		if err != nil {
+			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: ensure child: %w", err)
+		}
+		// A child this create made is authoritative as returned. One the
+		// create found already there came from a cached read, and is re-read
+		// uncached for the reason above.
+		if !created {
+			if child, err = findChildSession(ctx, live, sess.Namespace, pr.TargetSessionName); err != nil {
+				return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: re-read child: %w", err)
+			}
+			if child == nil {
+				// Deleted since the create found it. Retried: the next pass
+				// sees it absent and creates it again.
+				return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: child %s/%s was deleted during the restart", sess.Namespace, pr.TargetSessionName)
+			}
+			if !isForkOf(child, sess) {
+				return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, child.Spec.ForkedFrom)
+			}
+		}
+	}
+	// Everything from here on confers on the child or links it to this parent:
+	// the seed, the parent's denied list and permissions (step 6), the
+	// workspace restore, and the parent's supersededBy (step 8). It runs only
+	// for a child this parent's restart created, proven by the operator's
+	// durable creator mark (only the operator can write it). spec.forkedFrom,
+	// checked above, is not proof: whoever creates a session writes it.
+	//
+	// A child created before the mark existed has none and is refused too.
+	// The only durable record that could vouch for one is the parent's own
+	// supersededBy, and a parent that has one never gets here (the check after
+	// marker verification clears the marker instead), so an unmarked child
+	// would only ever be one an older operator created during a restart still
+	// in flight at the upgrade (or one created outside the operator). That
+	// restart is refused visibly. The child's name is derived from the message
+	// text, so asking again with the same text finds the same session and is
+	// refused again; only a different message gets a new name, and the person
+	// is told so (unmarkedChildBody).
+	if !spiceboxv1alpha1.CreatedBy(child, restartChildHold(sess)) {
+		heldBy := child.Annotations[spiceboxv1alpha1.AnnotationOperatorCreatedBy]
+		if heldBy == "" {
+			log.FromContext(ctx).Info("ReconcileRestart: the child's name is held by a fork of this session with no operator creator mark; refusing rather than adopting it",
+				"session", sess.Namespace+"/"+sess.Name, "child", pr.TargetSessionName, "forkedFrom", child.Spec.ForkedFrom)
+			return r.denyRestart(ctx, sess, spiceboxv1alpha1.ReasonRestartTargetConflict, unmarkedChildBody)
+		}
+		return r.denyRestartTargetConflict(ctx, sess, pr.TargetSessionName, heldBy)
+	}
+	if spiceboxv1alpha1.HeldBy(child, restartChildHold(sess)) {
+		// Step 4: sweep the target name. A non-takeover child is created with
+		// the AgentSession finalizer pre-stamped (BuildChildSession), so its own
+		// first reconcile skips the admission sweep, as it must, or it would
+		// wipe the grants step 6c copies. But the child's name is a
+		// deterministic hash, not a fresh one: repeating a restart after the
+		// child was deleted reuses it, and a dead predecessor's never-expiring
+		// pin (and live grants) would then sit under the new child unswept.
+		// Sweeping here, after this restart's own create and while the child is
+		// still held, can only ever reach this restart's child: step 6c has not
+		// run yet, and nothing else writes slot tuples for a held session. A
+		// takeover child is not pre-stamped and takes the ordinary admission
+		// sweep instead. Fail closed: an unswept name must not be released.
+		if !takeover {
+			if err := r.sweepStaleSlotTuples(ctx, sess.Namespace, pr.TargetSessionName); err != nil {
+				return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: sweep child name: %w", err)
+			}
 		}
 
-		// Step 4: lineage edges (also child-scope memory — seed before the CR).
+		// Step 5: seed the child's memory: the transcript prefix, the inbox
+		// turn and the plan-gate root, then the lineage edges.
+		if err := CopyMemoryPrefix(ctx, r.RestartMemory, parentScope, childScope, effectiveCut, pr.NewUserText, child.CreationTimestamp.Time, forkModeFor(takeover)); err != nil {
+			if errors.Is(err, errChildScopeHasHistory) {
+				return r.refuseChildWithHistory(ctx, sess, child, err)
+			}
+			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: copy memory: %w", err)
+		}
 		if err := RecordRestartLineage(ctx, r.RestartMemory, parentScope, sess.Name, childScope, pr.TargetSessionName, effectiveCut, lineageReason); err != nil {
 			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: lineage: %w", err)
 		}
 
-		// Step 5: ensure child session exists. Created AFTER its memory is
-		// seeded so a freshly-started runner cannot race the copy above.
-		child, err = EnsureChildSession(ctx, r.Client, sess, pr)
-		if err != nil {
-			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: ensure child: %w", err)
+		// Step 5b: release the child to start. Last, so a hold still present
+		// always means the seed above may be incomplete.
+		if err := releaseOperatorStartHold(ctx, r.Client, child); err != nil {
+			return false, ctrl.Result{}, fmt.Errorf("ReconcileRestart: release child: %w", err)
 		}
 	}
 
@@ -633,6 +1002,13 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 	// through slot_grant->interact, so it must not go live ahead of the
 	// membership (and blocklist) it resolves against.
 	//
+	// The copy survives the child's first reconcile only because
+	// BuildChildSession pre-stamps the AgentSession finalizer on a non-takeover
+	// child: a session whose finalizer is absent at first reconcile gets the
+	// admission sweep on its ns/name, which would delete everything copied
+	// here. Step 4 swept that name instead, right after the child was created
+	// and while it was still held.
+	//
 	// Best-effort: a failure here costs the child a re-approval, so it must not
 	// abort a fork whose memory and participants are already in place.
 	if !takeover && r.SlotGrantCopier != nil {
@@ -644,12 +1020,18 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 			authz.SessionRef{Namespace: sess.Namespace, Name: sess.Name},
 			authz.SessionRef{Namespace: child.Namespace, Name: child.Name},
 			authz.SlotGrantExpiry(time.Now(), sessionExpiration))
-		if cerr != nil {
+		switch {
+		case cerr != nil:
 			log.FromContext(ctx).Info("ReconcileRestart: slot grants not carried to the child; it will re-ask",
 				"session", sess.Namespace+"/"+sess.Name, "child", child.Name, "err", cerr.Error())
-		} else if copied > 0 {
+		case copied.Grants > 0 || copied.Pins > 0 || len(copied.SkippedTypes) > 0:
+			// SkippedTypes is expected on every pass after the first (the child
+			// holds the pin this copy landed earlier), and on any pass after the
+			// child's own runner committed a pin of its own — see
+			// authz.CopySlotGrants for why the child's pin wins.
 			log.FromContext(ctx).Info("ReconcileRestart: carried slot grants to the child",
-				"session", sess.Namespace+"/"+sess.Name, "child", child.Name, "grants", copied)
+				"session", sess.Namespace+"/"+sess.Name, "child", child.Name,
+				"grants", copied.Grants, "pins", copied.Pins, "skippedTypes", copied.SkippedTypes)
 		}
 	}
 
@@ -864,6 +1246,19 @@ func isPermanentSnapshotError(err error) bool {
 // A parent with no plan-gate history produces no root, which is the ordinary
 // case for every session that never enabled the gate.
 func derivePlanGateRoot(ctx context.Context, m memory.Memory, src, dst memory.Scope, mode plangate.ForkMode) error {
+	// Idempotent: the root is stamped with the time it was derived, so a second
+	// derivation is a different record, and plan_gate_audit is append-only. A
+	// child that already holds a forked root (an interrupted seed being
+	// finished) gets no second one.
+	existing, err := plangateaudit.List(ctx, m, dst)
+	if err != nil {
+		return fmt.Errorf("read child plan-gate log: %w", err)
+	}
+	for _, rec := range existing {
+		if rec.Mode == "forked" {
+			return nil
+		}
+	}
 	records, err := plangateaudit.List(ctx, m, src)
 	if err != nil {
 		// Reading the parent's authorization history failed. Refusing the fork

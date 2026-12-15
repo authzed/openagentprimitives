@@ -18,6 +18,25 @@ type Driver interface {
 	Present(ctx context.Context, screenID string, g *huh.Group) error
 }
 
+// MultilineReader is implemented by a Driver that can take an answer spanning
+// several lines, line breaks intact.
+//
+// It is opt-in, and a driver that does not implement it is taken not to. That
+// direction is the safe one: huh's accessible renderer reads a multi-line field
+// as ONE line (its Text field prompts through the same line scanner as its
+// Input), so a driver wrongly assumed capable would store the first line of a
+// private key and report success. The terminal driver is the only one here
+// that implements it.
+type MultilineReader interface {
+	ReadsMultiline() bool
+}
+
+// readsMultiline reports whether d can take a multi-line answer.
+func readsMultiline(d Driver) bool {
+	m, ok := d.(MultilineReader)
+	return ok && m.ReadsMultiline()
+}
+
 // DriverParams is everything driver selection needs.
 type DriverParams struct {
 	// Theme carries the Caps the choice is made from, and styles whichever

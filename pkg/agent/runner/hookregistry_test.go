@@ -37,12 +37,13 @@ func TestBuildPipelineRegistry_MinimalConfig(t *testing.T) {
 	// config. ToolAuthMode defaults to "enforcing" when unset (matches the CRD
 	// default — see (*Loop).toolAuthMode), so tool_call_authz is still active;
 	// scope/leakage need AgentClass/LeakageConfig respectively and are absent
-	// here. Only the unconditional SessionEnd cleanup hook and the
-	// default-enforcing tool_call_authz hook are registered.
+	// here. Only the unconditional SessionEnd cleanup hook, the unconditional
+	// undispatchable_call refusal and the default-enforcing tool_call_authz
+	// hook are registered.
 	l := &Loop{}
 	reg := l.buildPipelineRegistry()
 	assert.Equal(t, []string{"session_cleanup"}, hookNamesAt(reg, pipeline.SessionEnd))
-	assert.Equal(t, []string{"tool_call_authz"}, hookNamesAt(reg, pipeline.PreToolCall))
+	assert.Equal(t, []string{"undispatchable_call", "tool_call_authz"}, hookNamesAt(reg, pipeline.PreToolCall))
 }
 
 func TestBuildPipelineRegistry_FullConfig_OrderPreserved(t *testing.T) {
@@ -58,7 +59,8 @@ func TestBuildPipelineRegistry_FullConfig_OrderPreserved(t *testing.T) {
 	reg := l.buildPipelineRegistry()
 
 	pre := hookNamesAt(reg, pipeline.PreToolCall)
-	// Order: tool_call_authz(20) < scope(30) < info_leak_audience.
+	// Order: undispatchable_call(18) < tool_call_authz(20) < scope(30) <
+	// info_leak_audience.
 	//
 	// info_leak_audience joined PreToolCall with per-datum provenance: a tool
 	// call carries data OUT of the session, and its audience is whoever can
@@ -66,7 +68,7 @@ func TestBuildPipelineRegistry_FullConfig_OrderPreserved(t *testing.T) {
 	// about the egress of a call that authorization or scope has already
 	// refused, and running it earlier would spend a destination lookup on
 	// calls that never happen.
-	assert.Equal(t, []string{"tool_call_authz", "scope", "info_leak_audience"}, pre)
+	assert.Equal(t, []string{"undispatchable_call", "tool_call_authz", "scope", "info_leak_audience"}, pre)
 
 	post := hookNamesAt(reg, pipeline.PostToolCall)
 	// A hook added here must also be CLASSIFIED for the ungated meta path: the

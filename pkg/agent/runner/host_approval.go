@@ -14,6 +14,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -51,6 +52,7 @@ import (
 type pendingApproval struct {
 	kind      string
 	onPublish func(ctx context.Context) error
+	expiresAt *time.Time
 
 	// tool_call fields
 	toolCallPayload *pendingToolCall
@@ -116,7 +118,8 @@ type pendingPlanGate struct {
 	// The fields above stay the ACTIVE phase's, and a no still writes one
 	// denial: refusing refuses the call in front of the human, not two phases
 	// nobody has reached.
-	covered []plangateaudit.Content
+	covered  []plangateaudit.Content
+	consents []json.RawMessage
 }
 
 // pendingContentInspection carries per-request state for a content_inspection
@@ -324,6 +327,11 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 	if h.l.Approval == nil {
 		return false, "", false, fmt.Errorf("host: l.Approval not wired; cannot await decision for request %q", reqID)
 	}
+	if pa.expiresAt != nil {
+		if remaining := time.Until(*pa.expiresAt); remaining < timeout {
+			timeout = remaining
+		}
+	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -377,6 +385,18 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 		// log. Tell it the request expired so it clears that surface instead
 		// of stranding it. Deny-only; a lapsed deadline never approves.
 		h.publishTimeoutApplied(ctx, reqID, pa.kind)
+		// A group goal run ends on an approval nobody answered: no one is
+		// waiting at the other end of a run to unblock it later. Only an ask
+		// that paused the turn counts; a widget's proxy-exec approval is not
+		// the run's own. The loop reports and concludes once this turn's
+		// results are recorded.
+		//
+		// Only the approval's own deadline counts: IsTimeout also matches a
+		// cancelled context, and a cancel, pause or shutdown of the run while
+		// it waited is not a human leaving the ask unanswered.
+		if pausesTurn && groupRunApprovalDeadlineLapsed(ctx, awaitErr) {
+			h.l.noteGroupRunApprovalExpired(reqID, pa.kind)
+		}
 	}
 	// A genuine transport/publish failure inside Await — the executor cannot turn
 	// it into a verdict, so it fails closed as a Halt. A timeout is NOT an error:
@@ -481,12 +501,19 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 	return d.Approved, d.ApproverID, timedOut, nil
 }
 
+// groupRunApprovalDeadlineLapsed reports whether an await ended because the
+// approval's own deadline passed while the run itself was still live: the
+// wait's deadline was exceeded and the caller's context is neither cancelled
+// nor past its own deadline.
+func groupRunApprovalDeadlineLapsed(ctx context.Context, awaitErr error) bool {
+	return errors.Is(awaitErr, context.DeadlineExceeded) && ctx.Err() == nil
+}
+
 // publishTimeoutApplied notifies channelsd that a host-driven approval
-// (tool_call / leakage_share / content_inspection) reached its per-kind deadline
+// (every parking kind in the switch below) reached its per-kind deadline
 // with no decision. It builds the matching "applied" envelope with a
-// deny/timeout outcome and hands it to l.TimeoutAppliedPublish, which fans it to
-// the IN subject (channelsd clears its pending queue + condition) and the OUT
-// subject (the channel sender edits the prompt to "expired"). Deny-only: a
+// deny/timeout outcome and hands it to l.TimeoutAppliedPublish on IN.
+// Channelsd retains the winning outcome before publishing it on OUT. Deny-only: a
 // lapsed deadline never approves. Best-effort — without the publish hook (a
 // kubectl/test session) there is no channel surface to clear, and a build or
 // publish failure is logged, never fatal to the turn.
@@ -498,7 +525,7 @@ func (h *runnerHost) publishTimeoutApplied(ctx context.Context, reqID, kind stri
 		appliedKind channelevents.Kind
 		payload     any
 	)
-	// All three host-driven approval kinds ride the unified Interaction model:
+	// Every host-driven approval kind rides the unified Interaction model:
 	// an expired deadline publishes interaction_applied(expired) so
 	// HandleInteractionApplied clears the durable pending entry and the generic
 	// surface edits the prompt to "expired".
@@ -522,6 +549,13 @@ func (h *runnerHost) publishTimeoutApplied(ctx context.Context, reqID, kind stri
 		// tells it the deadline passed. Deny-only: a lapsed deadline never
 		// commits a preference.
 		category = categories.UserPreferenceConfirm
+	case categories.PlanPhase, categories.PlanAmendment:
+		// Both park (Category.Park) and carry an ExpiresAt, so a lapsed plan
+		// gate strands channelsd's pending queue + AwaitingDecision surface the
+		// same way. That used to be recoverable only by a click on the expired
+		// card, which the outbound relay now never delivers once its deadline
+		// passes in transit. Deny-only: a lapsed deadline never clears a phase.
+		category = kind
 	default:
 		return
 	}
@@ -633,6 +667,7 @@ func (h *runnerHost) buildToolCallPending(ctx context.Context, reqID string, ask
 	// Details: the non-display grant-write inputs the channelsd handler reads
 	// back to write the grant tuple (invariant — resolveToolApprovalDetails
 	// decodes these).
+	occupancy, rebind := h.l.slotOccupancyRebindFor(resourceType)
 	det := channelevents.ToolApprovalDetails{
 		ToolName:        toolName,
 		Permission:      permission,
@@ -641,6 +676,8 @@ func (h *runnerHost) buildToolCallPending(ctx context.Context, reqID string, ask
 		ArgsHash:        argsHash,
 		StateImpact:     stateImpact,
 		NoSlotGrant:     resourceType != "" && !slices.Contains(h.l.PlanGateSlotTypes, resourceType),
+		Occupancy:       occupancy,
+		Rebind:          rebind,
 		ArgsJSON:        extractString(ask.Payload, "args_json"),
 		ToolDescription: extractString(ask.Payload, "tool_description"),
 		Justification:   justification,
@@ -827,6 +864,7 @@ func (h *runnerHost) buildPreconditionWaiverPending(ctx context.Context, reqID s
 	// Details: the grant-write inputs the waiver handler reads back
 	// (resolveToolApprovalDetails decodes these) to bind the slot grant that IS
 	// the waiver. The SAME ToolApprovalDetails shape a tool_call card carries.
+	occupancy, rebind := h.l.slotOccupancyRebindFor(resourceType)
 	det := channelevents.ToolApprovalDetails{
 		ToolName:        toolName,
 		Permission:      permission,
@@ -835,6 +873,8 @@ func (h *runnerHost) buildPreconditionWaiverPending(ctx context.Context, reqID s
 		ArgsHash:        argsHash,
 		StateImpact:     stateImpact,
 		NoSlotGrant:     resourceType != "" && !slices.Contains(h.l.PlanGateSlotTypes, resourceType),
+		Occupancy:       occupancy,
+		Rebind:          rebind,
 		ArgsJSON:        extractString(ask.Payload, "args_json"),
 		ToolDescription: extractString(ask.Payload, "tool_description"),
 	}
@@ -2078,6 +2118,94 @@ func (h *runnerHost) buildPlanGatePending(
 		ExpiresAt:     expiresAtPtr(hostNow().Add(h.l.resolvedApprovalTimeout())),
 		Interruptible: false,
 	}
+	covered := extractCoveredPhases(ask.Payload)
+	var consentRaw []json.RawMessage
+	var approvedPhases map[string]bool
+	if plan, declared := h.l.ActiveFrozenPlan(ctx); declared {
+		state, err := plangate.Fold(plan, h.l.PlanGateRecords())
+		if err != nil {
+			return nil, fmt.Errorf("read existing plan consent authority: %w", err)
+		}
+		approvedPhases = make(map[string]bool)
+		for i := range plan.Phases {
+			approvedPhases[plan.Phases[i].AuthorityKey()] = state.PhaseApproved(i)
+		}
+	}
+	for _, phase := range covered {
+		// A new phase must not re-request an already approved phase's expired
+		// consent. Keep its full authority in the audit coverage, while only
+		// applying child decisions for phases that need this approval.
+		if approvedPhases[phase.PhaseKey] {
+			continue
+		}
+		consentRaw = append(consentRaw, phase.Consents...)
+	}
+	for _, raw := range consentRaw {
+		var child channelevents.InteractionRequestPayload
+		if err := json.Unmarshal(raw, &child); err != nil {
+			return nil, fmt.Errorf("decode plan consent: %w", err)
+		}
+		if child.AgentSessionRef != pl.AgentSessionRef {
+			return nil, fmt.Errorf("plan consent belongs to another session")
+		}
+		pl.Consents = append(pl.Consents, child)
+		if child.ExpiresAt == nil {
+			return nil, fmt.Errorf("plan consent has no expiry")
+		}
+		if child.ExpiresAt.Before(*pl.ExpiresAt) {
+			pl.ExpiresAt = child.ExpiresAt
+		}
+	}
+	if len(pl.Consents) > 0 {
+		noun := "reminder schedule"
+		if len(pl.Consents) != 1 {
+			noun += "s"
+		}
+		pl.Lead = fmt.Sprintf("Approve this plan and %d %s?", len(pl.Consents), noun)
+		pl.Body = "Authorizes the exact requests below. Each future session will ask for a fresh action plan before sending its reminder."
+		owners := make(map[string]bool)
+		for _, child := range pl.Consents {
+			if child.Audience.Requester == nil {
+				return nil, fmt.Errorf("plan consent has no private owner")
+			}
+			owner, err := child.Audience.Requester.Principal().Canonical()
+			if err != nil {
+				return nil, err
+			}
+			owners[owner.String()] = true
+		}
+		if len(owners) != 1 {
+			return nil, fmt.Errorf("plan consents must address the same private owner")
+		}
+		var privateApprovers []channelevents.ExternalIdentity
+		for _, approver := range pl.Audience.Approvers {
+			canonical, err := approver.Principal().Canonical()
+			if err != nil {
+				return nil, err
+			}
+			if owners[canonical.String()] {
+				privateApprovers = append(privateApprovers, approver)
+			}
+		}
+		if len(privateApprovers) == 0 {
+			return nil, fmt.Errorf("private reminder owner cannot approve this plan")
+		}
+		pl.Audience.Approvers = privateApprovers
+		var err error
+		pl.Details, err = json.Marshal(pl.Consents)
+		if err != nil {
+			return nil, err
+		}
+		pl.Fields = append(pl.Fields, channelevents.PlanConsentFields(pl.Consents)...)
+		pl.Excerpt = channelevents.PlanConsentExcerpt(pl.Consents)
+		if h.l.Mem == nil {
+			return nil, fmt.Errorf("plan consent durable details unavailable")
+		}
+		scope := memory.Scope{Kind: "session", ID: sessNS + "/" + sessName}
+		if err := memapproval.RecordRequest(ctx, h.l.Mem, scope, reqID, memapproval.Request{RequestID: reqID, Details: pl.Details}); err != nil {
+			return nil, fmt.Errorf("record plan consent details: %w", err)
+		}
+	}
 	env, eerr := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if eerr != nil {
 		return nil, fmt.Errorf("build %s interaction envelope: %w", category, eerr)
@@ -2085,7 +2213,8 @@ func (h *runnerHost) buildPlanGatePending(
 
 	publish := h.l.InteractionRequestPublish
 	return &pendingApproval{
-		kind: category,
+		kind:      category,
+		expiresAt: pl.ExpiresAt,
 		onPublish: func(c context.Context) error {
 			return publish(c, sessNS, sessName, env)
 		},
@@ -2099,7 +2228,8 @@ func (h *runnerHost) buildPlanGatePending(
 			slotValues: extractStringMap(ask.Payload, "slotValues"),
 			maxCount:   extractInt(ask.Payload, "maxCount"),
 			requires:   extractIntSlice(ask.Payload, "requires"),
-			covered:    extractCoveredPhases(ask.Payload),
+			covered:    covered,
+			consents:   consentRaw,
 		},
 	}, nil
 }
@@ -2198,7 +2328,7 @@ func (h *runnerHost) approverCanDelegateSlots(
 			// This does NOT weaken enforcement downstream: the grant this produces
 			// is still written, still carries a mandatory expiry, is still scoped to
 			// the session, is still revocable, and the tool-call Check still
-			// resolves slot_grant_<perm>->interact + owner against it. The only
+			// resolves slot_grant_<perm> + slot_grant_<perm>->interact + owner against it. The only
 			// dropped step is "did the approver already hold it".
 			out[ref] = permSet(perms)
 			continue
@@ -2340,10 +2470,19 @@ func (h *runnerHost) recordPlanGateDecision(
 	// no multi-select to render, so a channel that can only show approve/deny
 	// still yields a correctly-bounded grant.
 	//
-	// Asked ONCE for the union and intersected per phase. A plan-scoped card
-	// covers several phases that often request the same instance, and asking
-	// SpiceDB per phase would repeat identical lookups while a human waits.
-	delegable, err := h.approverCanDelegateSlots(ctx, unionSlotRefs(pg, h.l.PlanGateSlotStanding, ConstantInstancesOf(h.l.PlanGateSurface)), approver)
+	// A single-occupancy pin moves at most ONCE per approval. A plan-scoped card
+	// covers several phases and stampMovedFrom stamps the SAME move onto every
+	// covered phase that names the moved-to instance; each phase is then bound by
+	// its OWN BindApproved call, each carrying the same PriorID. The FIRST repoints
+	// the pin (repoA->repoB); every later one finds the pin already at the target
+	// and is an idempotent no-op in MovePin, not a drift — so no record's MovedFrom
+	// has to be stripped to keep the move from being re-attempted, and every
+	// covered phase keeps it on its own approved record for the audit trail. (This
+	// used to require clearing MovedFrom off all but the first covered record,
+	// which also erased it from those phases' audit records; MovePin's idempotency
+	// made that band-aid unnecessary.)
+
+	phases, _, err := h.resolveApprovedPhases(ctx, pg, approver)
 	if err != nil {
 		// Fail closed on the GRANT. Reading an undeterminable subset as "they
 		// hold everything" would turn a lookup blip into a grant nobody
@@ -2357,17 +2496,95 @@ func (h *runnerHost) recordPlanGateDecision(
 		// they approve, it fails identically, and they approve again. A silent
 		// loop is worse than a silent error: the system looks like it is working
 		// and the human is the one being made to repeat themselves.
-		h.publishPlanGateApprovalFailed(ctx, err)
+		//
+		// A standing-lookup blip is a recoverable FAULT, not a pin refusal, so the
+		// "fault on our side, try once more" copy is the honest one here.
+		h.publishPlanGateApprovalFailed(ctx, err, discardedApprovalNotice())
 		return
 	}
 
-	for _, rec := range approvedPhaseRecords(pg) {
-		rec.Event = plangateaudit.EventPhaseApproved
-		rec.PlanDigest = pg.planDigest
-		rec.Mode = h.l.PlanGateMode
-		rec.Provenance = "plan_gate:approved"
-		rec.At = time.Now().UTC()
+	for i := range phases {
+		phases[i].rec.Event = plangateaudit.EventPhaseApproved
+		phases[i].rec.PlanDigest = pg.planDigest
+		phases[i].rec.Mode = h.l.PlanGateMode
+		phases[i].rec.Provenance = "plan_gate:approved"
+		phases[i].rec.At = time.Now().UTC()
+	}
 
+	// A plan whose phases MOVE one single-occupancy pin to two different
+	// instances cannot be honored: bound phase by phase, the first move commits
+	// (revoking the prior instance) and the second then fails against the moved
+	// pin. Refuse the whole approval before anything is written or recorded, and
+	// say why — the card will be asked again and conflict again until the plan
+	// changes.
+	if conflict := phaseMoveConflict(phases); conflict != nil {
+		cause := fmt.Errorf("plan moves a single-occupancy slot to more than one instance: %v", conflict)
+		slog.Default().Info("plan_gate: refusing an approval whose phases move one pin to different instances; "+
+			"recording no approval and telling the approver",
+			"session", h.sess.Namespace+"/"+h.sess.Name,
+			"approver", approverIDOf(approver), "phase", pg.phaseIndex, "conflict", conflict)
+		h.publishPlanGateApprovalFailed(ctx, cause, moveConflictNotice(conflict))
+		return
+	}
+
+	var outcome approvalOutcome
+	for _, ph := range phases {
+		// Writes the instance-scoped SpiceDB grant that makes the approved
+		// instance the permitted one (a call against a DIFFERENT instance of
+		// the same type has no grant to succeed on) and records the matching
+		// session_scope entry alongside it — see narrowToApproved's doc comment
+		// for what each half currently does and does not enforce.
+		//
+		// Its error is not lost: a failure before any grant ran is logged
+		// inside, and a per-type failure is carried by outcome and reported to
+		// the approver below. The human's decision is recorded either way.
+		_ = h.narrowToApproved(ctx, ph.rec, ph.bindings, &outcome)
+		h.writePlanGateDecision(ctx, ph.rec)
+	}
+	// ONE notice for the whole approval, true for every type it covered.
+	if n, ok := outcome.notice(); ok {
+		slog.Default().Info("plan_gate: an approved slot bind did not fully apply; telling the approver",
+			"session", h.sess.Namespace+"/"+h.sess.Name,
+			"committed", outcome.typesWith(slotMoveCommitted), "refused", outcome.typesWith(slotRefused),
+			"faulted", outcome.typesWith(slotFault), "err", outcome.cause().Error())
+		h.publishPlanGateApprovalFailed(ctx, outcome.cause(), n)
+	}
+}
+
+// phaseBind is one approved record with the slot bindings its approval writes.
+type phaseBind struct {
+	rec      plangateaudit.Content
+	bindings []authz.SlotBinding
+	// requested and granted are the record's slot requests and the subset the
+	// approver may delegate; equal when the approver holds everything asked.
+	requested, granted []plangateaudit.SlotRef
+}
+
+// resolveApprovedPhases is the delegation half of an approval: which of every
+// covered phase's slot requests this approver may delegate, each record
+// narrowed to that subset, and the bindings each phase's approval writes. The
+// human click path and a standing approval (bindApprovedPhase) both run it, so
+// the two cannot disagree about what one approver's yes grants.
+//
+// Every covered phase's bindings are resolved BEFORE any is written, so the
+// approval can be judged as a whole (conflictingMoveTargets) and its outcome
+// reported once (approvalOutcome) rather than once per phase.
+//
+// An error means the delegable subset could not be established; the caller
+// must grant nothing, because reading an undeterminable subset as "they hold
+// everything" would turn a lookup blip into a grant nobody authorized.
+func (h *runnerHost) resolveApprovedPhases(
+	ctx context.Context, pg *pendingPlanGate, approver identity.Principal,
+) ([]phaseBind, map[plangateaudit.SlotRef]map[string]struct{}, error) {
+	// Asked ONCE for the union and intersected per phase. A plan-scoped card
+	// covers several phases that often request the same instance, and asking
+	// SpiceDB per phase would repeat identical lookups while a human waits.
+	delegable, err := h.approverCanDelegateSlots(ctx, unionSlotRefs(pg, h.l.PlanGateSlotStanding, ConstantInstancesOf(h.l.PlanGateSurface)), approver)
+	if err != nil {
+		return nil, nil, err
+	}
+	var phases []phaseBind
+	for _, rec := range approvedPhaseRecords(pg) {
 		// BOTH spellings narrow together, from ONE filtered list, so they cannot
 		// disagree: Slots is the type spelling every existing reader speaks and
 		// SlotRefs is the instance spelling carry-over reads, and a record that
@@ -2392,21 +2609,81 @@ func (h *runnerHost) recordPlanGateDecision(
 			rec.SlotRefs = granted
 		}
 
-		// Writes the instance-scoped SpiceDB grant that makes the approved
-		// instance the permitted one (a call against a DIFFERENT instance of
-		// the same type has no grant to succeed on) and records the matching
-		// session_scope entry alongside it — see narrowToApproved's doc comment
-		// for what each half currently does and does not enforce. Written per
-		// record, from THIS record's own refs, so it reflects both the
-		// DELEGABLE subset (a request the approver could not speak for is not
-		// bound to, because binding an instance nobody granted would deny the
-		// type outright) and THIS PHASE'S instance — a plan-scoped card can
-		// cover two phases that bind the same resource type to two different
-		// instances (clone from upstream/repo, push to fork/repo), and each
-		// must get its own grant, not just whichever phase raised the card.
-		h.narrowToApproved(ctx, rec, pg, requested, granted, delegable)
-		h.writePlanGateDecision(ctx, rec)
+		// Resolved per record, from THIS record's own refs, so the bindings
+		// reflect both the DELEGABLE subset (a request the approver could not
+		// speak for is not bound to, because binding an instance nobody granted
+		// would deny the type outright) and THIS PHASE'S instance — a plan-scoped
+		// card can cover two phases that bind the same resource type to two
+		// different instances (clone from upstream/repo, push to fork/repo), and
+		// each must get its own grant, not just whichever phase raised the card.
+		phases = append(phases, phaseBind{rec: rec, bindings: h.approvedBindings(rec, pg, requested, granted, delegable), requested: requested, granted: granted})
 	}
+	return phases, delegable, nil
+}
+
+// phaseMoveConflict reports the single-occupancy types the phases move to more
+// than one instance, nil when none (see conflictingMoveTargets).
+func phaseMoveConflict(phases []phaseBind) map[string][]string {
+	all := make([][]authz.SlotBinding, 0, len(phases))
+	for _, ph := range phases {
+		all = append(all, ph.bindings)
+	}
+	return conflictingMoveTargets(all)
+}
+
+// bindApprovedPhase binds the slots of a phase approved WITHOUT a click — a
+// group goal run's phase covered by the goal's standing plan — with approver
+// (the manager who approved that plan) as delegator. rec is the record the
+// plan gate already wrote; nothing is recorded here.
+//
+// It runs the click path's own delegation and bind (resolveApprovedPhases →
+// narrowToApproved → authz.BindApproved), so a standing approval writes
+// exactly what that approver's click on the same phase would. Two things
+// differ, both in the fail-closed direction, because no human is watching:
+//
+//   - The approver's standing is re-asked here even though the goal server
+//     asked it moments ago (defense in depth: the runner's answer is the one
+//     the grant rests on), and it must cover EVERY permission of EVERY slot
+//     the phase names. A click narrows to what the approver holds and lets
+//     the rest escalate; a standing approval that bound less than the plan a
+//     manager approved would be a different approval, so it fails instead.
+//   - Any failure is returned rather than published as a notice; the gate
+//     denies the call on it.
+func (h *runnerHost) bindApprovedPhase(ctx context.Context, rec plangateaudit.Content, approver identity.Principal) error {
+	if h.l == nil || h.l.Mem == nil {
+		return fmt.Errorf("no session memory to bind the approved phase into")
+	}
+	pg := &pendingPlanGate{
+		planDigest: rec.PlanDigest, phaseIndex: phaseIndexOf(rec), phaseKey: rec.PhaseKey,
+		ceiling: rec.Ceiling, handle: rec.Handle, slots: rec.Slots, maxCount: rec.MaxCount,
+		requires: rec.Requires, consents: rec.Consents, covered: []plangateaudit.Content{rec},
+	}
+	phases, delegable, err := h.resolveApprovedPhases(ctx, pg, approver)
+	if err != nil {
+		return fmt.Errorf("could not establish which slots the approver may delegate: %w", err)
+	}
+	for _, ph := range phases {
+		for _, ref := range ph.requested {
+			held := delegable[ref]
+			for _, perm := range slotPermissionCeiling(h.l, ref.Type) {
+				if _, ok := held[perm]; !ok {
+					return fmt.Errorf("the approver can no longer delegate %s on %s", perm, slotRefLabel(ref))
+				}
+			}
+		}
+	}
+	if conflict := phaseMoveConflict(phases); conflict != nil {
+		return fmt.Errorf("plan moves a single-occupancy slot to more than one instance: %v", conflict)
+	}
+	var outcome approvalOutcome
+	for _, ph := range phases {
+		// narrowToApproved returns BindApproved's error itself — a per-type
+		// refusal or fault as well as a failure before any grant ran.
+		if err := h.narrowToApproved(ctx, ph.rec, ph.bindings, &outcome); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // narrowToApproved writes an INSTANCE-SCOPED SpiceDB slot grant for the
@@ -2432,7 +2709,7 @@ func (h *runnerHost) recordPlanGateDecision(
 // narrower and still real: the instance-scoped grant is the thing a
 // different instance has none of.
 //
-// granted is THIS RECORD's own delegable slot requests — the instance each
+// bindings are THIS RECORD's own (approvedBindings) — the instance each
 // covered phase itself named, already filtered by what the approver may
 // speak for. Per record rather than per card because a plan-scoped card
 // covers several phases, and two of them can legitimately bind the SAME
@@ -2441,20 +2718,99 @@ func (h *runnerHost) recordPlanGateDecision(
 // phase raised the card and silently deny the others' already-approved
 // calls.
 //
-// requested is the same record's unfiltered set, carried only so the log
-// below can say what the human's yes was asked to cover against what it
-// actually bought.
-//
 // Best-effort by the same rule as the audit write — losing it must not take
 // down the turn — but never silent: an approval that grants nothing at all
 // is exactly the gap this change exists to close, so both a failure here and
 // a yes that bound nothing have to be findable in the log.
-func (h *runnerHost) narrowToApproved(
-	ctx context.Context, rec plangateaudit.Content, pg *pendingPlanGate, requested, granted []plangateaudit.SlotRef,
+//
+// The per-type outcome is folded into outcome rather than published here: a plan-scoped approval calls this once
+// per covered phase, and the approver gets one notice for the whole approval.
+func (h *runnerHost) narrowToApproved(ctx context.Context, rec plangateaudit.Content, bindings []authz.SlotBinding, outcome *approvalOutcome) error {
+	if h.l.Mem == nil || len(bindings) == 0 {
+		return nil
+	}
+	scp := memory.Scope{Kind: "session", ID: h.l.SessionKey.Namespace + "/" + h.l.SessionKey.Name}
+	sess := authz.SessionRef{Namespace: h.l.SessionKey.Namespace, Name: h.l.SessionKey.Name}
+	// Loop carries no bare SessionExpiration field; the same wall-clock cap the
+	// JIT tool-approval path re-reads off the AgentSession status
+	// (pkg/channels/channelsd/pipeline/tool_approval_interaction.go's sessionExpirationOf)
+	// is already resident here on Budget, loaded once at loop start
+	// (internal/cmd/runner/main.go), so read it from there instead of a second fetch.
+	var sessionExpiration time.Duration
+	if h.l.Budget != nil {
+		sessionExpiration = h.l.Budget.cfg.SessionExpiration.Duration
+	}
+	// bindSlots reads session_scope through l.Mem directly (not over the
+	// bearer-token HTTP path), so it needs the same system approval every
+	// other direct l.Mem call in this file mints — see PlanGateRecords
+	// (pipeline_wiring.go) for the sibling read on the same "plan_gate"
+	// component.
+	writeCtx := memory.WithSystemApproval(ctx, "plan_gate")
+	// logr.FromContextOrDiscard, not logr.Discard: bindSlots' nil-writer branch
+	// returns SUCCESS having granted nothing, and says so only via
+	// logger.Info — discarding it would mean an approval can narrow scope with
+	// no grant written and no trace of why, on top of the error path already
+	// logged below.
+	// EnforcePreconditions, never waived: a plan-phase approval consents to the
+	// phase, not to the risk a slot precondition guards. Each binding carries its
+	// type's compiled Requires (via planGateBindings), so an instance the phase
+	// named whose gate is Refused is dropped here rather than bound — it stays
+	// unbound and escalates to the human waiver card at its next tool call, which
+	// is the one card that asks for risk consent. An instance with no precondition
+	// (the overwhelmingly common phase) binds exactly as it did before.
+	err := authz.BindApproved(writeCtx, h.l.Mem, scp, sess, h.l.SlotBinder, bindings,
+		authz.EnforcePreconditions,
+		authz.SlotGrantExpiry(time.Now(), sessionExpiration), logr.FromContextOrDiscard(ctx), time.Now)
+	if !outcome.record(bindings, err) {
+		// Not a per-type slot outcome: the bind failed before GrantSlots ran.
+		slog.Default().Info("plan_gate: the approval was recorded but did not narrow the session; "+
+			"the approved instance is permitted and others are not excluded",
+			"session", scp.ID, "bindings", len(bindings), "err", err.Error())
+		return err
+	}
+	// Every type that bound — possibly by a MOVE — supersedes any recorded
+	// promotion refusal for it: a refusal that said "pinned to A" must not be
+	// appended to a later denial after an approved A→B move, where it would name
+	// a pin that no longer exists. A type that failed keeps its refusal.
+	h.l.clearSlotPinRefusals(boundResourceTypes(bindings, err))
+	// Mirror what SpiceDB now holds onto status.slotPins — display-only,
+	// best-effort, derived from a ReadPin per involved type rather than from
+	// `bindings` (which BindApproved may have partially dropped, or partially
+	// failed, and a committed move changed the pin even on error); see
+	// mirrorApprovedSlotPins' doc comment.
+	mirrorApprovedSlotPins(ctx, h.l.Status, h.l.SlotBinder, sess, rec, bindings, time.Now())
+	return err
+}
+
+// boundResourceTypes is bindingResourceTypes minus every type err reports a
+// per-type failure for.
+func boundResourceTypes(bindings []authz.SlotBinding, err error) []string {
+	failed := map[string]struct{}{}
+	for _, f := range authz.SlotBindFailures(err) {
+		for _, rt := range f.ResourceTypes {
+			failed[rt] = struct{}{}
+		}
+	}
+	var out []string
+	for _, rt := range bindingResourceTypes(bindings) {
+		if _, ok := failed[rt]; !ok {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+// approvedBindings resolves one covered record into the slot bindings its
+// approval writes: THIS record's delegable refs, each paired with the
+// permissions the approver was verified for and the instance it resolves to.
+// Empty when the approval binds nothing (logged; the phase still runs and each
+// named instance escalates on its own).
+func (h *runnerHost) approvedBindings(
+	rec plangateaudit.Content, pg *pendingPlanGate, requested, granted []plangateaudit.SlotRef,
 	delegable map[plangateaudit.SlotRef]map[string]struct{},
-) {
+) []authz.SlotBinding {
 	if h.l.Mem == nil {
-		return
+		return nil
 	}
 	// The permissions the approver actually holds, keyed by type+id — what
 	// planGateBindings filters each binding against, so a permission the
@@ -2482,7 +2838,7 @@ func (h *runnerHost) narrowToApproved(
 	}
 	bindings := planGateBindings(
 		h.l.PlanGateSurface, pg, rec, granted, declaredPermissions, heldByTypeID, h.l.PlanGateSlotStanding, h.l.PlanGateSlotTransforms,
-		h.planGateSlotPreconditions())
+		h.planGateSlotPreconditions(), h.planGateSlotOccupancy())
 	if len(bindings) == 0 {
 		if len(requested) > 0 {
 			// A human clicked Approve and the session gained no instance. That is
@@ -2497,44 +2853,9 @@ func (h *runnerHost) narrowToApproved(
 				"phase", phaseIndexOf(rec), "phaseKey", rec.PhaseKey,
 				"requested", slotRefLabels(requested), "granted", slotRefLabels(granted))
 		}
-		return
+		return nil
 	}
-	scp := memory.Scope{Kind: "session", ID: h.l.SessionKey.Namespace + "/" + h.l.SessionKey.Name}
-	sess := authz.SessionRef{Namespace: h.l.SessionKey.Namespace, Name: h.l.SessionKey.Name}
-	// Loop carries no bare SessionExpiration field; the same wall-clock cap the
-	// JIT tool-approval path re-reads off the AgentSession status
-	// (pkg/channelsd/pipeline/tool_approval_interaction.go's sessionExpirationOf)
-	// is already resident here on Budget, loaded once at loop start
-	// (cmd/runner/main.go), so read it from there instead of a second fetch.
-	var sessionExpiration time.Duration
-	if h.l.Budget != nil {
-		sessionExpiration = h.l.Budget.cfg.SessionExpiration.Duration
-	}
-	// bindSlots reads session_scope through l.Mem directly (not over the
-	// bearer-token HTTP path), so it needs the same system approval every
-	// other direct l.Mem call in this file mints — see PlanGateRecords
-	// (pipeline_wiring.go) for the sibling read on the same "plan_gate"
-	// component.
-	writeCtx := memory.WithSystemApproval(ctx, "plan_gate")
-	// logr.FromContextOrDiscard, not logr.Discard: bindSlots' nil-writer branch
-	// returns SUCCESS having granted nothing, and says so only via
-	// logger.Info — discarding it would mean an approval can narrow scope with
-	// no grant written and no trace of why, on top of the error path already
-	// logged below.
-	// EnforcePreconditions, never waived: a plan-phase approval consents to the
-	// phase, not to the risk a slot precondition guards. Each binding carries its
-	// type's compiled Requires (via planGateBindings), so an instance the phase
-	// named whose gate is Refused is dropped here rather than bound — it stays
-	// unbound and escalates to the human waiver card at its next tool call, which
-	// is the one card that asks for risk consent. An instance with no precondition
-	// (the overwhelmingly common phase) binds exactly as it did before.
-	if err := authz.BindApproved(writeCtx, h.l.Mem, scp, sess, h.l.SlotBinder, bindings,
-		authz.EnforcePreconditions,
-		authz.SlotGrantExpiry(time.Now(), sessionExpiration), logr.FromContextOrDiscard(ctx), time.Now); err != nil {
-		slog.Default().Info("plan_gate: the approval was recorded but did not narrow the session; "+
-			"the approved instance is permitted and others are not excluded",
-			"session", scp.ID, "bindings", len(bindings), "err", err.Error())
-	}
+	return bindings
 }
 
 // planGateSlotPreconditions returns the compiled precondition set per resource
@@ -2572,6 +2893,69 @@ func (h *runnerHost) planGateSlotPreconditions() map[string][]precondition.Rule 
 	return out
 }
 
+// slotOccupancy is a slot's single-vs-multi commitment paired with its rebind
+// policy — the two GrantSlots' pinning gate reads together. Both empty is the
+// common (single, default-rebind) case and is left out of the by-type map.
+type slotOccupancy struct {
+	Occupancy string
+	Rebind    string
+}
+
+// planGateSlotOccupancy returns the occupancy/rebind pair per resource type the
+// class declares, for planGateBindings to stamp onto every binding it emits so
+// the plan-gate approval's grant is pinned exactly as a non-approval bind of
+// the same slot would be. See Loop.slotOccupancyByType.
+func (h *runnerHost) planGateSlotOccupancy() map[string]slotOccupancy {
+	if h.l == nil {
+		return nil
+	}
+	return h.l.slotOccupancyByType()
+}
+
+// slotOccupancyByType returns the occupancy/rebind pair per resource type the
+// class declares, read straight off the spec slots — the same plain fields
+// slotOccupancyRebindFor reads, so the plan gate and the tool-approval raise
+// path cannot disagree.
+//
+// Deliberately NOT derived through boundEntitySpecsForAutofill: that converter
+// also compiles each slot's preconditions, and a compile failure would empty
+// this map — reading every slot as single with the DEFAULT rebind, which offers
+// and executes a move on a `rebind: never` slot. Occupancy and rebind need no
+// compile, so nothing here can fail open.
+func (l *Loop) slotOccupancyByType() map[string]slotOccupancy {
+	if l == nil || l.AgentClass == nil {
+		return nil
+	}
+	out := map[string]slotOccupancy{}
+	seen := map[string]bool{}
+	for _, s := range l.AgentClass.Spec.GetSlots() {
+		if seen[s.ResourceType] {
+			continue // first declaration answers, as in slotOccupancyRebindFor
+		}
+		seen[s.ResourceType] = true
+		if s.Occupancy != "" || s.Rebind != "" {
+			out[s.ResourceType] = slotOccupancy{Occupancy: s.Occupancy, Rebind: s.Rebind}
+		}
+	}
+	return out
+}
+
+// slotRebindByType projects slotOccupancyByType onto the rebind mode alone, the
+// shape PlanGateDeps.SlotRebind takes.
+func (l *Loop) slotRebindByType() map[string]string {
+	occ := l.slotOccupancyByType()
+	if len(occ) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(occ))
+	for rt, o := range occ {
+		if o.Rebind != "" {
+			out[rt] = o.Rebind
+		}
+	}
+	return out
+}
+
 // approvedPhaseRecords is what a yes writes: one record per covered phase, or
 // the active phase alone when the ask carried no coverage (an older gate, or a
 // card that only ever spoke for one phase).
@@ -2588,6 +2972,7 @@ func approvedPhaseRecords(pg *pendingPlanGate) []plangateaudit.Content {
 		// the approval clears the call in front of it and nothing more.
 		Handle:   pg.handle,
 		Slots:    pg.slots,
+		Consents: pg.consents,
 		MaxCount: pg.maxCount,
 		Requires: pg.requires,
 	}}
@@ -2867,6 +3252,11 @@ func planGateBindings(
 	standing map[string]string,
 	transforms map[string][]string,
 	requires map[string][]precondition.Rule,
+	// occupancy is the per-type single-vs-multi commitment and rebind policy,
+	// stamped onto every emitted binding so the plan-gate grant is pinned the
+	// same way a non-approval bind of the slot would be. A type absent from the
+	// map is single with the default rebind — the fail-closed reading.
+	occupancy map[string]slotOccupancy,
 ) []authz.SlotBinding {
 	// The object id each (type, permission) pair fixes in advance, if any.
 	constants := map[string]string{}
@@ -2881,6 +3271,23 @@ func planGateBindings(
 	for _, r := range granted {
 		if r.ID != "" {
 			declaredIDs[r.Type] = append(declaredIDs[r.Type], r.ID)
+		}
+	}
+
+	// The prior instance a MOVE displaces, keyed by (type, raw moved-to id) —
+	// taken ONLY from the record's MovedFrom, which is what the card showed the
+	// approver, NEVER a live pin read here. A card can sit parked for days; the
+	// human must execute exactly the move they saw, and a pin that drifted
+	// meanwhile makes MovePin's MUST_MATCH fail loudly rather than moving
+	// something unseen. Keyed by (type,id) rather than type alone so a move is
+	// stamped only onto the binding whose instance IS the moved-to one — never a
+	// constant instance of the same type, which this approval did not move.
+	// MovedFrom is already a canonical object id (read from the pin), so
+	// TrustedObjectID is correct: there is no transform to re-apply.
+	priorByTypeID := map[string]authz.ObjectID{}
+	for _, r := range granted {
+		if r.MovedFrom != "" && r.ID != "" {
+			priorByTypeID[r.Type+"\x00"+r.ID] = authz.TrustedObjectID(r.MovedFrom)
 		}
 	}
 
@@ -2956,6 +3363,15 @@ func planGateBindings(
 					// a Refused/Undetermined instance rather than binding it. Empty
 					// requires (the common case) makes that a no-op.
 					RawID: raw, Requires: requires[resourceType],
+					// Occupancy/Rebind travel too, so GrantSlots pins a
+					// single-occupancy type's grant rather than writing it unpinned.
+					Occupancy: occupancy[resourceType].Occupancy,
+					Rebind:    occupancy[resourceType].Rebind,
+					// PriorID, when the card recorded a move for THIS instance,
+					// makes BindApproved repoint the pin off the displaced instance
+					// and revoke its grants. Zero for a first-fill — a record with
+					// no MovedFrom never yields a move, whatever the live pin is.
+					PriorID: priorByTypeID[resourceType+"\x00"+raw],
 				})
 			}
 		}

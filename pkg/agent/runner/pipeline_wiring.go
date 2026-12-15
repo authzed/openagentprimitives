@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	lifecyclecore "github.com/authzed/openagentprimitives/pkg/agent/session/lifecycle"
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/plans"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
@@ -308,6 +309,22 @@ func (l *Loop) permissionForTool(t tool.Tool, argsMap map[string]any) (authz.Per
 	return ResolvePermissionForArgs(t, argsMap)
 }
 
+// refuseUndispatchableCall asks the named tool whether this call can never be
+// dispatched (tool.CallRefuser). A tool that does not implement it, or is not
+// registered, refuses nothing here. The undispatchable_call hook consults it
+// ahead of every gate that would otherwise act on the call.
+func (l *Loop) refuseUndispatchableCall(toolName string, args map[string]any) (string, bool) {
+	t, ok := l.lookupTool(toolName)
+	if !ok {
+		return "", false
+	}
+	r, ok := t.(tool.CallRefuser)
+	if !ok {
+		return "", false
+	}
+	return r.RefuseCall(args)
+}
+
 func (l *Loop) lookupTool(name string) (tool.Tool, bool) {
 	l.toolsMu.RLock()
 	tools := l.Tools // snapshot the slice header under the lock
@@ -386,6 +403,7 @@ func (l *Loop) toolCallAuthzDeps() hooks.ToolCallAuthzDeps {
 			// deny under enforcing.
 			return l.resolveToolPermission(toolName, argsMap)
 		},
+		RefuseCall: l.refuseUndispatchableCall,
 		// BuildInputs MUST set SessionScope = scope.Scope{} (identity — scope
 		// narrowing is the Scope hook's job). Hard-deny enforcement is the Scope
 		// hook's job too (Layer-3 SpiceDB disallow is retired). Spec §8: no
@@ -992,10 +1010,35 @@ func (l *Loop) scopeDeps() hooks.ScopeDeps {
 // naming plural arbitrary-typed resources would let a spec author decide the
 // audience of its own results.
 //
-// Returns nil for every other tool, leaving the single-resource path exactly as
-// it was. record_observation is the one other name it answers, and with the
-// opposite shape — a declared opt-out rather than a declaration; see there.
+// Goal reads declare their durable domain and retained source dependencies.
+// record_observation opts out because it returns the caller's own content.
+// Other tools retain the single-resource path.
 func (l *Loop) memoryPoolReadsDecl(toolName string) *hooks.ToolReadsDecl {
+	if meta.IsGoalTool(toolName) {
+		return &hooks.ToolReadsDecl{ResultResources: func(result string) ([]hooks.ToolReadResource, error) {
+			var response goals.Response
+			if err := json.Unmarshal([]byte(result), &response); err != nil {
+				return nil, err
+			}
+			scope, err := memory.ParseResourceRef(response.Resource)
+			if err != nil {
+				return nil, err
+			}
+			typ, id, ok := memory.ResourceRef(scope)
+			if !ok || typ != meta.GoalResourceType {
+				return nil, hooks.ErrUnattributableResource
+			}
+			resources := []hooks.ToolReadResource{{Type: typ, ID: id, Permission: memory.PermissionViewMemory, Content: result}}
+			for _, source := range response.ReadDependencies() {
+				if strings.TrimSpace(source.ResourceType) == "" || strings.TrimSpace(source.ResourceID) == "" || strings.TrimSpace(source.Permission) == "" {
+					return nil, fmt.Errorf("goal response has incomplete source authority: %w", hooks.ErrUnattributableResource)
+				}
+				resources = append(resources, hooks.ToolReadResource{Type: source.ResourceType, ID: source.ResourceID, Permission: source.Permission, Content: result})
+			}
+			return resources, nil
+		}}
+	}
+
 	if toolName == meta.RecordObservationToolName {
 		// The declared OPT-OUT, in the same shape the CRD's NoTaint takes
 		// (infoleakread.go's "NoTaint equivalent"): a decl carrying only
@@ -1049,20 +1092,12 @@ func (l *Loop) memoryPoolReadsDecl(toolName string) *hooks.ToolReadsDecl {
 	}
 }
 
-// memoryPoolWritesDecl declares that the observation-recording tool writes
-// into the pool named by its `resource` argument.
-//
-// Built-in only, and for a stronger reason than the read declaration's. A CRD
-// field naming a tool's write destination would let a spec author decide where
-// the session's data LANDS — not merely what a result's audience is — and the
-// audience gate would then compare the session's reads against whatever pool
-// that author pointed at. Naming the argument in code keeps the destination a
-// property of the tool.
-//
-// Returns nil for every other tool, which is what leaves the PreToolCall
-// pool-write gate inert for everything but this one.
+// memoryPoolWritesDecl declares the destination resource for observation and
+// goal mutations. Keeping this built-in prevents tool authors from changing the
+// audience gate by declaring their own destination argument. Other tools return
+// nil and retain their existing write-gate behavior.
 func (l *Loop) memoryPoolWritesDecl(toolName string) *hooks.ToolWritesDecl {
-	if toolName != meta.RecordObservationToolName {
+	if toolName != meta.RecordObservationToolName && !meta.IsGoalWrite(toolName) {
 		return nil
 	}
 	return &hooks.ToolWritesDecl{DestinationArg: "resource"}
@@ -1611,6 +1646,21 @@ func (l *Loop) FreezeAndRecordPhases(ctx context.Context, authored []plangate.Au
 		}
 	}
 
+	// A group goal's run holds one instance of each slot type, as every
+	// session does, and is held to a standing plan that names at most one. A
+	// run plan naming two could be approved and then fail at its first bind,
+	// so it is refused here, before it governs anything — with the reason the
+	// agent needs to re-plan.
+	if l.GroupGoalRun {
+		if conflicts := plangate.SlotInstanceConflicts(frozen); len(conflicts) > 0 {
+			details := make([]string, 0, len(conflicts))
+			for _, c := range conflicts {
+				details = append(details, c.RefusalText())
+			}
+			return notices, fmt.Errorf("%s", strings.Join(details, " "))
+		}
+	}
+
 	impact := map[permsurface.Handle]authz.StateImpact{}
 	for _, d := range l.PlanGateSurface {
 		impact[d.Handle] = d.StateImpact
@@ -1675,7 +1725,8 @@ func (l *Loop) FreezeAndRecordPhases(ctx context.Context, authored []plangate.Au
 			// Guessing "already granted" would auto-approve a phase whose
 			// approval mints a grant nobody was asked about; guessing "not
 			// granted" costs one avoidable click. Take the click.
-			UngrantedSlots: len(ph.Slots),
+			UngrantedSlots:  len(ph.Slots),
+			PendingConsents: len(ph.Consents),
 		})
 
 		declared := authority

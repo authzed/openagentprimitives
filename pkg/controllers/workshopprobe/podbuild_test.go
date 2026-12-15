@@ -1,6 +1,7 @@
 package workshopprobe
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,9 +9,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
 	v1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 )
 
 func TestBuildProbePod_IsHardened(t *testing.T) {
@@ -60,6 +63,62 @@ func TestBuildProbePod_IsHardened(t *testing.T) {
 			require.Len(t, pod.OwnerReferences, 1)
 			assert.Equal(t, "WorkshopProbe", pod.OwnerReferences[0].Kind)
 			assert.Equal(t, ptr.To(true), pod.OwnerReferences[0].Controller)
+		})
+	}
+}
+
+// "<probe>-probe" is the pod's name, and a hostname is one DNS label of at
+// most 63 bytes: left unset past that, the kubelet truncates the name into it.
+func TestBuildProbePod_HostnameFitsADNSLabel(t *testing.T) {
+	const suffixLen = len("-probe")
+	fits := strings.Repeat("a", validation.DNS1123LabelMaxLength-suffixLen)
+	cases := []struct {
+		name      string
+		probeName string
+		wantSet   bool
+	}{
+		{name: "short name: hostname left to the kubelet", probeName: "p1"},
+		{name: "pod name of exactly 63 bytes: hostname left to the kubelet", probeName: fits},
+		{name: "pod name of 64 bytes: explicit hostname that fits", probeName: fits + "b", wantSet: true},
+		{
+			name:      "name at the label limit: explicit hostname that fits",
+			probeName: strings.Repeat("a", validation.LabelValueMaxLength), wantSet: true,
+		},
+		{
+			name:      "name past the label limit: explicit hostname, and labels that are still valid",
+			probeName: strings.Repeat("a", validation.LabelValueMaxLength+1), wantSet: true,
+		},
+		{
+			name:      "long dotted name: explicit hostname, and labels that are still valid",
+			probeName: "team.fixture." + strings.Repeat("a", 120), wantSet: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wp := &v1alpha1.WorkshopProbe{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.probeName, Namespace: "ws-abc123def456", UID: "u1"},
+				Spec:       v1alpha1.WorkshopProbeSpec{Image: "ghcr.io/demo/mcp:v1"},
+			}
+			pod, err := BuildProbePod(wp, "spicebox-system")
+			require.NoError(t, err)
+
+			assert.Equal(t, podspec.HostnameFor(pod.Name), pod.Spec.Hostname,
+				"the hostname must be derived from the pod's own name")
+			for k, v := range pod.Labels {
+				assert.Empty(t, validation.IsValidLabelValue(v), "label %s=%q must be a valid label value", k, v)
+			}
+			assert.Equal(t, pod.Labels[labelWorkshopProbe],
+				BuildProbeNetworkPolicy(wp, "spicebox-system").Spec.PodSelector.MatchLabels[labelWorkshopProbe],
+				"the probe's NetworkPolicy must select the value the pod is actually labelled with")
+			if !tc.wantSet {
+				assert.Empty(t, pod.Spec.Hostname)
+				assert.NotContains(t, pod.Labels, v1alpha1.LabelPodHostname)
+				assert.NotContains(t, pod.Annotations, v1alpha1.AnnotationPodHostnameSource)
+				return
+			}
+			assert.Empty(t, validation.IsDNS1123Label(pod.Spec.Hostname))
+			assert.Equal(t, pod.Spec.Hostname, pod.Labels[v1alpha1.LabelPodHostname])
+			assert.Equal(t, pod.Name, pod.Annotations[v1alpha1.AnnotationPodHostnameSource])
 		})
 	}
 }

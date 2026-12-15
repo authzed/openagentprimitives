@@ -23,7 +23,9 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/pinning"
 	imagepin "github.com/authzed/openagentprimitives/pkg/authz/pinning/kinds/image"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
+	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 const (
@@ -439,7 +441,7 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 		})
 	}
 	ttl := probeTimeoutSeconds(cr)
-	return &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: cr.Namespace,
@@ -451,7 +453,7 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 				Controller:         pointerTrue(),
 				BlockOwnerDeletion: pointerTrue(),
 			}},
-			Labels: map[string]string{probePodLabelKey: cr.Name},
+			Labels: map[string]string{probePodLabelKey: boundedname.LabelValue(cr.Name)},
 		},
 		Spec: corev1.PodSpec{
 			RestartPolicy:         corev1.RestartPolicyNever,
@@ -460,6 +462,12 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 			ActiveDeadlineSeconds: &ttl,
 		},
 	}
+	// "probe-<toolbox>-<timestamp>" passes 63 bytes for a SidecarToolbox named
+	// with 42 or more, and the kubelet would then truncate the name into the
+	// hostname the probed image boots under: the same image that, as a
+	// session's sidecar, gets a bounded one.
+	podspec.ApplyHostname(pod)
+	return pod
 }
 
 // probeURL builds the tools/list target for a Ready probe Pod at podIP.
@@ -490,10 +498,12 @@ func sortNames(in []string) []string {
 	return out
 }
 
-// probePodLabelKey is the probe pod's one selector label (value = the CR
-// name), stamped by buildProbePod since the egress-external work: the
-// operator's own egress allowlist already matches it by KEY to dial probe
-// pods on :8080 (config/networkpolicy/egress-external.yaml, guarded by
+// probePodLabelKey is the probe pod's one selector label (value =
+// boundedname.LabelValue of the CR name: the name itself when it fits a label
+// value, a shortened form of it when it does not), stamped by buildProbePod
+// since the egress-external work: the operator's own egress allowlist already
+// matches it by KEY to dial probe pods on :8080
+// (config/networkpolicy/egress-external.yaml, guarded by
 // TestNetworkPolicyAllowsOperatorToReachSidecarProbe). That was HALF the data
 // path. Under a namespace default-deny floor (agentprimitives-system ships
 // one) the probe pod's INGRESS is also denied, and nothing admitted it — the
@@ -540,7 +550,7 @@ func buildProbeNetworkPolicy(cr *spiceboxv1alpha1.SidecarToolbox, operatorNamesp
 			}},
 		},
 		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{probePodLabelKey: cr.Name}},
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{probePodLabelKey: boundedname.LabelValue(cr.Name)}},
 			// Ingress-only ON PURPOSE: this policy must not change what a
 			// probed image may dial out; egress posture stays whatever the
 			// namespace already enforces.

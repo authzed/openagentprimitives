@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -100,11 +101,83 @@ func (*updatePlanTool) Description() string {
 		"Every permission needs a `why`; it is shown to the approver verbatim as your justification. " +
 		"A phase runs ONCE by default: set `max` only when a step genuinely repeats, and say why in `max.why`. " +
 		"Use `requires` when a phase must not start before another has run. Set each item's `phase` to group it " +
-		"under the stage it belongs to."
+		"under the stage it belongs to. For an existing active goal, attach `reminders` to its phase " +
+		"using the request_goal_execution argument shape (resource, id, revision, requestID, terms). " +
+		"The plan approval authorizes those exact bounded reminders; do not also call request_goal_execution. " +
+		"Use stable requestIDs on repeated full-plan updates. Each future session still requires its own fresh action plan."
 }
 
+// authoredPhaseItemSchema is the JSON schema of one authored phase: update_plan's
+// phases[] items, and request_goal_execution's terms.standingPlan items for a
+// group goal's standing plan. One literal, so the two shapes cannot drift.
+const authoredPhaseItemSchema = `{
+	"type":"object",
+	"additionalProperties":false,
+	"properties":{
+		"id":{"type":"string","minLength":1,"maxLength":64},
+		"label":{"type":"string","minLength":1,"maxLength":200},
+		"why":{"type":"string","minLength":1,"maxLength":300},
+		"requires":{
+			"type":"array",
+			"items":{
+				"type":"object",
+				"additionalProperties":false,
+				"properties":{
+					"phase":{"type":"string","minLength":1,"maxLength":64},
+					"why":{"type":"string","minLength":1,"maxLength":300}
+				},
+				"required":["phase","why"]
+			}
+		},
+		"max":{
+			"type":"object",
+			"additionalProperties":false,
+			"properties":{
+				"count":{"type":"integer","minimum":1},
+				"why":{"type":"string","minLength":1,"maxLength":300}
+			},
+			"required":["count","why"]
+		},
+		"budget":{
+			"type":"object",
+			"additionalProperties":false,
+			"properties":{
+				"calls":{"type":"integer","minimum":1},
+				"why":{"type":"string","minLength":1,"maxLength":300}
+			},
+			"required":["calls","why"]
+		},
+		"permissions":{
+			"type":"array",
+			"items":{
+				"type":"object",
+				"additionalProperties":false,
+				"properties":{
+					"handle":{"type":"string","maxLength":200,"pattern":"^(perm:[a-z][a-z0-9_]*:[a-z][a-z0-9_/]*|tool:[a-zA-Z0-9_-]{1,64})$","description":"A permission handle from this session's permission surface — NOT a tool name. Either \"perm:<permission>:<resourceType>\" (e.g. perm:read:github_repo) or \"tool:<toolName>\" (e.g. tool:apply_workspace). A handle that is not on the surface is dropped, narrowing this phase; the result says which and lists what is declarable. Tools that are stateless or passthrough carry no authorization and have no handle."},
+					"why":{"type":"string","minLength":1,"maxLength":300,"description":"Why this phase needs this capability. A person reads it on the approval card, quoted and attributed to you. It is your claim, not a system statement — the card describes what is actually being granted separately, so justify the need rather than restating the permission."}
+				},
+				"required":["handle","why"]
+			}
+		},
+		"slots":{
+			"type":"array",
+			"items":{
+				"type":"object",
+				"additionalProperties":false,
+				"properties":{
+					"type":{"type":"string","minLength":1,"maxLength":128},
+					"id":{"type":"string","maxLength":512,"description":"The SPECIFIC resource this phase will act on, when you already know it \u2014 the repository, the issue, the record. Supply it whenever you can: naming it lets the user approve this phase now, and the work then runs without interrupting them again. Omit it only when you genuinely cannot know the target until you have looked; the phase is then marked as needing a second approval later."},
+					"why":{"type":"string","minLength":1,"maxLength":300,"description":"Why this phase needs THIS resource. A person reads it on the approval card, quoted and attributed to you, next to the resource itself \u2014 so write the sentence that answers \"why does it want that one?\". It is your claim, not a system statement: it cannot widen what you are asking for, and what is being granted is described separately."}
+				},
+				"required":["type","why"]
+			}
+		}
+	},
+	"required":["id","label","why"]
+}`
+
 func (*updatePlanTool) InputSchema() json.RawMessage {
-	return json.RawMessage(`{
+	schema := json.RawMessage(`{
 		"type":"object",
 		"additionalProperties":false,
 		"properties":{
@@ -126,77 +199,31 @@ func (*updatePlanTool) InputSchema() json.RawMessage {
 			},
 			"phases":{
 				"type":"array",
-				"items":{
-					"type":"object",
-					"additionalProperties":false,
-					"properties":{
-						"id":{"type":"string","minLength":1,"maxLength":64},
-						"label":{"type":"string","minLength":1,"maxLength":200},
-						"why":{"type":"string","minLength":1,"maxLength":300},
-						"requires":{
-							"type":"array",
-							"items":{
-								"type":"object",
-								"additionalProperties":false,
-								"properties":{
-									"phase":{"type":"string","minLength":1,"maxLength":64},
-									"why":{"type":"string","minLength":1,"maxLength":300}
-								},
-								"required":["phase","why"]
-							}
-						},
-						"max":{
-							"type":"object",
-							"additionalProperties":false,
-							"properties":{
-								"count":{"type":"integer","minimum":1},
-								"why":{"type":"string","minLength":1,"maxLength":300}
-							},
-							"required":["count","why"]
-						},
-						"budget":{
-							"type":"object",
-							"additionalProperties":false,
-							"properties":{
-								"calls":{"type":"integer","minimum":1},
-								"why":{"type":"string","minLength":1,"maxLength":300}
-							},
-							"required":["calls","why"]
-						},
-						"permissions":{
-							"type":"array",
-							"items":{
-								"type":"object",
-								"additionalProperties":false,
-								"properties":{
-									"handle":{"type":"string","maxLength":200,"pattern":"^(perm:[a-z][a-z0-9_]*:[a-z][a-z0-9_/]*|tool:[a-zA-Z0-9_-]{1,64})$","description":"A permission handle from this session's permission surface — NOT a tool name. Either \"perm:<permission>:<resourceType>\" (e.g. perm:read:github_repo) or \"tool:<toolName>\" (e.g. tool:apply_workspace). A handle that is not on the surface is dropped, narrowing this phase; the result says which and lists what is declarable. Tools that are stateless or passthrough carry no authorization and have no handle."},
-									"why":{"type":"string","minLength":1,"maxLength":300,"description":"Why this phase needs this capability. A person reads it on the approval card, quoted and attributed to you. It is your claim, not a system statement — the card describes what is actually being granted separately, so justify the need rather than restating the permission."}
-								},
-								"required":["handle","why"]
-							}
-						},
-						"slots":{
-							"type":"array",
-							"items":{
-								"type":"object",
-								"additionalProperties":false,
-								"properties":{
-									"type":{"type":"string","minLength":1,"maxLength":128},
-									"id":{"type":"string","maxLength":512,"description":"The SPECIFIC resource this phase will act on, when you already know it \u2014 the repository, the issue, the record. Supply it whenever you can: naming it lets the user approve this phase now, and the work then runs without interrupting them again. Omit it only when you genuinely cannot know the target until you have looked; the phase is then marked as needing a second approval later."},
-									"why":{"type":"string","minLength":1,"maxLength":300,"description":"Why this phase needs THIS resource. A person reads it on the approval card, quoted and attributed to you, next to the resource itself \u2014 so write the sentence that answers \"why does it want that one?\". It is your claim, not a system statement: it cannot widen what you are asking for, and what is being granted is described separately."}
-								},
-								"required":["type","why"]
-							}
-						}
-					},
-					"required":["id","label","why"]
-				}
+				"items":` + authoredPhaseItemSchema + `
 			},
 			"parent_plan":{"type":"string","maxLength":64},
 			"parent_item":{"type":"string","maxLength":64}
 		},
 		"required":["name","items"]
 	}`)
+	var parsed map[string]any
+	if err := json.Unmarshal(schema, &parsed); err != nil {
+		panic(err)
+	}
+	var reminder map[string]any
+	if err := json.Unmarshal((&goalTool{op: "request_execution"}).InputSchema(), &reminder); err != nil {
+		panic(err)
+	}
+	props := parsed["properties"].(map[string]any)
+	phaseProps := props["phases"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+	phaseProps["reminders"] = map[string]any{"type": "array", "maxItems": 8, "items": reminder}
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(parsed); err != nil {
+		panic(err)
+	}
+	return encoded.Bytes()
 }
 
 // Plan-shape limits. Deliberately expansive: they exist to stop a runaway or
@@ -236,6 +263,7 @@ type updatePlanArgPhase struct {
 	Budget      *updatePlanArgBudget    `json:"budget,omitempty"`
 	Permissions []updatePlanArgPerm     `json:"permissions,omitempty"`
 	Slots       []updatePlanArgSlot     `json:"slots,omitempty"`
+	Reminders   []plans.ReminderRequest `json:"reminders,omitempty"`
 }
 
 type updatePlanArgRequires struct {
@@ -299,6 +327,9 @@ func validatePhases(phases []updatePlanArgPhase) error {
 			return fmt.Errorf("phase %q declares %d permissions, over the maxPermissionsPerPhase limit of %d; re-plan with fewer",
 				p.ID, len(p.Permissions), defaultMaxPermsPerPhase)
 		}
+		if len(p.Reminders) > 8 {
+			return fmt.Errorf("phase %q has too many reminders (maximum 8)", p.ID)
+		}
 		if len(p.Slots) > defaultMaxSlotsPerPhase {
 			return fmt.Errorf("phase %q declares %d slots, over the maxSlotsPerPhase limit of %d; re-plan with fewer",
 				p.ID, len(p.Slots), defaultMaxSlotsPerPhase)
@@ -340,7 +371,7 @@ func toPlanPhases(in []updatePlanArgPhase) []plans.Phase {
 	}
 	out := make([]plans.Phase, 0, len(in))
 	for _, p := range in {
-		ph := plans.Phase{ID: p.ID, Label: p.Label, Why: p.Why}
+		ph := plans.Phase{ID: p.ID, Label: p.Label, Why: p.Why, Reminders: p.Reminders}
 		for _, r := range p.Requires {
 			ph.Requires = append(ph.Requires, plans.PhaseRequirement{Phase: r.Phase, Why: r.Why})
 		}
@@ -389,6 +420,11 @@ func (t *updatePlanTool) Execute(ctx context.Context, raw json.RawMessage, sess 
 		})
 	}
 
+	for _, phase := range a.Phases {
+		if len(phase.Reminders) > 0 && t.cfg.OnPhasesDeclared == nil {
+			return tool.Result{Content: "update_plan: reminders require an enforcing plan approval gate", IsError: true, Trusted: true}, nil
+		}
+	}
 	store := plans.From(sess)
 	res, err := store.Update(ctx, a.Name, plans.ParentRef{Plan: a.ParentPlan, Item: a.ParentItem},
 		plans.Content{Items: items, Phases: toPlanPhases(a.Phases)})

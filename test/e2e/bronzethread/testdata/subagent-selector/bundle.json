@@ -1,0 +1,151 @@
+{
+  "name": "subagent-selector",
+  "description": "demo-front names no subagents and reaches its children only through spec.subagentSelector. Its system prompt must list the labelled classes with their descriptions and leave out the unlabelled one. Delegation to the labelled demo-coder must reach the model as a real, non-error result. Delegation to the labelled demo-restricted makes it a roster member, but the child's own start gate must still refuse, because the child inherits the person who tagged the front door and that person is not on its list. Delegation to the unlabelled demo-private must be refused before any child exists, naming the selector.",
+  "agentDir": "testdata/agent-subagent-selector",
+  "agentClass": "demo-front",
+  "defaultUser": "user@example.com",
+  "userTurns": [
+    "have the coder fix the failing test",
+    "now try the restricted agent and then the private one"
+  ],
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "coder",
+        "toolOffered": "delegate"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "delegate",
+            "args": {
+              "agent": "demo-coder",
+              "task": "fix the failing test"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "userTextContains": "fix the failing test"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "return_result",
+            "args": {
+              "result": "Fixed the failing test."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "delegate",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "Fixed the failing test."
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "respond_to_user",
+            "args": {
+              "text": "The coder fixed it."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "await_user_message",
+            "args": {}
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "userTextContains": "restricted"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "delegate",
+            "args": {
+              "agent": "demo-restricted",
+              "task": "say hello"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "delegate",
+        "lastToolResultIsError": true,
+        "lastToolResultContains": "NotAnAllowedStarter"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "delegate",
+            "args": {
+              "agent": "demo-private",
+              "task": "say hello"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "delegate",
+        "lastToolResultIsError": true,
+        "lastToolResultContains": "does not match its subagent selector"
+      },
+      "reply": [
+        {
+          "text": "The restricted agent won't run for you, and the private one isn't one I can reach."
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "done"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "systemPromptContains": [
+      "## Agents you can delegate to",
+      "- `demo-coder` (DemoCoder): Fixes failing tests. — modes: single_turn",
+      "- `demo-restricted` (DemoRestricted): Runs only for its listed starters."
+    ],
+    "systemPromptNotContains": [
+      "demo-private"
+    ],
+    "agentReplyContains": [
+      "The coder fixed it.",
+      "won't run for you",
+      "isn't one I can reach"
+    ]
+  }
+}

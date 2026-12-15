@@ -115,15 +115,14 @@ type Payload struct {
 	// points at (Purpose == PurposeArtifactView). webd resolves the
 	// artifact's SpiceDB `view` permission for the visitor.
 	ArtifactID string `json:"artifactId,omitempty"`
-	// BackLink is an optional, opaque URL the consuming web UI renders as a
-	// "back to origin" link (e.g. a Slack thread permalink for artifact_view
-	// links). Empty when the minting channel kind has no permalink concept.
-	// Tamper-proof (it rides inside the signed body) but not confidential.
-	BackLink string `json:"backLink,omitempty"`
 	// AgentIdentityRef is "<workshopNamespace>/<agentIdentityName>" — the
 	// AgentIdentity in the workshop namespace W whose credential a
 	// PurposeWorkshopCredential link connects. Empty for every other purpose.
 	AgentIdentityRef string `json:"agentIdentityRef,omitempty"`
+	// OAuthClient is the JSON-encoded {client_name, redirect_uris}
+	// registration a PurposeOAuthClient client_id carries. Empty for every
+	// other purpose.
+	OAuthClient string `json:"oauthClient,omitempty"`
 	// IssuedAt ("iat") is the Unix-epoch second the link was minted.
 	// Auto-populated by Mint. Verify rejects values more than the
 	// configured clock skew in the future — a defense against tampered
@@ -250,6 +249,16 @@ const (
 	// can tell "first-time connect" from "replacing a credential a human was
 	// asked to fix" without inspecting RequiredCredentials.
 	PurposeCredentialUpdate = "credential_update"
+	// PurposeOAuthClient marks a STATELESS OAuth 2.0 client_id: identityd's
+	// POST /oauth/register (RFC 7591 Dynamic Client Registration) mints one of
+	// these instead of writing to a store, so the registration itself —
+	// {client_name, redirect_uris}, JSON-encoded into OAuthClient — survives an
+	// identityd restart or a different replica verifying it, with no shared
+	// state at all. 2-year expiry (see oauthClientIDTTL in
+	// pkg/platform/identityd/handlers_oauthas.go): long enough that a
+	// registered local tool keeps working across routine signer-key
+	// rotations' overlap window, but not eternal.
+	PurposeOAuthClient = "oauth_client"
 	// PurposeWorkshopCredential marks a deep-link that connects a bot
 	// credential for an AgentIdentity living in a workshop namespace W. It
 	// reuses SessionRef for the builder session ("<B>/<X>") that requested

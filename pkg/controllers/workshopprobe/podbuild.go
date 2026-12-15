@@ -27,6 +27,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
+	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
 )
 
 const (
@@ -117,7 +118,10 @@ func probeOwnerRef(wp *spiceboxv1alpha1.WorkshopProbe) metav1.OwnerReference {
 func probeSelectorLabels(wp *spiceboxv1alpha1.WorkshopProbe) map[string]string {
 	return map[string]string{
 		"app.kubernetes.io/name": probeAppLabel,
-		labelWorkshopProbe:       wp.Name,
+		// The probe's name when it fits a label value, its shortened form
+		// otherwise. The pod and the NetworkPolicy that selects it both take
+		// their labels from here, so the two always agree.
+		labelWorkshopProbe: boundedname.LabelValue(wp.Name),
 	}
 }
 
@@ -206,7 +210,7 @@ func BuildProbePod(wp *spiceboxv1alpha1.WorkshopProbe, operatorNamespace string)
 		deadline = defaultProbeTimeoutSeconds
 	}
 
-	return &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            ProbePodName(wp),
 			Namespace:       wp.Namespace,
@@ -225,7 +229,12 @@ func BuildProbePod(wp *spiceboxv1alpha1.WorkshopProbe, operatorNamespace string)
 			// pull path. A private image simply fails to pull — surfaced as a
 			// pod failure, not a leaked credential.
 		},
-	}, nil
+	}
+	// "<probe>-probe" passes 63 bytes for a WorkshopProbe named with 58 or
+	// more, and the kubelet would then truncate the name into the hostname the
+	// probed image boots under.
+	podspec.ApplyHostname(pod)
+	return pod, nil
 }
 
 // controlPlanePeer selects one control-plane workload in the operator
@@ -259,7 +268,7 @@ func BuildProbeNetworkPolicy(wp *spiceboxv1alpha1.WorkshopProbe, operatorNamespa
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            ProbeNetworkPolicyName(wp),
 			Namespace:       wp.Namespace,
-			Labels:          map[string]string{labelWorkshopProbe: wp.Name},
+			Labels:          map[string]string{labelWorkshopProbe: boundedname.LabelValue(wp.Name)},
 			OwnerReferences: []metav1.OwnerReference{probeOwnerRef(wp)},
 		},
 		Spec: networkingv1.NetworkPolicySpec{

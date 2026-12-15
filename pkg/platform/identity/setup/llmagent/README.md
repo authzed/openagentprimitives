@@ -25,6 +25,9 @@ allowlisted shell command, ask the user, and finally store the credential.
 - **Storing still goes through the setup engine's single chokepoint.** The agent
   does not write Secrets; `store_credential` calls into `builtins`' store seam,
   which verifies before persisting.
+- **`Run` reports a missing LLM provider as `ErrNoLLMProvider`**, before
+  anything is asked, opened, or spent. The engine matches it to ask for a pasted
+  value directly instead; no other failure may be answered that way.
 - **The loop is budgeted.** `MaxTurns` is a `var` purely so tests can force
   budget exhaustion — do not raise it to work around a flow that will not
   converge.

@@ -99,6 +99,18 @@ func TestSchemaHasCriticalDefinitions(t *testing.T) {
 		"definition workshop {",
 		"permission build = session",
 		"permission close = starter + platform->can_admin",
+		// Group goals: a manager who leaves the group stops managing (the
+		// intersection), and platform admins are the standing fallback when no
+		// manager is left (class_admin). Managers are per goal. Drop any arm
+		// and it still compiles.
+		"definition agent_goal_domain {",
+		"permission class_admin = class->administer",
+		"permission manage = (owner + class_admin) - denied",
+		"permission view_memory = (owner + member_group + class_admin) - denied",
+		"definition agent_goal {",
+		"permission manage = ((manager & domain->member_group) + domain->class_admin) - domain->denied",
+		"permission administer = platform->can_admin",
+		"permission execute_group = domain_approved & domain",
 	} {
 		require.Contains(t, authzschema.Schema, want, "canonical schema missing %q", want)
 	}
@@ -134,7 +146,10 @@ func TestSchema_DeclaresTheAgentSentinel(t *testing.T) {
 // union — append or replace — fails loudly.
 func TestAgentSessionInteractSubjectsAreClosed(t *testing.T) {
 	requireExactRelationLine(t, authzschema.Schema, "relation started_by: user")
-	requireExactRelationLine(t, authzschema.Schema, "relation participant: user | group#member | agentclass#starter")
+	// agent_goal#manage (a group goal's run session) keeps the set closed:
+	// every arm of manage bottoms out in user or group#member (manager,
+	// member_group, and class_admin -> platform#admin), none in service.
+	requireExactRelationLine(t, authzschema.Schema, "relation participant: user | group#member | agentclass#starter | agent_goal#manage")
 }
 
 // TestAgentClassInteractorRelationAndPersonalizePermission pins the
@@ -144,6 +159,43 @@ func TestAgentSessionInteractSubjectsAreClosed(t *testing.T) {
 func TestAgentClassInteractorRelationAndPersonalizePermission(t *testing.T) {
 	assert.Contains(t, authzschema.Schema, "relation interactor: user")
 	assert.Contains(t, authzschema.Schema, "permission can_personalize = interactor")
+}
+
+// TestAccessTokenDefinition pins the accesstoken definition and platform
+// token permissions required by the OAuth access-token flow. The accesstoken
+// definition mints delegated credentials narrowed to a role and optional
+// resource filter; the platform permissions gate the admin console's
+// access-token management page.
+//
+// The four relation lines are pinned with requireExactRelationLine, not
+// Contains, for the same subject-closure reason as
+// TestAgentSessionInteractSubjectsAreClosed: widening a type union by
+// appending (e.g. "user" → "user | service") leaves the original text as an
+// unbroken prefix, so a substring check would keep passing while the token's
+// role relations silently admitted new subject kinds.
+func TestAccessTokenDefinition(t *testing.T) {
+	requireExactRelationLine(t, authzschema.Schema, "relation role_read: user with expiration")
+	requireExactRelationLine(t, authzschema.Schema, "relation role_interact: user with expiration")
+	requireExactRelationLine(t, authzschema.Schema, "relation role_full: user with expiration")
+	requireExactRelationLine(t, authzschema.Schema, "relation scope_class: agentclass with expiration | agentclass:* with expiration")
+	for _, want := range []string{
+		"definition accesstoken {",
+		"permission covers = scope_class",
+		"permission owner = role_read + role_interact + role_full",
+		"permission can_full = role_full",
+		"permission can_interact = role_interact + can_full",
+		"permission can_read = role_read + can_interact",
+		"permission read_transcript = can_read",
+		"permission read = can_read",
+		"permission view = can_read",
+		"permission interact = can_interact",
+		"permission approve = can_full",
+		"permission start_session = can_full",
+		"permission view_tokens = can_admin",
+		"permission revoke_token = can_admin",
+	} {
+		assert.Contains(t, authzschema.Schema, want)
+	}
 }
 
 // requireExactRelationLine requires that schema contains a line — after

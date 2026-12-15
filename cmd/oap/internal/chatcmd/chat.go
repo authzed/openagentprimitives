@@ -18,7 +18,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/spf13/cobra"
 	corev1 "k8s.io/api/core/v1"
@@ -81,7 +80,7 @@ func buildChatChannel(ns, sessionName, agentClass string, ac *spiceboxv1alpha1.A
 			Kind:       "Channel",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      sessionName + "-chan",
+			Name:      sessionName + spiceboxv1alpha1.SessionChannelNameSuffix,
 			Namespace: ns,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(),
@@ -95,7 +94,7 @@ func buildChatChannel(ns, sessionName, agentClass string, ac *spiceboxv1alpha1.A
 			Role:           spiceboxv1alpha1.ChannelRoleBoth,
 			AgentClass:     agentClass,
 			SessionScope:   "user",
-			CredentialsRef: spiceboxv1alpha1.ChannelCredentialsRef{SecretName: sessionName + "-chan-creds"},
+			CredentialsRef: spiceboxv1alpha1.ChannelCredentialsRef{SecretName: sessionName + spiceboxv1alpha1.SessionChannelNameSuffix + "-creds"},
 		},
 	}
 }
@@ -212,7 +211,7 @@ func runAgentChat(ctx context.Context, g *apcmd.Globals, agentClass, sessionName
 	}
 
 	if sessionName == "" {
-		sessionName = fmt.Sprintf("%s-%s", agentClass, uuid.New().String()[:8])
+		sessionName = spiceboxv1alpha1.NewClassSessionName(agentClass)
 	}
 
 	// 2. Create the ephemeral local Channel CR + its (empty) creds Secret.

@@ -254,26 +254,40 @@ func (p *Pipeline) finalizeStartApproval(
 	adminSubjects []string,
 	requestRef string,
 ) (channelkinds.InboundDecision, error) {
-	updated := sess.DeepCopy()
-	updated.Status.PendingRequesters = append(updated.Status.PendingRequesters,
-		spiceboxv1alpha1.PendingRequester{
-			Kind:       ev.ExternalIDs.Kind.String(),
-			TeamScope:  ev.ExternalIDs.TeamScope.String(),
-			ExternalID: ev.ExternalIDs.ExternalID.String(),
-			Email:      ev.ExternalIDs.Email.String(),
-			RequestRef: requestRef,
-			Category:   categories.StartApproval,
-			// MessageText deliberately empty: the guest's message is already
-			// the parked session's spec.Prompt (turn 0), so approval replays
-			// nothing — unparking lets the runner cold-start on it.
-			RequestedAt: metav1.NewTime(p.Now()),
-			ChannelKey:  ev.ChannelKey,
-		})
-	conditions.SetTrue(updated, &updated.Status.Conditions,
-		spiceboxv1alpha1.AgentSessionConditionStartApprovalPending, "AwaitingPlatformAdmin")
-	if err := applyApprovalStatus(ctx, p.K8s, updated, sess); err != nil {
+	requestedAt := metav1.NewTime(p.Now())
+	// Stamped onto the queue as it is at the write, redone from a fresh read on
+	// a conflict (updateApprovalStatus): a new session is written by the
+	// operator at the same moment, and a request that gave up here would leave
+	// it parked with no card an admin could act on. An entry already carrying
+	// this request ref (another replica re-raising the same lost request) is
+	// not stamped twice.
+	stampCtx := log.IntoContext(ctx, log.FromContext(ctx).WithValues("requestRef", requestRef))
+	if _, err := updateApprovalStatus(stampCtx, p.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+		for _, queued := range cur.Status.PendingRequesters {
+			if queued.RequestRef == requestRef {
+				return nil
+			}
+		}
+		cur.Status.PendingRequesters = append(cur.Status.PendingRequesters,
+			spiceboxv1alpha1.PendingRequester{
+				Kind:       ev.ExternalIDs.Kind.String(),
+				TeamScope:  ev.ExternalIDs.TeamScope.String(),
+				ExternalID: ev.ExternalIDs.ExternalID.String(),
+				Email:      ev.ExternalIDs.Email.String(),
+				RequestRef: requestRef,
+				Category:   categories.StartApproval,
+				// MessageText deliberately empty: the guest's message is already
+				// the parked session's spec.Prompt (turn 0), so approval replays
+				// nothing — unparking lets the runner cold-start on it.
+				RequestedAt: requestedAt,
+				ChannelKey:  ev.ChannelKey,
+			})
+		conditions.SetTrue(cur, &cur.Status.Conditions,
+			spiceboxv1alpha1.AgentSessionConditionStartApprovalPending, "AwaitingPlatformAdmin")
+		return nil
+	}); err != nil {
 		return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
-			fmt.Errorf("apply start-approval status on %s/%s: %w", sess.Namespace, sess.Name, err)
+			fmt.Errorf("apply start-approval status on %s/%s (requestRef %q): %w", sess.Namespace, sess.Name, requestRef, err)
 	}
 	// Same stale-CRD guard as the join flow: the apiserver silently prunes
 	// fields the installed CRD does not declare, and an Approve with nothing

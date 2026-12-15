@@ -21,6 +21,7 @@ package plangate
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
@@ -118,6 +119,31 @@ type Slot struct {
 	// plan and silently discard an approval already given — and an agent could
 	// vary it deliberately to escape a phase it had been refused.
 	Why string
+
+	// MovedFrom, when non-empty, is the instance this session is CURRENTLY
+	// pinned to on a single-occupancy slot, set ONLY when this card names a
+	// DIFFERENT instance — i.e. approving the card MOVES the pin rather than
+	// filling an empty slot. DISPLAY ONLY: it is threaded onto the card's slots
+	// at card-build time from the approval record's MovedFrom (what the card
+	// showed the approver), and the card renders "<MovedFrom> → <ID>" plus a
+	// sentence stating the move revokes this session's access to <MovedFrom>.
+	//
+	// Excluded from identity exactly like Why — the digest and AuthorityKey
+	// read only Type and ID (see Digest / AuthorityKey), so threading it here
+	// cannot re-key a plan or discard an approval. Empty is the common
+	// first-fill case and renders byte-identically to the pre-move card.
+	MovedFrom string
+
+	// PinnedImmovable, when non-empty, is the instance a `rebind: never` slot is
+	// CURRENTLY pinned to while this card names a DIFFERENT one. It is NOT a move
+	// (a never slot's pin cannot change), so the card renders it as "pinned to
+	// <PinnedImmovable>, cannot change it; start a new session to reach <ID>"
+	// rather than the "<from> → <to>" move line — the instance this phase names
+	// simply cannot be granted in this session. DISPLAY ONLY and excluded from
+	// identity exactly like MovedFrom; threaded onto the card's slots at
+	// card-build time from the approval record's PinnedImmovable. Mutually
+	// exclusive with MovedFrom.
+	PinnedImmovable string
 }
 
 // AuthoredSlot is a slot request as the agent wrote it, before validation.
@@ -146,6 +172,9 @@ type AuthoredSlot struct {
 // Phase is one step of a plan: what the agent intends to do, and the authority
 // it needs to do it.
 type Phase struct {
+	// Consents are the operator-prepared requests reviewed with this phase.
+	// Their complete wire representation is authority, including display text.
+	Consents []json.RawMessage
 	// Label is the phase's human-readable name, for the approval card and the
 	// audit trail. Agent-authored and untrusted; display only.
 	//
@@ -262,6 +291,7 @@ func (p Plan) Ceiling(index int) (map[permsurface.Handle]struct{}, error) {
 // deliberately order-free.
 func (p Phase) AuthorityKey() string {
 	sum := sha256.New()
+	writeConsents(sum, p.Consents)
 
 	perms := make([]string, 0, len(p.Permissions))
 	for _, h := range p.Permissions {
@@ -325,6 +355,7 @@ func (p Phase) AuthorityKey() string {
 func (p Plan) Digest() string {
 	sum := sha256.New()
 	for i, ph := range p.Phases {
+		writeConsents(sum, ph.Consents)
 		io.WriteString(sum, "phase\x00")
 		io.WriteString(sum, strconv.Itoa(i))
 		io.WriteString(sum, "\x00")
@@ -383,4 +414,14 @@ func (p Plan) Digest() string {
 		}
 	}
 	return hex.EncodeToString(sum.Sum(nil))
+}
+
+func writeConsents(w io.Writer, consents []json.RawMessage) {
+	for _, raw := range consents {
+		framed := append([]byte("consent\x00"), raw...)
+		framed = append(framed, 0)
+		if _, err := w.Write(framed); err != nil {
+			panic(err)
+		}
+	}
 }
