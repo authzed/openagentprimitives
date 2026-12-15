@@ -323,15 +323,24 @@ func TestReconcile_PayloadRefScope(t *testing.T) {
 // A render is normally finalized after its session is gone (the ownerReference
 // cascade), so "owner not found" is the common case and is decided by the
 // render's own PayloadRefInScope record: deleted only when the controller
-// verified the owner's UID against the live session for this generation.
+// verified the owner's UID against the live session for this spec. The same
+// record decides when a NEW session has since taken the owner's name.
+//
+// Every render here is at generation 2, one past its generation-1 spec: the
+// API server bumps metadata.generation when it marks an object that has
+// finalizers as deleting. The fake client does not, so the table sets it;
+// TestFinalize_RealAPIServer_DeletesVerifiedPayloadRef proves the bump.
 func TestReconcile_FinalizeOnlyDeletesInScopePayloadRef(t *testing.T) {
 	verified := metav1.Condition{
 		Type: spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope, Status: metav1.ConditionTrue,
 		Reason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefVerified, ObservedGeneration: 1,
 		LastTransitionTime: metav1.Now(),
 	}
+	// Two behind: the delete accounts for one, so the spec changed after the check.
 	staleVerified := verified
 	staleVerified.ObservedGeneration = 0
+	refused := verified
+	refused.Status, refused.Reason = metav1.ConditionFalse, spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope
 
 	cases := []struct {
 		name        string
@@ -350,12 +359,23 @@ func TestReconcile_FinalizeOnlyDeletesInScopePayloadRef(t *testing.T) {
 			key: "ns1/victim/workshop-draft/b.oap", sessionLive: true, wantDeleted: false,
 		},
 		{
+			// A forged UID never matched a live session, so it was never verified.
 			name:  "same-namespace forged owner (sibling's name, not its UID), sibling's artifact: left in place",
 			owner: sessionOwner("victim", "uid-forged"), key: "ns1/victim/workshop-draft/b.oap",
-			sessionLive: true, cond: &verified, wantDeleted: false,
+			sessionLive: true, cond: &refused, wantDeleted: false,
 		},
 		{
-			name: "owner gone, verified on this generation: deleted", owner: sessionOwner("sess", "uid-sess"),
+			name:  "owner deleted and its name reused by a new session, verified while it was live: deleted",
+			owner: sessionOwner("sess", "uid-sess-before"), key: "ns1/sess/workshop-draft-render/a.oap",
+			sessionLive: true, cond: &verified, wantDeleted: true,
+		},
+		{
+			name:  "owner deleted and its name reused by a new session, never verified: left in place",
+			owner: sessionOwner("sess", "uid-sess-before"), key: "ns1/sess/workshop-draft-render/a.oap",
+			sessionLive: true, wantDeleted: false,
+		},
+		{
+			name: "owner gone, verified on the generation that was deleted: deleted", owner: sessionOwner("sess", "uid-sess"),
 			key: "ns1/sess/workshop-draft-render/a.oap", cond: &verified, wantDeleted: true,
 		},
 		{
@@ -377,6 +397,7 @@ func TestReconcile_FinalizeOnlyDeletesInScopePayloadRef(t *testing.T) {
 			now := metav1.Now()
 			cr := ownedRender("ar-fin", string(ref), tc.owner)
 			cr.DeletionTimestamp = &now
+			cr.Generation = 2
 			if tc.cond != nil {
 				cr.Status.Conditions = []metav1.Condition{*tc.cond}
 			}

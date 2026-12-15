@@ -392,12 +392,22 @@ func payloadRefOwner(store artifactstore.Store, cr *spiceboxv1alpha1.ArtifactRen
 	return owner, nil
 }
 
-// payloadRefVerified reports whether runRender verified spec.payloadRef
-// against the live owning session for the CURRENT generation. A spec change
-// bumps the generation and invalidates it.
+// payloadRefVerified reports whether the CURRENT spec.payloadRef was verified
+// against the live owning session, by runRender or the upgrade backfill. A
+// spec change bumps the generation and invalidates it.
+//
+// So does a delete: the API server bumps metadata.generation once when it
+// marks an object with finalizers as deleting, and finalize only ever sees the
+// render after that. On a deleting render, a record exactly one generation
+// behind is therefore still about this spec. Two behind is not: the spec
+// changed as well.
 func payloadRefVerified(cr *spiceboxv1alpha1.ArtifactRender) bool {
 	c := conditions.Find(cr.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope)
-	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == cr.Generation
+	if c == nil || c.Status != metav1.ConditionTrue {
+		return false
+	}
+	return c.ObservedGeneration == cr.Generation ||
+		(!cr.DeletionTimestamp.IsZero() && c.ObservedGeneration == cr.Generation-1)
 }
 
 // mayDeletePayloadRef decides whether finalize may delete spec.payloadRef.
@@ -405,15 +415,20 @@ func payloadRefVerified(cr *spiceboxv1alpha1.ArtifactRender) bool {
 // A render is usually finalized because its session was deleted and the
 // ownerReference cascade reaped it, so the owning session is normally GONE by
 // now and its UID cannot be compared. In that case the render's own record is
-// used instead: runRender set PayloadRefInScope=True on this generation only
-// after matching the owner's UID against the live session, and neither the
-// spec nor that status is writable by a runner (the runner Role grants create
-// but no update and no status write). A render that never passed that check —
-// refused, or never rendered — keeps its payloadRef bytes: deleting nothing is
-// the fail-closed direction, and the key prefix is the owning session's own.
+// used instead: PayloadRefInScope=True is set for a spec only after matching
+// the owner's UID against the live session, and neither the spec nor that
+// status is writable by a runner (the runner Role grants create but no update
+// and no status write). A render that never passed that check — refused, or
+// never rendered — keeps its payloadRef bytes: deleting nothing is the
+// fail-closed direction, and the key prefix is the owning session's own.
 //
-// When the session IS still there, its UID is checked live, exactly as on the
-// render path.
+// A live session under the owner's name with a DIFFERENT UID is the same case:
+// session names are reused (channel-attached ones are deterministic), so the
+// owner may be gone and its name taken before this runs. A forged UID lands
+// here too, and is refused, because it can never have been verified.
+//
+// When the owner itself is still there, its UID matches live, exactly as on
+// the render path, and no record is needed.
 func (r *Reconciler) mayDeletePayloadRef(ctx context.Context, cr *spiceboxv1alpha1.ArtifactRender) (verdict, err error) {
 	owner, verdict := payloadRefOwner(r.Store, cr)
 	if verdict != nil {
@@ -422,8 +437,8 @@ func (r *Reconciler) mayDeletePayloadRef(ctx context.Context, cr *spiceboxv1alph
 	var live spiceboxv1alpha1.AgentSession
 	switch err := r.sessionReader().Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: owner.Name}, &live); {
 	case err == nil:
-		if live.UID != owner.UID {
-			return fmt.Errorf("ownerReference names AgentSession %s/%s with UID %q, but the live session's UID is %q",
+		if live.UID != owner.UID && !payloadRefVerified(cr) {
+			return fmt.Errorf("ownerReference names AgentSession %s/%s with UID %q, but the live session's UID is %q, and this render never verified its payloadRef against the session it names",
 				cr.Namespace, owner.Name, owner.UID, live.UID), nil
 		}
 		return nil, nil
