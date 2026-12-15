@@ -810,6 +810,17 @@ type Assertions struct {
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
 
+	// ApprovalCardRequestedBy, when set, is what the "Requested by" row of
+	// EVERY published tool_approval card must read: the person whose message
+	// the agent was answering, as the approver sees them. "" claims the cards
+	// carry no such row at all. At least one tool_approval card must have been
+	// published, or the claim would hold vacuously.
+	//
+	// It reads the published card, not the runner's state, for the reason
+	// planGate.cardWhatContains does: the row is only worth anything if it
+	// reaches the approver.
+	ApprovalCardRequestedBy *string `json:"approvalCardRequestedBy,omitempty"`
+
 	// AgentReplyNotContains is the negative companion, checked against the SAME
 	// per-turn reply, in order: the reply to turn i must NOT contain
 	// AgentReplyNotContains[i]. The only way a bundle can claim a person did not

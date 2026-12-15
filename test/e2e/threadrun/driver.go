@@ -43,6 +43,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
 	bt "github.com/authzed/openagentprimitives/pkg/bronzethread"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	fakekind "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"
 	"github.com/authzed/openagentprimitives/pkg/controllers/artifactrender"
@@ -470,6 +471,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// wantSessionPhaseFor is "" and this is a no-op.
 	checkSessionPhase(t, h, b)
 	checkApprovalPromptCount(t, h, b)
+	checkApprovalCardRequestedBy(t, h, b)
 	checkSystemPrompt(t, h, b)
 	checkTriggerStatus(t, h, b)
 	checkChannelPosts(t, h, b)
@@ -1568,6 +1570,37 @@ func checkApprovalPromptCount(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 	}
 	assert.Len(t, h.PublishedApprovalPrompts(), *b.Assert.ApprovalPrompts,
 		"published interaction approval prompts")
+}
+
+// checkApprovalCardRequestedBy asserts the "Requested by" row of every
+// published tool_approval card (Assertions.ApprovalCardRequestedBy). Runs
+// beside checkApprovalPromptCount, after the phase barrier has settled the
+// published set.
+func checkApprovalCardRequestedBy(t *testing.T, h *e2e.Harness, b bt.Bundle) {
+	t.Helper()
+	want := b.Assert.ApprovalCardRequestedBy
+	if want == nil {
+		return
+	}
+	var cards int
+	for _, p := range h.PublishedApprovalPrompts() {
+		if p.Payload.Category != categories.ToolApproval {
+			continue
+		}
+		cards++
+		var got []string
+		for _, f := range p.Payload.Fields {
+			if f.Label == "Requested by" {
+				got = append(got, f.Value)
+			}
+		}
+		if *want == "" {
+			assert.Empty(t, got, "card %s must name no requester", p.Payload.RequestRef)
+			continue
+		}
+		assert.Equal(t, []string{*want}, got, "card %s must name who asked, once", p.Payload.RequestRef)
+	}
+	assert.NotZero(t, cards, "no tool_approval card was published; the requester claim would hold vacuously")
 }
 
 // checkPlanGate evaluates the plan-gate assertions against the recorded log.
