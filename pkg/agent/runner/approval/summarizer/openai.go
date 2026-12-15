@@ -138,16 +138,20 @@ func (p *OpenAIProvider) SummarizeAnnotations(ctx context.Context, req Annotatio
 // name. "openai" → OpenAIProvider against the default OpenAI endpoint;
 // "openrouter" → OpenAIProvider against OpenRouter (same wire protocol,
 // different endpoint/key/model — an OpenRouter API key sent to NewAnthropic
-// would fail); anything else (incl. "anthropic" and the empty default) →
-// AnthropicProvider. The switch lives here, not in the runner (AGENTS.md:
-// consumers don't branch on provider name).
+// would fail); "anthropic" and the empty default → AnthropicProvider. Any
+// other name fails closed with an erroring Provider (callers fall back to the
+// deterministic summary): falling through to Anthropic would send a foreign
+// credential to Anthropic's API. The switch lives here, not in the runner
+// (AGENTS.md: consumers don't branch on provider name).
 func NewForProvider(provider, apiKey string) Provider {
 	switch provider {
 	case "openai":
 		return NewOpenAI(apiKey)
 	case "openrouter":
 		return NewOpenRouter(apiKey)
-	default:
+	case "anthropic", "":
 		return NewAnthropic(apiKey)
+	default:
+		return unavailable{provider: provider}
 	}
 }

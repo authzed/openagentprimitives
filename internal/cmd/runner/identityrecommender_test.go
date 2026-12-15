@@ -27,6 +27,7 @@ func TestBuildIdentityRecommender(t *testing.T) {
 		{name: "empty default routes to AnthropicProvider", provider: "", wantName: "anthropic", wantType: &identityadvisor.AnthropicProvider{}},
 		{name: "openai routes to OpenAICompatibleProvider (not anthropic)", provider: "openai", wantName: "openai", wantType: &identityadvisor.OpenAICompatibleProvider{}},
 		{name: "openrouter routes to OpenAICompatibleProvider (not anthropic)", provider: "openrouter", wantName: "openrouter", wantType: &identityadvisor.OpenAICompatibleProvider{}},
+		{name: "rotating-credential provider fails closed (not anthropic)", provider: "chatgpt", wantName: "chatgpt", wantType: identityadvisor.Unavailable{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

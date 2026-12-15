@@ -635,27 +635,43 @@ func run(cfg *config) error {
 		return fmt.Errorf("runner: build LLM provider: %w", err)
 	}
 
-	modelTokenRef := sess.Status.EffectiveSettings.Model.APIKey
-	provider = providers.WithCredentialSource(provider, func(ctx context.Context) (string, error) {
-		ref := modelTokenRef
-		var secret corev1.Secret
-		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: ref.Name}, &secret); err != nil {
-			return "", fmt.Errorf("read session model credential: %w", err)
-		}
-		token := string(secret.Data[ref.Key])
-		if token == "" {
-			return "", fmt.Errorf("model credential is unavailable; sign in again in desktop settings")
-		}
-		return token, nil
-	})
-	var approvalSummary summarizer.Provider
-	var annotationSummary summarizer.Provider
-	if providers.RotatesCredentials(provider.Name()) {
+	// A provider whose credential rotates (an OAuth access token refreshed by
+	// its owner) re-reads it from the per-session Secret before every request:
+	// the startup value expires, and the Secret is mounted by SubPath, which
+	// the kubelet never refreshes. Only a catalog-sourced session has an
+	// operator-owned per-session Secret this runner may read (see
+	// BuildRunnerRBAC); a bring-your-own credential stays the static value.
+	rotatesCredential := providers.RotatesCredentials(provider.Name())
+	if rotatesCredential && sess.Status.EffectiveSettings.ModelTokenSource != nil {
+		modelTokenRef := sess.Status.EffectiveSettings.Model.APIKey
+		provider = providers.WithCredentialSource(provider, func(ctx context.Context) (string, error) {
+			var secret corev1.Secret
+			if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: modelTokenRef.Name}, &secret); err != nil {
+				return "", fmt.Errorf("read session model credential: %w", err)
+			}
+			token := string(secret.Data[modelTokenRef.Key])
+			if token == "" {
+				return "", fmt.Errorf("model credential is unavailable; sign in again in desktop settings")
+			}
+			return token, nil
+		})
+	}
+	// Secondary LLM calls (approval/annotation summaries, artifact preview
+	// markup, identity recommendation) normally build their own client from
+	// the provider name and the static key. A rotating credential must never
+	// reach those constructors: it would go stale, and a name they do not
+	// know falls to their default vendor. Route them through the session's
+	// own provider instead.
+	var approvalSummary, annotationSummary summarizer.Provider
+	var markupGen markup.Provider
+	if rotatesCredential {
 		approvalSummary = summarizer.NewWithLLM(provider, sess.Status.EffectiveSettings.Model.Name)
 		annotationSummary = summarizer.NewWithLLM(provider, sess.Status.EffectiveSettings.Model.Name)
+		markupGen = markup.NewWithLLM(provider, sess.Status.EffectiveSettings.Model.Name)
 	} else {
 		approvalSummary = summarizer.NewForProvider(sess.Status.EffectiveSettings.Model.Provider, apiKey)
 		annotationSummary = summarizer.NewForProvider(sess.Status.EffectiveSettings.Model.Provider, apiKey)
+		markupGen = markup.NewForProvider(sess.Status.EffectiveSettings.Model.Provider, apiKey)
 	}
 
 	// SpiceDB is REQUIRED — per-tool authz checks and JIT relationship
@@ -1733,7 +1749,7 @@ func run(cfg *config) error {
 		RenderFetch: func(ctx context.Context, rns, rsess, render string) ([]byte, string, error) {
 			return fetchRenderBytes(ctx, memURL, memToken, rns, rsess, render)
 		},
-		MarkupGen: markup.NewForProvider(sess.Status.EffectiveSettings.Model.Provider, apiKey).Generate,
+		MarkupGen: markupGen.Generate,
 		// Late-bound closures: leakageGateFn and loopRef are populated after the
 		// Loop is built (below), but these closures fire only at tool-execute
 		// time — well after that. Same late-binding the pre-registry code used.
@@ -2548,7 +2564,7 @@ func run(cfg *config) error {
 	// deliberately decoupled from the gate: a recommender error degrades dynamic
 	// to a plain ask (see IdentityChoiceGate.Eval), it never fails the session.
 	if class.Spec.IdentityMode == spiceboxv1alpha1.IdentityModeDynamic {
-		if providers.RotatesCredentials(provider.Name()) {
+		if rotatesCredential {
 			loop.IdentityRecommender = identityadvisor.NewWithLLM(provider, sess.Status.EffectiveSettings.Model.Name)
 		} else {
 			loop.IdentityRecommender = buildIdentityRecommender(sess.Status.EffectiveSettings.Model.Provider, apiKey)
@@ -3649,8 +3665,12 @@ func buildIdentityRecommender(provider, apiKey string) identityadvisor.Provider 
 		return identityadvisor.NewOpenAICompatible(
 			openaicompat.NewClient(apiKey, openrouter.EffectiveBaseURL(), openrouter.AttributionHeaders()),
 			identityadvisor.OpenRouterModel, "openrouter")
-	default:
+	case "anthropic", "":
 		return identityadvisor.NewAnthropic(apiKey)
+	default:
+		// Fail closed: falling through to Anthropic would send another
+		// provider's credential to Anthropic's API.
+		return identityadvisor.Unavailable{Provider: provider}
 	}
 }
 

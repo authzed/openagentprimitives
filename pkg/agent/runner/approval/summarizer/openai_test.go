@@ -48,6 +48,8 @@ func TestNewForProvider(t *testing.T) {
 		{name: "openrouter routes to OpenAIProvider (not the anthropic default)", provider: "openrouter", wantName: "openrouter", wantType: &OpenAIProvider{}},
 		{name: "anthropic routes to AnthropicProvider", provider: "anthropic", wantName: "anthropic", wantType: &AnthropicProvider{}},
 		{name: "empty default routes to AnthropicProvider", provider: "", wantName: "anthropic", wantType: &AnthropicProvider{}},
+		{name: "rotating-credential provider fails closed, never AnthropicProvider", provider: "chatgpt", wantName: "chatgpt", wantType: unavailable{}},
+		{name: "unrecognized provider fails closed, never AnthropicProvider", provider: "bogus", wantName: "bogus", wantType: unavailable{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

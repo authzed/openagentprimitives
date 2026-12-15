@@ -102,14 +102,19 @@ func (p *OpenAIProvider) Generate(ctx context.Context, instruction string) (stri
 // "openai" → OpenAIProvider against the default OpenAI endpoint; "openrouter"
 // → OpenAIProvider against OpenRouter (same wire protocol, different
 // endpoint/key/model — an OpenRouter API key sent to NewAnthropic would fail);
-// anything else → AnthropicProvider. Switch stays in-package (AGENTS.md).
+// "anthropic" or empty (the registry default) → AnthropicProvider. Any other
+// name fails closed with an erroring Provider: falling through to Anthropic
+// would send a foreign credential to Anthropic's API. Switch stays in-package
+// (AGENTS.md).
 func NewForProvider(provider, apiKey string) Provider {
 	switch provider {
 	case "openai":
 		return NewOpenAI(apiKey)
 	case "openrouter":
 		return NewOpenRouter(apiKey)
-	default:
+	case "anthropic", "":
 		return NewAnthropic(apiKey)
+	default:
+		return unavailable{provider: provider}
 	}
 }

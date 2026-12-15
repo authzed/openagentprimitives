@@ -2,6 +2,7 @@ package summarizer
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
@@ -45,4 +46,23 @@ func (n *neutral) Summarize(ctx context.Context, r Request) (string, error) {
 }
 func (n *neutral) SummarizeAnnotations(ctx context.Context, r AnnotationRequest) (string, error) {
 	return n.call(ctx, annotationSystemPrompt(), clampAnnotationText(r.TrustedText))
+}
+
+// unavailable is what NewForProvider returns for a provider it has no
+// key-based client for; every call errors, so the caller's deterministic
+// fallback is used and the key is never sent to another vendor.
+type unavailable struct{ provider string }
+
+func (u unavailable) Name() string { return u.provider }
+
+func (u unavailable) Summarize(context.Context, Request) (string, error) {
+	return "", u.err()
+}
+
+func (u unavailable) SummarizeAnnotations(context.Context, AnnotationRequest) (string, error) {
+	return "", u.err()
+}
+
+func (u unavailable) err() error {
+	return fmt.Errorf("summarizer: no key-based summarizer for provider %q; build it with NewWithLLM", u.provider)
 }

@@ -2,6 +2,7 @@ package identityadvisor
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
@@ -27,4 +28,15 @@ func (n *neutral) Recommend(ctx context.Context, r Request) (Recommendation, err
 		}
 	}
 	return parseAndValidate(text.String())
+}
+
+// Unavailable is the advisor for a provider with no key-based client. Every
+// call errors, so the gate degrades to a plain ask, and the credential is
+// never sent to another vendor's API.
+type Unavailable struct{ Provider string }
+
+func (u Unavailable) Name() string { return u.Provider }
+
+func (u Unavailable) Recommend(context.Context, Request) (Recommendation, error) {
+	return Recommendation{}, fmt.Errorf("identityadvisor: no key-based advisor for provider %q; build it with NewWithLLM", u.Provider)
 }
