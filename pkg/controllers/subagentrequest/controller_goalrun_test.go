@@ -7,6 +7,7 @@ package subagentrequest
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
@@ -637,4 +639,84 @@ func TestSettleGoalRun(t *testing.T) {
 			assert.Empty(t, got.Status.OutstandingAllotments, "a settled request holds nothing against the run")
 		})
 	}
+}
+
+// A goal run's child is held, marked as this request's, and marked as the
+// run's, all on the one create: the goal-run allotment brackets it, while the
+// plan-gate root and the release come after the create (finishHeldChild).
+func TestReconcile_GoalRunChildCarriesTheHoldTheCreatorMarkAndTheRunMark(t *testing.T) {
+	run := goalRunSession(t, "run-1", "demo-lead")
+	r, c := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"), run,
+		request(t, "req-run", "run-1", "demo-researcher"))
+	var createdWith map[string]string
+	c = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if s, ok := obj.(*v1.AgentSession); ok && s.Name == "req-run-child" {
+				createdWith = maps.Clone(s.Annotations)
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	r.Client = c
+
+	reconcileOnce(t, r, "req-run")
+
+	require.NotNil(t, createdWith, "the child must be created")
+	assert.Equal(t, v1.OperatorStartHoldFor("SubagentRequest", ""), createdWith[v1.AnnotationOperatorStartHold], "held on the create")
+	assert.Equal(t, v1.OperatorStartHoldFor("SubagentRequest", ""), createdWith[v1.AnnotationOperatorCreatedBy], "marked as this request's on the create")
+	assert.Equal(t, "run-1", createdWith[v1.AnnotationGoalRunChild], "marked as the run's on the create")
+	var child v1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "req-run-child"}, &child))
+	_, held := v1.OperatorStartHold(&child)
+	assert.False(t, held, "released once finished")
+	assert.Equal(t, "run-1", child.Annotations[v1.AnnotationGoalRunChild])
+	assert.True(t, v1.CreatedBy(&child, v1.OperatorStartHoldFor("SubagentRequest", "")))
+	var gotRun v1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "run-1"}, &gotRun))
+	require.Len(t, gotRun.Status.OutstandingAllotments, 1, "the share is held against the run, once")
+}
+
+// A goal run's request whose create finds the child's name taken by a session
+// it did not create holds its share first (the share must count from the
+// start), then is refused with ChildNameConflict. No child of its own ever
+// started, so failing it settles the run's books by releasing the share,
+// uncharged.
+func TestReconcile_GoalRunChildNameConflictReleasesTheShareUncharged(t *testing.T) {
+	run := goalRunSession(t, "run-1", "demo-lead")
+	r, base := newReconciler(t, parentClass(t, "demo-lead", "demo-researcher"), gatedChildClass(t, "demo-researcher"), run,
+		request(t, "req-run", "run-1", "demo-researcher"))
+	heldAtCreate := 0
+	c := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if s, ok := obj.(*v1.AgentSession); ok && s.Name == "req-run-child" {
+				var live v1.AgentSession
+				require.NoError(t, cl.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "run-1"}, &live))
+				heldAtCreate = len(live.Status.OutstandingAllotments)
+				require.NoError(t, cl.Create(ctx, &v1.AgentSession{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "req-run-child"},
+					Spec:       v1.AgentSessionSpec{Class: "demo-researcher", Prompt: v1.PromptSource{Inline: "not yours"}},
+				}))
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	r.Client = c
+	ctx := context.Background()
+
+	reconcileOnce(t, r, "req-run")
+
+	assert.Equal(t, 1, heldAtCreate, "the share is held before the create")
+	var got v1.SubagentRequest
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "req-run"}, &got))
+	assert.Equal(t, v1.SubagentRequestPhaseFailed, got.Status.Phase)
+	assert.Equal(t, "ChildNameConflict", got.Status.FailureReason)
+	assert.Nil(t, got.Status.ChildRef)
+	assert.False(t, got.Status.ChargedToParent)
+	var gotRun v1.AgentSession
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "run-1"}, &gotRun))
+	assert.Empty(t, gotRun.Status.OutstandingAllotments, "the held share is released")
+	assert.Empty(t, gotRun.Status.DelegatedUsage, "and nothing is charged")
+	var intruder v1.AgentSession
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "req-run-child"}, &intruder))
+	assert.NotContains(t, intruder.Annotations, v1.AnnotationGoalRunChild, "the other session is left as it was")
 }
