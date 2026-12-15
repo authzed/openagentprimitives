@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -335,4 +336,32 @@ func TestApplyUIResource_NilClientSkipsPersistence_StillPublishesAnchor(t *testi
 	assert.False(t, sw.called, "no persistence backend wired ⇒ no status write")
 	require.Equal(t, 1, pub.count(), "only the anchor, no widget_offer")
 	assert.True(t, escalated)
+}
+
+// A widget has no model behind it to retry the call, so a create refused only
+// because the operator (which serves the artifactrender webhook) is restarting
+// must be waited out, or the widget is never stored.
+func TestApplyUIResource_PersistsWidget_WaitsOutAnOperatorRestart(t *testing.T) {
+	var creates atomic.Int32
+	ready := readyOnCreateInterceptor()
+	c := fake.NewClientBuilder().WithScheme(uiResourceTestScheme(t)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c k8sclient.WithWatch, obj k8sclient.Object, opts ...k8sclient.CreateOption) error {
+				if creates.Add(1) == 1 {
+					return webhookUnavailable()
+				}
+				return ready.Create(ctx, c, obj, opts...)
+			},
+		}).Build()
+	sw := &recordingWidgetStatusWriter{}
+	pub := newFakePublisher(t)
+	escalated := false
+	in := tool.Result{UIResource: &tool.UIResourceSpec{URI: "ui://widget/1", HTML: []byte("<html></html>")}}
+
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	deps := uiResourceDeps{Client: c, Artifacts: uiResourceTestArtifactsService(), Status: sw, PollInterval: time.Millisecond}
+	applyUIResource(ctx, deps, pub.Publish, nil, "default", "sess-1", types.UID("sess-uid-1"), &escalated, in)
+
+	assert.True(t, sw.called, "the widget must be stored once the webhook is back")
+	assert.Equal(t, 2, pub.count(), "both widget_offer and session_view_offer must be published")
 }
