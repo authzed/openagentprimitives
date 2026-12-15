@@ -1645,6 +1645,12 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	if outKeyHash != "" {
 		sess.Labels[spiceboxv1alpha1.LabelOutputChannelKey] = outKeyHash
 	}
+	// channelsd's creator mark, on the Create: what lets a later AlreadyExists
+	// on this name tell another replica's mint of this conversation from a
+	// session someone else made under it (see joinableMint). Set last so
+	// nothing folded into the annotations above can replace it.
+	sess.Annotations[spiceboxv1alpha1.AnnotationChannelsdMintedFor] =
+		spiceboxv1alpha1.ChannelsdMintMarkFor(ev.Channel.Name, keyHash)
 	// Tell the runner an inbox turn is still owed for turn 0 before it may
 	// dispatch. This MUST ride on the Create itself: the operator spawns the
 	// runner off the object's existence, so anything stamped afterwards can
@@ -1700,11 +1706,31 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		if !apierrors.IsAlreadyExists(err) {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
 		}
-		// Existed concurrently — get it. The other channelsd replica that won
-		// the Create race owns the follow-up writes.
+		// Existed already. Joined only when it is provably another replica's
+		// mint of this same conversation (joinableMint); that replica owns the
+		// follow-up writes. Anything else under this name was not started for
+		// this person, and nothing of theirs — the message, started_by — may
+		// reach it.
 		key := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}
-		besteffort.Log(log.FromContext(ctx).Info, "Get session after AlreadyExists race",
-			p.K8s.Get(ctx, key, sess), "session", key.String())
+		var existing spiceboxv1alpha1.AgentSession
+		if gerr := p.K8s.Get(ctx, key, &existing); gerr != nil {
+			log.FromContext(ctx).Info("fresh session: name already taken but the session holding it could not be read; refusing to join it",
+				"session", key.String(), "channel", channelRefForLog(ev.Channel), "err", gerr.Error())
+			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
+				fmt.Errorf("get %s after AlreadyExists: %w", key, gerr)
+		}
+		if !joinableMint(&existing, ev.Channel, keyHash) {
+			log.FromContext(ctx).Info("fresh session: name is held by a session channelsd did not mint for this conversation; refusing to join it",
+				"session", key.String(), "channel", channelRefForLog(ev.Channel), "channelKey", ev.ChannelKey,
+				"mark", existing.Annotations[spiceboxv1alpha1.AnnotationChannelsdMintedFor],
+				"labelChannel", existing.Labels[spiceboxv1alpha1.LabelChannelName])
+			return channelkinds.InboundDecision{
+				Outcome:              channelkinds.OutcomeRefused,
+				RequesterCanonicalID: canonical.String(),
+				Notice:               sessionNameHeldNotice(),
+			}, nil
+		}
+		*sess = existing
 	} else {
 		created = true
 	}
@@ -2418,6 +2444,33 @@ func portalFailureNotice(droppedAttachments int) *notice.Notice {
 		Lead:     "Couldn't open your account settings",
 		Body:     body,
 		NextStep: "Try again in a moment.",
+		Audience: participantsAudience(),
+	})
+}
+
+// joinableMint reports whether existing, found under the name a fresh mint for
+// (ch, keyHash) just tried to create, may be joined: channelsd minted it for
+// exactly this conversation. The channel labels alone cannot say so — whoever
+// creates a session writes its labels — so the creator mark, which only
+// channelsd and the operator may write, is required too.
+//
+// A session channelsd minted before the mark existed carries the labels and
+// no mark, and is refused like any other. Nothing about such a session proves
+// who created it, and it can only reach this check by losing a Create race to
+// a replica still running the older release: the next message finds it by
+// its labels and is routed normally.
+func joinableMint(existing *spiceboxv1alpha1.AgentSession, ch *spiceboxv1alpha1.Channel, keyHash string) bool {
+	return spiceboxv1alpha1.MintedByChannelsdFor(existing, ch.Name, keyHash)
+}
+
+// sessionNameHeldNotice is posted when a fresh mint's name is held by a
+// session that was not minted for this conversation (joinableMint), so the
+// message was refused rather than delivered into it.
+func sessionNameHeldNotice() *notice.Notice {
+	return notice.New(categories.SessionNameHeld, notice.Args{
+		Lead:     "Your message wasn't delivered",
+		Body:     "A conversation here couldn't be started because its name is already taken by a session that wasn't started for it.",
+		NextStep: "Send your message again. If you see this again, ask an administrator to check the agent sessions for this conversation.",
 		Audience: participantsAudience(),
 	})
 }

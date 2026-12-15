@@ -1700,6 +1700,23 @@ const AnnotationOperatorStartHold = "agentprimitives.authzed.com/operator-start-
 // (config/admission/agentsession-start-hold-policy.yaml).
 const AnnotationOperatorCreatedBy = "agentprimitives.authzed.com/operator-created-by"
 
+// AnnotationChannelsdMintedFor records the conversation channelsd minted a
+// session for: the input Channel's name and the conversation's channel-key
+// label value (ChannelsdMintMarkFor). channelsd stamps it on the Create of
+// every session it mints and nothing ever removes it.
+//
+// It is the proof channelsd needs before it JOINS a session it did not just
+// create. A fresh mint is named deterministically from (channel, key), so when
+// the Create meets AlreadyExists the session under that name is either another
+// replica's mint of the same conversation or something else entirely: a
+// session anyone able to create AgentSessions made under that name. Joining
+// the second would hand the person's message, and started_by on it, to a
+// session nobody started for them. The channel labels cannot tell the two
+// apart, because whoever creates a session writes its labels; this annotation
+// can, because only channelsd and the operator may set, change or remove it
+// (config/admission/agentsession-channelsd-mint-policy.yaml).
+const AnnotationChannelsdMintedFor = "agentprimitives.authzed.com/channelsd-minted-for"
+
 // AnnotationAuthzServiceSubject records the fully-qualified, non-human SpiceDB
 // subject ("service:<id>") an AgentSession acts as when its inbound carried no
 // human at all — a webhook delivery, a cron tick. The value is
