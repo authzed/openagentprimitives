@@ -29,9 +29,11 @@ type reconcileStateKey struct{}
 // applyStatus several times in one pass (settings snapshot, identity gate, and
 // the post-RunnerFactory.Start runner-creating write are three), and diffing
 // every one of them against the reconcile-START snapshot re-sends fields the
-// FIRST call already persisted. Because agentstatus.WriteOwned sends
-// non-condition fields as a resourceVersion-free merge patch — deliberately, so
-// it never conflicts — such a re-send silently overwrites whatever a concurrent
+// FIRST call already persisted. Because agentstatus.WriteOwned never guards
+// non-condition fields with the resourceVersion this reconcile read — alone they
+// go out resourceVersion-free, deliberately, so that write never conflicts; with
+// a condition change they ride in one patch locked only on the helper's own
+// fresh reload — such a re-send silently overwrites whatever a concurrent
 // writer put there in between.
 //
 // That is exactly how a refusal-parked session lost its phase: the reconcile set

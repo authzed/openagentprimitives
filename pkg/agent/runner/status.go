@@ -176,10 +176,18 @@ func (s *StatusPatcher) PatchProgress(ctx context.Context, p Progress) error {
 // Unlike PatchProgress (which overwrites per-pod counters), this is the
 // monotonic session-lifetime accumulator the next pod seeds from. Optimistic-
 // lock retried; no-op in local mode.
-func (s *StatusPatcher) PatchRunDuration(ctx context.Context, d time.Duration) error {
+//
+// enforcedMax is the maxDuration this pod is enforcing (0 ⇒ none), written in
+// the same patch as status.enforcedMaxDuration so the operator's backstop never
+// pairs a run-time with a cap the runner does not hold.
+func (s *StatusPatcher) PatchRunDuration(ctx context.Context, d, enforcedMax time.Duration) error {
 	return s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
 		rd := metav1.Duration{Duration: d}
 		sess.Status.RunDuration = &rd
+		sess.Status.EnforcedMaxDuration = nil
+		if enforcedMax > 0 {
+			sess.Status.EnforcedMaxDuration = &metav1.Duration{Duration: enforcedMax}
+		}
 	})
 }
 
@@ -966,6 +974,23 @@ func fillFoldedFailure(sess *spiceboxv1alpha1.AgentSession, reason, message stri
 func isTerminal(phase string) bool {
 	return phase == spiceboxv1alpha1.AgentSessionPhaseSucceeded ||
 		phase == spiceboxv1alpha1.AgentSessionPhaseFailed
+}
+
+// DelegatedUsage returns what this session's budget counts for its children:
+// the usage charged for finished ones (status.delegatedUsage) plus the
+// allotments of those not yet charged (status.outstandingAllotments). Read
+// through the direct reader: a budget check right after a delegate call
+// returns must see what the controller wrote before resolving the request.
+// Zero in local mode.
+func (s *StatusPatcher) DelegatedUsage(ctx context.Context) (spiceboxv1alpha1.AgentSessionProgress, error) {
+	if s.local {
+		return spiceboxv1alpha1.AgentSessionProgress{}, nil
+	}
+	var sess spiceboxv1alpha1.AgentSession
+	if err := s.reader.Get(ctx, s.key, &sess); err != nil {
+		return spiceboxv1alpha1.AgentSessionProgress{}, err
+	}
+	return sess.Status.DelegatedCommitted(), nil
 }
 
 // Get returns the current AgentSession (used in tests).

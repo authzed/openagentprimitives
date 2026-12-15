@@ -468,10 +468,17 @@ func run(rootCtx context.Context, cfg *config) error {
 		return fmt.Errorf("rest config: %w", err)
 	}
 	scm := makeScheme()
-	cli, err := client.New(restCfg, client.Options{Scheme: scm})
+	directCli, err := client.New(restCfg, client.Options{Scheme: scm})
 	if err != nil {
 		return fmt.Errorf("k8s client: %w", err)
 	}
+	// Every component below writes through cli, which records each write to a
+	// kind the outbound relay reads from its cache — so the relay and the
+	// senders never act on a cached copy older than channelsd's own write (a
+	// thread anchor stamped by the inbound pipeline, say). Reads through cli
+	// are direct, as before. See trackingClient; nothing below should hold
+	// directCli.
+	cli := newTrackingClient(directCli, newWriteTracker())
 	// Typed clientset for externalurl.Provider — see the doc on
 	// externalurl.NewProviderFor. We avoid controller-runtime's
 	// cached client here to keep the configmaps RBAC name-scoped.
@@ -582,7 +589,12 @@ func run(rootCtx context.Context, cfg *config) error {
 	// no per-write signing needed — CommitPreference is not an append-only
 	// write). Satisfies pipeline.PreferenceCommitter's one method.
 	pl.PreferenceCommitter = mem.client
+	// Also the pipeline.GoalConsentChecker group goal consent requires (the
+	// assertion below keeps that from silently lapsing).
 	pl.GoalConsentCommitter = mem.client
+	// The goal server's occurrence record decides whether a goal run is a
+	// group run, whose managers' clicks arrive by ordinary channel ingress.
+	pl.GroupGoalRuns = mem.client
 
 	// Wire RestartCapable kinds. No kind implements it yet, so this loop is
 	// currently a no-op.
@@ -809,7 +821,20 @@ func run(rootCtx context.Context, cfg *config) error {
 	// setStatus notifications, plan_update) into the same machine via
 	// ApplyEvent / OnTurnActivity, which both re-arms the silence window and
 	// gates stale/post-yield captions.
-	sr := newSenderResolver(cli, nc, assetFetcher)
+	// The outbound relay reads every session's AgentSession (and, per stream
+	// delta, its AgentClass), each read holding one of the relay's bounded
+	// concurrency slots. Serve those reads from an informer cache so the relay's
+	// throughput is not the API server's round-trip time, rate-limited — see
+	// relayClient. The sender resolver shares
+	// it for the same per-delta AgentClass read, and hands it to every Sender.
+	// Everything else keeps cli: direct reads, tracked writes.
+	relayCache, err := newRelayCache(rootCtx, restCfg, scm, 2*time.Minute)
+	if err != nil {
+		return err
+	}
+	relayCli := newRelayClient(cli, relayCache)
+
+	sr := newSenderResolver(relayCli, nc, assetFetcher)
 	wd := newStatusWatchdog(cli, sr)
 	// The watchdog's stall notice rides the bus like every other notice, so the
 	// outbound relay resolves the sender and binding. Without a publish func it
@@ -838,7 +863,7 @@ func run(rootCtx context.Context, cfg *config) error {
 	// captions are gated from one ordered place.
 	relay := &outbound.Relay{
 		NC:               nc,
-		K8s:              cli,
+		K8s:              relayCli,
 		Senders:          sr,
 		ApplyStatusEvent: wd.ApplyEvent,
 		OnTurnActivity:   wd.OnTurnActivity,
@@ -852,7 +877,15 @@ func run(rootCtx context.Context, cfg *config) error {
 	if err := relay.Start(rootCtx); err != nil {
 		return fmt.Errorf("relay start: %w", err)
 	}
-	defer relay.Stop(rootCtx) //nolint:errcheck
+	// Not rootCtx: it is already cancelled when this runs, and Stop's ctx is
+	// the grace period for delivering what is still queued.
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), outbound.StopGracePeriod)
+		defer cancel()
+		if err := relay.Stop(stopCtx); err != nil {
+			logger.Info("outbound relay: shutdown did not finish delivering queued messages", "err", err.Error())
+		}
+	}()
 
 	// Interrupt-applied bridge: subscribes to .out.interrupt_applied and, for
 	// SLACK-input sessions only, republishes the runner's interrupt outcome as
@@ -873,6 +906,8 @@ func run(rootCtx context.Context, cfg *config) error {
 	// constructed); a nil minter degrades to "no Manage button on App
 	// Home" rather than failing the listener.
 	mgr := newChannelManager(cli, nc, mem, mem.MemoryV2(), mem.Preferences(), personalizableClassLookup{az: az}, pl, wd, az, nil)
+	// Set before Run starts any listener, so every Deps carries it.
+	mgr.goals = mem.Goals()
 	go mgr.Run(rootCtx)
 	defer mgr.Stop(logger)
 

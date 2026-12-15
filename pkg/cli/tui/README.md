@@ -22,6 +22,7 @@ three ways.
 | [`theme.go`](theme.go)                                 | The whole color palette and the `Theme` that yields both a `*huh.Theme` and lipgloss styles, so the two cannot drift.                                                   |
 | [`chrome.go`](chrome.go)                               | The step rail: `Step`, `Steps` (derived from the screens, never transcribed), and the width floors below which the rail is dropped.                                     |
 | [`question.go`](question.go)                           | `Question` — the guidance-block-plus-one-answer screen nearly every wizard step turned out to be. A screen with two interactive fields is deliberately not expressible. |
+| [`multiline.go`](multiline.go)                         | `NewMultiline`: a typed question that keeps line breaks, and refuses to be asked where only one line can be read.                                                       |
 | [`note.go`](note.go)                                   | `NoteBudget` — how many display columns a huh note's text actually gets, measured at an 80-column floor.                                                                |
 | [`table.go`](table.go), [`summary.go`](summary.go)     | Themed columnar output for list/detail commands, and the post-run summary block that stays in scrollback.                                                               |
 | [`userfacing.go`](userfacing.go)                       | Strips this package's own `tui: …` framing off an error before a person sees it.                                                                                        |
@@ -40,6 +41,16 @@ three ways.
   arrives by different routes — SIGINT under plain (cooked mode), a form-state
   flag under TTY (raw mode), which is why the TTY driver reads that state and
   returns `huh.ErrUserAborted`.
+- **A multi-line question is asked only under the terminal driver.** huh's
+  accessible renderer reads a multi-line field as one line and reports success.
+  `RunWith` records what the resolved driver can do (`State.MultilineInput`,
+  from the opt-in `MultilineReader`); a flow consults it to decide whether to
+  offer the question, and `NewMultiline` refuses with `ErrMultilineUnsupported`
+  if it is offered anyway.
+
+[`tuitest`](tuitest/) holds the test driver for that mode: `Keys` answers each
+screen with scripted key and paste messages through a real huh form, with no
+terminal.
 
 Part of [`pkg/cli`](../README.md). See the root
 [`README.md`](../../../README.md) and [`AGENTS.md`](../../../AGENTS.md).

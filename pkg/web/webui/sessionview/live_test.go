@@ -154,7 +154,7 @@ func TestLive_ReplaysHistoryThenForwardsPublishedEnvelope(t *testing.T) {
 	}))
 	defer memSrv.Close()
 
-	natsSrv := natstest.RunServer(&natsserver.Options{Port: -1})
+	natsSrv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer natsSrv.Shutdown()
 	subConn, err := nats.Connect(natsSrv.ClientURL())
 	require.NoError(t, err)
@@ -197,7 +197,7 @@ func TestLive_ReplaysHistoryThenForwardsPublishedEnvelope(t *testing.T) {
 // still flow — the socket never dies over a history-replay failure.
 func TestLive_NoMemoryAccess_SendsEmptySnapshotThenStillForwardsLive(t *testing.T) {
 	const ns, name = "default", "sess1"
-	natsSrv := natstest.RunServer(&natsserver.Options{Port: -1})
+	natsSrv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer natsSrv.Shutdown()
 	subConn, err := nats.Connect(natsSrv.ClientURL())
 	require.NoError(t, err)

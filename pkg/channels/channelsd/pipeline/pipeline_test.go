@@ -116,9 +116,12 @@ type fakeAuthz struct {
 	// checkOwnerResult.
 	checkApproveResult bool
 	checkApproveErr    error
-	checkOwnerResult   bool
-	checkOwnerErr      error
-	checkOwnerFn       func(resType, resID, canonicalID string) (bool, error)
+	// checkApproveFn, when set, answers CheckApprove per decider and takes
+	// priority over checkApproveResult.
+	checkApproveFn   func(canonicalID string) (bool, error)
+	checkOwnerResult bool
+	checkOwnerErr    error
+	checkOwnerFn     func(resType, resID, canonicalID string) (bool, error)
 }
 
 func (f *fakeAuthz) TouchSlackUser(_ context.Context, _, _ string) error {
@@ -227,7 +230,10 @@ func (f *fakeAuthz) LookupInteractSubjects(_ context.Context, _, _ string) ([]st
 }
 
 // CheckApprove and CheckOwnerOnResource satisfy engine.ApproverCheckerImpl.
-func (f *fakeAuthz) CheckApprove(_ context.Context, _, _ string, _ identity.CanonicalUserID, _ bool) (bool, error) {
+func (f *fakeAuthz) CheckApprove(_ context.Context, _, _ string, canonicalID identity.CanonicalUserID, _ bool) (bool, error) {
+	if f.checkApproveFn != nil {
+		return f.checkApproveFn(canonicalID.String())
+	}
 	return f.checkApproveResult, f.checkApproveErr
 }
 func (f *fakeAuthz) CheckOwnerOnResource(_ context.Context, resType, resID string, canonicalID identity.CanonicalUserID, _ bool) (bool, error) {
@@ -288,10 +294,16 @@ func (f *fakeAuthz) DeleteDataSlotGrants(_ context.Context, _, _ string) error {
 func (f *fakeAuthz) Relations() authz.RelWriter { return nil }
 
 type fakeMemory struct {
-	appends  []memAppend
-	seeded   map[string][]MemTurn // key: ns/name; preloaded for ReadAll
-	err      error
-	readErr  error
+	appends []memAppend
+	seeded  map[string][]MemTurn // key: ns/name; preloaded for ReadAll
+	err     error
+	// failAppends fails that many Append calls before any succeeds, for a
+	// caller that makes more than one and must degrade when only the first
+	// fails. err, by contrast, fails every call.
+	failAppends int
+	readErr     error
+	// reads counts ReadAll calls, for a path that must not read a transcript.
+	reads    int
 	msgRefs  []recordedMsgRef
 	trigDel  []recordedTriggerDelivery
 	envFacts []recordedEnvelopeFacts
@@ -332,6 +344,10 @@ func (f *fakeMemory) Append(_ context.Context, ns, name string, t MemTurn) error
 	if f.err != nil {
 		return f.err
 	}
+	if f.failAppends > 0 {
+		f.failAppends--
+		return errors.New("fakeMemory: append failed")
+	}
 	f.appends = append(f.appends, memAppend{ns, name, t})
 	return nil
 }
@@ -341,6 +357,7 @@ func (f *fakeMemory) Append(_ context.Context, ns, name string, t MemTurn) error
 // those written during the test. Combining them lets lastInboxTurnIndex
 // see the just-appended turn without requiring tests to pre-seed it.
 func (f *fakeMemory) ReadAll(_ context.Context, ns, name string) ([]MemTurn, error) {
+	f.reads++
 	if f.readErr != nil {
 		return nil, f.readErr
 	}

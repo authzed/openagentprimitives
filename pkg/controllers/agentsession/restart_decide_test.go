@@ -303,6 +303,70 @@ func TestBuildChildSession_InheritForkStaysInTheParentThread(t *testing.T) {
 	assert.NotContains(t, restart.Labels, v1alpha1.LabelChannelKey)
 }
 
+// A child that resumes the parent's conversation in the same thread owes its
+// agent the asides the parent noted and never seeded. A branching restart
+// leaves that thread, so the parent's cursor would point into a thread the
+// child is not reading.
+func TestBuildChildSession_CarriesUnseededAsidesWithinTheSameThread(t *testing.T) {
+	const since = "1700000000.000300"
+	cases := []struct {
+		name   string
+		marker string
+		pr     *v1alpha1.PendingRestart
+		want   string
+	}{
+		{
+			name: "inherit continuation: cursor carried", marker: since,
+			pr:   &v1alpha1.PendingRestart{Mode: v1alpha1.PendingRestartModeInherit, TargetSessionName: "parent-ic1"},
+			want: since,
+		},
+		{
+			name: "takeover by another user, inheriting the history: cursor carried", marker: since,
+			pr:   &v1alpha1.PendingRestart{Mode: v1alpha1.PendingRestartModeTakeover, TargetSessionName: "parent-tk1", NewOwnerExternalID: "U_BOB", InheritHistory: true},
+			want: since,
+		},
+		{
+			// The child after a policy halt is fresh on purpose. The cursor
+			// would have it read back part of the conversation it was not
+			// handed.
+			name: "takeover by another user with no history: cursor dropped", marker: since,
+			pr: &v1alpha1.PendingRestart{Mode: v1alpha1.PendingRestartModeTakeover, TargetSessionName: "parent-tk2", NewOwnerExternalID: "U_BOB"},
+		},
+		{
+			name: "restart-from-here into a new thread: cursor dropped", marker: since,
+			pr: &v1alpha1.PendingRestart{CutTurnIndex: 3, TargetSessionName: "parent-fk1"},
+		},
+		{
+			name: "no asides noted: nothing to carry",
+			pr:   &v1alpha1.PendingRestart{Mode: v1alpha1.PendingRestartModeInherit, TargetSessionName: "parent-ic2"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := &v1alpha1.AgentSession{
+				ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "ns", Annotations: map[string]string{}},
+				Spec: v1alpha1.AgentSessionSpec{
+					InputChannel: &v1alpha1.ChannelBinding{
+						Name: "ch", Kind: "slack",
+						External: map[string]string{"team_id": "T1", "channel_id": "C1", "thread_ts": "111.1"},
+					},
+				},
+			}
+			if tc.marker != "" {
+				parent.Annotations[v1alpha1.AnnotationAsidesSinceTS] = tc.marker
+			}
+
+			child := agentsession.BuildChildSession(parent, tc.pr)
+
+			if tc.want == "" {
+				assert.NotContains(t, child.Annotations, v1alpha1.AnnotationAsidesSinceTS)
+				return
+			}
+			assert.Equal(t, tc.want, child.Annotations[v1alpha1.AnnotationAsidesSinceTS])
+		})
+	}
+}
+
 func TestBuildChildSession_NilInputChannel_OK(t *testing.T) {
 	parent := &v1alpha1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "ns"},

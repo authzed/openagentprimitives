@@ -5,11 +5,14 @@ package conformance
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds"
 )
 
@@ -52,6 +55,109 @@ type Subject struct {
 	// them, and this is what the one row asserting a real RECLAIM depends on. A
 	// contract a stub can pass is not a contract.
 	CountPrewarmPoolObjects func(ctx context.Context, namespace, className string) (int, error)
+	// SessionPod reports the pod the cluster will run for the sandbox h names,
+	// as the backend asked for it. The seam has no verb that exposes a pod, so
+	// this is how a backend lets the shared suite hold it to the rules every
+	// session pod must meet (a hostname that fits a DNS label, labels the API
+	// server accepts, a shortened hostname that can be traced back to its pod)
+	// without this package importing that backend's types.
+	//
+	// Where something other than the backend creates the pod (a pool's own
+	// controller), the backend reports what THAT will create for h. Nil for a
+	// backend that runs no pod at all; the pod rows are skipped.
+	SessionPod func(ctx context.Context, h sandboxkinds.Handle) (SessionPod, error)
+	// FindByPodLabels returns the names of the pods in namespace that carry
+	// every one of labels, or, for a backend whose pods another controller
+	// creates, of the pods that controller will create with them. It is what
+	// `kubectl get pods -l` answers, and is how the suite proves a pod can be
+	// found from nothing but the hostname it logs. Required with SessionPod.
+	FindByPodLabels func(ctx context.Context, namespace string, labels map[string]string) ([]string, error)
+}
+
+// SessionPod is what a backend reports about the pod behind one sandbox.
+type SessionPod struct {
+	// Name is the pod's metadata.name.
+	Name string
+	// Hostname is its spec.hostname: "" when the backend left the hostname to
+	// be derived from Name.
+	Hostname string
+	// Labels and Annotations are the pod's own metadata.
+	Labels      map[string]string
+	Annotations map[string]string
+}
+
+// longestSessionNameLen is the longest name a sandbox session reaches: a
+// bundle's session is named "<agent session>-<bundle>", an agent session's name
+// is capped at 63 bytes and a bundle's at 32. That is past the 63 a label
+// VALUE or a hostname may have, which is the point: a backend that stamps the
+// name raw has its pod refused, and one that leaves the hostname to the
+// kubelet has it truncated.
+const longestSessionNameLen = 63 + 1 + 32
+
+// longNamed gives req's session the longest name a session can carry. The
+// fixture's own name stays as the prefix, so sessions stay distinct across
+// subtests.
+func longNamed(req sandboxkinds.EnsureRequest) sandboxkinds.EnsureRequest {
+	name := req.Session.Name + "-"
+	if pad := longestSessionNameLen - len(name); pad > 0 {
+		name += strings.Repeat("x", pad)
+	}
+	req.Session.Name = name
+	return req
+}
+
+// assertSessionPodIsWellFormed Ensures req and asserts the rules every session
+// pod must meet, whatever its session is called:
+//
+//   - It boots under a hostname that is one valid DNS label. A pod with no
+//     explicit hostname gets its name, which the kubelet truncates past 63
+//     bytes: that truncated value is no longer the pod's own name, and a
+//     workload deriving an identity from its hostname then registers one that
+//     collides or is refused.
+//   - Every label it carries is one the API server accepts. A session's name
+//     may be longer than a label value, and a pod stamped with it raw is
+//     refused outright: the sandbox never starts.
+//   - A shortened hostname can be traced back. It is stamped on the pod as a
+//     label, so the pod can be found from the hostname alone, and the pod's
+//     full name is recorded beside it. A pod whose hostname is its own name
+//     carries neither, and is built exactly as it always was.
+func assertSessionPodIsWellFormed(t *testing.T, s Subject, req sandboxkinds.EnsureRequest) {
+	t.Helper()
+	require.NotNil(t, s.FindByPodLabels, "a backend that supplies SessionPod must supply FindByPodLabels")
+	h, err := s.Runtime.Ensure(context.Background(), req)
+	require.NoError(t, err)
+
+	pod, err := s.SessionPod(context.Background(), h)
+	require.NoError(t, err)
+	require.NotEmpty(t, pod.Name, "SessionPod must name the pod")
+
+	hostname := pod.Hostname
+	if hostname == "" {
+		hostname = pod.Name
+	}
+	assert.Empty(t, validation.IsDNS1123Label(hostname),
+		"pod %q would boot under hostname %q, which is not a DNS label", pod.Name, hostname)
+
+	for k, v := range pod.Labels {
+		assert.Empty(t, validation.IsValidLabelValue(v), "pod %q: label %s=%q is not a valid label value", pod.Name, k, v)
+	}
+
+	if pod.Hostname == "" {
+		assert.NotContains(t, pod.Labels, v1alpha1.LabelPodHostname,
+			"a pod whose hostname is its own name must carry no hostname label")
+		assert.NotContains(t, pod.Annotations, v1alpha1.AnnotationPodHostnameSource,
+			"a pod whose hostname is its own name must carry no hostname annotation")
+		return
+	}
+	assert.Equal(t, pod.Hostname, pod.Labels[v1alpha1.LabelPodHostname],
+		"a shortened hostname must be stamped on the pod as a label, so the pod can be selected by it")
+	assert.Equal(t, pod.Name, pod.Annotations[v1alpha1.AnnotationPodHostnameSource],
+		"the pod's full name must be recorded beside its shortened hostname")
+	found, err := s.FindByPodLabels(context.Background(), req.Session.Namespace,
+		map[string]string{v1alpha1.LabelPodHostname: pod.Hostname})
+	require.NoError(t, err)
+	assert.Equal(t, []string{pod.Name}, found,
+		"selecting on the hostname alone must find exactly the pod that boots under it")
 }
 
 // Run executes the full contract against s.
@@ -163,6 +269,16 @@ func Run(t *testing.T, s Subject) {
 		}
 	})
 
+	if s.SessionPod != nil {
+		t.Run(s.Name+"/A session's pod has a hostname that fits a DNS label and labels the API server accepts", func(t *testing.T) {
+			assertSessionPodIsWellFormed(t, s, s.NewRequest())
+		})
+
+		t.Run(s.Name+"/A long-named session's pod still does, and can be found by its shortened hostname", func(t *testing.T) {
+			assertSessionPodIsWellFormed(t, s, longNamed(s.NewRequest()))
+		})
+	}
+
 	// Prewarmer is optional, decided by the type assertion rather than a
 	// parallel Feature flag, so a backend that does not implement it skips this
 	// section instead of failing it.
@@ -200,6 +316,25 @@ func Run(t *testing.T, s Subject) {
 			assert.Error(t, pw.ReconcilePool(context.Background(), req),
 				"an empty ClassUID must fail closed, never create an unowned pool")
 		})
+
+		if s.SessionPod != nil {
+			// A pool does not excuse the pod rules, and it is where the hostname
+			// one is easiest to lose: a pooled sandbox is built before any session
+			// exists, so whatever creates the pod for a session of a pooled
+			// class may know the session's name only as the name it gives the
+			// pod. Nothing here makes a sandbox ready, so this is the pool with
+			// nothing to hand over, where that pod is created on demand.
+			t.Run(s.Name+"/A long-named session of a class with a pre-warmed pool still does too", func(t *testing.T) {
+				pool := s.PrewarmPoolRequest()
+				require.NoError(t, pw.ReconcilePool(context.Background(), pool))
+
+				req := longNamed(s.NewRequest())
+				req.Session.Namespace = pool.Namespace
+				req.Session.Spec.Class = pool.ClassName
+				req.Class = pool.Class
+				assertSessionPodIsWellFormed(t, s, req)
+			})
+		}
 
 		t.Run(s.Name+"/ReconcilePool is idempotent: a second identical call succeeds", func(t *testing.T) {
 			req := s.PrewarmPoolRequest()
