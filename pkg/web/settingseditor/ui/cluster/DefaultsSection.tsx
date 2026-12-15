@@ -7,7 +7,12 @@ export interface DefaultsSectionProps {
   onChange: (spec: SettingsSpec) => void;
 }
 
-const MODEL_PROVIDERS = ["anthropic", "openai", "openrouter"] as const;
+// "chatgpt" is the ChatGPT-plan provider OAP Desktop configures (its token is
+// an access token the desktop rotates into the referenced Secret). It is
+// listed so an entry the desktop wrote round-trips through this editor
+// instead of showing a blank provider that a save would overwrite. The CRD
+// enum (ModelCatalogEntry.Provider / DefaultModel.Provider) accepts it.
+const MODEL_PROVIDERS = ["anthropic", "openai", "openrouter", "chatgpt"] as const;
 const NO_CATALOG_DEFAULT = "__none__";
 
 // DefaultsSection edits SettingsDefaults: the fallback model/budget/authz
