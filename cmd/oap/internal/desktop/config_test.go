@@ -451,6 +451,7 @@ func TestConfigChatGPTRequiresAccountAndModel(t *testing.T) {
 		{"missing account", desktop.ModelConfig{Provider: "chatgpt", Name: "gpt-5.5"}, false},
 		{"missing model", desktop.ModelConfig{Provider: "chatgpt", Account: "oaiapp_test"}, false},
 		{"API key is not subscription login", desktop.ModelConfig{Provider: "chatgpt", Account: "oaiapp_test", Name: "gpt-5.5", APIKey: "sk-key"}, false},
+		{"API-key provider with account is rejected", desktop.ModelConfig{Provider: "openai", APIKey: "sk-key", Account: "oaiapp_test"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := desktop.Config{Model: tc.model}
@@ -460,6 +461,23 @@ func TestConfigChatGPTRequiresAccountAndModel(t *testing.T) {
 			} else {
 				assert.Error(t, c.Validate())
 			}
+		})
+	}
+}
+
+func TestConfig_TokenSecretName(t *testing.T) {
+	cases := []struct {
+		name  string
+		model desktop.ModelConfig
+		want  string
+	}{
+		{name: "API-key provider: the shared default Secret", model: desktop.ModelConfig{Provider: "openai", APIKey: "sk"}, want: "model-default-token"},
+		{name: "API-key provider with a stray account: still the shared default, never an account Secret", model: desktop.ModelConfig{Provider: "openai", APIKey: "sk", Account: "oaiapp_x"}, want: "model-default-token"},
+		{name: "account provider: that account's Secret", model: desktop.ModelConfig{Provider: "chatgpt", Account: "oaiapp_x"}, want: desktop.AccountTokenSecretName("oaiapp_x")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, desktop.Config{Model: tc.model}.TokenSecretName())
 		})
 	}
 }

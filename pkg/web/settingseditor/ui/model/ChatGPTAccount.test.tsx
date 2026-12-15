@@ -46,3 +46,23 @@ it("shows declined sign-in without selecting an account", async () => {
   await waitFor(() => expect(screen.getByText("Sign-in was declined")).toBeTruthy());
   expect(select).not.toHaveBeenCalled();
 });
+
+it("reloads the account list and keeps the error visible when sign-out partly fails", async () => {
+  let accountListFetches = 0;
+  const onModel = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path === "/accounts") {
+      accountListFetches++;
+      return new Response(JSON.stringify([{ id: "oaiapp_test", label: "person@example.test", signedIn: accountListFetches === 1 }]), { status: 200 });
+    }
+    if (path.startsWith("/accounts/models")) return new Response("[]", { status: 200 });
+    return new Response("signed out locally; remote revocation unconfirmed", { status: 502 });
+  }));
+  render(<ChatGPTAccount account="oaiapp_test" onAccount={vi.fn()} model="m" onModel={onModel} />);
+  await waitFor(() => expect(accountListFetches).toBe(1));
+  fireEvent.click(screen.getByText("Sign out of selected account"));
+  await waitFor(() => expect(screen.getByText("signed out locally; remote revocation unconfirmed")).toBeTruthy());
+  await waitFor(() => expect(accountListFetches).toBe(2));
+  expect(onModel).toHaveBeenCalledWith("");
+  await waitFor(() => expect(screen.getByRole("option", { name: "person@example.test (signed out)" })).toBeTruthy());
+});

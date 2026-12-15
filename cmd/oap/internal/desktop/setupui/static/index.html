@@ -756,7 +756,10 @@
       .catch(function(e) { setConfigError(e.message); }).finally(function () { button.disabled = false; });
   });
   $("account-logout").addEventListener("click", function () {
-    accountRequest("/accounts/logout", $("account-select").value).then(function () { return loadAccounts(""); }).catch(function(e) { setConfigError(e.message); });
+    // Sign-out clears local tokens before revocation can fail, so reload the
+    // list on failure too, keeping the error visible.
+    accountRequest("/accounts/logout", $("account-select").value).then(function () { return loadAccounts(""); })
+      .catch(function(e) { setConfigError(e.message); return loadAccounts("").catch(function (e2) { console.error("reload accounts after sign-out:", e2); }); });
   });
 
   $("config-form-el").addEventListener("submit", function (e) {

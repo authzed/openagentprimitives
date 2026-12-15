@@ -44,7 +44,14 @@ export function ChatGPTAccount({ account, onAccount, model, onModel }: {
     try {
       const result = await request<{ account?: string }>("/accounts/" + (signOut ? "logout" : "login"), account, abort.signal);
       if (!abort.signal.aborted) { onAccount(result.account || ""); onModel(""); reload(); }
-    } catch (e) { if (!abort.signal.aborted) setError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      if (abort.signal.aborted) return;
+      setError(e instanceof Error ? e.message : String(e));
+      // Sign-out clears local tokens before revocation can fail, so a failed
+      // response still changed the account: refresh the list and drop the
+      // model chosen for it, keeping the error visible.
+      if (signOut) { onModel(""); reload(); }
+    }
     finally { if (!abort.signal.aborted) setBusy(false); }
   }
 

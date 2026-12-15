@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -39,10 +40,18 @@ func SyncAccountTokens(ctx context.Context, support string, c client.Client) err
 	if err != nil {
 		return err
 	}
+	if len(accounts) == 0 {
+		return nil
+	}
 	var sessions v1.AgentSessionList
 	if err = c.List(ctx, &sessions); err != nil {
 		return fmt.Errorf("list sessions for model credential rotation: %w", err)
 	}
+	// Only catalog-sourced sessions hold a per-session copy to rotate.
+	sourced := slices.DeleteFunc(sessions.Items, func(sess v1.AgentSession) bool {
+		es := sess.Status.EffectiveSettings
+		return es == nil || es.ModelTokenSource == nil || es.Model.APIKey.Name == "" || es.Model.APIKey.Key == ""
+	})
 	var failures []error
 	for _, a := range accounts {
 		token := ""
@@ -69,15 +78,8 @@ func SyncAccountTokens(ctx context.Context, support string, c client.Client) err
 		if err = replaceToken(ctx, c, central, "token", token); err != nil {
 			return err
 		}
-		for _, sess := range sessions.Items {
-			es := sess.Status.EffectiveSettings
-			if es == nil || es.ModelTokenSource == nil {
-				continue
-			}
-			ref := es.Model.APIKey
-			if ref.Name == "" || ref.Key == "" {
-				continue
-			}
+		for _, sess := range sourced {
+			ref := sess.Status.EffectiveSettings.Model.APIKey
 			var copy corev1.Secret
 			if err = c.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: ref.Name}, &copy); client.IgnoreNotFound(err) != nil {
 				return err

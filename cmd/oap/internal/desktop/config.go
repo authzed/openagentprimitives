@@ -184,8 +184,17 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.Model.Name) == "" {
 			return fmt.Errorf("desktop config: select a model available to the signed-in account")
 		}
-	} else if c.Model.APIKey == "" {
-		return fmt.Errorf("desktop config: model apiKey required")
+	} else {
+		if c.Model.APIKey == "" {
+			return fmt.Errorf("desktop config: model apiKey required")
+		}
+		// An account is only meaningful for an account-authenticated provider;
+		// accepting one here would name that account's token Secret (see
+		// TokenSecretName) for an API key, and credential sync would later
+		// overwrite the key with the account's token.
+		if c.Model.Account != "" {
+			return fmt.Errorf("desktop config: provider %q uses an API key, not a signed-in account", c.Model.Provider)
+		}
 	}
 	model, err := c.EffectiveModel()
 	if err != nil {
@@ -292,11 +301,15 @@ func (c Config) Credential(ctx context.Context, support string) (string, error) 
 	return c.Model.APIKey, nil
 }
 
+// TokenSecretName is the agentprimitives-system Secret the cluster default
+// model's credential is published to: one per signed-in account for an
+// account-authenticated provider (so sessions keep their own account's token
+// when the default changes), the shared default otherwise.
 func (c Config) TokenSecretName() string {
-	if c.Model.Account == "" {
-		return "model-default-token"
+	if AccountAuthenticated(c.Model.Provider) && c.Model.Account != "" {
+		return AccountTokenSecretName(c.Model.Account)
 	}
-	return AccountTokenSecretName(c.Model.Account)
+	return "model-default-token"
 }
 
 func AccountTokenSecretName(id string) string {

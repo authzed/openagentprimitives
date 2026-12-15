@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestCredentialRotationKeepsAccountsIsolatedAndClearsSignedOutSessions(t *testing.T) {
@@ -60,4 +61,26 @@ func TestCredentialRotationKeepsAccountsIsolatedAndClearsSignedOutSessions(t *te
 	require.NoError(t, desktop.SyncAccountTokens(ctx, support, c))
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(own), own))
 	assert.Empty(t, own.Data["llm-api-key"])
+}
+
+// TestSyncAccountTokens_NoAccountsTouchesNoCluster keeps the 30-second
+// credential loop free for the common case of an install with no signed-in
+// account: nothing is listed or read.
+func TestSyncAccountTokens_NoAccountsTouchesNoCluster(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, v1.AddToScheme(scheme))
+	var calls int
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			calls++
+			return cl.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			calls++
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	require.NoError(t, desktop.SyncAccountTokens(context.Background(), t.TempDir(), c))
+	assert.Zero(t, calls)
 }

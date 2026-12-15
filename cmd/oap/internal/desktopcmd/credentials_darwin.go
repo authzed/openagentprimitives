@@ -4,9 +4,7 @@ package desktopcmd
 
 import (
 	"context"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
@@ -54,13 +52,14 @@ func (s *desktopState) syncModelCredentials(ctx context.Context) error {
 	// the timer cannot restore an access token after sign-out returns.
 	s.modelCredentialsMu.Lock()
 	defer s.modelCredentialsMu.Unlock()
-	kc, err := os.ReadFile(filepath.Join(s.support, kubeconfigFileName))
-	if err != nil {
-		return err
-	}
-	dg, err := s.writeKubeconfig(kc)
-	if err != nil {
-		return err
+	// Reuse the cluster connection bring-up already staged; rewriting the
+	// kubeconfig on every tick is wasted work. No connection yet means no
+	// cluster to publish to.
+	s.mu.Lock()
+	dg := s.dg
+	s.mu.Unlock()
+	if dg == nil {
+		return nil
 	}
 	b, err := dg.Bundle()
 	if err != nil {
