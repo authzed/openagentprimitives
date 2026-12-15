@@ -1631,7 +1631,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// status.effectiveSettings, so its mount is unaffected; the value is
 		// threaded to BuildRunnerRBAC below, which writes it into the Secret.
 		if src := sess.Status.EffectiveSettings.ModelTokenSource; src != nil {
-			v, mErr := r.materializeCatalogToken(ctx, src)
+			v, mErr := r.resolveCatalogToken(ctx, &sess, src)
 			if mErr != nil {
 				log.FromContext(ctx).Info("model catalog token resolve failed",
 					"session", sess.Namespace+"/"+sess.Name, "tokenRef", src.Namespace+"/"+src.Name, "err", mErr.Error())
@@ -4101,6 +4101,33 @@ func (r *Reconciler) materializeCatalogToken(ctx context.Context, src *spiceboxv
 		return "", fmt.Errorf("catalog token %s/%s missing key %q", src.Namespace, src.Name, src.Key)
 	}
 	return string(v), nil
+}
+
+// resolveCatalogToken returns the central catalog token for a session whose
+// per-session Secret has not been minted yet. Once that Secret exists the
+// value is never used again (the create path is the only writer of the
+// per-session copy), so a central token that is now empty or missing — a
+// signed-out OAuth account, or a refresh that failed past expiry — must not
+// fail the reconcile: that would wedge status, completion and phase
+// transitions for every session sourced from it. The runner surfaces the
+// unusable credential on its next model call instead. It returns ("", nil)
+// in that case, and logs why.
+func (r *Reconciler) resolveCatalogToken(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, src *spiceboxv1alpha1.NamespacedSecretKeyRef) (string, error) {
+	v, err := r.materializeCatalogToken(ctx, src)
+	if err == nil {
+		return v, nil
+	}
+	var existing corev1.Secret
+	getErr := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: MemoryTokenSecretName(sess)}, &existing)
+	if getErr != nil {
+		if !errors.IsNotFound(getErr) {
+			return "", fmt.Errorf("%w (and checking for the per-session Secret: %v)", err, getErr)
+		}
+		return "", err
+	}
+	log.FromContext(ctx).Info("model catalog token unavailable; keeping the per-session copy already minted",
+		"session", sess.Namespace+"/"+sess.Name, "tokenRef", src.Namespace+"/"+src.Name, "err", err.Error())
+	return "", nil
 }
 
 // writeSidecarSecret create-or-updates an Opaque per-session Secret owned by the

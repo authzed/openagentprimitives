@@ -450,10 +450,15 @@ func BuildRunnerRBAC(
 			Verbs:         []string{"get"},
 		})
 	}
-	// A runner may reread its own model access token after OAuth rotation.
-	// It already receives the same Secret as mounted files; no central credential
-	// or another session's Secret becomes readable.
-	if s.Status.EffectiveSettings != nil && s.Status.EffectiveSettings.Model.APIKey.Name != "" {
+	// A catalog-sourced session's model token lives in the operator-owned
+	// per-session Secret (the reconciler repoints Model.APIKey at it), and an
+	// OAuth-backed one is rotated in place there. The runner mounts that key by
+	// SubPath, which the kubelet never refreshes, so it re-reads the key through
+	// the API. That Secret is already mounted whole into the runner, so the
+	// rule exposes nothing new. A bring-your-own Model.APIKey names a user
+	// Secret that may hold other keys the pod deliberately mounts only one of,
+	// so it gets no rule.
+	if es := s.Status.EffectiveSettings; es != nil && es.ModelTokenSource != nil && es.Model.APIKey.Name != "" {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{s.Status.EffectiveSettings.Model.APIKey.Name}, Verbs: []string{"get"}})
 	}
 
