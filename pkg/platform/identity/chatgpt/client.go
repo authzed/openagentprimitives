@@ -30,11 +30,16 @@ type Client struct {
 	Store                              Store
 	http                               *http.Client
 	authURL, tokenURL, jwksURL, apiURL string
+	// discoveryURL and revocationHost bound where a refresh token may be
+	// sent for revocation: the discovered endpoint must be https on exactly
+	// this host.
+	discoveryURL, revocationHost string
 }
 
 func New(dir string) *Client {
 	return &Client{Store: Store{Dir: dir}, http: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		authURL: issuer + "/api/accounts/authorize", tokenURL: issuer + "/api/accounts/oauth/token", jwksURL: issuer + "/.well-known/jwks.json", apiURL: resource}
+		authURL: issuer + "/api/accounts/authorize", tokenURL: issuer + "/api/accounts/oauth/token", jwksURL: issuer + "/.well-known/jwks.json", apiURL: resource,
+		discoveryURL: issuer + "/.well-known/openid-configuration", revocationHost: "auth.openai.com"}
 }
 
 type tokenResponse struct {
@@ -58,14 +63,24 @@ func (c *Client) exchange(ctx context.Context, values url.Values) (tokenResponse
 		return tokenResponse{}, fmt.Errorf("chatgpt: token endpoint unavailable")
 	}
 	defer closeBody(resp.Body)
-	if resp.StatusCode != http.StatusOK {
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		// Transient: the stored credential is kept (the caller's transaction
+		// aborts before writing), and the next attempt retries.
+		return tokenResponse{}, fmt.Errorf("chatgpt: token endpoint temporarily unavailable (HTTP %d); will retry", resp.StatusCode)
+	default:
 		return tokenResponse{}, fmt.Errorf("chatgpt: token exchange failed (HTTP %d); sign in again", resp.StatusCode)
 	}
 	var token tokenResponse
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&token); err != nil {
 		return tokenResponse{}, fmt.Errorf("chatgpt: malformed token response")
 	}
-	if token.AccessToken == "" || token.RefreshToken == "" || !strings.EqualFold(token.TokenType, "Bearer") || token.ExpiresIn <= 0 {
+	// A refresh response may omit refresh_token (RFC 6749 section 6), meaning
+	// the current one stays valid; applyToken keeps it. A code exchange must
+	// issue one, or the account could never be refreshed.
+	needRefresh := values.Get("grant_type") == "authorization_code"
+	if token.AccessToken == "" || (needRefresh && token.RefreshToken == "") || !strings.EqualFold(token.TokenType, "Bearer") || token.ExpiresIn <= 0 {
 		return tokenResponse{}, fmt.Errorf("chatgpt: incomplete token response")
 	}
 	return token, nil
@@ -73,7 +88,9 @@ func (c *Client) exchange(ctx context.Context, values url.Values) (tokenResponse
 
 func applyToken(a *Account, t tokenResponse) {
 	a.AccessToken = t.AccessToken
-	a.RefreshToken = t.RefreshToken
+	if t.RefreshToken != "" {
+		a.RefreshToken = t.RefreshToken
+	}
 	if t.IDToken != "" {
 		a.IDToken = t.IDToken
 	}
@@ -261,30 +278,39 @@ func (c *Client) Models(ctx context.Context, id string) ([]Model, error) {
 	return slices.DeleteFunc(body.Models, func(m Model) bool { return m.Visibility != "list" || m.Slug == "" }), nil
 }
 
-// SignOut retains the registration identity for reauthorization. A failed remote
-// revocation is reported even though local tokens are cleared.
+// SignOut retains the registration identity for reauthorization. Local tokens
+// are cleared even when remote revocation fails; that failure is reported.
+//
+// The tokens are cleared first, under the credential lock, so no refresh can
+// rotate them afterwards. Revocation is a network call (discovery plus
+// retries) and runs after the lock is released: holding the lock across it
+// would stall every other account's refresh. A sign-in that completes while
+// revocation is in flight stores fresh tokens and is left alone.
 func (c *Client) SignOut(ctx context.Context, id string) error {
-	var remoteErr error
-	err := c.Store.transaction(ctx, func(st *state) error {
+	var revoked Account
+	if err := c.Store.transaction(ctx, func(st *state) error {
 		a, ok := st.Accounts[id]
 		if !ok {
 			return fmt.Errorf("chatgpt: unknown account")
 		}
-		if a.RefreshToken != "" {
-			remoteErr = c.revoke(ctx, a)
-		}
+		revoked = a
 		a.AccessToken = ""
 		a.RefreshToken = ""
 		a.IDToken = ""
 		a.ExpiresAt = time.Time{}
 		st.Accounts[id] = a
 		return nil
-	})
-	return errors.Join(err, remoteErr)
+	}); err != nil {
+		return err
+	}
+	if revoked.RefreshToken == "" {
+		return nil
+	}
+	return c.revoke(ctx, revoked)
 }
 
 func (c *Client) revoke(ctx context.Context, a Account) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, issuer+"/.well-known/openid-configuration", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.discoveryURL, nil)
 	if err != nil {
 		return err
 	}
@@ -300,7 +326,7 @@ func (c *Client) revoke(ctx context.Context, a Account) error {
 		return fmt.Errorf("chatgpt: remote revocation discovery failed; disconnect the app in ChatGPT Settings")
 	}
 	endpoint, err := url.Parse(config.Endpoint)
-	if err != nil || endpoint.Scheme != "https" || endpoint.Host != "auth.openai.com" {
+	if err != nil || endpoint.Scheme != "https" || endpoint.Host != c.revocationHost {
 		return fmt.Errorf("chatgpt: untrusted revocation endpoint")
 	}
 	for attempt := 0; attempt < 3; attempt++ {

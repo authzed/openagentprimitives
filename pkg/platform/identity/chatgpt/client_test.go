@@ -156,3 +156,158 @@ func TestTokenErrorsDoNotExposeResponseBodyOrCredentials(t *testing.T) {
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret-refresh-token")
 }
+
+func seedAccount(t *testing.T, c *Client, a Account) {
+	t.Helper()
+	require.NoError(t, c.Store.transaction(context.Background(), func(st *state) error {
+		st.Accounts[a.ClientID] = a
+		return nil
+	}))
+}
+
+func storedAccount(t *testing.T, c *Client, id string) Account {
+	t.Helper()
+	var got Account
+	require.NoError(t, c.Store.transaction(context.Background(), func(st *state) error {
+		got = st.Accounts[id]
+		return nil
+	}))
+	return got
+}
+
+func TestRefreshResponses(t *testing.T) {
+	cases := []struct {
+		name          string
+		handler       http.HandlerFunc
+		wantErr       string
+		notErr        string
+		wantRefresh   string
+		wantAccessErr bool
+	}{
+		{
+			name: "refresh omits refresh_token: the current one is kept",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				assert.NoError(t, json.NewEncoder(w).Encode(tokenResponse{AccessToken: "access-new", TokenType: "Bearer", ExpiresIn: 3600}))
+			},
+			wantRefresh: "refresh-old",
+		},
+		{
+			name: "refresh rotates refresh_token: the replacement is stored",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				assert.NoError(t, json.NewEncoder(w).Encode(tokenResponse{AccessToken: "access-new", RefreshToken: "refresh-new", TokenType: "Bearer", ExpiresIn: 3600}))
+			},
+			wantRefresh: "refresh-new",
+		},
+		{
+			name:          "503: transient error that does not say sign in again, credential kept",
+			handler:       func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", http.StatusServiceUnavailable) },
+			wantErr:       "will retry",
+			notErr:        "sign in again",
+			wantRefresh:   "refresh-old",
+			wantAccessErr: true,
+		},
+		{
+			name:          "429: transient error that does not say sign in again",
+			handler:       func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "slow down", http.StatusTooManyRequests) },
+			wantErr:       "will retry",
+			notErr:        "sign in again",
+			wantRefresh:   "refresh-old",
+			wantAccessErr: true,
+		},
+		{
+			name:          "400 invalid_grant: asks the user to sign in again",
+			handler:       func(w http.ResponseWriter, _ *http.Request) { http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest) },
+			wantErr:       "sign in again",
+			wantRefresh:   "refresh-old",
+			wantAccessErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(tc.handler)
+			defer server.Close()
+			c := New(t.TempDir())
+			c.tokenURL = server.URL
+			seedAccount(t, c, Account{ClientID: "oaiapp_test", Subject: "one", RefreshToken: "refresh-old", Scope: directScope, ExpiresAt: time.Now().Add(-time.Minute)})
+			got, err := c.Access(context.Background(), "oaiapp_test")
+			if tc.wantAccessErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				if tc.notErr != "" {
+					assert.NotContains(t, err.Error(), tc.notErr)
+				}
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, "access-new", got.AccessToken)
+			}
+			assert.Equal(t, tc.wantRefresh, storedAccount(t, c, "oaiapp_test").RefreshToken)
+		})
+	}
+}
+
+func TestCodeExchangeWithoutRefreshTokenIsIncomplete(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(tokenResponse{AccessToken: "a", TokenType: "Bearer", ExpiresIn: 3600}))
+	}))
+	defer server.Close()
+	c := New(t.TempDir())
+	c.tokenURL = server.URL
+	_, err := c.exchange(context.Background(), url.Values{"grant_type": {"authorization_code"}})
+	assert.ErrorContains(t, err, "incomplete token response")
+}
+
+// TestSignOutRevocationDoesNotBlockOtherAccountRefresh pins that sign-out
+// releases the cross-process credential lock before its network revocation:
+// a slow revocation endpoint must not starve another account's refresh.
+func TestSignOutRevocationDoesNotBlockOtherAccountRefresh(t *testing.T) {
+	release := make(chan struct{})
+	revoking := make(chan struct{})
+	var revokedToken atomic.Value
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"revocation_endpoint": srv.URL + "/revoke"}))
+		case "/revoke":
+			assert.NoError(t, r.ParseForm())
+			revokedToken.Store(r.Form.Get("token"))
+			close(revoking)
+			<-release
+		case "/token":
+			assert.NoError(t, json.NewEncoder(w).Encode(tokenResponse{AccessToken: "two-new", RefreshToken: "two-refresh-new", TokenType: "Bearer", ExpiresIn: 3600, Scope: directScope}))
+		}
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	c := New(t.TempDir())
+	c.http = srv.Client()
+	c.discoveryURL = srv.URL + "/.well-known/openid-configuration"
+	c.revocationHost = u.Host
+	c.tokenURL = srv.URL + "/token"
+	seedAccount(t, c, Account{ClientID: "one", Subject: "s1", AccessToken: "one-access", RefreshToken: "one-refresh", Scope: directScope, ExpiresAt: time.Now().Add(time.Hour)})
+	seedAccount(t, c, Account{ClientID: "two", Subject: "s2", RefreshToken: "two-refresh", Scope: directScope, ExpiresAt: time.Now().Add(-time.Minute)})
+
+	signedOut := make(chan error, 1)
+	go func() { signedOut <- c.SignOut(context.Background(), "one") }()
+	select {
+	case <-revoking:
+	case <-time.After(10 * time.Second):
+		t.Fatal("revocation never started")
+	}
+
+	// Revocation is in flight and blocked: the signed-out account is already
+	// cleared locally, and another account still refreshes.
+	assert.Empty(t, storedAccount(t, c, "one").RefreshToken, "tokens are cleared before revocation, so no refresh can rotate them back")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	other, err := c.Access(ctx, "two")
+	require.NoError(t, err, "another account's refresh must not wait on a sign-out's revocation")
+	assert.Equal(t, "two-new", other.AccessToken)
+
+	close(release)
+	require.NoError(t, <-signedOut)
+	assert.Equal(t, "one-refresh", revokedToken.Load(), "the refresh token captured before clearing is the one revoked")
+	_, err = c.Access(context.Background(), "one")
+	assert.Error(t, err, "a signed-out account cannot produce an access token")
+}

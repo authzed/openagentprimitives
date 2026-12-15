@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
 )
 
 // Account is a registration bound to one verified subject and workspace.
@@ -43,19 +42,8 @@ func (s Store) transaction(ctx context.Context, fn func(*state) error) (err erro
 		return err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	for {
-		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, unix.EWOULDBLOCK) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
+	if err = lockFile(ctx, f); err != nil {
+		return err
 	}
 	// Closing f releases the lock even when a process exits during a refresh.
 	path := filepath.Join(s.Dir, "accounts.json")
