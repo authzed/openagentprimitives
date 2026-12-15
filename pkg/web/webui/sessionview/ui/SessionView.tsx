@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { Button, Markdown, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, cn } from "@ap/design";
 import type { UIActionResult, UIActionResultToolCall } from "@mcp-ui/client";
+import { PlanUsageIndicator } from "../../chat/ui/PlanUsageIndicator";
 import { appToolResponseToCallResult, interactRequestFromUIAction, type AppToolCallResponse, type CallToolResultLike } from "./mcpUiActionSend";
 
 // This app is the session-scoped shared live view (pkg/web/webui/sessionview): a
@@ -49,6 +50,9 @@ export interface SessionViewProps {
   name: string;
   sandboxOrigin?: string;
   activeWidgets?: WidgetProp[];
+  // chatgptPlan: the session's requests use the viewer's ChatGPT plan
+  // (page.go's ChatGPTPlan), so the composer shows the plan indicator.
+  chatgptPlan?: boolean;
 }
 
 // ConnState is the live-socket connection state surfaced by the header's
@@ -649,6 +653,9 @@ function timelineToLines(entries: TimelineEntry[], newId: () => string): Line[] 
 // (empty-artifactId) branch.
 export function SessionView(props: SessionViewProps) {
   const { ns, name } = props;
+  // This page composes into the session, so it carries the same "Using
+  // ChatGPT plan" disclosure the chat view does; the server sets the flag.
+  const chatgptPlan = props.chatgptPlan === true;
 
   const [lines, setLines] = useState<Line[]>([]);
   const [working, setWorking] = useState(false);
@@ -1090,6 +1097,7 @@ export function SessionView(props: SessionViewProps) {
 
         {sendNotice && <NoticeBanner notice={sendNotice} />}
 
+        {chatgptPlan && <PlanUsageIndicator />}
         <Composer disabled={sending} placeholder="Message the agent…" onSend={onSend} />
       </div>
     </TooltipProvider>

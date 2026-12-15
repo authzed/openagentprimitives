@@ -192,3 +192,9 @@ func TestProviderFor_EveryBuiltInIDIsUnambiguous(t *testing.T) {
 		}
 	}
 }
+
+func TestUsesChatGPTPlan(t *testing.T) {
+	for provider, want := range map[string]bool{"chatgpt": true, "openai": false, "anthropic": false, "openrouter": false, "": false} {
+		assert.Equal(t, want, models.UsesChatGPTPlan(provider), provider)
+	}
+}

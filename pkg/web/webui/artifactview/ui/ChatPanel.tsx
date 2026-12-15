@@ -1,10 +1,14 @@
 import { useState } from "react";
 import { Markdown } from "@ap/design";
 import type { ChatMessage } from "./chatMessages";
+import { PlanUsageIndicator } from "../../chat/ui/PlanUsageIndicator";
 
 export function ChatPanel(props: {
   messages: ChatMessage[];
   canCompose: boolean;
+  // chatgptPlan: the session's requests use the viewer's ChatGPT plan, so the
+  // composer carries the "Using ChatGPT plan" disclosure.
+  chatgptPlan?: boolean;
   onSend: (text: string) => Promise<void>;
 }) {
   const [draft, setDraft] = useState("");
@@ -26,6 +30,7 @@ export function ChatPanel(props: {
           </div>
         ))}
       </div>
+      {props.canCompose && props.chatgptPlan && <PlanUsageIndicator />}
       {props.canCompose && (
         <div className="flex gap-2 p-2 border-t border-border">
           <input

@@ -30,6 +30,7 @@ import (
 // TestLive_ForwardsWidgetOfferEnvelope_WithMintedHostURL (widgets_test.go)
 // sets them.
 type liveFakeDeps struct {
+	chatgptPlan     bool
 	checkInteract   func(ctx context.Context, ns, name, subject string) (bool, error)
 	operatorURL     string
 	memoryToken     string
@@ -50,6 +51,10 @@ func (f *liveFakeDeps) TrustedOrigin() string { return f.trustedOrigin() }
 func (f *liveFakeDeps) Logger() logr.Logger   { return f.logger }
 
 func (f *liveFakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
+func (f *liveFakeDeps) UsesChatGPTPlan(context.Context, string, string) (bool, error) {
+	return f.chatgptPlan, nil
+}
+
 func (f *liveFakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error) {
 	return nil, nil
 }

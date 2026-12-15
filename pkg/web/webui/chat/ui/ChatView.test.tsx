@@ -1977,3 +1977,32 @@ describe("durable approval replay", () => {
   expect(screen.queryByRole("button",{name:"Approve"})).toBeNull();
  });
 });
+
+// OpenAI's Sign in with ChatGPT guidelines require "Using ChatGPT plan" with a
+// "Manage usage" link near the composer whenever requests use the user's
+// ChatGPT plan (https://developers.openai.com/siwc/ui-ux-guidelines). The flag
+// comes from the session detail, derived server-side from the provider.
+describe("ChatView ChatGPT plan indicator", () => {
+  it("shows Using ChatGPT plan with Manage usage for a plan session", async () => {
+    stubFetch({ detail: { ...sampleDetail, model: { provider: "chatgpt", name: "m" }, chatgptPlan: true } });
+    render(view());
+    const indicator = await screen.findByTestId("chatgpt-plan-indicator");
+    expect(indicator.textContent).toContain("Using ChatGPT plan");
+    const link = screen.getByRole("link", { name: "Manage usage" });
+    expect(link.getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
+  });
+
+  it("shows nothing for an API-key session", async () => {
+    stubFetch({});
+    render(view());
+    await waitFor(() => expect(fetchCalls().some(([u]) => u === `${API}/detail`)).toBe(true));
+    expect(screen.queryByTestId("chatgpt-plan-indicator")).toBeNull();
+  });
+
+  it("shows nothing once the session has ended: no further requests use the plan", async () => {
+    stubFetch({ detail: { ...sampleDetail, chatgptPlan: true } });
+    render(view(true));
+    await waitFor(() => expect(fetchCalls().some(([u]) => u === `${API}/detail`)).toBe(true));
+    expect(screen.queryByTestId("chatgpt-plan-indicator")).toBeNull();
+  });
+});

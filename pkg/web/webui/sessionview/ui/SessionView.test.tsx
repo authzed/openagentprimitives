@@ -475,3 +475,22 @@ describe("SessionView – a server notice on a 200 response", () => {
     expect(queryByTestId("notice-banner")).toBeNull();
   });
 });
+
+// OpenAI's Sign in with ChatGPT guidelines require "Using ChatGPT plan" with a
+// "Manage usage" link near the composer when requests use the user's plan
+// (https://developers.openai.com/siwc/ui-ux-guidelines). The server sets the
+// flag (page.go's ChatGPTPlan); this page reads no extra endpoint for it.
+describe("SessionView – ChatGPT plan indicator", () => {
+  it("shows Using ChatGPT plan with Manage usage when the server says the session uses the plan", () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) }));
+    const { getByTestId, getByRole } = render(<SessionView {...baseProps} chatgptPlan />);
+    expect(getByTestId("chatgpt-plan-indicator").textContent).toContain("Using ChatGPT plan");
+    expect(getByRole("link", { name: "Manage usage" }).getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
+  });
+
+  it("shows nothing otherwise", () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) }));
+    const { queryByTestId } = render(<SessionView {...baseProps} />);
+    expect(queryByTestId("chatgpt-plan-indicator")).toBeNull();
+  });
+});

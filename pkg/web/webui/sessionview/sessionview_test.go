@@ -23,6 +23,7 @@ const sandboxHost = "sandbox.example"
 // page — the rest are the fields the live handler needs (see live_test.go
 // for those tests) and stay at their zero values here.
 type fakeDeps struct {
+	chatgptPlan     bool
 	checkInteract   func(ctx context.Context, ns, name, subject string) (bool, error)
 	operatorURL     string
 	memoryToken     string
@@ -47,6 +48,10 @@ func (f *fakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
 
 // ActiveWidgets defaults to "no widgets" (nil, nil) — the happy-path default
 // for shell tests that don't exercise widget bootstrapping.
+func (f *fakeDeps) UsesChatGPTPlan(context.Context, string, string) (bool, error) {
+	return f.chatgptPlan, nil
+}
+
 func (f *fakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]sessionview.WidgetRef, error) {
 	if f.activeWidgets == nil {
 		return nil, nil
@@ -288,6 +293,34 @@ func TestShell_SandboxBaseNotAnHTTPOrigin_OmitsWidgetsAndTheOrigin(t *testing.T)
 			assert.Contains(t, body, `"activeWidgets":[]`, "no widget may be framed without a usable sandbox origin")
 			assert.NotContains(t, body, "/mcpui-host?ct=", "no host URL may be minted at all")
 			assert.Contains(t, body, `"sandboxOrigin":""`, "the props must not carry a non-origin as the postMessage target")
+		})
+	}
+}
+
+// TestShell_ChatGPTPlanFlag pins the bootstrap flag the composer's "Using
+// ChatGPT plan" indicator reads: present only when Deps reports the session
+// uses the viewer's ChatGPT plan.
+func TestShell_ChatGPTPlanFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		plan bool
+		want bool
+	}{
+		{name: "plan session: flag set", plan: true, want: true},
+		{name: "API-key session: flag absent", plan: false, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := fakeSV()
+			d.chatgptPlan = tc.plan
+			s := newServer(t, "user:abc", d)
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req(trustedHost, "/session-view/ns1/sess1"))
+			require.Equal(t, http.StatusOK, rec.Code)
+			if tc.want {
+				assert.Contains(t, rec.Body.String(), `"chatgptPlan":true`)
+			} else {
+				assert.NotContains(t, rec.Body.String(), `chatgptPlan`)
+			}
 		})
 	}
 }

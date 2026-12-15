@@ -21,6 +21,7 @@ import (
 // widgetFakeDeps implements Deps for the /mcpui-content + /mcpui-host handler
 // tests via per-behavior func fields, mirroring artifactview's fakeDeps.
 type widgetFakeDeps struct {
+	chatgptPlan       bool
 	verifyWidgetToken func(token string) (string, string, string, error)
 	fetchWidget       func(ctx context.Context, ns, sess, artifactID string) ([]byte, WidgetMeta, error)
 	trustedOrigin     string
@@ -37,6 +38,10 @@ func (f *widgetFakeDeps) NATS() *nats.Conn       { return nil }
 func (f *widgetFakeDeps) TrustedOrigin() string  { return f.trustedOrigin }
 func (f *widgetFakeDeps) Logger() logr.Logger    { return f.logger }
 func (f *widgetFakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
+func (f *widgetFakeDeps) UsesChatGPTPlan(context.Context, string, string) (bool, error) {
+	return f.chatgptPlan, nil
+}
+
 func (f *widgetFakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error) {
 	return nil, nil
 }

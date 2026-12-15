@@ -218,3 +218,13 @@ func ProviderFamily(provider string) string {
 	}
 	return provider
 }
+
+// chatGPTPlanProviders are the providers whose requests are served from the
+// signed-in user's ChatGPT plan rather than an API key's billing, so every
+// surface that sends to them must say so (OpenAI's Sign in with ChatGPT UI
+// guidelines: https://developers.openai.com/siwc/ui-ux-guidelines).
+var chatGPTPlanProviders = map[string]bool{"chatgpt": true}
+
+// UsesChatGPTPlan reports whether a session on provider spends the user's
+// ChatGPT plan. Surfaces read this rather than comparing provider names.
+func UsesChatGPTPlan(provider string) bool { return chatGPTPlanProviders[provider] }
