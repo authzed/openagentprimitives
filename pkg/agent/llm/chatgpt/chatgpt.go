@@ -13,19 +13,26 @@ import (
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
+	"github.com/authzed/openagentprimitives/pkg/agent/llm/openaicompat"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm/providers"
 	oa "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
 )
 
+// baseURL is fixed: a ChatGPT access token is only ever sent to OpenAI's
+// public API, never to an OPENAI_BASE_URL override.
+const baseURL = "https://api.openai.com/v1/"
+
 type Provider struct{ client oa.Client }
 
+// New builds the provider over openaicompat.NewClient, so the client carries
+// llmhttp's bounded transport like every other provider.
 func New(token string) (*Provider, error) {
 	if token == "" {
 		return nil, fmt.Errorf("chatgpt: access token required")
 	}
-	return &Provider{client: oa.NewClient(option.WithAPIKey(token), option.WithBaseURL("https://api.openai.com/v1/"), option.WithMaxRetries(0))}, nil
+	return &Provider{client: openaicompat.NewClient(token, baseURL, nil)}, nil
 }
 func (*Provider) Name() string           { return "chatgpt" }
 func (*Provider) SupportedFromEnv() bool { return false }
@@ -105,6 +112,7 @@ type item struct {
 }
 type event struct {
 	Type        string `json:"type"`
+	Code        string `json:"code"` // a top-level "error" event's code
 	Delta       string `json:"delta"`
 	OutputIndex int    `json:"output_index"`
 	Item        item   `json:"item"`
@@ -133,7 +141,9 @@ func (p *Provider) Send(ctx context.Context, req llm.Request) (llm.Response, err
 	if err != nil {
 		return llm.Response{}, fmt.Errorf("chatgpt: encode request: %w", err)
 	}
-	stream := p.client.Responses.NewStreaming(ctx, responses.ResponseNewParams{}, option.WithRequestBody("application/json", encoded))
+	// No SDK retries: a retried streaming request could be billed against the
+	// plan's usage twice, and the runner owns retry policy.
+	stream := p.client.Responses.NewStreaming(ctx, responses.ResponseNewParams{}, option.WithRequestBody("application/json", encoded), option.WithMaxRetries(0))
 	defer func() {
 		if err := stream.Close(); err != nil {
 			log.Printf("chatgpt: close response stream: %v", err)
@@ -176,7 +186,7 @@ func (p *Provider) Send(ctx context.Context, req llm.Request) (llm.Response, err
 				emit(llm.StreamEvent{Type: llm.StreamEventToolUseStop, BlockIndex: blockIndex(ev.OutputIndex)})
 			}
 		case "response.failed", "response.incomplete", "error":
-			code := ""
+			code := ev.Code
 			if ev.Response.Error != nil {
 				code = ev.Response.Error.Code
 			}

@@ -58,8 +58,14 @@ func TestSubscriptionResponsesToolRoundTrip(t *testing.T) {
 }
 
 func TestIncompleteAndFailedStreamsAreNeverSuccess(t *testing.T) {
-	for _, terminal := range []string{"", "response.failed", "response.incomplete", "error"} {
-		t.Run(terminal, func(t *testing.T) {
+	for _, tc := range []struct{ name, terminal string }{
+		{"stream ends with no terminal event: Send returns an error", ""},
+		{"response.failed: Send returns an error", "response.failed"},
+		{"response.incomplete: Send returns an error", "response.incomplete"},
+		{"top-level error event: Send returns an error", "error"},
+	} {
+		terminal := tc.terminal
+		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, err := fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
@@ -80,8 +86,12 @@ func TestIncompleteAndFailedStreamsAreNeverSuccess(t *testing.T) {
 }
 
 func TestFinalizedToolCallsSurviveCompletedOutputOmission(t *testing.T) {
-	for _, summary := range []string{`[]`, `[{"type":"message","id":"msg-1","content":[{"type":"output_text","text":"Replying"}]}]`} {
-		t.Run(summary, func(t *testing.T) {
+	for _, tc := range []struct{ name, summary string }{
+		{"completed event omits all output: finalized tool call is still returned", `[]`},
+		{"completed event lists only the message: finalized tool call is still returned", `[{"type":"message","id":"msg-1","content":[{"type":"output_text","text":"Replying"}]}]`},
+	} {
+		summary := tc.summary
+		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, err := fmt.Fprintf(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"reason-1"}}

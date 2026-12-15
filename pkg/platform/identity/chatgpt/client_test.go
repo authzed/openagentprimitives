@@ -215,8 +215,10 @@ func TestRefreshResponses(t *testing.T) {
 			wantAccessErr: true,
 		},
 		{
-			name:          "400 invalid_grant: asks the user to sign in again",
-			handler:       func(w http.ResponseWriter, _ *http.Request) { http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest) },
+			name: "400 invalid_grant: asks the user to sign in again",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			},
 			wantErr:       "sign in again",
 			wantRefresh:   "refresh-old",
 			wantAccessErr: true,
