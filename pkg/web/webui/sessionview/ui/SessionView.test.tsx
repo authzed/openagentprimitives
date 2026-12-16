@@ -497,3 +497,116 @@ describe("placeWidget – a widget with a key is updated where it is", () => {
     expect(placeWidget(start, w("a", "k"))).toBe(start);
   });
 });
+
+describe("SessionView – widget resize: untrusted heights are validated, clamped and applied to the sender only", () => {
+  const send = (height: unknown, source: Window | null, origin = "https://sandbox.example") =>
+    act(() => dispatchWidgetMessage({ ap: "mcpui", cmd: "resize", height }, origin, source));
+  const boxHeight = (f: HTMLIFrameElement) => (f.parentElement as HTMLElement).style.height;
+
+  it.each([
+    ["a tall widget gets its full height", 2400.2, "2401px"],
+    ["a small widget keeps the default height", 100, "480px"],
+    ["a huge height is capped", 10_000_000, "20000px"],
+    ["a negative height keeps the default", -5, "480px"],
+    ["NaN is ignored", NaN, "480px"],
+    ["Infinity is ignored", Infinity, "480px"],
+    ["a string is ignored", "9000", "480px"],
+    ["a missing height is ignored", undefined, "480px"],
+  ])("%s", (_name, height, want) => {
+    const { container } = render(<SessionView {...baseProps} />);
+    const iframe = mountedIframe(container);
+    send(height, iframe.contentWindow);
+    expect(boxHeight(iframe)).toBe(want);
+  });
+
+  it("ignores a height from another origin or an unmounted source", () => {
+    const { container } = render(<SessionView {...baseProps} />);
+    const iframe = mountedIframe(container);
+    send(2400, iframe.contentWindow, "https://evil.example");
+    send(2400, window);
+    expect(boxHeight(iframe)).toBe("480px");
+  });
+
+  it("resizes only the widget that reported", () => {
+    const { container } = render(
+      <SessionView {...baseProps} activeWidgets={[...baseProps.activeWidgets!, { artifactId: "w2", hostUrl: "https://sandbox.example/mcpui-host?ct=tok-w2" }]} />,
+    );
+    const [a, b] = Array.from(container.querySelectorAll("iframe"));
+    send(2400, b!.contentWindow);
+    expect(boxHeight(a!)).toBe("480px");
+    expect(boxHeight(b!)).toBe("2400px");
+  });
+});
+
+describe("SessionView – a widget updated in place starts at the old one's height, then uses its own", () => {
+  // The only socket these tests need: one that hands frames to the page.
+  let socket: { onmessage?: (ev: { data: string }) => void };
+  const offer = (artifactId: string, key?: string) =>
+    act(() =>
+      socket.onmessage!({
+        data: JSON.stringify({
+          type: "event",
+          event: { kind: "widget_offer", payload: { artifactId, hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`, key } },
+        }),
+      }),
+    );
+  const report = (f: HTMLIFrameElement, height: number) =>
+    act(() => dispatchWidgetMessage({ ap: "mcpui", cmd: "resize", height }, "https://sandbox.example", f.contentWindow));
+  const box = (f: HTMLIFrameElement) => f.parentElement as HTMLElement;
+  const isWide = (f: HTMLIFrameElement) => box(f).className.includes("1200px");
+
+  // Shows a keyed 2400px widget and replaces it, returning the replacement.
+  function replaced(): { container: HTMLElement; frame: HTMLIFrameElement } {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        onmessage?: (ev: { data: string }) => void;
+        constructor() {
+          socket = this;
+        }
+        close() {}
+      },
+    );
+    const { container } = render(
+      <SessionView {...baseProps} activeWidgets={[{ artifactId: "old", hostUrl: "https://sandbox.example/mcpui-host?ct=old", key: "k" }]} />,
+    );
+    report(mountedIframe(container), 2400);
+    offer("new", "k");
+    expect(container.querySelectorAll("iframe")).toHaveLength(1);
+    const frame = mountedIframe(container);
+    expect(frame.src).toContain("ct=new");
+    return { container, frame };
+  }
+  afterEach(() => vi.useRealTimers());
+
+  it("holds the old height and width while the new one loads", () => {
+    const { frame } = replaced();
+    expect(box(frame).style.height).toBe("2400px");
+    expect(isWide(frame)).toBe(true);
+  });
+
+  it("takes the new one's height as soon as it reports, and keeps it", () => {
+    const { frame } = replaced();
+    report(frame, 900);
+    expect(box(frame).style.height).toBe("900px");
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(box(frame).style.height).toBe("900px");
+    expect(isWide(frame)).toBe(true);
+  });
+
+  it("goes back to the default size when the new one never reports", () => {
+    const { frame } = replaced();
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(box(frame).style.height).toBe("480px");
+    expect(isWide(frame)).toBe(false);
+  });
+
+  it("does not give the old height to an unrelated widget", () => {
+    const { container } = replaced();
+    offer("chart");
+    const frames = Array.from(container.querySelectorAll("iframe"));
+    expect(frames).toHaveLength(2);
+    expect(box(frames[1]!).style.height).toBe("480px");
+  });
+});

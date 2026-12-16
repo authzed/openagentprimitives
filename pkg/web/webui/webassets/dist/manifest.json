@@ -1,10 +1,10 @@
 {
   "admin": {
     "scripts": [
-      "/assets/admin.DJfgLckI.js"
+      "/assets/admin.DWJD5uv5.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "artifact-host": {
@@ -15,96 +15,96 @@
   },
   "artifact-view": {
     "scripts": [
-      "/assets/artifact-view.B0ecubXF.js"
+      "/assets/artifact-view.2CUWudNr.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "chat-embed": {
     "scripts": [
-      "/assets/chat-embed.DQhOcFoi.js"
+      "/assets/chat-embed.CC8yY2iP.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "health": {
     "scripts": [
-      "/assets/health.CDvWqUbx.js"
+      "/assets/health.DdkBRQ8O.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "identity-link": {
     "scripts": [
-      "/assets/identity-link.Dw-lU7fU.js"
+      "/assets/identity-link.Hjr7LDQ8.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "identity-link-form": {
     "scripts": [
-      "/assets/identity-link-form.DJJDgF0K.js"
+      "/assets/identity-link-form.BIMzi07N.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "identity-portal": {
     "scripts": [
-      "/assets/identity-portal.DL7hGcX9.js"
+      "/assets/identity-portal.CgBNeRYO.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "identity-verify-warn": {
     "scripts": [
-      "/assets/identity-verify-warn.BudGdUYs.js"
+      "/assets/identity-verify-warn.3UBh2zXd.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "mcpui-host": {
     "scripts": [
-      "/assets/mcpui-host.Bc_b2Tlf.js"
+      "/assets/mcpui-host.BZrtcU5a.js"
     ],
     "css": []
   },
   "session-view": {
     "scripts": [
-      "/assets/session-view.DV1pxiAd.js"
+      "/assets/session-view.CGkMhjTj.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "sessions": {
     "scripts": [
-      "/assets/sessions.BJVBvLLj.js"
+      "/assets/sessions.C5WJpXHC.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "settings": {
     "scripts": [
-      "/assets/settings.BUj-0dTS.js"
+      "/assets/settings.BaMPzAD9.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   },
   "system": {
     "scripts": [
-      "/assets/system.B1nsoGUc.js"
+      "/assets/system.bZmFPlxb.js"
     ],
     "css": [
-      "/assets/mount.DMl_YDZA.css"
+      "/assets/mount.Dzx3mpfA.css"
     ]
   }
 }

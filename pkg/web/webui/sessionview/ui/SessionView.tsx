@@ -299,6 +299,8 @@ export interface Line {
   // widgetKey is set only on a widget its server updates in place: a later
   // widget with the same key takes this line's position (placeWidget).
   widgetKey?: string;
+  // replaces is the Line.id of the widget this one took the place of.
+  replaces?: string;
 }
 
 // placeWidget adds a widget to the timeline. One sharing a key with a widget
@@ -311,7 +313,9 @@ export function placeWidget(lines: Line[], w: { artifactId: string; hostUrl: str
   if (lines.some((l) => l.id === id)) return lines;
   const line: Line = { id, role: "widget", text: "", hostUrl: w.hostUrl, widgetKey: w.key };
   const at = w.key ? lines.findIndex((l) => l.widgetKey === w.key) : -1;
-  return at < 0 ? [...lines, line] : lines.map((l, i) => (i === at ? line : l));
+  return at < 0
+    ? [...lines, line]
+    : lines.map((l, i) => (i === at ? { ...line, replaces: l.id } : l));
 }
 
 // widgetLineID is the stable Line.id for one widget's timeline entry, keyed
@@ -342,15 +346,73 @@ function artifactIdFromWidgetLineID(lineId: string): string {
 // iframe).
 type RegisterWidgetFrame = (id: string, el: HTMLIFrameElement | null) => void;
 
+// Widget frame bounds, in px. The default is also the minimum, so a widget that
+// reports nothing, or something small, looks exactly as it always has. The
+// maximum stops a hostile or runaway widget from growing the page without end.
+const WIDGET_DEFAULT_HEIGHT = 480;
+const WIDGET_MAX_HEIGHT = 20000;
+
+// How long a widget that replaced another keeps the old one's size while it
+// loads. Without it the page would collapse and grow back on every refresh.
+const WIDGET_HELD_HEIGHT_MS = 5000;
+
+// clampWidgetHeight turns a widget-reported (UNTRUSTED) height into a usable
+// one, or null when it isn't a finite number.
+export function clampWidgetHeight(height: unknown): number | null {
+  if (typeof height !== "number" || !Number.isFinite(height)) return null;
+  return Math.min(WIDGET_MAX_HEIGHT, Math.max(WIDGET_DEFAULT_HEIGHT, Math.ceil(height)));
+}
+
 // WidgetFrame renders one MCP-UI interactive widget: the OUTER frame to the
 // sandbox-origin host (mirrors ArtifactView.tsx's outer iframe — sandbox=
 // "allow-scripts allow-same-origin" is safe here because the framed
 // document is a DIFFERENT origin (the sandbox base URL), not because this
 // frame is trusted to run the widget's own script; /mcpui-host's OWN inner
 // iframe is what isolates the widget's script — see widgets.go).
-function WidgetFrame({ id, hostUrl, registerFrame }: { id: string; hostUrl: string; registerFrame: RegisterWidgetFrame }) {
+//
+// A widget that has reported more than the default height also breaks out of the
+// reading column, up to 1200px. `wide` is never unset: a wider frame usually
+// makes the content shorter, and switching back would make the two alternate.
+//
+// heldHeight is the size of the widget this one replaced. It applies only until
+// this one reports its own, or the hold runs out: a replacement that reports
+// nothing must not keep a height that was never its own.
+function WidgetFrame({
+  id,
+  hostUrl,
+  height,
+  heldHeight,
+  registerFrame,
+}: {
+  id: string;
+  hostUrl: string;
+  height?: number;
+  heldHeight?: number;
+  registerFrame: RegisterWidgetFrame;
+}) {
+  const [holding, setHolding] = useState(heldHeight !== undefined);
+  useEffect(() => {
+    if (!holding) return;
+    const timer = window.setTimeout(() => setHolding(false), WIDGET_HELD_HEIGHT_MS);
+    return () => window.clearTimeout(timer);
+  }, [holding]);
+  const held = height === undefined && holding ? heldHeight : undefined;
+
+  const contentHeight = height ?? held ?? WIDGET_DEFAULT_HEIGHT;
+  const [reportedTall, setReportedTall] = useState(false);
+  useEffect(() => {
+    if (height !== undefined && height > WIDGET_DEFAULT_HEIGHT)
+      setReportedTall(true);
+  }, [height]);
+  const wide = reportedTall || contentHeight > WIDGET_DEFAULT_HEIGHT;
   return (
-    <div className="mx-auto w-full max-w-[85%] rounded-lg border border-border overflow-hidden bg-card/60" style={{ height: 480 }}>
+    <div
+      className={cn(
+        "box-content rounded-lg border border-border overflow-hidden bg-card/60",
+        wide ? "relative left-1/2 -translate-x-1/2 w-[min(1200px,calc(100vw-4rem))]" : "mx-auto w-full max-w-[85%]",
+      )}
+      style={{ height: contentHeight }}
+    >
       <iframe
         ref={(el) => registerFrame(id, el)}
         sandbox="allow-scripts allow-same-origin"
@@ -465,19 +527,23 @@ function TimelineLine({
   ns,
   name,
   live,
+  widgetHeight,
+  heldWidgetHeight,
   registerWidgetFrame,
 }: {
   line: Line;
   ns: string;
   name: string;
   live: boolean;
+  widgetHeight?: number;
+  heldWidgetHeight?: number;
   registerWidgetFrame: RegisterWidgetFrame;
 }) {
   if (line.role === "widget") {
     // hostUrl is absent when a live widget_offer's server-side token mint
     // failed (logged server-side, see live.go) — render nothing rather than
     // an iframe with no src.
-    return line.hostUrl ? <WidgetFrame id={line.id} hostUrl={line.hostUrl} registerFrame={registerWidgetFrame} /> : null;
+    return line.hostUrl ? <WidgetFrame id={line.id} hostUrl={line.hostUrl} height={widgetHeight} heldHeight={heldWidgetHeight} registerFrame={registerWidgetFrame} /> : null;
   }
   if (line.role === "plan" && line.plan) {
     return <PlanBlock plan={line.plan} live={live} />;
@@ -823,6 +889,9 @@ export function SessionView(props: SessionViewProps) {
     }
   }, []);
 
+  // Clamped content height per widget, keyed by Line.id like widgetFramesRef.
+  const [widgetHeights, setWidgetHeights] = useState<Record<string, number>>({});
+
   const { state: connState } = useLiveSocket(ns, name, handleFrame);
 
   // A sustained outage means no further frames will arrive — say so once,
@@ -1009,8 +1078,16 @@ export function SessionView(props: SessionViewProps) {
       // can pin the call to that widget's own MCP server.
       const sender = Array.from(widgetFramesRef.current.entries()).find(([, f]) => f.contentWindow === e.source);
       if (!sender) return;
-      const d = e.data as { ap?: string; cmd?: string; result?: UIActionResult; corrId?: unknown };
+      const d = e.data as { ap?: string; cmd?: string; result?: UIActionResult; corrId?: unknown; height?: unknown };
       if (d?.ap !== "mcpui") return;
+
+      if (d.cmd === "resize") {
+        const height = clampWidgetHeight(d.height);
+        if (height === null) return;
+        const id = sender[0];
+        setWidgetHeights((prev) => (prev[id] === height ? prev : { ...prev, [id]: height }));
+        return;
+      }
 
       if (d.cmd === "appToolCall" && typeof d.corrId === "string" && d.result?.type === "tool" && e.source) {
         void handleAppToolCall(
@@ -1082,7 +1159,15 @@ export function SessionView(props: SessionViewProps) {
             )}
             {lines.map((l) => (
               <div key={l.id} data-testid="session-view-line" data-role={l.role}>
-                <TimelineLine line={l} ns={ns} name={name} live={working} registerWidgetFrame={registerWidgetFrame} />
+                <TimelineLine
+                  line={l}
+                  ns={ns}
+                  name={name}
+                  live={working}
+                  widgetHeight={widgetHeights[l.id]}
+                  heldWidgetHeight={l.replaces ? widgetHeights[l.replaces] : undefined}
+                  registerWidgetFrame={registerWidgetFrame}
+                />
               </div>
             ))}
             {working && !notice && <WorkingIndicator />}

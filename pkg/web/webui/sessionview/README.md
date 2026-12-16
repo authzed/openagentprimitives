@@ -73,6 +73,14 @@ the earlier one's place, on the next load and on pages already open. The flag is
 needed because servers commonly return one constant address for unrelated
 results. The operator deletes the replaced render a few minutes later.
 
+## A widget can ask for the height it needs
+
+A widget frame is 480px tall until the widget reports its content height with
+the mcp-ui standard message `{ type: "ui-size-change", payload: { height } }`.
+The frame then grows to fit, between 480px and 20000px, and widens up to 1200px.
+The number is untrusted: the host relays it only from its own inner frame, and
+the shell clamps it and applies it to the sending widget alone.
+
 ## Content tokens are minted server-side
 
 The browser holds no signing key, so widget host URLs are minted at relay time.
