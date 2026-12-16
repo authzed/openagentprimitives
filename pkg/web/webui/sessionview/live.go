@@ -171,6 +171,8 @@ type widgetOfferClientPayload struct {
 	Tool string `json:"tool,omitempty"`
 	// RendererKind is the channelassets renderer that produced it.
 	RendererKind string `json:"rendererKind,omitempty"`
+	// Key is channelevents.WidgetOfferPayload.Key, forwarded as is.
+	Key string `json:"key,omitempty"`
 	// HostURL is the framable /mcpui-host address; empty means the mint failed
 	// and the client skips this widget.
 	HostURL string `json:"hostUrl"`
@@ -210,6 +212,7 @@ func mintWidgetOfferHostURL(d Deps, ns, name string, env channelevents.Envelope)
 		ArtifactID:   p.ArtifactID,
 		Tool:         p.Tool,
 		RendererKind: p.RendererKind,
+		Key:          p.Key,
 		HostURL:      base + "/mcpui-host?ct=" + ct,
 	})
 	if err != nil {

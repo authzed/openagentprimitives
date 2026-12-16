@@ -253,7 +253,7 @@ func TestShell_ActiveWidgets_IncludedInBootstrapProps(t *testing.T) {
 	var gotNs, gotName string
 	d.activeWidgets = func(ctx context.Context, ns, sess string) ([]sessionview.WidgetRef, error) {
 		gotNs, gotName = ns, sess
-		return []sessionview.WidgetRef{{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"}}, nil
+		return []sessionview.WidgetRef{{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui", Key: "k1"}}, nil
 	}
 	d.signWidgetToken = func(ns, sess, artifactID string) (string, error) {
 		return "signed-" + artifactID, nil
@@ -266,6 +266,7 @@ func TestShell_ActiveWidgets_IncludedInBootstrapProps(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := rec.Body.String()
 	assert.Contains(t, body, `"artifactId":"artifact-w1"`, "bootstrap props must carry the widget's artifact id")
+	assert.Contains(t, body, `"key":"k1"`, "a widget on the page at load must be findable by a later offer that replaces it")
 	assert.Contains(t, body, `"hostUrl":"https://sandbox.example/mcpui-host?ct=signed-artifact-w1"`,
 		"bootstrap props must carry a ready-to-frame /mcpui-host URL, not a bare artifact id")
 	assert.Equal(t, "ns1", gotNs, "ActiveWidgets must run with the path namespace")

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -885,8 +886,8 @@ func (s *StatusPatcher) ClearParentPending(ctx context.Context) error {
 	})
 }
 
-// AppendActiveWidget appends ref onto status.activeWidgets, capped to the most
-// recent maxActiveWidgets entries (oldest dropped first), via a
+// AppendActiveWidget records ref in status.activeWidgets (see
+// withActiveWidget for how it is placed and what is dropped) via a
 // resourceVersion-free JSON merge patch scoped to that ONE field — like
 // setAwaitingUserInput, an unincluded field is never re-sent, so this write
 // never conflicts with a concurrent operator/channelsd write to another field.
@@ -905,11 +906,7 @@ func (s *StatusPatcher) AppendActiveWidget(ctx context.Context, ref spiceboxv1al
 	if err := s.c.Get(ctx, s.key, &sess); err != nil {
 		return err
 	}
-	widgets := append(sess.Status.ActiveWidgets, ref)
-	if len(widgets) > maxActiveWidgets {
-		widgets = widgets[len(widgets)-maxActiveWidgets:]
-	}
-	body, err := json.Marshal(widgets)
+	body, err := json.Marshal(withActiveWidget(sess.Status.ActiveWidgets, ref))
 	if err != nil {
 		return fmt.Errorf("marshal activeWidgets: %w", err)
 	}
@@ -917,6 +914,29 @@ func (s *StatusPatcher) AppendActiveWidget(ctx context.Context, ref spiceboxv1al
 	return s.c.Status().Patch(ctx,
 		&spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: s.key.Name, Namespace: s.key.Namespace}},
 		client.RawPatch(types.MergePatchType, []byte(patch)))
+}
+
+// withActiveWidget returns widgets with ref added. A ref with a Key takes the
+// position of the entry already holding that Key, so a dashboard that is
+// refreshed stays where it was; any other ref goes last.
+//
+// Above maxActiveWidgets the oldest entry WITHOUT a key is dropped first. An
+// entry with a key keeps its position however recently it was updated, so
+// dropping strictly by position would lose a dashboard refreshed a minute ago
+// to ten one-off charts. ref itself is never the one dropped.
+func withActiveWidget(widgets []spiceboxv1alpha1.WidgetRef, ref spiceboxv1alpha1.WidgetRef) []spiceboxv1alpha1.WidgetRef {
+	out := slices.Clone(widgets)
+	if ref.Key != "" {
+		if i := slices.IndexFunc(out, func(w spiceboxv1alpha1.WidgetRef) bool { return w.Key == ref.Key }); i >= 0 {
+			out[i] = ref
+			return out
+		}
+	}
+	for len(out) >= maxActiveWidgets {
+		drop := max(0, slices.IndexFunc(out, func(w spiceboxv1alpha1.WidgetRef) bool { return w.Key == "" }))
+		out = slices.Delete(out, drop, drop+1)
+	}
+	return append(out, ref)
 }
 
 // fillFoldedFailure completes a Failed phase that carries no failure record,

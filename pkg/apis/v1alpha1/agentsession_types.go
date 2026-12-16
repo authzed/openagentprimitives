@@ -1453,6 +1453,18 @@ type WidgetRef struct {
 	// posture those widgets already had.
 	// +optional
 	Origin string `json:"origin,omitempty"`
+	// Key identifies a widget its server updates in place: a later widget with
+	// the same key takes this entry's position instead of being added after it.
+	// It is a digest of the server's origin and the ui:// address, so one server
+	// can never replace another's widget. Empty (the default) means the widget
+	// did not ask for that, and it is kept alongside every other.
+	// +optional
+	Key string `json:"key,omitempty"`
+	// RecordedAt is when this entry was written. The operator deletes a
+	// replaced widget's render some time after this, not at once, so a page
+	// that was opening it still can. Set only together with Key.
+	// +optional
+	RecordedAt *metav1.Time `json:"recordedAt,omitempty"`
 }
 
 // SecretOutputCompletion maps a secret-output handle to the per-session

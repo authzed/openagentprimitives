@@ -187,6 +187,9 @@ type WidgetOfferPayload struct {
 	// RendererKind is the channelassets renderer that persisted it ("mcpui"
 	// today). Empty means the consumer assumes the default.
 	RendererKind string `json:"rendererKind,omitempty"`
+	// Key is v1alpha1.WidgetRef.Key: an open page shows this widget in the
+	// place of one it already holds under the same key. Empty means add it.
+	Key string `json:"key,omitempty"`
 }
 
 // AgentUIOfferPayload is the payload for

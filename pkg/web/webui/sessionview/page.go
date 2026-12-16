@@ -15,6 +15,9 @@ type widgetProp struct {
 	// directly: it holds no signing key, so the content-capability token must
 	// be minted server-side (shellBuild).
 	HostURL string `json:"hostUrl"`
+	// Key lets a live widget_offer find the widget it replaces; empty for a
+	// widget that is never updated in place.
+	Key string `json:"key,omitempty"`
 }
 
 // sessionViewProps is the bootstrap shape the session-view React app consumes.
@@ -107,7 +110,7 @@ func activeWidgetProps(ctx context.Context, d Deps, ns, name string) []widgetPro
 				"ns", ns, "name", name, "artifactID", w.ArtifactID)
 			continue
 		}
-		out = append(out, widgetProp{ArtifactID: w.ArtifactID, HostURL: base + "/mcpui-host?ct=" + ct})
+		out = append(out, widgetProp{ArtifactID: w.ArtifactID, HostURL: base + "/mcpui-host?ct=" + ct, Key: w.Key})
 	}
 	return out
 }

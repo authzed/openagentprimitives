@@ -19,8 +19,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -46,7 +48,7 @@ func toCRWarnings(ws []channelassets.Warning) []spiceboxv1alpha1.SanitizerWarnin
 	return out
 }
 
-// +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=artifactrenders,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=artifactrenders,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=artifactrenders/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=artifactrenders/finalizers,verbs=update
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions,verbs=get;list;watch
@@ -86,6 +88,10 @@ type Reconciler struct {
 	// MaxOutputAbsolute caps both input and output byte size in addition
 	// to per-renderer caps. <=0 falls back to defaultMaxOutputAbsolute.
 	MaxOutputAbsolute int64
+
+	// ReplacedWidgetGrace is how long a replaced widget's render is kept; see
+	// deleteIfReplaced. <=0 falls back to defaultReplacedWidgetGrace.
+	ReplacedWidgetGrace time.Duration
 }
 
 // Reconcile drives the phase machine for a single ArtifactRender.
@@ -105,7 +111,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if cr.Status.Phase == spiceboxv1alpha1.ArtifactRenderPhaseReady ||
 		cr.Status.Phase == spiceboxv1alpha1.ArtifactRenderPhaseFailed {
-		return r.backfillPayloadRefScope(ctx, &cr)
+		if res, err := r.backfillPayloadRefScope(ctx, &cr); err != nil || !res.IsZero() {
+			return res, err
+		}
+		return r.deleteIfReplaced(ctx, &cr)
 	}
 
 	return r.runRender(ctx, &cr)
@@ -492,9 +501,13 @@ func (r *Reconciler) finalize(ctx context.Context, cr *spiceboxv1alpha1.Artifact
 	return ctrl.Result{}, nil
 }
 
-// SetupWithManager wires the controller into mgr.
+// SetupWithManager wires the controller into mgr. A render is replaced by a
+// write to its session, not to itself, so the session is watched too.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&spiceboxv1alpha1.ArtifactRender{}).
+		Watches(&spiceboxv1alpha1.AgentSession{},
+			handler.EnqueueRequestsFromMapFunc(r.keyedRendersOf),
+			builder.WithPredicates(activeWidgetsChanged)).
 		Complete(r)
 }

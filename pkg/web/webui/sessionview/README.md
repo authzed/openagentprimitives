@@ -58,6 +58,21 @@ The `@mcp-ui/client` library's `"src"` render mode unconditionally adds
 `allow-same-origin` and is **never used** — the code forces the `srcDoc` path,
 and a test asserts it.
 
+## A widget can be updated in place
+
+By default every widget a tool returns is shown alongside the earlier ones. A
+server that returns a newer version of the same thing, such as a dashboard
+rebuilt each day, sets this on the resource:
+
+```json
+{ "_meta": { "agentprimitives.authzed.com/replace": true } }
+```
+
+The next widget from the same server with the same `ui://` address then takes
+the earlier one's place, on the next load and on pages already open. The flag is
+needed because servers commonly return one constant address for unrelated
+results. The operator deletes the replaced render a few minutes later.
+
 ## Content tokens are minted server-side
 
 The browser holds no signing key, so widget host URLs are minted at relay time.

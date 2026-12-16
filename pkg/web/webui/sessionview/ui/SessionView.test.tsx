@@ -2,7 +2,7 @@ import * as React from "react";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, cleanup, act, fireEvent } from "@testing-library/react";
 
-import { SessionView, type SessionViewProps } from "./SessionView";
+import { SessionView, placeWidget, type SessionViewProps } from "./SessionView";
 
 afterEach(() => {
   cleanup();
@@ -473,5 +473,27 @@ describe("SessionView – a server notice on a 200 response", () => {
     // A stale notice beside a fresh, accepted send would misreport what just
     // happened — the second send routed cleanly, so the slot must be empty.
     expect(queryByTestId("notice-banner")).toBeNull();
+  });
+});
+
+describe("placeWidget – a widget with a key is updated where it is", () => {
+  const w = (artifactId: string, key?: string) => ({ artifactId, hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`, key });
+  const said = { id: "m1", role: "agent" as const, text: "hello" };
+  const ids = (lines: ReturnType<typeof placeWidget>) => lines.map((l) => l.id);
+  const start = placeWidget([...placeWidget([], w("a", "k")), said], w("b"));
+
+  it("same key: takes the earlier one's place, with the new frame URL", () => {
+    const got = placeWidget(start, w("a2", "k"));
+    expect(ids(got)).toEqual(["widget:a2", "m1", "widget:b"]);
+    expect(got[0]!.hostUrl).toContain("ct=a2");
+  });
+
+  it("no key, or another key: added at the end", () => {
+    expect(ids(placeWidget(start, w("c")))).toEqual(["widget:a", "m1", "widget:b", "widget:c"]);
+    expect(ids(placeWidget(start, w("c", "k2")))).toEqual(["widget:a", "m1", "widget:b", "widget:c"]);
+  });
+
+  it("the same artifact again: nothing changes", () => {
+    expect(placeWidget(start, w("a", "k"))).toBe(start);
   });
 });

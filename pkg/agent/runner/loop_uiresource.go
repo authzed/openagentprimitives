@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -69,7 +71,8 @@ const (
 //     widget_offer — but step 3 still runs, because the escalation anchor
 //     should open the page even when this widget failed to persist.
 //  2. Record + signal: the artifact ref is appended to status.activeWidgets
-//     (durable — a user clicking the anchor minutes later still sees it) and a
+//     (durable — a user clicking the anchor minutes later still sees it),
+//     taking the place of an earlier widget with the same widgetKey, and a
 //     KindWidgetOffer envelope is published (live). Unlike step 3 this is NOT
 //     soft-muted: every persisted widget gets its own ref + live offer.
 //  3. Escalate: the KindSessionViewOffer anchor publish, unconditional on step
@@ -101,7 +104,8 @@ func applyUIResource(
 		logger.Info("widget_offer: no persistence backend wired; widget not durably stored",
 			"session", sessionRef)
 	default:
-		artifactID, err := persistWidget(ctx, deps, ns, name, sessionUID, widget)
+		key := widgetKey(ctx, widget)
+		artifactID, err := persistWidget(ctx, deps, ns, name, sessionUID, widget, key)
 		if err != nil {
 			logger.Info("widget_offer: persisting widget failed; session_view_offer anchor still published",
 				"session", sessionRef, "err", err.Error())
@@ -112,17 +116,22 @@ func applyUIResource(
 				// knows: it is on the resource spec here and is dropped
 				// everywhere downstream. webd resolves it back from this list
 				// to pin the widget's app-tool calls to its own server.
-				if serr := deps.Status.AppendActiveWidget(ctx, spiceboxv1alpha1.WidgetRef{
+				ref := spiceboxv1alpha1.WidgetRef{
 					ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind,
 					Origin: widget.Origin,
-				}); serr != nil {
+				}
+				if key != "" {
+					now := metav1.Now()
+					ref.Key, ref.RecordedAt = key, &now
+				}
+				if serr := deps.Status.AppendActiveWidget(ctx, ref); serr != nil {
 					logger.Info("widget_offer: recording status.activeWidgets failed",
 						"session", sessionRef, "artifactID", artifactID, "err", serr.Error())
 				}
 			}
 			if publish != nil {
 				if perr := signer.PublishOut(publish, ns, name, channelevents.KindWidgetOffer,
-					channelevents.WidgetOfferPayload{ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind}); perr != nil {
+					channelevents.WidgetOfferPayload{ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind, Key: key}); perr != nil {
 					logger.Info("widget_offer: publish failed", "session", sessionRef, "err", perr.Error())
 				}
 			}
@@ -155,8 +164,10 @@ func applyUIResource(
 // persistWidget creates an ArtifactRender{Kind:"mcpui"} CR for widget, polls
 // it to Ready/Failed, and finalizes the revision — mirroring the
 // CR-create+poll+finalize dance in pkg/agent/tool/meta/artifact_prepare.go.
-// Returns the finalized artifact head ID.
-func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, sessionUID types.UID, widget *tool.UIResourceSpec) (string, error) {
+// key is the widget's widgetKey, labelled onto the render so the operator can
+// tell which renders a later one replaces. Returns the finalized artifact head
+// ID.
+func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, sessionUID types.UID, widget *tool.UIResourceSpec, key string) (string, error) {
 	scope := memory.Scope{Kind: "session", ID: ns + "/" + name}
 	headID := deps.Artifacts.NewArtifactID()
 
@@ -172,6 +183,9 @@ func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, se
 			Payload:        widget.HTML,
 			CSP:            widgetDeclaredCSP(ctx, widget.Meta),
 		}, nil)
+	if key != "" {
+		cr.Labels[artifacts.LabelWidgetKey] = key
+	}
 	if err := outage.Default.Create(ctx, deps.Client, cr); err != nil {
 		return "", fmt.Errorf("create ArtifactRender: %w", err)
 	}
@@ -206,6 +220,46 @@ func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, se
 		time.Sleep(pollInterval)
 	}
 	return "", fmt.Errorf("timed out waiting for ArtifactRender to complete")
+}
+
+// metaReplaceKey is the resource `_meta` key a widget sets to true to be
+// updated in place: the next widget from the same server with the same ui://
+// address replaces it.
+//
+// It is opt-in because the address alone does not say which is meant. Servers
+// commonly return one constant address for every call of a tool, so replacing on
+// the address would make a second chart silently delete the first.
+const metaReplaceKey = "agentprimitives.authzed.com/replace"
+
+// widgetKey returns the v1alpha1.WidgetRef.Key for widget, or "" when it did
+// not opt in through metaReplaceKey, or carries no origin or address to
+// identify it by. The digest covers the origin, so a server can only ever name
+// its own widgets, and keeps an untrusted address of any length usable as a
+// label value.
+func widgetKey(ctx context.Context, widget *tool.UIResourceSpec) string {
+	if len(widget.Meta) == 0 || widget.Origin == "" || widget.URI == "" {
+		return ""
+	}
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(widget.Meta, &parsed); err != nil {
+		// widgetDeclaredCSP logs the malformed _meta itself.
+		return ""
+	}
+	raw, ok := parsed[metaReplaceKey]
+	if !ok {
+		return ""
+	}
+	var replace bool
+	if err := json.Unmarshal(raw, &replace); err != nil {
+		ctrllog.FromContext(ctx).Info("widget_offer: _meta replace flag is not a boolean; keeping the widget separate",
+			"origin", widget.Origin, "err", err.Error())
+		return ""
+	}
+	if !replace {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(widget.Origin + "\x00" + widget.URI))
+	return hex.EncodeToString(sum[:16])
 }
 
 // widgetDeclaredCSP looks for the mcp-ui / MCP Apps `_meta.ui.csp` shape —

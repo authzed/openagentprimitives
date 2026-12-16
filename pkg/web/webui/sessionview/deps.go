@@ -78,6 +78,8 @@ type WidgetRef struct {
 	Tool string
 	// RendererKind is the channelassets renderer that persisted it.
 	RendererKind string
+	// Key is set on a widget its server updates in place; see v1alpha1.WidgetRef.
+	Key string
 }
 
 // WidgetCSPMeta mirrors a widget's `_meta.ui.csp` (mcp-ui / MCP Apps
