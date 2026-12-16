@@ -364,6 +364,7 @@ func NewHandler(mem memory.Memory, reg *tokens.Registry, opts ...HandlerOption) 
 		// lookup, so no k8sClient dependency) — the write counterpart to the
 		// read-only /artifact/... routes above.
 		mux.HandleFunc("/inbound-asset/", h.serveInboundAsset)
+		mux.HandleFunc("/render-input/", h.serveRenderInput)
 	}
 	return mux
 }

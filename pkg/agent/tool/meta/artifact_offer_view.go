@@ -11,7 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/authzed/openagentprimitives/pkg/agent/outage"
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
@@ -54,6 +54,8 @@ type ArtifactOfferViewConfig struct {
 	Client      client.Client
 	RenderFetch func(ctx context.Context, ns, sess, renderName string) ([]byte, string, error)
 	MarkupGen   channelassets.MarkupGenerator
+	// RenderInputs uploads a preview page too large to sit inside the CR.
+	RenderInputs renderinput.Uploader
 
 	// PollInterval is the gap between preview-render readiness polls.
 	// Defaults to 250ms when unset.
@@ -279,7 +281,7 @@ func (t *artifactOfferViewTool) generatePreviewForRevision(ctx context.Context, 
 			},
 		},
 		Spec: spiceboxv1alpha1.ArtifactRenderSpec{
-			Kind: "html", Payload: previewHTML, TimeoutSeconds: 60,
+			Kind: "html", TimeoutSeconds: 60,
 		},
 	}
 	if sess.AgentSessionUID != "" {
@@ -289,7 +291,7 @@ func (t *artifactOfferViewTool) generatePreviewForRevision(ctx context.Context, 
 			Name: sess.Name, UID: sess.AgentSessionUID, Controller: &tval, BlockOwnerDeletion: &tval,
 		}}
 	}
-	if err := outage.Default.Create(ctx, t.cfg.Client, cr); err != nil {
+	if err := renderinput.Create(ctx, t.cfg.Client, t.cfg.RenderInputs, sess.Name, cr, previewHTML); err != nil {
 		return fmt.Errorf("artifact_offer_view: create preview CR: %w", err)
 	}
 

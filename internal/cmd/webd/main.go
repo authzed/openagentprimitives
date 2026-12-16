@@ -2362,10 +2362,11 @@ func fetchBundleBytes(ctx context.Context, base, token, ns, sess, render string)
 }
 
 // fetchOperatorArtifactBytes is the shared HTTP mechanics behind
-// fetchRenderBytes and fetchBundleBytes: GET u bearing token, cap the read
-// at 8 MiB (comfortably covers any plausible html artifact or its bundled
-// ZIP), and return the body + Content-Type. Non-200 responses and transport
-// errors are propagated to the caller; the body is always closed.
+// fetchRenderBytes and fetchBundleBytes: GET u bearing token and return the
+// body + Content-Type. A body over channelassets.MaxArtifactBytes is an error,
+// never a truncated result: cut-off HTML still displays, and a cut-off ZIP is
+// corrupt. Non-200 responses and transport errors are propagated to the caller;
+// the body is always closed.
 func fetchOperatorArtifactBytes(ctx context.Context, u, token string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -2382,10 +2383,7 @@ func fetchOperatorArtifactBytes(ctx context.Context, u, token string) ([]byte, s
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, "", fmt.Errorf("webd: artifact endpoint status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	// Cap the read: the operator is trusted, but an unbounded ReadAll of a
-	// multi-MB render on every iframe load is needless memory pressure. 8 MiB
-	// comfortably covers any plausible HTML artifact.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := channelassets.ReadAtMost(resp.Body, channelassets.MaxArtifactBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("webd: read artifact body: %w", err)
 	}

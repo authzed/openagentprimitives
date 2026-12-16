@@ -1487,7 +1487,7 @@ const (
 	// input is greppable separately from an internal renderer fault.
 	ReasonArtifactRenderMalformedInput = "MalformedInput"
 	// ReasonArtifactRenderPayloadRefOutOfScope: spec.payloadRef does not
-	// resolve under the owning AgentSession's artifact key prefix, the render
+	// name an input stored for this render by its owning AgentSession, the render
 	// does not have exactly one AgentSession owner to scope it to, or that
 	// owner's UID is not the live session's. A refusal, not a
 	// fault: the operator will not read another session's artifacts on a
@@ -1495,7 +1495,7 @@ const (
 	ReasonArtifactRenderPayloadRefOutOfScope = "PayloadRefOutOfScope"
 	// ReasonArtifactRenderPayloadRefVerified: PayloadRefInScope=True. The
 	// render's sole AgentSession owner matched the live session by UID and
-	// spec.payloadRef resolves under that session's key prefix.
+	// spec.payloadRef names one of that session's render inputs.
 	ReasonArtifactRenderPayloadRefVerified = "PayloadRefVerified"
 )
 

@@ -53,6 +53,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability" // register meta-tool capabilities for AgentClass validation
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/adoptguard"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/css"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/html"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/image"
@@ -2478,9 +2479,13 @@ func run(cfg *config) {
 		Client:            mgr.GetClient(),
 		APIReader:         mgr.GetAPIReader(),
 		Store:             store,
-		MaxOutputAbsolute: 10 << 20,
+		MaxOutputAbsolute: channelassets.MaxArtifactBytes,
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to register ArtifactRender controller")
+		os.Exit(1)
+	}
+	if err := mgr.Add(&artifactrender.InputSweeper{Reader: mgr.GetAPIReader(), Store: store}); err != nil {
+		log.Error(err, "unable to register the ArtifactRender input sweeper")
 		os.Exit(1)
 	}
 	log.Info("registered controller", "name", "ArtifactRender")
@@ -3102,7 +3107,7 @@ func run(cfg *config) {
 	ws.Register(websettings.PathClusterIdentityProvider, &admission.Webhook{Handler: websettings.NewClusterIdentityProviderWebhook(mgr.GetClient(), dec)})
 	ws.Register(webskill.PathSkill, &admission.Webhook{Handler: newSkillWebhook(mgr.GetClient(), dec, operatorSAUsername)})
 	ws.Register(webtoolcall.Path, &admission.Webhook{Handler: webtoolcall.New(dec)})
-	ws.Register(webartifactrender.Path, &admission.Webhook{Handler: webartifactrender.New(mgr.GetAPIReader(), dec)})
+	ws.Register(webartifactrender.Path, &admission.Webhook{Handler: webartifactrender.New(mgr.GetAPIReader(), store, dec)})
 	ws.Register(webskill.PathClusterSkill, &admission.Webhook{Handler: newClusterSkillWebhook(mgr.GetClient(), dec, operatorSAUsername)})
 	ws.Register(websession.Path, &admission.Webhook{Handler: websession.New(dec)})
 	ws.Register(webgoalexecution.Path, &admission.Webhook{Handler: &webgoalexecution.Handler{Decoder: dec, OperatorSubject: "system:serviceaccount:" + systemNS + ":spicebox-operator", ChannelsdSubject: "system:serviceaccount:" + systemNS + ":spicebox-channelsd"}})

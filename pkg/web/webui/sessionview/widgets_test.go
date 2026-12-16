@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 )
 
@@ -437,4 +438,27 @@ func TestLive_WidgetOffer_MintFailure_ForwardsWithoutHostURL(t *testing.T) {
 	var pl channelevents.WidgetOfferPayload
 	require.NoError(t, json.Unmarshal(evt.Event.Payload, &pl))
 	assert.Equal(t, "artifact-w1", pl.ArtifactID)
+}
+
+// A page at the widget limit must reach the browser whole: the host page embeds
+// it in its bootstrap JSON, so a cap anywhere on that path would cut it short.
+func TestMcpuiHost_WidgetAtTheSizeLimit_ArrivesWhole(t *testing.T) {
+	page := "<html>" + strings.Repeat("x", int(channelassets.MaxWidgetBytes)-len("<html></html>")) + "</html>"
+	d := widgetHappyDeps()
+	d.fetchWidget = func(context.Context, string, string, string) ([]byte, WidgetMeta, error) {
+		return []byte(page), WidgetMeta{}, nil
+	}
+	rr := httptest.NewRecorder()
+	mcpuiHostHandler(d).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/mcpui-host?ct=goodtoken", nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	_, rest, ok := strings.Cut(rr.Body.String(), `id="ap-bootstrap">`)
+	require.True(t, ok, "bootstrap element present")
+	raw, _, ok := strings.Cut(rest, "</script>")
+	require.True(t, ok, "bootstrap element closed")
+	var boot struct {
+		HTML string `json:"html"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &boot))
+	assert.True(t, boot.HTML == page, "the widget must be byte-identical (got %d bytes, want %d)", len(boot.HTML), len(page))
 }

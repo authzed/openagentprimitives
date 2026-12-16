@@ -1110,7 +1110,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		if l.Status != nil {
 			statusWriter = l.Status
 		}
-		uiDeps := uiResourceDeps{Client: l.Client, Artifacts: l.Artifacts, Status: statusWriter}
+		uiDeps := uiResourceDeps{Client: l.Client, Artifacts: l.Artifacts, Inputs: l.RenderInputs, Status: statusWriter}
 
 		toolResultBlocks := make([]llm.ContentBlock, len(results))
 		memoryBlocks := make([]memory.ContentBlock, len(results))
