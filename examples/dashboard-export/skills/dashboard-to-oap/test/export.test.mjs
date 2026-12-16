@@ -106,7 +106,7 @@ test('one failed source: the agent gets the reason, viewers do not', async (t) =
   const res = await showDashboard({ dir, ctx: fakeCtx(dir, { mcpError: true }) });
   assert.match(res.content[0].text, /secret detail/);
   assert.doesNotMatch(res.content[1].resource.text, /secret detail/);
-  assert.deepEqual(res.content[1].resource._meta, { ui: { csp: {} } });
+  assert.deepEqual(res.content[1].resource._meta, { ui: { csp: {} }, 'agentprimitives.authzed.com/replace': true });
   const small = JSON.parse(fs.readFileSync(path.join(dir, 'dashboard.json'))); small.maxPageBytes = 1000;
   const over = await showDashboard({ dir, ctx: fakeCtx(dir), config: small });
   assert.equal(over.isError, true);

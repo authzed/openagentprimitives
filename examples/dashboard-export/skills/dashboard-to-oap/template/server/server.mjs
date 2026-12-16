@@ -30,9 +30,9 @@ export async function showDashboard({ dir, ctx = context(dir), config = JSON.par
     sources: Object.fromEntries(Object.entries(sources).filter(([, s]) => s.kind !== 'error').map(([id, s]) => [id, { rows: s.data?.length, truncated: s.truncated || undefined }])) };
   return { content: [
     { type: 'text', text: JSON.stringify(facts) },
-    // The address is stable so that a later run can replace this widget. Declaring a
-    // policy, even an empty one, is what lets OAP apply the page's inline styles.
-    { type: 'resource', resource: { uri: `ui://${config.name}/dashboard`, mimeType: 'text/html', text: html, _meta: { ui: { csp: {} } } } },
+    // The stable address and the replace flag let a later run take this widget's place;
+    // OAP versions without that feature ignore the flag. Declaring a policy, even an empty one, is what lets OAP apply the page's inline styles.
+    { type: 'resource', resource: { uri: `ui://${config.name}/dashboard`, mimeType: 'text/html', text: html, _meta: { ui: { csp: {} }, 'agentprimitives.authzed.com/replace': true } } },
   ] };
 }
 
