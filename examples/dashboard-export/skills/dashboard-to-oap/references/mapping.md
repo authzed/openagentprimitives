@@ -61,6 +61,9 @@ service that has none. A module reads its key from `env[<env>]`.
 `owner` is who can approve what the agent asks for. Keep it smaller than
 `audience`, who can open the dashboard.
 
+`output` is `browser` (the default), which means the result is only read on the
+page, or `slack`, which also posts a line about each refresh to a Slack channel.
+
 `schedule` is a cron line. Start it with `TZ=<zone>` so that daylight saving
 doesn't move it.
 
@@ -162,20 +165,20 @@ sidecar directly, which fails while the session is asleep.
 
 ## When a run goes wrong
 
-| Seen                                              | Cause                                                                                          |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| "stateImpact requires a check"                    | The tool's permission was changed to `readonly`. It must be `stateless`                        |
-| `OutputBindingUnresolvable`                       | No Slack output channel for this agent. A `browser` channel can't be one                       |
-| "ownerless input requires spec.owner"             | The schedule was made by `oap channel create`, which can't set an owner. Apply `schedule.yaml` |
-| "expected line break, got: meta"                  | The blank line in the schedule's mapping was removed                                           |
-| 401 on the dashboard's page                       | Signed out. Sign in at `/sessions`, then open the link again                                   |
-| First run after deleting the session does nothing | A session with the same name resumes the old conversation. The next run works                  |
-| Session won't start, missing credential           | The credential must be named `<SidecarToolbox name>-creds`                                     |
-| `MissingStarterSubject`                           | `identityMode` was changed to `userPassthrough`. A schedule has no user                        |
-| "over this cluster's … byte limit"                | Too many rows. Aggregate in SQL, or select fewer columns                                       |
-| "must be a single SELECT"                         | The stored SQL is a script. Rewrite it as one query                                            |
-| "bytes billed" error                              | The query scans more than `maxBytesBilled`. Check why before raising it                        |
-| Refresh says it can't ask                         | The page was opened outside the session view                                                   |
-| A click or a typed message is refused             | `session_views.interactions` lacks `mcp_ui_action` or `user_message`                           |
-| Link stops working or changes                     | The schedule's mapping lacks the fixed `routing_key`, or the class archives sessions           |
-| Budget exhausted after months                     | Budgets add up over the session's life. Raise `spec.budget`                                    |
+| Seen                                              | Cause                                                                                                                      |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| "stateImpact requires a check"                    | The tool's permission was changed to `readonly`. It must be `stateless`                                                    |
+| `OutputBindingUnresolvable`                       | The output channel is missing, or this OAP can't use a `browser` one for a schedule. Create it, or set `output` to `slack` |
+| "ownerless input requires spec.owner"             | The schedule has no owner. Apply `schedule.yaml`                                                                           |
+| "expected line break, got: meta"                  | The blank line in the schedule's mapping was removed                                                                       |
+| 401 on the dashboard's page                       | Signed out, on an OAP that doesn't send people to sign in. Sign in at `/sessions`, then open the link again                |
+| First run after deleting the session does nothing | An older OAP resumes the old conversation. The next run works                                                              |
+| Session won't start, missing credential           | The credential must be named `<SidecarToolbox name>-creds`                                                                 |
+| `MissingStarterSubject`                           | `identityMode` was changed to `userPassthrough`. A schedule has no user                                                    |
+| "over this cluster's … byte limit"                | Too many rows. Aggregate in SQL, or select fewer columns                                                                   |
+| "must be a single SELECT"                         | The stored SQL is a script. Rewrite it as one query                                                                        |
+| "bytes billed" error                              | The query scans more than `maxBytesBilled`. Check why before raising it                                                    |
+| Refresh says it can't ask                         | The page was opened outside the session view                                                                               |
+| A click or a typed message is refused             | `session_views.interactions` lacks `mcp_ui_action` or `user_message`                                                       |
+| Link stops working or changes                     | The schedule's mapping lacks the fixed `routing_key`, or the class archives sessions                                       |
+| Budget exhausted after months                     | Budgets add up over the session's life. Raise `spec.budget`                                                                |

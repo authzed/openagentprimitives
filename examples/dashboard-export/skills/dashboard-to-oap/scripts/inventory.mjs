@@ -74,8 +74,8 @@ export function inventory(x) {
     recommend: 'Once a day, after the source tables update.' });
   questions.push({ id: 'owner', ask: 'Who owns the dashboard on OAP? Owners can approve what its agent asks for, so this is not the same as who can see it.',
     recommend: 'A small SpiceDB group, not the whole audience.' });
-  questions.push({ id: 'slack', ask: 'Which Slack channel should hear about each refresh? OAP runs a schedule only for an agent that can post somewhere, and Slack is the only option.',
-    recommend: 'A quiet channel: it gets one line per refresh.' });
+  questions.push({ id: 'slack', ask: 'Should a Slack channel hear about each refresh? Without one, nobody is told when a refresh finishes or fails: people see it when they open the dashboard.',
+    recommend: 'No Slack, unless someone must act when a refresh fails.' });
   if (files.length) questions.push({ id: 'files', ask: `${files.length} source(s) are uploaded files: ${files.map((f) => f.dataset).join(', ')}. Which can be replaced by a live query, and against which existing tables? The rest can ship as fixed copies, readable by every viewer.`,
     recommend: 'A live query for anything that changes.' });
   if (savedRows.length) questions.push({ id: 'savedRows', ask: `${savedRows.map((f) => f.dataset).join(', ')} hold rows people typed into the page. OAP has nowhere to save them from an exported page. Leave them out?`, recommend: 'Leave out, or keep a fixed copy.' });

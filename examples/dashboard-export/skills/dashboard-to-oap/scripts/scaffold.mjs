@@ -43,6 +43,8 @@ export function scaffold(exportDir, dec, out) {
   need(/^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/.test(dec.name || ''), 'decisions.name must be a short Kubernetes name, such as usage-dashboard');
   need(/^[a-z0-9_/-]+:[^#\s]+#[a-z0-9_]+$/.test(dec.audience || ''), 'decisions.audience must be a SpiceDB subject set, such as group:data-team#member');
   need(/^[a-z0-9_/-]+:[^#\s]+#[a-z0-9_]+$/.test(dec.owner || ''), 'decisions.owner must be a SpiceDB subject set, such as group:data-leads#member: the people who can approve what the agent asks for');
+  need([undefined, 'browser', 'slack'].includes(dec.output), 'decisions.output must be browser (the default) or slack');
+  const slack = dec.output === 'slack';
   need(typeof dec.schedule === 'string' && dec.schedule.trim(), 'decisions.schedule is required, such as "TZ=America/New_York 0 7 * * *"');
   need(x.page.some((f) => f.name === 'index.html'), `${exportDir}/page/index.html is missing`);
   need(x.datasets.length, `${exportDir}/datasets is empty`);
@@ -121,10 +123,10 @@ requires:
         dockerfile: server/Dockerfile
         context: server
   channels:
-    - kind: slack
+    - kind: ${slack ? 'slack' : 'browser'}
       role: output
       name: ${dec.name}-output
-      purpose: "Hears about each refresh. OAP won't run a schedule without an output channel."
+      purpose: ${slack ? '"Hears about each refresh."' : '"Says the result is read in the session view, so the schedule needs no Slack."'}
 `;
   files['schedule.yaml'] = `# Refreshes the dashboard. Apply it after installing: see SETUP.md.
 apiVersion: v1
@@ -152,7 +154,7 @@ spec:
     generate:
       interval: ${q(dec.schedule)}
       # The fixed key keeps every run in one session, so the link stays the same.
-      # Keep the blank line: OAP joins two lines with nothing between them.
+      # Keep the blank line: older OAP versions join two lines without one.
       mapping: |-
         root = "Refresh the dashboard."
 
@@ -282,19 +284,20 @@ spec:
    oap agent install . --build-missing
    \`\`\`
 
-   When it asks about the output channel, \`${dec.name}-output\`, pick the Slack
-   channel that should hear about each refresh. OAP won't run a schedule without
-   one, and only Slack can be it. Skipped it? Run
+${slack ? `   When it asks about the output channel, \`${dec.name}-output\`, pick the Slack
+   channel that should hear about each refresh. Skipped it? Run
    \`oap channel create --kind slack --role output --name ${dec.name}-output\`.
-${cred ? `
+` : `   It creates \`${dec.name}-output\`, which says the result is read in the session
+   view. Nobody is told when a refresh finishes or fails.
+`}${cred ? `
 2. Store the credential. A session already running keeps the old one.
 
    \`\`\`bash
    oap identity put-token ${dec.name}-creds --credential ${dec.name}-dash-creds --from-file <key file>
    \`\`\`
 ` : ''}
-${cred ? 3 : 2}. Start the schedule, in the namespace you installed into. The install doesn't
-   create it, because OAP's own questions can't set an owner:
+${cred ? 3 : 2}. Start the schedule, in the namespace you installed into. It is a file
+   and not one of the install's questions, so there is nothing to paste:
 
    \`\`\`bash
    kubectl --context <cluster> -n <namespace> apply -f schedule.yaml
@@ -304,16 +307,13 @@ ${cred ? 3 : 2}. Start the schedule, in the namespace you installed into. The in
    It must say \`Valid=True\`. Anyone in \`${dec.owner}\` can approve what the agent
    asks for, so keep that group small.
 
-${cred ? 4 : 3}. After the first run, the same \`oap channel show\` lists the session. Its page is \`<OAP address>/session-view/<namespace>/<session>\`. Someone signed out
-   gets a 401 there, with no link: have them sign in at \`<OAP address>/sessions\`.
+${cred ? 4 : 3}. After the first run, the same \`oap channel show\` lists the session. Its page is
+   \`<OAP address>/session-view/<namespace>/<session>\`. Share that link: anyone
+   signed out is sent to sign in first.
 
    Open it as someone in \`${dec.audience}\`, then as someone outside it, who must be
    refused. Press Refresh as the first: the load time at the top changes. Within a
    minute of the last load it stays the same.
-
-To start over, don't delete the session and reuse its name. The new one picks up
-the old conversation and can ignore its first message. Change \`routing_key\` in
-\`schedule.yaml\` instead, which also changes the link.
 `;
 
   fs.cpSync(path.join(TEMPLATE, 'server'), path.join(out, 'server'), { recursive: true, filter: (p) => !/[\\/](node_modules|test)$/.test(p) });

@@ -60,6 +60,7 @@ test('scaffold refuses to guess', async (t) => {
   for (const [name, change, want] of [
     ['a source with no decision', (d) => { delete d.sources; }, /no decision for source targets/],
     ['no audience', (d) => { delete d.audience; }, /audience/],
+    ['an output OAP has no channel for', (d) => { d.output = 'email'; }, /output/],
     ['no owner', (d) => { delete d.owner; }, /owner/],
     ['no spending limit', (d) => { delete d.connectors.BigQuery.maxBytesBilled; }, /maxBytesBilled/],
     ['two different credentials', (d) => { d.connectors.Tracker.credential = { provider: 'github-pat', env: 'T' }; }, /can hold one/],
@@ -186,8 +187,10 @@ test('the bundle asks for what a running cluster insists on', (t) => {
   const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
   const read = (f) => fs.readFileSync(path.join(out, f), 'utf8');
   assert.match(read('manifests/sidecartoolbox.yaml'), /stateImpact: stateless/);
-  assert.match(read('oap.yaml'), /kind: slack\n\s+role: output/);
-  assert.doesNotMatch(read('oap.yaml'), /kind: (browser|bento)/);
+  assert.match(read('oap.yaml'), /kind: browser\n\s+role: output/);
+  assert.doesNotMatch(read('oap.yaml'), /kind: bento/);
+  scaffold(fixture, { ...decisions(), output: 'slack' }, path.join(out, '../s'));
+  assert.match(fs.readFileSync(path.join(out, '../s/oap.yaml'), 'utf8'), /kind: slack\n\s+role: output/);
   assert.match(read('schedule.yaml'), /ownerless:\n\s+permission: "group:growth-leads#member"/);
   assert.match(read('schedule.yaml'), /dashboard\."\n\n\s+meta routing_key/);
 });

@@ -42,7 +42,7 @@ Put every entry of `questions` to them in one message, each with what the dashbo
 - **Audience.** Everyone who opens it sees what the account can read. They can also refresh it, and every refresh runs its queries at the owner's cost. If viewers used to run queries with their own access, say plainly that this can show them more than before. OAP has no built-in "everyone" group: ask which SpiceDB group to use, and don't invent one.
 - **Private columns.** Viewers can read every column sent to the page, drawn or not. Name any that identify people or that the page never shows, and offer to drop them from the query.
 - **Owner.** A small SpiceDB group that can approve what the agent asks for. Not the audience.
-- **Schedule**, its time zone, and the Slack channel that hears about each run. OAP won't run a schedule without one.
+- **Schedule**, its time zone, and whether a Slack channel hears about each run. Without one, nobody is told when a refresh fails.
 - **Uploaded files and typed-in rows**: live query, fixed copy, or leave out.
 - Everything under `page.unsupported`.
 
