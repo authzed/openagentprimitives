@@ -1,4 +1,4 @@
-// Setup flow for `oap channel create --kind bento`. Inputs states five
+// Setup flow for `oap channel create --kind bento`. Inputs states six
 // questions as data:
 //
 //	agentclass    pick the target AgentClass from existing CRs in the namespace
@@ -6,6 +6,7 @@
 //	authzsubject  set the SpiceDB authzSubject (bento has no per-user attribution)
 //	interval      set the Bento schedule
 //	mapping       set the Bloblang mapping
+//	owner         name who owns each session (optional; see ownerDescription)
 //
 // Result then emits an (empty) Secret + Channel manifest for the CLI to apply.
 package bento
@@ -14,13 +15,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/wizardkeys"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
 )
@@ -31,6 +35,7 @@ import (
 const (
 	keyInterval = "interval"
 	keyMapping  = "mapping"
+	keyOwner    = "owner"
 )
 
 // The three shared keys, aliased so this package's Result and tests keep
@@ -76,7 +81,23 @@ const (
 
 	mappingPrompt      = "Bloblang mapping"
 	mappingDescription = "The message body each run sends to the agent."
+
+	// The question states what an owner may DO, because that is the part an
+	// operator cannot infer: the word reads as bookkeeping, and the answer
+	// decides who can approve the agent's actions on a run nobody started. It
+	// offers no default for the same reason.
+	ownerPrompt      = "Owner group"
+	ownerDescription = `Who owns the sessions this schedule starts, e.g. "group:data-leads#member". ` +
+		"Every member can approve what the agent asks to do, fork the session and manage its scope, " +
+		"so name a group you would trust with that. " +
+		"Leave it blank only if this agent has exactly one role=output Channel, its kind can name its members " +
+		"(Slack can, once the Channel has a default channel ID), and the AgentClass sets no ownerCeiling: " +
+		"everyone in that channel then owns the sessions. Otherwise a blank owner leaves this Channel invalid."
 )
+
+// groupMembers is the subject-set the base schema admits as a session owner;
+// registered channel kinds add their own (registry.SessionRelationLinks).
+const groupMembers = "group#member"
 
 // wizard holds nothing: every method takes the WizardInput it needs as an
 // argument, which is what lets Result be called on a value no Inputs call
@@ -111,8 +132,36 @@ func requiredBentoAnswers(get func(key string) string) (map[string]string, error
 	return answers, nil
 }
 
+// validateOwner refuses an owner the operator could not write as a session's
+// owner. The API types this field as a free string and the Channel controller
+// checks only that it is set, so a bad value leaves the Channel Valid=True and
+// every session it starts with no owner: nobody can approve anything. The
+// accepted sets are groups the live schema admits as a session owner; the
+// channel kinds' half comes from the registry call the schema is composed
+// from. agent_goal#manage is admitted there too but left out: it is how the
+// operator owns a goal's own runs, not a group to hand a schedule to.
+//
+// A single person is refused because spec.owner.ownerless.permission names a
+// set by definition; spec.owner.explicit is the field for one.
+func validateOwner(owner string) error {
+	// The type is checked below, together with its relation, so this call is
+	// only asked about the shape.
+	typ, _, _ := strings.Cut(owner, ":")
+	if err := authz.ValidateSubjectSet(owner, authz.SubjectType(typ)); err != nil {
+		return fmt.Errorf(`%s: %w (expected "<type>:<id>#<relation>", e.g. "group:data-leads#member")`, keyOwner, err)
+	}
+	_, relation, _ := strings.Cut(owner, "#")
+	admitted := append([]string{groupMembers}, registry.SessionRelationLinks()...)
+	if !slices.Contains(admitted, typ+"#"+relation) {
+		return fmt.Errorf(`%s: %q is not a group that can own a session; use "<type>:<id>#<relation>" with one of these type#relation pairs: %s `+
+			`(e.g. "group:data-leads#member"; to name one person, set spec.owner.explicit on the Channel)`,
+			keyOwner, owner, strings.Join(admitted, ", "))
+	}
+	return nil
+}
+
 // bentoOutput builds the Secret + Channel manifests and next-steps notes from
-// the five required answers. Summary is left to Result, which is where the
+// the five required answers and the optional owner. Summary is left to Result, which is where the
 // run's decisions are stated — see channelkinds.WizardOutput.Summary.
 func bentoOutput(namespace string, answers map[string]string) channelkinds.WizardOutput {
 	channelName := answers[keyChannelName]
@@ -155,10 +204,23 @@ func bentoOutput(namespace string, answers map[string]string) channelkinds.Wizar
 		},
 	}
 
+	// Absent, not empty, when nothing was answered: the controller derives the
+	// owner from the output Channel only for a Channel that declares none.
+	if owner := answers[keyOwner]; owner != "" {
+		channel.Spec.Owner = &spiceboxv1alpha1.ChannelOwnerPolicy{
+			Ownerless: &spiceboxv1alpha1.ChannelOwnerlessSource{Permission: owner},
+		}
+	}
+
 	notes := []string{
 		"Set AgentClass spec.sessionInteractPermission so cron-spawned sessions are reachable by humans.",
 		fmt.Sprintf("Bento Channels don't need any keys in the credentials Secret, but the schema requires a CredentialsRef — apply an empty Secret named %q.", secretName),
 		"Pair this with a kind=slack Channel (role=output) and SlackOutputDefaults to route the bot's reply.",
+	}
+	if answers[keyOwner] == "" {
+		notes = append(notes, "No owner was given, so the members of this agent's output Channel will own each session. "+
+			"If the Channel reports \"ownerless input requires spec.owner…\", they could not be determined: "+
+			`set spec.owner.ownerless.permission to a group, e.g. "group:data-leads#member".`)
 	}
 	return channelkinds.WizardOutput{
 		SecretManifest:  secret,
@@ -167,9 +229,13 @@ func bentoOutput(namespace string, answers map[string]string) channelkinds.Wizar
 	}
 }
 
-// Inputs states this kind's five questions: an enum listing the namespace's
-// AgentClasses (the one part of this flow that does I/O) plus four free-text
-// questions.
+// Inputs states this kind's six questions: an enum listing the namespace's
+// AgentClasses (the one part of this flow that does I/O) plus five free-text
+// questions, of which only the owner is optional.
+//
+// The owner is left out of an unattended run that did not answer it. The
+// fail-closed driver refuses any question it is shown, optional or not, so
+// declaring it there would break every script written before it existed.
 //
 // "name" and "authzsubject" derive their default from the AgentClass that
 // will be bound — but Inputs is called ONCE, before any answer exists, and
@@ -231,7 +297,7 @@ func (w *wizard) Inputs(ctx context.Context, in channelkinds.WizardInput) ([]oap
 		subjectDefault = "service:" + defaultClass + "-bot"
 	}
 
-	return []oap.Question{
+	qs := []oap.Question{
 		classQ,
 		{
 			Name:        keyChannelName,
@@ -261,7 +327,17 @@ func (w *wizard) Inputs(ctx context.Context, in channelkinds.WizardInput) ([]oap
 			Description: mappingDescription,
 			Default:     defaultMapping,
 		},
-	}, nil
+	}
+	if in.NonInteractive && !wizardkeys.SeededHas(in, keyOwner) {
+		return qs, nil
+	}
+	return append(qs, oap.Question{
+		Name:        keyOwner,
+		Type:        oap.QString,
+		Prompt:      ownerPrompt,
+		Description: ownerDescription,
+		Required:    new(false),
+	}), nil
 }
 
 // Handoff sends the operator nowhere: every bento question is a plain value,
@@ -282,7 +358,7 @@ func (w *wizard) Resolve(context.Context, channelkinds.WizardInput, map[string]s
 //
 // It carries the run's decisions in Summary because this kind runs no code of
 // its own while the questions are being answered — see
-// channelkinds.WizardOutput.Summary. None of bento's five answers is a
+// channelkinds.WizardOutput.Summary. None of bento's answers is a
 // credential, so none needs masking here — contrast slack's bot/app tokens,
 // which do (see SummaryNote's doc).
 func (w *wizard) Result(in channelkinds.WizardInput, answers map[string]string) (channelkinds.WizardOutput, error) {
@@ -293,6 +369,13 @@ func (w *wizard) Result(in channelkinds.WizardInput, answers map[string]string) 
 	if err != nil {
 		return channelkinds.WizardOutput{}, err
 	}
+	ownerNote := "members of this agent's output Channel"
+	if owner := strings.TrimSpace(answers[keyOwner]); owner != "" {
+		if err := validateOwner(owner); err != nil {
+			return channelkinds.WizardOutput{}, fmt.Errorf("bento wizard: %w", err)
+		}
+		resolved[keyOwner], ownerNote = owner, owner
+	}
 	out := bentoOutput(in.Namespace, resolved)
 	out.Summary = []channelkinds.SummaryNote{
 		{Label: "AgentClass", Value: resolved[keyAgentClass]},
@@ -300,6 +383,7 @@ func (w *wizard) Result(in channelkinds.WizardInput, answers map[string]string) 
 		{Label: "Subject", Value: resolved[keyAuthzSubject]},
 		{Label: "Schedule", Value: resolved[keyInterval]},
 		{Label: "Mapping", Value: resolved[keyMapping]},
+		{Label: "Owner", Value: ownerNote},
 	}
 	return out, nil
 }
