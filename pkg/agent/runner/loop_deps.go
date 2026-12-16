@@ -9,6 +9,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	"github.com/authzed/openagentprimitives/pkg/agent/modality"
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/approval/summarizer"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/identityadvisor"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/userprofilegate"
@@ -893,6 +894,9 @@ type Loop struct {
 	// anchor.
 	Client    k8sclient.Client
 	Artifacts *artifacts.Service
+	// RenderInputs uploads a widget page too large to sit inside its CR. Same
+	// value as capability.RunnerEnv.RenderInputs; nil leaves the page inline.
+	RenderInputs renderinput.Uploader
 
 	// ArtifactReader fetches stored attachment bytes for the hydration pass
 	// (hydrateAttachments, attachments.go). May be nil (kubectl-driven sessions

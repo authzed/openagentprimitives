@@ -7,7 +7,8 @@
 // The runner Role grants artifactrenders create with no resourceNames, so a
 // compromised runner can write any spec and any ownerReference it likes. This
 // webhook binds a runner-created render to the runner's own session and
-// refuses spec.payloadRef from runners outright.
+// refuses every spec.payloadRef from a runner but one: the input uploaded for
+// that same render.
 //
 // The binding is exact: a runner-created render carries exactly ONE
 // ownerReference, and it is the runner's own AgentSession by name AND by the
@@ -20,17 +21,24 @@
 //
 // On payloadRef:
 //
-//   - Every runner path (artifact_prepare, the MCP-UI widget persist) builds
-//     the render with inline spec.payload. The one writer of payloadRef is
-//     the operator-side workshop draft route, which is not a runner.
-//   - A payloadRef from a runner could otherwise name any session's
-//     artifact, in any namespace: the operator would read it into a render
-//     the attacker's own token may fetch, and delete it on finalize.
+//   - A payloadRef from a runner could otherwise name any artifact, in any
+//     namespace: the operator would read it into a render the attacker's own
+//     token may fetch, and delete it on finalize.
+//   - A runner with an input too large for the CR uploads it to the operator
+//     (httpsrv's /render-input route), which stores it under a key derived
+//     from the token's session and the render's name. The ref is allowed only
+//     when it resolves to exactly that key (artifactstore.RequireRenderInput)
+//     for this render's namespace, the requesting runner's session and this
+//     render's own name.
+//   - So the only object a runner can have read or deleted is one it uploaded
+//     for this render. Nothing else writes in that key area, names are unique
+//     in a namespace, and the session in the key comes from the authenticated
+//     username here and from the session token at upload.
 //
 // The artifactrender controller independently re-checks payloadRef before it
 // reads or deletes it — the sole AgentSession owner, that owner's UID against
-// the live session, and the session's key prefix — so a webhook that is down
-// or unregistered does not let a runner reach another session's artifacts.
+// the live session, and the same key — so a webhook that is down or
+// unregistered does not let a runner reach another artifact.
 package artifactrender
 
 import (
@@ -46,6 +54,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 )
 
 // Path is the webhook route; must match the ValidatingWebhookConfiguration.
@@ -68,14 +77,17 @@ type Webhook struct {
 	// UID can be matched against the live object. The operator passes its
 	// uncached API reader: a session deleted and recreated under the same name
 	// has a new UID, and a stale cache would vouch for the old one.
-	reader  client.Reader
+	reader client.Reader
+	// store resolves a payloadRef to its key; nothing is read from it here.
+	store   artifactstore.Store
 	decoder admission.Decoder
 }
 
 // New constructs the webhook. reader must be non-nil; a nil reader denies
-// every runner request rather than skipping the UID check.
-func New(reader client.Reader, d admission.Decoder) *Webhook {
-	return &Webhook{reader: reader, decoder: d}
+// every runner request rather than skipping the UID check. A nil store denies
+// every runner payloadRef.
+func New(reader client.Reader, store artifactstore.Store, d admission.Decoder) *Webhook {
+	return &Webhook{reader: reader, store: store, decoder: d}
 }
 
 func (w *Webhook) Handle(ctx context.Context, req admission.Request) admission.Response {
@@ -115,8 +127,10 @@ func (w *Webhook) Handle(ctx context.Context, req admission.Request) admission.R
 		return resp
 	}
 	if cr.Spec.PayloadRef != "" {
-		return admission.Denied("ArtifactRender.spec.payloadRef may not be set by a session runner: " +
-			"the operator reads and deletes it with its own artifact store, so a runner must supply its bytes inline in spec.payload")
+		if err := artifactstore.RequireRenderInput(w.store, ns, session, cr.Name, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
+			return admission.Denied("ArtifactRender.spec.payloadRef may only name the input this session uploaded for this render, " +
+				"because the operator reads and deletes it with its own artifact store: " + err.Error())
+		}
 	}
 	return admission.Allowed("")
 }

@@ -1002,6 +1002,9 @@ func (f *InProcessRunnerFactory) ensurePrefsServer() bool {
 		if f.OpSigned != nil {
 			opts = append(opts, httpsrv.WithPreferenceAudit(f.OpSigned))
 		}
+		if f.ArtifactStore != nil {
+			opts = append(opts, httpsrv.WithArtifact(f.K8s, f.ArtifactStore))
+		}
 		mux := http.NewServeMux()
 		mux.Handle("/", httpsrv.NewHandler(f.MemStore, f.prefsTokens, opts...))
 		if f.GoalServer != nil {
@@ -1729,6 +1732,12 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 			artifacts.WithRenderNameMinter(f.NewRenderName),
 			artifacts.WithRevisionIDMinter(f.NewRevisionID))
 		env.ArtifactReader = files.StoreReader{Store: f.ArtifactStore}
+		// The REAL upload route, over the same store the render controller
+		// reads, as internal/cmd/runner reaches it. Assigned only when non-nil:
+		// the field is an interface.
+		if cl := f.preferencesClientFor(sess); cl != nil {
+			env.RenderInputs = cl
+		}
 	}
 
 	// Assemble the complete tool list through the capability registry — the SAME
