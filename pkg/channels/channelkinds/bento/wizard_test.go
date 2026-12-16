@@ -111,9 +111,10 @@ func TestWizard_BuildsBentoChannelCR(t *testing.T) {
 	// Notes must contain the three guidance points.
 	assert.GreaterOrEqual(t, len(out.Notes), 3, "expected at least 3 notes")
 	joined := strings.Join(out.Notes, "\n")
-	assert.Contains(t, joined, "sessionInteractPermission", "notes missing sessionInteractPermission guidance")
+	assert.Contains(t, joined, "spec.authz.session.interactPermission", "notes must name the AgentClass field by its real path")
 	assert.Contains(t, joined, "credentials Secret", "notes missing credentials Secret guidance")
-	assert.Contains(t, joined, "SlackOutputDefaults", "notes missing SlackOutputDefaults pairing guidance")
+	assert.Contains(t, joined, "spec.slack.outputDefaults", "notes missing the Slack pairing guidance")
+	assert.Contains(t, joined, "kind=browser", "Slack is not the only output a schedule can have")
 
 	assert.Nil(t, ch.Spec.Owner, "a blank owner is left to the output Channel, not declared empty")
 	assert.Contains(t, joined, "spec.owner.ownerless.permission", "notes must say how to name an owner later")

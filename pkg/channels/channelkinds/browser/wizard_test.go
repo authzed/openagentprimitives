@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,6 +44,13 @@ func TestWizard_OutputChannel(t *testing.T) {
 	assert.Equal(t, spiceboxv1alpha1.ChannelSpec{
 		Kind: KindName, Role: spiceboxv1alpha1.ChannelRoleOutput, AgentClass: "demo-agent",
 	}, out.ChannelManifest.Spec)
+
+	// What a schedule or webhook beside this output still needs. Each is a
+	// field its controller refuses to go Valid without.
+	notes := strings.Join(out.Notes, "\n")
+	for _, field := range []string{"spec.owner.explicit", "spec.owner.ownerless.permission", "spec.authz.session.interactPermission"} {
+		assert.Contains(t, notes, field)
+	}
 }
 
 // TestWizard_RefusesEveryOtherRole: a conversation's Channel is minted by the

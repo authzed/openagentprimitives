@@ -94,7 +94,8 @@ func (outputWizard) Result(in channelkinds.WizardInput, answers map[string]strin
 		},
 		Notes: []string{
 			"This agent's output is read in the session view; nothing is posted anywhere else, so nobody is notified when a run finishes or waits for an approval.",
-			"The session view names no members, so an input Channel nobody starts by hand (a schedule, a webhook) must set spec.owner.explicit: those owners read the result and answer the approvals.",
+			"The session view names no members, so an input Channel nobody starts by hand (a schedule, a webhook) needs its owners named: spec.owner.explicit for one person, or spec.owner.ownerless.permission for a group. They read the result and answer the approvals.",
+			"For such an input Channel, also set spec.authz.session.interactPermission on the AgentClass, e.g. \"group:data-leads#member\". It cannot be worked out from this output, and the AgentClass stays Valid=False without it.",
 		},
 	}, nil
 }

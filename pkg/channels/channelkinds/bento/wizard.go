@@ -213,9 +213,9 @@ func bentoOutput(namespace string, answers map[string]string) channelkinds.Wizar
 	}
 
 	notes := []string{
-		"Set AgentClass spec.sessionInteractPermission so cron-spawned sessions are reachable by humans.",
+		"Set AgentClass spec.authz.session.interactPermission so cron-spawned sessions are reachable by humans.",
 		fmt.Sprintf("Bento Channels don't need any keys in the credentials Secret, but the schema requires a CredentialsRef — apply an empty Secret named %q.", secretName),
-		"Pair this with a kind=slack Channel (role=output) and SlackOutputDefaults to route the bot's reply.",
+		"Pair this with a role=output Channel: kind=slack posts each result (set spec.slack.outputDefaults), and kind=browser keeps it in the session view.",
 	}
 	if answers[keyOwner] == "" {
 		notes = append(notes, "No owner was given, so the members of this agent's output Channel will own each session. "+
