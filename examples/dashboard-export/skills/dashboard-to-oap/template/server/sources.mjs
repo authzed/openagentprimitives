@@ -69,6 +69,24 @@ async function bigquery(src, ctx) {
   return { kind: 'rows', data, columns: Object.keys(data[0] || {}), truncated: rows.length > max, tables, scanned };
 }
 
+// cutShort says whether an answer reports that it isn't whole, in the usual words for
+// it: Relay, GitHub, Slack, HubSpot, BigQuery and the like. It looks around the rows
+// and not in them, where the same names are just data. A list that stops at its limit
+// without saying so can't be told from a whole one.
+function cutShort(v, depth = 0) {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || depth > 3) return false;
+  const fields = Object.entries(v).map(([k, x]) => [k.toLowerCase().replace(/[^a-z]/g, ''), x]);
+  const has = (names, test) => fields.some(([k, x]) => names.includes(k) && test(x));
+  const more = ['hasmore', 'hasnext', 'hasnextpage'];
+  if (has(['truncated', 'istruncated', 'incompleteresults', ...more], (x) => x === true) || has(['jobcomplete', 'islast'], (x) => x === false)) return true;
+  // Some services send a cursor with the last page too, so a plain "no more" wins.
+  if (!has(more, (x) => x === false)) {
+    if (has(['nextcursor', 'nextpagetoken', 'nexttoken', 'nextpage', 'pagetoken', 'nextlink', 'odatanextlink'], Boolean)) return true;
+    if (has(['next'], (x) => (typeof x === 'string' ? /^https?:/.test(x) : x && typeof x === 'object'))) return true;
+  }
+  return fields.some(([, x]) => cutShort(x, depth + 1));
+}
+
 async function mcp(src, ctx) {
   const client = await ctx.mcpClient(src);
   try {
@@ -83,10 +101,11 @@ async function mcp(src, ctx) {
     if (res.isError) throw new Error(`${src.tool} failed: ${texts.join(' ').slice(0, 300)}`);
     const items = texts.map((t) => { try { return JSON.parse(t); } catch { return t; } });
     let answer = res.structuredContent ?? items[0];
+    if (answer === undefined) throw new Error(`${src.tool} returned no text or data`);
     if (answer && typeof answer === 'object' && Object.keys(answer).length === 1 && 'result' in answer) answer = answer.result;
     if (typeof answer === 'string') { try { answer = JSON.parse(answer); } catch { /* the loader reads text */ } }
     // The page's own dash.loader turns the answer into rows.
-    return { kind: 'answer', answer, ...(items.length > 1 || res.structuredContent ? { items } : {}), args: src.args || {} };
+    return { kind: 'answer', answer, ...(items.length > 1 || res.structuredContent ? { items } : {}), args: src.args || {}, truncated: [answer, res.structuredContent, ...items].some((v) => cutShort(v)) || undefined };
   } finally { await client.close(); }
 }
 
@@ -95,7 +114,7 @@ async function snapshot(src, ctx) {
   if (src.format === 'json') {
     const v = JSON.parse(text);
     if (src.finished && Array.isArray(v)) return { kind: 'rows', data: v, columns: Object.keys(v[0] || {}), truncated: false, finished: true };
-    return { kind: 'answer', answer: v };
+    return { kind: 'answer', answer: v, truncated: cutShort(v) || undefined };
   }
   if (src.format === 'text') return { kind: 'answer', answer: text };
   const head = text.split('\n', 1)[0];

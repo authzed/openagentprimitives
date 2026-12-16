@@ -143,7 +143,11 @@ Refresh button. Setting a filter that was part of a query is refused, with a
 notice on the page: remove that control, or keep it as shown above.
 
 The page shows a notice at the top when a source failed or was cut short,
-because a chart with no rows can look like a real zero.
+because a chart with no rows can look like a real zero. An `mcp` answer or a JSON
+copy counts as cut short when it says so itself, with a next page or cursor, for
+example. A list that silently stops at its limit can't be detected: compare its
+count with the original, and use a `module` to read every page. Use one too when
+the page wants only the first rows, so that it carries no notice.
 
 Viewers can read every row and column sent to the page, drawn or not. Drop what
 they shouldn't see in the query, not in the page.

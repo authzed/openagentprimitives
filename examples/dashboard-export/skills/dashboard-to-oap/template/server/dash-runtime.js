@@ -29,12 +29,12 @@
     const loader = loaders.get(id);
     if (!loader || src.finished) {
       const rows = src.kind === 'rows' ? src.data : asRows(src.answer);
-      return rows ? rowsResult(rows, src.columns, src.truncated) : result('ok', src.answer);
+      return rows ? rowsResult(rows, src.columns, src.truncated) : result('ok', src.answer, { truncated: Boolean(src.truncated) });
     }
     const answer = src.kind === 'rows' ? (src.text ?? { rows: src.data, truncated: src.truncated }) : src.answer;
     const out = await loader.fn({ answer, items: src.items || [answer], args: src.args || {}, read, call: unsupported('call()') });
     const rows = Array.isArray(out) ? out : out?.rows ?? out?.data;
-    return Array.isArray(rows) ? Object.assign(rowsResult(rows, out.columns, out.truncated || src.truncated), { meta: out.meta || [] }) : result('ok', rows ?? out);
+    return Array.isArray(rows) ? Object.assign(rowsResult(rows, out.columns, out.truncated || src.truncated), { meta: out.meta || [] }) : result('ok', rows ?? out, { truncated: Boolean(src.truncated) });
   }
 
   function data(id) {

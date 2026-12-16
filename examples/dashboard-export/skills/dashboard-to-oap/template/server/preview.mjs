@@ -22,7 +22,7 @@ if (at > 0) {
 const sources = await loadAll(config, context(dir));
 const html = buildPage({ config, sources, asOf: `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`, pageDir: path.join(dir, 'page') });
 fs.writeFileSync(path.join(dir, 'preview.html'), html);
-for (const [id, s] of Object.entries(sources)) console.log(`${id}: ${s.kind === 'error' ? `FAILED ${s.error}` : s.data ? `${s.data.length} rows${s.truncated ? ' (TRUNCATED)' : ''}` : 'answer loaded'}`);
+for (const [id, s] of Object.entries(sources)) console.log(`${id}: ${s.kind === 'error' ? `FAILED ${s.error}` : s.data ? `${s.data.length} rows` : 'answer loaded'}${s.truncated ? ' (TRUNCATED)' : ''}`);
 const tables = [...new Set(Object.values(sources).flatMap((s) => s.tables || []))].sort();
 if (tables.length) console.log(`tables read:\n  ${tables.join('\n  ')}`);
 for (const [id, s] of Object.entries(sources)) if (s.scanned !== undefined) console.log(`${id}: scans ${(s.scanned / 1e9).toFixed(2)} GB a run`);

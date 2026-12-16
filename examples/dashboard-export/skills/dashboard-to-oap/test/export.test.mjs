@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { inventory, readExport } from '../scripts/inventory.mjs';
 import { scaffold, fill, checkDefault } from '../scripts/scaffold.mjs';
 import { loadAll, context, requireSelect } from '../template/server/sources.mjs';
@@ -31,7 +32,7 @@ const stillRunning = (q) => [[], { ...q }, { jobComplete: false }];
 const days = (...ns) => ns.map((n) => ({ n }));
 
 // fakeCtx stands in for BigQuery and the MCP server, recording what they're asked.
-function fakeCtx(dir, { statementType = 'SELECT', rows = [{ day: '2026-01-01', n: 4 }, { day: '2026-01-02', n: 6 }], annotations = {}, mcpError = false, queryWaitMs, pages } = {}) {
+function fakeCtx(dir, { statementType = 'SELECT', rows = [{ day: '2026-01-01', n: 4 }, { day: '2026-01-02', n: 6 }], annotations = {}, mcpError = false, answer, queryWaitMs, pages } = {}) {
   const asked = [], reads = [];
   return { asked, reads, ...context(dir, {
     queryWaitMs,
@@ -41,7 +42,7 @@ function fakeCtx(dir, { statementType = 'SELECT', rows = [{ day: '2026-01-01', n
       return [{ getQueryResults: async (q) => { reads.push(q); return (pages ? pages[Math.min(reads.length, pages.length) - 1] : pageOf(rows))(q); } }];
     } }),
     mcpClient: async () => ({ listTools: async () => ({ tools: [{ name: 'list_issues', annotations }] }), close: async () => {},
-      callTool: async (c) => { asked.push(c); return mcpError ? { isError: true, content: [{ type: 'text', text: 'secret detail' }] } : { content: [{ type: 'text', text: '{"nodes":[{"id":1},{"id":2}]}' }] }; } }),
+      callTool: async (c) => { asked.push(c); return mcpError ? { isError: true, content: [{ type: 'text', text: 'secret detail' }] } : answer ?? { content: [{ type: 'text', text: '{"nodes":[{"id":1},{"id":2}]}' }] }; } }),
   }) };
 }
 
@@ -136,6 +137,64 @@ test('BigQuery rows count as complete only when the job is done and no page is l
     assert.equal(job.maximumBytesBilled, '1000000000');
     assert.ok(job.jobTimeoutMs > 0);
   });
+});
+
+test('an MCP answer or a saved copy that says there is more is marked truncated', async (t) => {
+  const dir = tmp(t), rows = [{ id: 1, has_more: true, next: 'https://x.example' }];
+  const load = async (answer) => {
+    const got = await loadAll({ datasets: [{ id: 'a', source: { adapter: 'mcp', tool: 'list_issues' } }] }, fakeCtx(dir, { answer }));
+    return got.a;
+  };
+  for (const [name, v, want] of [
+    ['Relay page info below the top: truncated', { issues: { nodes: rows, pageInfo: { hasNextPage: true, endCursor: 'c' } } }, true],
+    ['has_more: truncated', { data: rows, has_more: true }, true],
+    ['a next cursor: truncated', { items: rows, nextCursor: 'c' }, true],
+    ['a next link: truncated', { results: rows, next: 'https://x.example/?page=2' }, true],
+    ['a next page object: truncated', { results: rows, paging: { next: { after: '10' } } }, true],
+    ['a BigQuery page token: truncated', { rows, jobComplete: true, pageToken: 't' }, true],
+    ['a BigQuery job still running: truncated', { jobComplete: false }, true],
+    ['an incomplete search: truncated', { items: rows, incomplete_results: true }, true],
+    ['the last page: complete', { nodes: rows, pageInfo: { hasNextPage: false, endCursor: 'c' } }, undefined],
+    ['a cursor beside has_more false: complete', { data: rows, has_more: false, next_cursor: 'c' }, undefined],
+    ['an empty cursor: complete', { data: rows, response_metadata: { next_cursor: '' } }, undefined],
+    ['fields of a row, not of the answer: complete', rows, undefined],
+  ]) await t.test(name, async () => {
+    const text = JSON.stringify(v);
+    assert.equal((await load({ content: [{ type: 'text', text }] })).truncated, want);
+    assert.equal((await load({ structuredContent: { result: v }, content: [] })).truncated, want);
+    fs.writeFileSync(path.join(dir, 'a.json'), text);
+    const saved = await loadAll({ datasets: [{ id: 'a', source: { adapter: 'snapshot', file: 'a.json', format: 'json' } }] }, context(dir));
+    assert.equal(saved.a.truncated, want);
+  });
+  await t.test('an answer with nothing readable in it: error, not an empty result', async () => {
+    assert.match((await load({ content: [{ type: 'image', data: '', mimeType: 'image/png' }] })).error, /no text or data/);
+  });
+});
+
+// drawPage runs the page's runtime against a stand-in for the browser and returns
+// what its notice says.
+async function drawPage(sources, script = '') {
+  const el = () => ({ textContent: '', hidden: false, dataset: {}, addEventListener() {}, querySelectorAll: () => [] });
+  const els = { 'oap-boot': { textContent: JSON.stringify({ params: {}, queryParams: [], titles: {}, sources }) } };
+  class Observer { observe() {} }
+  const window = { addEventListener() {} }; window.parent = window;
+  const page = vm.createContext({ window, console, navigator: {}, ResizeObserver: Observer, MutationObserver: Observer, requestAnimationFrame: (fn) => fn(),
+    document: { documentElement: el(), body: el(), getElementById: (id) => (els[id] ||= el()) } });
+  vm.runInContext(fs.readFileSync(path.join(import.meta.dirname, '../template/server/dash-runtime.js'), 'utf8'), page);
+  page.dash = window.dash;
+  vm.runInContext(script, page);
+  await window.dash.start();
+  return els['oap-notice'].textContent;
+}
+
+test('the page says so when an answer was cut short, whatever its shape', async () => {
+  const loader = (fn) => `dash.loader('a', ${fn});`;
+  for (const answer of [{ data: [{ n: 1 }] }, { nodes: [{ n: 1 }] }]) {
+    for (const script of ['', loader('({ answer }) => ({ count: 1 })'), loader('({ answer }) => [{ n: 1 }]')]) {
+      assert.match(await drawPage({ a: { kind: 'answer', answer, truncated: true } }, script), /^Incomplete: a\./, `${JSON.stringify(answer)} ${script}`);
+      assert.equal(await drawPage({ a: { kind: 'answer', answer } }, script), '');
+    }
+  }
 });
 
 test('one failed source: the agent gets the reason, viewers do not', async (t) => {
