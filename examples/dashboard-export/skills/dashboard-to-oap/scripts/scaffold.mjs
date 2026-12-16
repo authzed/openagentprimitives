@@ -308,7 +308,8 @@ ${cred ? 3 : 2}. Start the schedule, in the namespace you installed into. It is 
    asks for, so keep that group small.
 
 ${cred ? 4 : 3}. After the first run, the same \`oap channel show\` lists the session. Its page is
-   \`<OAP address>/session-view/<namespace>/<session>\`. Share that link: anyone
+   \`<OAP address>/session-view/<namespace>/<session>\`. The link stays
+   the same unless the session is deleted, so don't delete it. Share that link: anyone
    signed out is sent to sign in first.
 
    Open it as someone in \`${dec.audience}\`, then as someone outside it, who must be
