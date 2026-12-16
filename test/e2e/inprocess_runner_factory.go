@@ -103,7 +103,6 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/infoleakagedecision" // registers the durable leakage-decision kind the InfoLeakAudience hook reads
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/infoleakagetaint"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/pttagcontent"
-	"github.com/authzed/openagentprimitives/pkg/memory/kinds/turn"
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
 	"github.com/authzed/openagentprimitives/pkg/memory/pttagmint"
 	"github.com/authzed/openagentprimitives/pkg/memory/tokens"
@@ -1867,7 +1866,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// through memSigned; non-append-only Puts pass through unchanged.
 	signer := provenance.NewSigner(pk, provenance.SessionPublisher(sess.Namespace, sess.Name))
 	memSigned := provenance.NewSigningMemory(memStore, signer)
-	appendSystemNote = runner.AppendSystemNoteFunc(turn.NewAppender(memSigned, memory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}))
+	appendSystemNote = runner.AppendSystemNoteFunc(runner.SessionTranscript(memSigned, sess))
 
 	// Backfill SetMemory onto every MCP and sandbox tool built above —
 	// buildMCPTools/buildSandboxTools run before memSigned exists (same
@@ -1942,7 +1941,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 
 	loop = &runner.Loop{
 		Provider: f.LLM,
-		Memory:   runner.LocalMemoryAdapter(memSigned, memKey),
+		Memory:   runner.SessionTranscript(memSigned, sess),
 		Status:   status,
 		// Mirrors internal/cmd/runner: a goal run reads what its children
 		// were charged before every budget check.

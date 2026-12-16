@@ -56,7 +56,18 @@ func (l *Loop) Run(ctx context.Context) error {
 	if err != nil {
 		return l.fail(ctx, spiceboxv1alpha1.ReasonAgentSessionMemoryDown, fmt.Sprintf("read memory: %v", err))
 	}
-	messages, nextIndex, hadInitialPrompt := replay(prior, l.SessionKey.Namespace+"/"+l.SessionKey.Name)
+	// Where this session's conversation starts. Turn "0" below means this index:
+	// a session created under a deleted one's name starts after the turns its
+	// predecessor left, and its own opening prompt is the test for a resume.
+	firstIndex, err := l.Memory.FirstIndex(ctx)
+	if err != nil {
+		return l.fail(ctx, spiceboxv1alpha1.ReasonAgentSessionMemoryDown, fmt.Sprintf("read memory: %v", err))
+	}
+	if firstIndex > 0 {
+		slog.Default().Info("a deleted session of the same name left turns in this memory scope; this session starts its own conversation after them",
+			"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "firstTurnIndex", firstIndex)
+	}
+	messages, nextIndex, hadInitialPrompt := replay(prior, firstIndex, l.SessionKey.Namespace+"/"+l.SessionKey.Name)
 	// How much of the conversation came from the durable transcript, before
 	// anything this Run adds (a drained inbox turn, a bound slot). The resume
 	// park below compares against it: see resumedWithNothingToDo.
@@ -276,7 +287,7 @@ func (l *Loop) Run(ctx context.Context) error {
 				})
 			}
 			t := memory.Turn{
-				Index: 0, Role: "user",
+				Index: firstIndex, Role: "user",
 				Content:   content,
 				CreatedAt: time.Now().UTC(),
 				Author:    l.authorForStarter(),
@@ -299,8 +310,8 @@ func (l *Loop) Run(ctx context.Context) error {
 				Role:    "user",
 				Content: contentBlocksFromMemory(content),
 			})
-			nextIndex = 1
-			l.CurrentInboxIdx = 0 // initial prompt has inbox-Index 0 (channelsd convention)
+			nextIndex = firstIndex + 1
+			l.CurrentInboxIdx = firstIndex // the initial prompt is its own inbox index (channelsd convention)
 			if l.ChannelAttached && l.Notify != nil {
 				l.Notify(ctx, l.agentDisplayName()+" thinking…")
 			}
@@ -338,7 +349,7 @@ func (l *Loop) Run(ctx context.Context) error {
 	if restingAtStart {
 		l.startTurnOnNextDrain()
 	} else if hadInitialPrompt {
-		l.resumeTurnState(prior)
+		l.resumeTurnState(prior, firstIndex)
 	}
 	if placed, drained, derr := l.drainInbox(ctx, nextIndex); derr != nil {
 		return l.fail(ctx, spiceboxv1alpha1.ReasonAgentSessionMemoryDown, fmt.Sprintf("drain inbox: %v", derr))

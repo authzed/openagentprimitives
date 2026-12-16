@@ -216,7 +216,7 @@ func TestReplay_OrphanToolUseIsAnswered(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs, _, _ := replay(tc.prior, "ns/orphan-session")
+			msgs, _, _ := replay(tc.prior, 0, "ns/orphan-session")
 			assertNoOrphanToolUses(t, msgs)
 			tc.check(t, msgs)
 		})
@@ -233,8 +233,8 @@ func TestReplay_OrphanRepairIsIdempotent(t *testing.T) {
 		userTurn(0, "run the deploy"),
 		assistantToolUseTurn(1, "toolu_loop"),
 	}
-	first, firstNext, _ := replay(prior, "ns/orphan-session")
-	second, secondNext, _ := replay(prior, "ns/orphan-session")
+	first, firstNext, _ := replay(prior, 0, "ns/orphan-session")
+	second, secondNext, _ := replay(prior, 0, "ns/orphan-session")
 
 	assert.Equal(t, len(first), len(second), "replaying the same turns twice must not accumulate messages")
 	assert.Equal(t, firstNext, secondNext, "the synthesized turn is transient and must not advance nextIndex")

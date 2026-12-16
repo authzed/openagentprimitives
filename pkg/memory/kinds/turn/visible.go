@@ -177,9 +177,11 @@ func VisibleTimeline(turns []memory.Turn) []TimelineItem {
 // opening message from the session's own spec, rather than showing a
 // conversation that appears to have begun with the agent speaking.
 //
-// Deliberately the SAME test the runner's own replay uses for
-// hadInitialPrompt, so "the opening turn is placed" means one thing on both
-// sides of the transcript.
+// The runner's own replay uses the same test for hadInitialPrompt, except that
+// it starts counting at this session's first turn rather than 0. The two differ
+// only when a deleted session of the same name left turns in the scope: this
+// reads the whole scope, so it is then true before the new session's opening
+// turn is placed, and a mirror shows that message only once the runner has.
 func HasOpeningTurn(turns []memory.Turn) bool {
 	for _, t := range turns {
 		if t.Index == 0 && t.Role == roleUser {

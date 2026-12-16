@@ -33,7 +33,7 @@ func TestColdStartTask_PutGet(t *testing.T) {
 	require.NoError(t, coldstarttask.Put(ctx, m, sc, coldstarttask.Content{
 		Status: coldstarttask.StatusApprovedCleaned, CleanedText: "do X", InboxIdx: 0,
 	}))
-	got, found, err := coldstarttask.Get(ctx, m, sc)
+	got, found, err := coldstarttask.Get(ctx, m, sc, memory.SessionInstance{})
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, got.Status)
@@ -43,7 +43,7 @@ func TestColdStartTask_PutGet(t *testing.T) {
 
 func TestColdStartTask_GetMissing(t *testing.T) {
 	m := memory.NewLocal(inmem.NewBackend())
-	_, found, err := coldstarttask.Get(memory.WithSystemApproval(context.Background(), "test"), m, memory.Scope{Kind: "session", ID: "fresh"})
+	_, found, err := coldstarttask.Get(memory.WithSystemApproval(context.Background(), "test"), m, memory.Scope{Kind: "session", ID: "fresh"}, memory.SessionInstance{})
 	require.NoError(t, err)
 	assert.False(t, found)
 }
@@ -54,7 +54,7 @@ func TestColdStartTask_PutOverwrites(t *testing.T) {
 	sc := memory.Scope{Kind: "session", ID: "ns/b"}
 	require.NoError(t, coldstarttask.Put(ctx, m, sc, coldstarttask.Content{Status: coldstarttask.StatusDenied}))
 	require.NoError(t, coldstarttask.Put(ctx, m, sc, coldstarttask.Content{Status: coldstarttask.StatusApprovedCleaned, CleanedText: "y"}))
-	got, _, err := coldstarttask.Get(ctx, m, sc)
+	got, _, err := coldstarttask.Get(ctx, m, sc, memory.SessionInstance{})
 	require.NoError(t, err)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, got.Status)
 	res, err := m.Query(ctx, memory.Query{Scope: sc, Kinds: []string{"cold_start_task"}})

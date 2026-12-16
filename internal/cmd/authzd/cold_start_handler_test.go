@@ -88,7 +88,7 @@ func TestColdStart_ApproveCleaned_AppliesScope_WritesCleaned(t *testing.T) {
 			return ColdStartApproveCleaned, nil
 		})
 	require.NoError(t, err)
-	cst, found, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, found, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	require.True(t, found)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status)
 	assert.Equal(t, "summarize L-140", cst.CleanedText)
@@ -109,7 +109,7 @@ func TestColdStart_NoScopeChange_NoOpRunsTaskWithoutApproval(t *testing.T) {
 			return "", nil
 		})
 	require.NoError(t, err)
-	cst, found, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, found, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	require.True(t, found)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status, "no scope change → run the cleaned task")
 	assert.Equal(t, "summarize L-140", cst.CleanedText)
@@ -128,7 +128,7 @@ func TestColdStart_NoScopeChange_NoTask_RunsOriginal(t *testing.T) {
 			t.Fatal("decider must NOT be called when there is no scope change")
 			return "", nil
 		}))
-	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	assert.Equal(t, coldstarttask.StatusApprovedOriginal, cst.Status)
 	_, scopeFound, _ := sessionscope.Get(approvedCtx(), m, sc)
 	assert.False(t, scopeFound, "no scope change → no session_scope doc written")
@@ -143,7 +143,7 @@ func TestColdStart_ApproveOriginal_AppliesScope_StatusOriginal(t *testing.T) {
 		func(context.Context, scope.MetaagentOutput, string) (string, error) {
 			return ColdStartApproveOriginal, nil
 		}))
-	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	assert.Equal(t, coldstarttask.StatusApprovedOriginal, cst.Status)
 	assert.Empty(t, cst.CleanedText, "approve-original leaves CleanedText empty; runner uses raw turn")
 	assert.True(t, coldStartToolDisallowed(t, m, sc, "linear.search_issues"), "scope still applied on approve-original")
@@ -158,7 +158,7 @@ func TestColdStart_RunWithoutScope_NoApply(t *testing.T) {
 		func(context.Context, scope.MetaagentOutput, string) (string, error) {
 			return ColdStartRunWithoutScope, nil
 		}))
-	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	assert.Equal(t, coldstarttask.StatusRanWithoutScope, cst.Status)
 	_, scopeFound, _ := sessionscope.Get(approvedCtx(), m, sc)
 	assert.False(t, scopeFound, "no scope applied → session_scope not written")
@@ -173,7 +173,7 @@ func TestColdStart_Deny(t *testing.T) {
 	h, m, sc := newColdStartHarness(t, ext)
 	require.NoError(t, h.Handle(approvedCtx(), sc, "ns/a", coldStartReq(),
 		func(context.Context, scope.MetaagentOutput, string) (string, error) { return ColdStartDeny, nil }))
-	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	assert.Equal(t, coldstarttask.StatusDenied, cst.Status)
 	_, scopeFound, _ := sessionscope.Get(approvedCtx(), m, sc)
 	assert.False(t, scopeFound, "cold-start deny applies no scope")
@@ -191,7 +191,7 @@ func TestColdStart_ExtractorError_FailsClosed(t *testing.T) {
 	// The extractor error must propagate (no silent swallow) so the worker logs it.
 	require.Error(t, err, "extractor failure must surface, not be swallowed")
 	assert.Contains(t, err.Error(), "llm down", "the underlying extractor error must be wrapped")
-	cst, found, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, found, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	require.True(t, found)
 	assert.Equal(t, coldstarttask.StatusScopeReviewFailed, cst.Status,
 		"fail closed: the runner must halt, NOT run the raw task unscoped")
@@ -210,7 +210,7 @@ func TestColdStart_AutoApply_NoDecider(t *testing.T) {
 			t.Fatal("decider must not be called in autoApply")
 			return "", nil
 		}))
-	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc)
+	cst, _, _ := coldstarttask.Get(approvedCtx(), m, sc, memory.SessionInstance{})
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status)
 	assert.True(t, coldStartToolDisallowed(t, m, sc, "linear.search_issues"), "autoApply must apply scope to Layer-2 memory")
 }

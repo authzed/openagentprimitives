@@ -127,7 +127,7 @@ func (f csPolicyFixture) awaitColdStartTask(t *testing.T) coldstarttask.Content 
 	t.Helper()
 	var got coldstarttask.Content
 	require.Eventually(t, func() bool {
-		c, found, err := coldstarttask.Get(approvedCtx(), f.mem, f.scopeRef)
+		c, found, err := coldstarttask.Get(approvedCtx(), f.mem, f.scopeRef, memory.SessionInstance{})
 		if err != nil || !found {
 			return false
 		}
@@ -283,8 +283,50 @@ func TestColdStartPolicy_SecondColdStartIsRefused(t *testing.T) {
 		"a replayed cold start must not write a second metaagent_audit record")
 	assert.Empty(t, f.approvals, "a replayed cold start must ask no approver")
 
-	cst, found, err := coldstarttask.Get(approvedCtx(), f.mem, f.scopeRef)
+	cst, found, err := coldstarttask.Get(approvedCtx(), f.mem, f.scopeRef, memory.SessionInstance{})
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, first.CleanedText, cst.CleanedText, "the replay must not rewrite the decision")
+}
+
+// The scope is keyed by session name, so a session created under a deleted
+// one's name finds that session's cold_start_task there. That decision is for
+// another message. The new session gets a review of its own, and neither side
+// reads the old answer as the new one's.
+func TestColdStart_PredecessorsDecisionDoesNotAnswerForARecreatedSession(t *testing.T) {
+	newSession := memory.SessionInstance{UID: "new-uid", CreatedAt: time.Now().UTC().Truncate(time.Second)}
+	cases := []struct {
+		name  string
+		stamp string
+	}{
+		{name: "stamped with the old session's UID: ignored", stamp: "old-uid"},
+		{name: "unstamped and older than the new session: ignored"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newColdStartPolicyFixture(t, "default", "cs-recreated")
+			require.NoError(t, coldstarttask.Put(approvedCtx(), f.mem, f.scopeRef, coldstarttask.Content{
+				Status: coldstarttask.StatusApprovedCleaned, CleanedText: "the old task",
+				SessionUID: tc.stamp, DecidedAt: newSession.CreatedAt.Add(-time.Minute),
+			}))
+			require.NoError(t, asc.Snapshot(approvedCtx(), f.mem, f.scopeRef, asc.Content{
+				Subject: "alice", ScopeEnabled: true, ColdStart: "extractAndAutoApply",
+				SessionUID: newSession.UID, SessionCreatedAt: newSession.CreatedAt,
+			}))
+			_, found, err := coldstarttask.Get(approvedCtx(), f.mem, f.scopeRef, newSession)
+			require.NoError(t, err)
+			require.False(t, found, "the runner must keep waiting rather than run the old task")
+
+			f.publishColdStart(t, "summarize L-140 and do not read ENG", nil)
+
+			var got coldstarttask.Content
+			require.Eventually(t, func() bool {
+				c, found, err := coldstarttask.Get(approvedCtx(), f.mem, f.scopeRef, newSession)
+				got = c
+				return err == nil && found
+			}, 5*time.Second, 20*time.Millisecond, "the new session's request must be reviewed")
+			assert.Equal(t, "summarize L-140", got.CleanedText)
+			assert.Equal(t, newSession.UID, got.SessionUID)
+		})
+	}
 }

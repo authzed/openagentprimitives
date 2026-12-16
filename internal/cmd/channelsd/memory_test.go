@@ -154,6 +154,21 @@ func TestAppendThenReadAll(t *testing.T) {
 	}
 }
 
+// TestAppendRecordsTheSessionInstance verifies that the stored turn names the
+// AgentSession it was written for, which is how that session's runner tells it
+// from one left by a deleted session of the same name.
+func TestAppendRecordsTheSessionInstance(t *testing.T) {
+	_, mem, cli := newTestMemoryServer(t)
+	require.NoError(t, cli.Append(t.Context(), "default", "sess-uid", pipeline.MemTurn{
+		Role: "user", SessionUID: "uid-1", Content: []pipeline.MemContent{{Type: "text", Text: "hi"}},
+	}))
+
+	got, err := turn.ReadAll(memory.WithSystemApproval(t.Context(), "test"), mem, memory.Scope{Kind: "session", ID: "default/sess-uid"})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "uid-1", got[0].SessionUID)
+}
+
 // TestAppendAutoAssignsIndex verifies the Index==0 active-session reply
 // path: Append auto-assigns max(existing index)+1 and writes the inbound
 // message under the distinct "inbox" role so it never collides with the

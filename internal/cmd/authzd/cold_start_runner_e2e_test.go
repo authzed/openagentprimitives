@@ -186,7 +186,7 @@ func TestE2E_ColdStartAppliesScope_RunnerEnforcesDisallow(t *testing.T) {
 	assert.False(t, sc.ResourceDisallowed("linear_issue", "L-140"), "L-140 not disallowed")
 
 	// 2. The cold_start_task is approved_cleaned with the stripped task.
-	cst, ok, err := coldstarttask.Get(ctx, mem, scopeRef)
+	cst, ok, err := coldstarttask.Get(ctx, mem, scopeRef, memory.SessionInstance{})
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status)

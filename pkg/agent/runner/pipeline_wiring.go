@@ -155,10 +155,10 @@ func (l *Loop) coldStartScopeDeps(host *runnerHost) hooks.ColdStartScopeDeps {
 			return l.ColdStartRequestPublish(ctx, l.SessionKey.Namespace, l.SessionKey.Name, payload)
 		},
 		WaitForTask: func(ctx context.Context, deadline time.Duration) {
-			_ = authz.WaitForColdStartTask(ctx, l.Mem, l.bindingScope(), deadline)
+			_ = authz.WaitForColdStartTask(ctx, l.Mem, l.bindingScope(), sessionInstance(l.AgentSession), deadline)
 		},
 		GetTask: func(ctx context.Context) (coldstarttask.Content, bool, error) {
-			return coldstarttask.Get(ctx, l.Mem, l.bindingScope())
+			return coldstarttask.Get(ctx, l.Mem, l.bindingScope(), sessionInstance(l.AgentSession))
 		},
 		SetPlacement: host.setColdStartPlacement,
 		// Record the scope_review decision ask in the signed lifecycle log so the

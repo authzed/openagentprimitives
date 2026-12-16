@@ -90,7 +90,7 @@ func TestRunMetaagentLifecycle_ColdStart_ThreadsReceivedToApply(t *testing.T) {
 	}
 	require.NoError(t, w.runMetaagentLifecycle(approvedCtx(), req))
 
-	cst, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef)
+	cst, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef, memory.SessionInstance{})
 	require.True(t, found, "Apply must write the cold_start_task")
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status)
 	assert.Equal(t, "summarize L-140", cst.CleanedText)
@@ -211,7 +211,7 @@ func TestRunMetaagentLifecycle_ColdStart_ExtractHaltShortCircuits(t *testing.T) 
 	}
 	require.NoError(t, w.runMetaagentLifecycle(approvedCtx(), req))
 
-	cst, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef)
+	cst, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef, memory.SessionInstance{})
 	require.True(t, found, "fail-closed writes the cold_start_task")
 	assert.Equal(t, coldstarttask.StatusScopeReviewFailed, cst.Status,
 		"extractor error fails the session closed (runner halts)")

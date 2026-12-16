@@ -2145,6 +2145,9 @@ func (a *pipelineMemAdapter) Append(ctx context.Context, ns, name string, t pipe
 		// Same for the per-inbound ref the goal_actor attestation carries, so
 		// the runner's turn ref resolves in-process as it does deployed.
 		InboundRef: t.InboundRef,
+		// And for the session instance, which is how the runner tells this
+		// session's turns from a deleted predecessor's.
+		SessionUID: t.SessionUID,
 	}
 	return a.appenderFor(ns, name).Append(ctx, turn)
 }

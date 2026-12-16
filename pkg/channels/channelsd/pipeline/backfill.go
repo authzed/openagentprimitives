@@ -471,8 +471,9 @@ func (p *Pipeline) catchUp(
 	if len(delta) > 0 {
 		transcript := formatTranscript("New messages in the thread since your last reply", delta, false)
 		if aerr := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-			Role:    "user",
-			Content: []MemContent{{Type: "text", Text: transcript}},
+			Role:       "user",
+			Content:    []MemContent{{Type: "text", Text: transcript}},
+			SessionUID: string(sess.UID),
 		}); aerr != nil {
 			logger.Info("thread catch-up: transcript append failed",
 				"session", sess.Namespace+"/"+sess.Name, "err", aerr.Error())

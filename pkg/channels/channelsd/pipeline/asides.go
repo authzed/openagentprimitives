@@ -312,8 +312,9 @@ func (p *Pipeline) catchUpAsides(
 	}
 	if len(asides) > 0 {
 		if aerr := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-			Role:    "user",
-			Content: []MemContent{{Type: "text", Text: formatTranscript(asidesHeader, asides, false)}},
+			Role:       "user",
+			Content:    []MemContent{{Type: "text", Text: formatTranscript(asidesHeader, asides, false)}},
+			SessionUID: string(sess.UID),
 		}); aerr != nil {
 			logger.Info("aside catch-up: append failed; proceeding with the live message only and retrying on the next one",
 				"session", sessRef, "err", aerr.Error())

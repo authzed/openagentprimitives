@@ -233,6 +233,10 @@ func (m *firstReadsEmptyMemory) ReadAll(ctx context.Context) ([]memory.Turn, err
 	return m.inner.ReadAll(ctx)
 }
 
+func (m *firstReadsEmptyMemory) FirstIndex(ctx context.Context) (int, error) {
+	return m.inner.FirstIndex(ctx)
+}
+
 func (m *firstReadsEmptyMemory) ReadAfter(ctx context.Context, after int) ([]memory.Turn, error) {
 	return m.inner.ReadAfter(ctx, after)
 }
@@ -318,7 +322,7 @@ func TestDrainInbox_OperatorNoticeIsSkippedByReplayThenPromoted(t *testing.T) {
 		require.NoError(t, l.Memory.Append(ctx, tn))
 	}
 
-	msgs, nextIndex, hadInitialPrompt := replay(prior, "default/s1")
+	msgs, nextIndex, hadInitialPrompt := replay(prior, 0, "default/s1")
 
 	require.Len(t, msgs, 2, "the notice is not replayed as a message of its own")
 	assert.Equal(t, "user", msgs[0].Role)

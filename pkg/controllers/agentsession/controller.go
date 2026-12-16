@@ -2199,6 +2199,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	} else {
 		err = r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: memTokenSecretName}, &existingSec)
 	}
+	if err == nil && ownedByOtherSession(&existingSec, &sess) {
+		return r.waitForPredecessorCleanup(ctx, &sess, "Secret", existingSec.Name)
+	}
 	switch {
 	case errors.IsNotFound(err):
 		tokenStr, err = generateToken()
@@ -3309,6 +3312,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, r.applyStatus(ctx, &sess)
 	case err != nil:
 		return ctrl.Result{}, err
+	case ownedByOtherSession(&existingPod, &sess):
+		return r.waitForPredecessorCleanup(ctx, &sess, "Pod", existingPod.Name)
 	}
 
 	// Stale-pod recovery: a terminal pod under a Pending session, typically just

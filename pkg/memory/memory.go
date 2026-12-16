@@ -62,6 +62,12 @@ type Turn struct {
 	// the inbound that started its turn, including after a restart mid-turn.
 	// omitempty for the same digest reason as Via.
 	InboundRef string `json:"inboundRef,omitempty"`
+	// SessionUID is the metadata.uid of the AgentSession the turn was written
+	// for. The transcript outlives that object, so it is what tells a session
+	// its own turns from those of a deleted session that held the same name
+	// (SessionInstance.Owns). Empty on turns recorded before it existed.
+	// omitempty for the same digest reason as Via.
+	SessionUID string `json:"sessionUid,omitempty"`
 }
 
 // ContentBlock mirrors the LLM provider-neutral block shape so the runner

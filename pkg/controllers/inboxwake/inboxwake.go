@@ -140,7 +140,7 @@ func Notify(ctx context.Context, c client.Client, reader client.Reader, mem memo
 		logger.Info("inbox wake: no memory wired; the line was not appended", "session", ref, "line", line)
 		return errors.New("no memory wired; the line was not appended")
 	}
-	if err := AppendNotice(ctx, mem, ns, name, line, now().UTC()); err != nil {
+	if err := AppendNotice(ctx, mem, &sess, line, now().UTC()); err != nil {
 		logger.Info("inbox wake: appending the line failed; the wake is not attempted", "session", ref, "line", line, "err", err.Error())
 		return fmt.Errorf("append the line: %w", err)
 	}
@@ -172,8 +172,8 @@ func Notify(ctx context.Context, c client.Client, reader client.Reader, mem memo
 // ordinary and recoverable: re-read the tail and take the index that is free
 // now, bounded at appendNoticeAttempts so a writer taking every index is
 // reported rather than retried forever.
-func AppendNotice(ctx context.Context, mem memory.Memory, ns, name, line string, at time.Time) error {
-	scope := memory.Scope{Kind: "session", ID: ns + "/" + name}
+func AppendNotice(ctx context.Context, mem memory.Memory, sess *v1.AgentSession, line string, at time.Time) error {
+	scope := memory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}
 	appender := turn.NewAppender(mem, scope)
 	var err error
 	for attempt := 1; attempt <= appendNoticeAttempts; attempt++ {
@@ -186,6 +186,9 @@ func AppendNotice(ctx context.Context, mem memory.Memory, ns, name, line string,
 			Role:      "inbox",
 			Content:   []memory.ContentBlock{{Type: "text", Text: line}},
 			CreatedAt: at,
+			// Without it a notice written under a reused name could not be told
+			// from a deleted predecessor's, which the runner does not read.
+			SessionUID: string(sess.UID),
 		})
 		if err == nil {
 			return nil

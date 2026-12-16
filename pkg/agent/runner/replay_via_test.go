@@ -43,7 +43,7 @@ func TestReplayRendersViaOnUserTurns(t *testing.T) {
 			Content: []memory.ContentBlock{{Type: "text", Text: "here you go"}}},
 		{Index: 2, Role: "user", Via: "urn:ap:view:artifact:artifact-3f2a1b8c",
 			Content: []memory.ContentBlock{{Type: "text", Text: "the CTA padding is wrong"}}},
-	}, "ns/replay-fixture")
+	}, 0, "ns/replay-fixture")
 	require.Len(t, msgs, 3)
 
 	// Turn 0 (no Via) is unchanged.
@@ -66,7 +66,7 @@ func TestReplay_SkipsRefusedTurnButAdvancesIndex(t *testing.T) {
 			{Type: "tool_use", ToolUse: &memory.ToolUseBlock{ID: "toolu_x", Name: "artifact_prepare", Input: []byte(`{}`)}},
 		}},
 	}
-	msgs, nextIndex, hadInitial := replay(prior, "ns/replay-fixture")
+	msgs, nextIndex, hadInitial := replay(prior, 0, "ns/replay-fixture")
 
 	require.Len(t, msgs, 1, "refused assistant turn must be excluded from replay")
 	assert.Equal(t, "user", msgs[0].Role)
@@ -86,7 +86,7 @@ func TestReplay_TrailingRefusal_NudgesLastUserMessage(t *testing.T) {
 		{Index: 0, Role: "user", Content: []memory.ContentBlock{{Type: "text", Text: "make a report"}}},
 		{Index: 1, Role: "assistant", Refused: true, Content: []memory.ContentBlock{{Type: "text", Text: ""}}},
 	}
-	msgs, _, _ := replay(prior, "ns/replay-fixture")
+	msgs, _, _ := replay(prior, 0, "ns/replay-fixture")
 	require.Len(t, msgs, 1)
 	require.Equal(t, "user", msgs[len(msgs)-1].Role)
 	joined := ""
@@ -103,7 +103,7 @@ func TestReplay_NonTrailingRefusal_NoNudge(t *testing.T) {
 		{Index: 1, Role: "assistant", Refused: true, Content: []memory.ContentBlock{{Type: "text", Text: ""}}},
 		{Index: 2, Role: "assistant", Content: []memory.ContentBlock{{Type: "text", Text: "here you go"}}},
 	}
-	msgs, _, _ := replay(prior, "ns/replay-fixture")
+	msgs, _, _ := replay(prior, 0, "ns/replay-fixture")
 	// Last message is the successful assistant turn; no nudge appended anywhere.
 	for _, m := range msgs {
 		for _, b := range m.Content {

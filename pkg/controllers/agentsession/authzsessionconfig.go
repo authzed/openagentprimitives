@@ -47,6 +47,10 @@ func authzSessionConfigContent(
 		Subject:       authzSessionSubject(sess, ac).String(),
 		ScopeEnabled:  ac.Spec.GetScope().Enabled,
 		ColdStart:     ac.Spec.GetScope().ColdStart,
+		SessionUID:    string(sess.UID),
+		// UTC, as it reads back from storage, so an unchanged reconcile compares
+		// equal.
+		SessionCreatedAt: sess.CreationTimestamp.UTC(),
 	}
 }
 

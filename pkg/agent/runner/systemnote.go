@@ -45,7 +45,11 @@ func AppendSystemNoteFunc(mc MemoryAppender) func(ctx context.Context, content m
 				if rerr != nil {
 					return fmt.Errorf("appendSystemNote: refresh tail: %w", rerr)
 				}
-				nextIndex = 0
+				first, ferr := mc.FirstIndex(ctx)
+				if ferr != nil {
+					return fmt.Errorf("appendSystemNote: first index: %w", ferr)
+				}
+				nextIndex = first
 				for _, t := range turns {
 					if t.Index >= nextIndex {
 						nextIndex = t.Index + 1

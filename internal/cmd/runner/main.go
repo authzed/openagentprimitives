@@ -450,12 +450,7 @@ func run(cfg *config) error {
 	// nil in practice.
 	var memSigned memory.Memory = provenance.NewSigningMemory(memHTTP, auditSigner)
 
-	// The transcript appender. turn.Appender wraps memSigned for one
-	// session scope and satisfies runner.MemoryAppender structurally
-	// (ReadAll/ReadAfter/Append). Turns are append-only, so they are
-	// signed.
 	scope := memory.Scope{Kind: "session", ID: ns + "/" + name}
-	turnAppender := turn.NewAppender(memSigned, scope)
 	artifactSvc := artifacts.NewService(memHTTP, nil)
 
 	// Read the AgentSession before the signal handler is armed: the Stopped the
@@ -476,6 +471,13 @@ func run(cfg *config) error {
 	// rootCtx is about to be cancelled. Started here (not at rootCtx creation)
 	// because it needs memSigned + scope.
 	sessionUID := string(sess.UID)
+
+	// The transcript appender. turn.Appender wraps memSigned for one
+	// session scope and satisfies runner.MemoryAppender structurally. Turns
+	// are append-only, so they are signed. It reads only this AgentSession's
+	// own turns: the scope may also hold those of a deleted session that had
+	// this name.
+	turnAppender := runner.SessionTranscript(memSigned, &sess)
 
 	// envSigner signs every envelope this runner publishes with the session's
 	// audit identity key, so a receiving component can verify which session

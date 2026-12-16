@@ -21,6 +21,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/all"
+	asc "github.com/authzed/openagentprimitives/pkg/memory/kinds/authz_session_config"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/metaagentaudit"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/sessionscope"
 )
@@ -186,6 +187,20 @@ func TestMetaagentApprovalApplied_UnresolvableClick_TellsTheClicker(t *testing.T
 			},
 			approved: true,
 			wantSaid: "could not be restored",
+		},
+		{
+			name: "request older than the session now holding the name: its card is a deleted predecessor's, nothing applied",
+			seed: func(t *testing.T, mem memory.Memory, scopeRef memory.Scope) {
+				require.NoError(t, asc.Snapshot(approvedCtx(), mem, scopeRef, asc.Content{
+					Subject: "alice", SessionUID: "new-uid", SessionCreatedAt: time.Now().UTC(),
+				}))
+				require.NoError(t, metaagentaudit.RecordRequested(approvedCtx(), mem, scopeRef, metaagentaudit.Content{
+					Ts: time.Now().UTC().Add(-5 * time.Minute), RequestID: reqID, Requester: "user:alice",
+					Classification: metaagentaudit.Classification{Applied: denyFooBar},
+				}))
+			},
+			approved: true,
+			wantSaid: "no longer available",
 		},
 	}
 	for _, tc := range cases {

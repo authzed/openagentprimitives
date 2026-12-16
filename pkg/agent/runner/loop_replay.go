@@ -13,8 +13,9 @@ import (
 
 // replay reconstructs the messages array from prior turns. system_note and any
 // non-user/assistant roles are skipped. nextIndex is the next free Index;
-// hadInitialPrompt is true iff a user turn at Index 0 was present (the
-// cold-start initial prompt has been appended).
+// hadInitialPrompt is true iff a user turn at firstIndex, the index this
+// session's conversation starts at, was present (the cold-start initial prompt
+// has been appended).
 //
 // Two passes make the reconstruction sendable rather than merely faithful:
 // repairOrphanToolUses answers any tool_use an ungraceful restart left dangling
@@ -24,13 +25,14 @@ import (
 // memory.Turn.Refused) while still advancing nextIndex. Neither pass's blocks
 // are ever appended to the transcript. sessionRef names the session for the
 // repair's log line.
-func replay(prior []memory.Turn, sessionRef string) (msgs []llm.Message, nextIndex int, hadInitialPrompt bool) {
+func replay(prior []memory.Turn, firstIndex int, sessionRef string) (msgs []llm.Message, nextIndex int, hadInitialPrompt bool) {
+	nextIndex = firstIndex
 	trailingRefused := false
 	for _, t := range prior {
 		if t.Index >= nextIndex {
 			nextIndex = t.Index + 1
 		}
-		if t.Index == 0 && t.Role == "user" {
+		if t.Index == firstIndex && t.Role == "user" {
 			hadInitialPrompt = true
 		}
 		if t.Role == "assistant" && t.Refused {

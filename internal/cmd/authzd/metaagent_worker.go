@@ -45,6 +45,11 @@ type metaagentRequest struct {
 	// default. Zero means "not specified" — the hook leaves ApprovalAsk.Timeout unset
 	// and the executor falls back to its 10m default.
 	approvalTimeout time.Duration
+	// sessionUID is the AgentSession a cold_start_task decided for this request
+	// is stamped with. Resolved from the authz_session_config snapshot when the
+	// request starts, never taken from the wire, so a decision that lands after
+	// the session was deleted is not read as its successor's.
+	sessionUID string
 }
 
 // MetaagentWorker subscribes to KindMetaagentRequest envelopes (one

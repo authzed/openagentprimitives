@@ -248,13 +248,14 @@ func TestAppendNotice_TakesTheInboxRoleSoTheRunnersOwnTurnStillLands(t *testing.
 	}), "the assistant turn the runner is dispatching from")
 
 	at := time.Date(2026, 9, 13, 4, 0, 0, 0, time.UTC)
-	require.NoError(t, AppendNotice(ctx, mem, "ns", "builder", "The person started testing the agent.", at))
+	require.NoError(t, AppendNotice(ctx, mem, &v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "builder", UID: "builder-uid"}}, "The person started testing the agent.", at))
 
 	turns, err := turn.ReadAll(ctx, mem, scope)
 	require.NoError(t, err)
 	require.Len(t, turns, 3)
 	assert.Equal(t, 2, turns[2].Index, "the notice lands at max(index)+1")
 	assert.Equal(t, "inbox", turns[2].Role, "an out-of-band writer never takes the runner's own role")
+	assert.Equal(t, "builder-uid", turns[2].SessionUID, "the turn names the session it is for, or its runner could not tell it from a predecessor's")
 	assert.Equal(t, at, turns[2].CreatedAt, "the turn is stamped with the caller's clock, not time.Now()")
 
 	// The runner resumes and writes the tool_result turn at the index it was
@@ -431,7 +432,7 @@ func TestAppendNotice_RetriesPastALostRaceForTheNextIndex(t *testing.T) {
 			racey, inner, scope := seed(t, when)
 
 			at := time.Date(2026, 9, 13, 4, 0, 0, 0, time.UTC)
-			require.NoError(t, AppendNotice(ctx, racey, "ns", "builder", "The person started testing the agent.", at),
+			require.NoError(t, AppendNotice(ctx, racey, &v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "builder", UID: "builder-uid"}}, "The person started testing the agent.", at),
 				"a lost race for the index is recoverable, not a dropped line")
 
 			turns, err := turn.ReadAll(ctx, inner, scope)
@@ -452,7 +453,7 @@ func TestAppendNotice_RetriesPastALostRaceForTheNextIndex(t *testing.T) {
 		scope := memory.Scope{Kind: "session", ID: "ns/builder"}
 		var racey memory.Memory = &competingWriter{inner: inner, scope: scope, when: "query", times: 100, next: 0}
 
-		err := AppendNotice(ctx, racey, "ns", "builder", "The test ended.", time.Date(2026, 9, 13, 4, 0, 0, 0, time.UTC))
+		err := AppendNotice(ctx, racey, &v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "builder", UID: "builder-uid"}}, "The test ended.", time.Date(2026, 9, 13, 4, 0, 0, 0, time.UTC))
 
 		require.Error(t, err, "a notice that never found a free index must reach the caller")
 		turns, rerr := turn.ReadAll(ctx, inner, scope)

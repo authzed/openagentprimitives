@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"time"
 
@@ -34,6 +35,8 @@ type turnContent struct {
 	// InboundRef is channelsd's per-inbound ref, on an "inbox" item and the
 	// "user" turn drained from it.
 	InboundRef string `json:"inboundRef,omitempty"`
+	// SessionUID is the AgentSession instance the turn was written for.
+	SessionUID string `json:"sessionUid,omitempty"`
 }
 
 // EntryID is the deterministic ID for a turn. The zero-padded index keeps
@@ -58,7 +61,7 @@ func EntryToTurn(e memory.Entry) (memory.Turn, error) {
 	return memory.Turn{
 		Index: index, Role: role, Content: c.Content,
 		Usage: c.Usage, CreatedAt: e.CreatedAt, Author: c.Author, Via: c.Via,
-		Refused: c.Refused, Model: c.Model, InboundRef: c.InboundRef,
+		Refused: c.Refused, Model: c.Model, InboundRef: c.InboundRef, SessionUID: c.SessionUID,
 	}, nil
 }
 
@@ -68,10 +71,31 @@ func EntryToTurn(e memory.Entry) (memory.Turn, error) {
 type Appender struct {
 	mem   memory.Memory
 	scope memory.Scope
+	// session is the session this appender writes for, zero when it was built
+	// for the scope as a whole (NewAppender).
+	session memory.SessionInstance
+	// ownTurnsOnly hides turns session does not own from reads.
+	ownTurnsOnly bool
 }
 
+// NewAppender returns an Appender over every turn in the scope, whichever
+// session wrote it.
 func NewAppender(mem memory.Memory, scope memory.Scope) *Appender {
 	return &Appender{mem: mem, scope: scope}
+}
+
+// NewSessionAppender returns an Appender for one session's own conversation.
+// It stamps session's UID on the turns it writes and hides from reads the turns
+// a deleted session of the same name left in the scope, so the session starts
+// clean. Those turns stay recorded, and their (index, role) keys stay taken:
+// the session's own conversation starts at FirstIndex rather than 0.
+//
+// inheritsHistory is for a fork or restart child, whose opening turns the
+// operator copied from its parent and so carry the parent's UID and times.
+// Nothing is hidden then. The operator refuses to seed such a child into a
+// scope that already holds a predecessor's turns.
+func NewSessionAppender(mem memory.Memory, scope memory.Scope, session memory.SessionInstance, inheritsHistory bool) *Appender {
+	return &Appender{mem: mem, scope: scope, session: session, ownTurnsOnly: !inheritsHistory}
 }
 
 // Append writes t. Re-appending an identical (index, role) is a no-op;
@@ -98,7 +122,10 @@ func NewAppender(mem memory.Memory, scope memory.Scope) *Appender {
 // placeholder, and the log line below says so.
 func (a *Appender) Append(ctx context.Context, t memory.Turn) error {
 	id := EntryID(t.Index, t.Role)
-	raw, err := json.Marshal(turnContent{Content: t.Content, Usage: t.Usage, Author: t.Author, Via: t.Via, Refused: t.Refused, Model: t.Model, InboundRef: t.InboundRef})
+	if t.SessionUID == "" {
+		t.SessionUID = a.session.UID
+	}
+	raw, err := json.Marshal(turnContent{Content: t.Content, Usage: t.Usage, Author: t.Author, Via: t.Via, Refused: t.Refused, Model: t.Model, InboundRef: t.InboundRef, SessionUID: t.SessionUID})
 	if err != nil {
 		return fmt.Errorf("turn.Append: marshal: %w", err)
 	}
@@ -146,10 +173,56 @@ func turnTime(t memory.Turn) time.Time {
 	return t.CreatedAt
 }
 
-// ReadAll returns every turn in the scope, ascending (index, role). An entry
-// that will not decode is skipped and logged, not returned as an error — see
-// below for why that is not a silent drop and why the alternative is fatal.
+// ReadAll returns the turns this appender reads, ascending (index, role): every
+// turn in the scope, or only the session's own for one built with
+// NewSessionAppender. An entry that will not decode is skipped and logged, not
+// returned as an error; readScope says why that is not a silent drop and why
+// the alternative is fatal.
 func (a *Appender) ReadAll(ctx context.Context) ([]memory.Turn, error) {
+	turns, err := a.readScope(ctx)
+	if err != nil || !a.ownTurnsOnly {
+		return turns, err
+	}
+	own := turns[:0]
+	for _, t := range turns {
+		if a.session.Owns(t.SessionUID, t.CreatedAt) {
+			own = append(own, t)
+		}
+	}
+	return own, nil
+}
+
+// FirstIndex returns the index this session's conversation starts at: 0, or the
+// one after the last turn a deleted session of the same name left below this
+// session's own. It gives the same answer for as long as the session lives: a
+// predecessor's turn that lands late, once the session has begun, does not move
+// it.
+func (a *Appender) FirstIndex(ctx context.Context) (int, error) {
+	if !a.ownTurnsOnly {
+		return 0, nil
+	}
+	turns, err := a.readScope(ctx)
+	if err != nil {
+		return 0, err
+	}
+	ownFrom := math.MaxInt
+	for _, t := range turns {
+		if a.session.Owns(t.SessionUID, t.CreatedAt) {
+			ownFrom = t.Index
+			break
+		}
+	}
+	first := 0
+	for _, t := range turns {
+		if t.Index < ownFrom && !a.session.Owns(t.SessionUID, t.CreatedAt) {
+			first = t.Index + 1
+		}
+	}
+	return first, nil
+}
+
+// readScope returns every turn in the scope, ascending (index, role).
+func (a *Appender) readScope(ctx context.Context) ([]memory.Turn, error) {
 	res, err := a.mem.Query(ctx, memory.Query{Scope: a.scope, Kinds: []string{KindName}})
 	if err != nil {
 		return nil, err

@@ -48,7 +48,9 @@ func WaitForExtraction(ctx context.Context, m memory.Memory, scope memory.Scope,
 // "the request is in flight" would resume the runner before the decision it
 // needs exists; the once-per-session cap on cold start likewise lives with the
 // decision, in authzd's coldStartAlreadyDecided.
-func WaitForColdStartTask(ctx context.Context, m memory.Memory, scope memory.Scope, deadline time.Duration) error {
+//
+// Only session's own decision ends the wait; see coldstarttask.Get.
+func WaitForColdStartTask(ctx context.Context, m memory.Memory, scope memory.Scope, session memory.SessionInstance, deadline time.Duration) error {
 	if m == nil {
 		return nil
 	}
@@ -57,7 +59,7 @@ func WaitForColdStartTask(ctx context.Context, m memory.Memory, scope memory.Sco
 	tk := time.NewTicker(PollInterval)
 	defer tk.Stop()
 	for {
-		_, ok, err := cst.Get(pollCtx, m, scope)
+		_, ok, err := cst.Get(pollCtx, m, scope, session)
 		if err == nil && ok {
 			return nil
 		}

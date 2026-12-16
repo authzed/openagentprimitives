@@ -44,6 +44,11 @@ type Content struct {
 	// Approver is the canonical subject who decided; empty when no human did
 	// (an auto-approval, or a review that failed before reaching one).
 	Approver string `json:"approver,omitempty"`
+	// SessionUID is the metadata.uid of the AgentSession the decision is for.
+	// The entry outlives that object, and a later session of the same name must
+	// not run its predecessor's decision; see Get. Empty when authzd could not
+	// read it.
+	SessionUID string `json:"sessionUid,omitempty"`
 }
 
 // KindName is the registered name of this memory Kind.

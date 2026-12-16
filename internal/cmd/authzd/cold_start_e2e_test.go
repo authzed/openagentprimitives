@@ -194,7 +194,7 @@ func TestE2E_ColdStart_AllActions(t *testing.T) {
 
 			assert.Equal(t, tc.deciderRuns, called, "decider invocation")
 
-			cst, found, err := coldstarttask.Get(ctx, m, sc)
+			cst, found, err := coldstarttask.Get(ctx, m, sc, memory.SessionInstance{})
 			require.NoError(t, err)
 			require.True(t, found, "cold_start_task must be written for every outcome")
 			assert.Equal(t, tc.wantStatus, cst.Status)
@@ -262,7 +262,7 @@ func TestE2E_ColdStart_InEnvelopeHardDenyKept(t *testing.T) {
 			return ColdStartApproveCleaned, nil
 		}))
 
-	cst, found, err := coldstarttask.Get(ctx, m, sc)
+	cst, found, err := coldstarttask.Get(ctx, m, sc, memory.SessionInstance{})
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status)
@@ -346,7 +346,7 @@ func TestE2E_ColdStart_OutOfEnvelopeDropped_PartialApply(t *testing.T) {
 	assert.Contains(t, seen.Skipped[0].RequestFragment, outType)
 
 	// Session was still approved + a scope doc written (partial apply succeeded).
-	cst, found, err := coldstarttask.Get(ctx, m, sc)
+	cst, found, err := coldstarttask.Get(ctx, m, sc, memory.SessionInstance{})
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status)

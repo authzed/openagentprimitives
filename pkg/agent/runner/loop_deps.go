@@ -52,6 +52,9 @@ import (
 // in-process for local mode (LocalMemoryAdapter).
 type MemoryAppender interface {
 	ReadAll(ctx context.Context) ([]memory.Turn, error)
+	// FirstIndex is the index the session's own conversation starts at: 0
+	// unless a deleted session of the same name left turns in the scope.
+	FirstIndex(ctx context.Context) (int, error)
 	ReadAfter(ctx context.Context, after int) ([]memory.Turn, error)
 	Append(ctx context.Context, t memory.Turn) error
 }

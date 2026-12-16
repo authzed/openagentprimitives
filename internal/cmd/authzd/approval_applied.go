@@ -303,6 +303,17 @@ func (w *MetaagentWorker) redriveApproval(ctx context.Context, ns, name, request
 	}
 	res := redriveResult{requester: rec.Requester}
 
+	// The card may outlive the session it was posted for. A request older than
+	// the session now holding this name belongs to a deleted predecessor, and
+	// its approval must not change this one.
+	session, err := sessionFromSnapshot(ctx, w.mg.Memory, scopeRef)
+	if err != nil {
+		return res, fmt.Errorf("metaagent re-drive: %w", err)
+	}
+	if !rec.Ts.IsZero() && !session.Owns("", rec.Ts) {
+		return res, errRedriveNoRecord
+	}
+
 	decided, err := decisionRecorded(ctx, w.mg.Memory, scopeRef, requestID)
 	if err != nil {
 		return res, fmt.Errorf("metaagent re-drive: read outcome records: %w", err)
@@ -328,10 +339,11 @@ func (w *MetaagentWorker) redriveApproval(ctx context.Context, ns, name, request
 	}
 
 	req := metaagentRequest{
-		scopeRef:  scopeRef,
-		requester: rec.Requester,
-		text:      rec.RequestText,
-		coldStart: rec.ColdStart,
+		scopeRef:   scopeRef,
+		requester:  rec.Requester,
+		text:       rec.RequestText,
+		coldStart:  rec.ColdStart,
+		sessionUID: session.UID,
 	}
 	kind, trigger := "mid_session", "mention"
 	if rec.ColdStart {

@@ -43,7 +43,9 @@ func HandleStaleSession(
 	prior, perr := mem.ReadAll(ctx)
 	besteffort.Log(logInfo, "mem.ReadAll for stale-session note", perr,
 		"session", sessKey.String())
-	nextIdx := 0
+	nextIdx, ferr := mem.FirstIndex(ctx)
+	besteffort.Log(logInfo, "mem.FirstIndex for stale-session note", ferr,
+		"session", sessKey.String())
 	for _, t := range prior {
 		if t.Index >= nextIdx {
 			nextIdx = t.Index + 1

@@ -152,9 +152,9 @@ func endsTurn(a memory.Turn, prior []memory.Turn) bool {
 // mid-turn: its opener is the first human turn in the turn's opening batch
 // (the user turns after the last turn-closing assistant turn and before the
 // next assistant turn), and its ref advances through that opener's later turns
-// until anyone else speaks. Turn 0 is the opening prompt. With no
+// until anyone else speaks. The turn at firstIndex is the opening prompt. With no
 // recoverable opener or ref the turn stays unattributable ("").
-func (l *Loop) resumeTurnState(prior []memory.Turn) {
+func (l *Loop) resumeTurnState(prior []memory.Turn, firstIndex int) {
 	l.turnStartPending = false
 	l.setTurn("", "")
 	sorted := make([]memory.Turn, 0, len(prior))
@@ -189,7 +189,7 @@ func (l *Loop) resumeTurnState(prior []memory.Turn) {
 			continue
 		}
 		r := t.InboundRef
-		if t.Index == 0 {
+		if t.Index == firstIndex {
 			r = goalactor.InitialPromptRef
 		}
 		if opener.Empty() {

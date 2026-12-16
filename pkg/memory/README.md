@@ -56,6 +56,16 @@ may write those kinds, and only through the signing path.
 `oap audit verify <session>` walks every chain offline and exits non-zero on
 hard findings.
 
+**A session scope is keyed by name and outlives the AgentSession.** Deleting a
+session keeps its scope, so a session created under the same name reads and
+writes the same one. It starts a clean conversation all the same: each turn
+records the UID of the session it was written for, the runner reads only its own
+(`turn.NewSessionAppender`), and its turns continue at the index after the
+predecessor's, on the same hash chain. Anything else a session must not inherit
+has to be told apart the same way (`SessionInstance.Owns`,
+`lifecycle.ForIncarnation`). Readers that take the scope as a whole, such as
+`oap memory`, the web transcript and `query_memory`, still see both sessions.
+
 See [`provenance/`](provenance/) and [`publisherkeys/`](publisherkeys/).
 
 ## Subpackages

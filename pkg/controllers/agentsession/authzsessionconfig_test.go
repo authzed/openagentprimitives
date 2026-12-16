@@ -93,6 +93,7 @@ func TestReconcileAuthzSessionConfig_FreshSession_WritesTheClassDerivedGates(t *
 	assert.Equal(t, "extractAndApprove", got.ColdStart, "coldStart mirrors AgentClass.spec.scope.coldStart")
 	require.Len(t, got.BoundEntities, 1)
 	assert.Equal(t, "github_repo", got.BoundEntities[0].ResourceType)
+	assert.Equal(t, "uid-1", got.SessionUID, "authzd tells this session's records from a predecessor's by it")
 }
 
 // TestReconcileAuthzSessionConfig_UnchangedInputs_IsANoOp pins the idempotency
@@ -105,7 +106,10 @@ func TestReconcileAuthzSessionConfig_UnchangedInputs_IsANoOp(t *testing.T) {
 	r := &Reconciler{LifecycleMemory: counted}
 
 	ac := ascClass(nil)
-	sess := ascSession(nil)
+	// Read back from the API server in the local zone, stored in UTC.
+	sess := ascSession(func(s *spiceboxv1alpha1.AgentSession) {
+		s.CreationTimestamp = metav1.Unix(1790000000, 0)
+	})
 
 	require.NoError(t, r.reconcileAuthzSessionConfig(ctx, sess, ac))
 	require.Equal(t, 1, counted.puts, "first reconcile must write the snapshot")

@@ -87,6 +87,7 @@ type fakeUIMemory struct {
 }
 
 func (m *fakeUIMemory) ReadAll(context.Context) ([]memory.Turn, error) { return nil, nil }
+func (m *fakeUIMemory) FirstIndex(context.Context) (int, error)        { return 0, nil }
 func (m *fakeUIMemory) ReadAfter(context.Context, int) ([]memory.Turn, error) {
 	return nil, nil
 }

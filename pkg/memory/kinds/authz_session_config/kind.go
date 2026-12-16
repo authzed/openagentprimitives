@@ -48,6 +48,18 @@ type Content struct {
 
 	// ColdStart mirrors AgentClass.spec.authz.scope.coldStart.
 	ColdStart string `json:"coldStart,omitempty"`
+
+	// SessionUID and SessionCreatedAt identify the AgentSession this snapshot
+	// was taken from (metadata.uid, metadata.creationTimestamp). The scope is
+	// keyed by name and can hold a deleted session's records; this is how
+	// authzd, which has no Kubernetes client, tells them apart.
+	SessionUID       string    `json:"sessionUid,omitempty"`
+	SessionCreatedAt time.Time `json:"sessionCreatedAt,omitzero"`
+}
+
+// Session returns the AgentSession the snapshot was taken from.
+func (c Content) Session() memory.SessionInstance {
+	return memory.SessionInstance{UID: c.SessionUID, CreatedAt: c.SessionCreatedAt}
 }
 
 // KindName is the registered name of this memory Kind.

@@ -207,6 +207,7 @@ func TestDeliver_CatchUpSeedsDeltaForMentionOnlySession(t *testing.T) {
 	// Fixed-width timestamps so lexical comparison matches numeric order,
 	// as real Slack ts (10-digit seconds) do.
 	existing.Annotations[spiceboxv1alpha1.AnnotationBackfilledThroughTS] = "1008.0"
+	existing.UID = "session-uid"
 
 	p, az, mem, _, cli := newPipeline(t, ch, existing)
 	var gotOpts channelkinds.ReadHistoryOpts
@@ -244,6 +245,9 @@ func TestDeliver_CatchUpSeedsDeltaForMentionOnlySession(t *testing.T) {
 		"a third-party app posted content the agent has never seen; only FromSelf is skipped")
 	assert.NotContains(t, mem.appends[0].turn.Content[0].Text, "@bot continue", "the trigger message is excluded from the delta")
 	assert.Equal(t, "@bot continue", mem.appends[1].turn.Content[0].Text)
+	for _, a := range mem.appends {
+		assert.Equal(t, "session-uid", a.turn.SessionUID, "the runner reads only turns written for the session it serves")
+	}
 
 	updated := soleSession(t, cli)
 	assert.Equal(t, "1012.0", updated.Annotations[spiceboxv1alpha1.AnnotationBackfilledThroughTS])

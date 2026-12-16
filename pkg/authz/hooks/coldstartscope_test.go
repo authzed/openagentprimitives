@@ -63,10 +63,10 @@ func newColdStartScope(t *testing.T, autoApply bool, capturedPayload *[]byte, si
 			return publishErr
 		},
 		WaitForTask: func(ctx context.Context, deadline time.Duration) {
-			_ = authz.WaitForColdStartTask(ctx, mem, scopeRef, deadline)
+			_ = authz.WaitForColdStartTask(ctx, mem, scopeRef, memory.SessionInstance{}, deadline)
 		},
 		GetTask: func(ctx context.Context) (coldstarttask.Content, bool, error) {
-			return coldstarttask.Get(ctx, mem, scopeRef)
+			return coldstarttask.Get(ctx, mem, scopeRef, memory.SessionInstance{})
 		},
 		SetPlacement: func(place bool, content []memory.ContentBlock) {
 			sink.called = true
@@ -249,7 +249,7 @@ func TestColdStartScope_AutoApplySizesTheWait(t *testing.T) {
 					gotDeadline = deadline
 				},
 				GetTask: func(ctx context.Context) (coldstarttask.Content, bool, error) {
-					return coldstarttask.Get(ctx, mem, scopeRef)
+					return coldstarttask.Get(ctx, mem, scopeRef, memory.SessionInstance{})
 				},
 				SetPlacement: func(bool, []memory.ContentBlock) {},
 			})
@@ -348,10 +348,10 @@ func TestColdStartScope_LifecycleCallbacks(t *testing.T) {
 				LLMLatency:      100 * time.Millisecond,
 				Publish:         func(_ context.Context, _ []byte) error { return tc.publishErr },
 				WaitForTask: func(ctx context.Context, deadline time.Duration) {
-					_ = authz.WaitForColdStartTask(ctx, mem, scopeRef, deadline)
+					_ = authz.WaitForColdStartTask(ctx, mem, scopeRef, memory.SessionInstance{}, deadline)
 				},
 				GetTask: func(ctx context.Context) (coldstarttask.Content, bool, error) {
-					return coldstarttask.Get(ctx, mem, scopeRef)
+					return coldstarttask.Get(ctx, mem, scopeRef, memory.SessionInstance{})
 				},
 				SetPlacement: func(bool, []memory.ContentBlock) {},
 				OnScopeReviewAsked: func(_ context.Context) {

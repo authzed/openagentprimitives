@@ -132,6 +132,7 @@ func (m *memoryClient) Append(ctx context.Context, ns, name string, t pipeline.M
 		Author:     t.Author,
 		Via:        t.Via,
 		InboundRef: t.InboundRef,
+		SessionUID: t.SessionUID,
 	}
 	if err := m.appenderFor(ns, name).Append(ctx, turnVal); err != nil {
 		return fmt.Errorf("memory append: %w", err)

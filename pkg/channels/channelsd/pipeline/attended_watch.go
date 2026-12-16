@@ -170,7 +170,7 @@ func (p *Pipeline) mirrorToAttendedParent(ctx context.Context, active *spiceboxv
 	// visibility for the parent is not a reason to lose the child's message
 	// too.
 	if err := p.Memory.Append(ctx, parent.Namespace, parent.Name, MemTurn{
-		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content,
+		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, SessionUID: string(parent.UID),
 	}); err != nil {
 		logger.Info("attended-parent watch: memory append to the parent failed; the parent will not see this turn",
 			"child", child, "parent", parentRef, "err", err.Error())

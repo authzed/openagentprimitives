@@ -82,7 +82,7 @@ func TestWaitForColdStartTask_ReturnsImmediatelyWhenPresent(t *testing.T) {
 		cst.Content{Status: cst.StatusApprovedCleaned, CleanedText: "do less"}))
 
 	start := time.Now()
-	err := authz.WaitForColdStartTask(memory.WithSystemApproval(context.Background(), "test"), m, scope, 2*time.Second)
+	err := authz.WaitForColdStartTask(memory.WithSystemApproval(context.Background(), "test"), m, scope, memory.SessionInstance{}, 2*time.Second)
 	require.NoError(t, err)
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "should return immediately when cold_start_task is present")
 }
@@ -92,7 +92,7 @@ func TestWaitForColdStartTask_ReturnsOnDeadlineWhenAbsent(t *testing.T) {
 	scope := memory.Scope{Kind: "session", ID: "ns/cst2"}
 
 	start := time.Now()
-	err := authz.WaitForColdStartTask(memory.WithSystemApproval(context.Background(), "test"), m, scope, 200*time.Millisecond)
+	err := authz.WaitForColdStartTask(memory.WithSystemApproval(context.Background(), "test"), m, scope, memory.SessionInstance{}, 200*time.Millisecond)
 	require.NoError(t, err, "deadline expiry must return nil (best-effort fail-open)")
 	elapsed := time.Since(start)
 	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond)
@@ -107,7 +107,7 @@ func TestWaitForColdStartTask_PicksUpTaskMidWait(t *testing.T) {
 		_ = cst.Put(memory.WithSystemApproval(context.Background(), "test"), m, scope, cst.Content{Status: cst.StatusRanWithoutScope})
 	}()
 	start := time.Now()
-	err := authz.WaitForColdStartTask(memory.WithSystemApproval(context.Background(), "test"), m, scope, 2*time.Second)
+	err := authz.WaitForColdStartTask(memory.WithSystemApproval(context.Background(), "test"), m, scope, memory.SessionInstance{}, 2*time.Second)
 	require.NoError(t, err)
 	elapsed := time.Since(start)
 	assert.GreaterOrEqual(t, elapsed, 100*time.Millisecond)
@@ -116,6 +116,6 @@ func TestWaitForColdStartTask_PicksUpTaskMidWait(t *testing.T) {
 
 func TestWaitForColdStartTask_NilMemoryNoOp(t *testing.T) {
 	err := authz.WaitForColdStartTask(memory.WithSystemApproval(context.Background(), "test"), nil,
-		memory.Scope{Kind: "session", ID: "ns/cst4"}, 100*time.Millisecond)
+		memory.Scope{Kind: "session", ID: "ns/cst4"}, memory.SessionInstance{}, 100*time.Millisecond)
 	require.NoError(t, err)
 }

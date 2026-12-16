@@ -5,7 +5,13 @@ footprint. It resolves the `AgentClass` and gates on `Valid=True`; owns the
 per-session ServiceAccount, Role, RoleBinding, memory-token Secret and bundle
 `SpiceboxSession`s; creates the runner Pod; and tracks runner restarts through
 `RunnerReady` / `Failed=RunnerCrashed`. On deletion its finalizer revokes the
-memory token and deletes the memory entry.
+memory token, stops the runner and deletes the session's SpiceDB relationships.
+The session's memory scope is kept (see [`pkg/memory`](../../memory/README.md)).
+
+Names are reused: a channel derives a session's name from its routing key, so
+deleting a session and sending another message creates one with the same name.
+The new one waits for the old one's Secret and runner Pod to be garbage
+collected rather than adopting them (`predecessor.go`).
 
 | Concern                    | Files                                                                                                                                                   |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |

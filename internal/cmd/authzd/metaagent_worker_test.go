@@ -296,11 +296,11 @@ func TestMetaagentWorker_ColdStart_RoutesEnvelopeToHandler(t *testing.T) {
 
 	// The handler runs async in the per-session goroutine; poll for the result.
 	require.Eventually(t, func() bool {
-		_, found, _ := coldstarttask.Get(approvedCtx(), m, scopeRef)
+		_, found, _ := coldstarttask.Get(approvedCtx(), m, scopeRef, memory.SessionInstance{})
 		return found
 	}, 2*time.Second, 20*time.Millisecond, "cold_start_task must be written")
 
-	cst, found, _ := coldstarttask.Get(approvedCtx(), m, scopeRef)
+	cst, found, _ := coldstarttask.Get(approvedCtx(), m, scopeRef, memory.SessionInstance{})
 	require.True(t, found)
 	assert.Equal(t, coldstarttask.StatusApprovedCleaned, cst.Status)
 	assert.Equal(t, "summarize L-140", cst.CleanedText)
@@ -374,11 +374,11 @@ func TestMetaagentWorker_ColdStart_Executor_PerActionOutcomes(t *testing.T) {
 			}))
 
 			require.Eventually(t, func() bool {
-				_, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef)
+				_, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef, memory.SessionInstance{})
 				return found
 			}, 5*time.Second, 20*time.Millisecond, "cold_start_task must be written")
 
-			cst, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef)
+			cst, found, _ := coldstarttask.Get(approvedCtx(), mem, scopeRef, memory.SessionInstance{})
 			require.True(t, found)
 			assert.Equal(t, tc.wantStatus, cst.Status)
 			// Apply lands the hard-deny tool in the Layer-2 memory tool-deny set;

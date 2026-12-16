@@ -68,7 +68,16 @@ func (w *MetaagentWorker) runMetaagentLifecycle(ctx context.Context, req metaage
 	if req.coldStart {
 		// Cold start is once per session. Refuse a replay BEFORE any effect:
 		// no scope apply, no task rewrite, and no second signed audit record.
-		decided, derr := coldStartAlreadyDecided(ctx, mg.Memory, scopeRef)
+		session, serr := sessionFromSnapshot(ctx, mg.Memory, scopeRef)
+		if serr != nil {
+			// Not returned: resolveColdStartPolicy reads the same snapshot below
+			// and fails the session closed in a way its user sees. Until then the
+			// zero session counts any decision in the scope as this one's.
+			slog.Info("authzd: could not identify the session holding this name",
+				"session", sessRef, "err", serr.Error())
+		}
+		req.sessionUID = session.UID
+		decided, derr := coldStartAlreadyDecided(ctx, mg.Memory, scopeRef, session)
 		if derr != nil {
 			return derr
 		}
@@ -88,8 +97,9 @@ func (w *MetaagentWorker) runMetaagentLifecycle(ctx context.Context, req metaage
 				"I couldn't confirm this session's permission policy, so I stopped it for safety. Please try again.")
 			writeColdStartAudit(ctx, mg.Memory, scopeRef, req, "", "scope_review_failed(policy_unresolvable)", nil)
 			if werr := coldstarttask.Put(ctx, mg.Memory, scopeRef, coldstarttask.Content{
-				Status:    coldstarttask.StatusScopeReviewFailed,
-				DecidedAt: time.Now().UTC(),
+				Status:     coldstarttask.StatusScopeReviewFailed,
+				DecidedAt:  time.Now().UTC(),
+				SessionUID: req.sessionUID,
 			}); werr != nil {
 				return fmt.Errorf("cold-start policy unresolvable (%w); writing scope-review-failed task also failed: %w", perr, werr)
 			}
@@ -178,6 +188,7 @@ func (w *MetaagentWorker) runMetaagentLifecycle(ctx context.Context, req metaage
 
 	writeTask := func(ctx context.Context, c coldstarttask.Content) error {
 		c.DecidedAt = time.Now().UTC()
+		c.SessionUID = req.sessionUID
 		return coldstarttask.Put(ctx, mg.Memory, scopeRef, c)
 	}
 	notify := func(ctx context.Context, body string) { mg.notify(ctx, scopeRef, req.requester, body) }
@@ -316,6 +327,7 @@ func (w *MetaagentWorker) metaagentApplyDeps(req metaagentRequest, host *authzdh
 		},
 		WriteTask: func(ctx context.Context, c coldstarttask.Content) error {
 			c.DecidedAt = time.Now().UTC()
+			c.SessionUID = req.sessionUID
 			return coldstarttask.Put(ctx, mg.Memory, scopeRef, c)
 		},
 		NotifyRequester: func(ctx context.Context, body string) {
@@ -381,6 +393,7 @@ func (w *MetaagentWorker) newAuthzdHost(req metaagentRequest) *authzdhost.Host {
 			return mg.ApplyScopeChange(ctx, scopeRef, sessRef, d)
 		},
 		WriteTask: func(ctx context.Context, c coldstarttask.Content) error {
+			c.SessionUID = req.sessionUID
 			return coldstarttask.Put(ctx, mg.Memory, scopeRef, c)
 		},
 		NotifyRequester: func(ctx context.Context, body string) {

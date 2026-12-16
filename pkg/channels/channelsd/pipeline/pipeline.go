@@ -191,6 +191,10 @@ type MemTurn struct {
 	// InboundRef is the per-inbound ref the goal_actor attestation for this
 	// message also carries; empty for turns no attestation was recorded for.
 	InboundRef string `json:"inboundRef,omitempty"`
+	// SessionUID is the metadata.uid of the AgentSession this turn is for. The
+	// runner reads only turns written for the instance it serves, since the
+	// transcript may also hold those of a deleted session of the same name.
+	SessionUID string `json:"sessionUid,omitempty"`
 }
 
 // MemContent is one content block within a MemTurn.
@@ -1069,7 +1073,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// controls bytes, never awareness, but a denied sender gets neither.
 		content := p.attachmentContent(ctx, ev, active.Spec.Class, active.Namespace, active.Name)
 		if err := p.Memory.Append(ctx, active.Namespace, active.Name, MemTurn{
-			Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef,
+			Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef, SessionUID: string(active.UID),
 		}); err != nil {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
 				fmt.Errorf("memory append: %w", err)
@@ -1915,7 +1919,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			}
 			content = append(content, blocks...)
 			if err := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-				Role: "inbox", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: goalactor.InitialPromptRef,
+				Role: "inbox", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: goalactor.InitialPromptRef, SessionUID: string(sess.UID),
 			}); err != nil {
 				// Best-effort: the session was already created — the expensive,
 				// hard-to-retry part — so failing the whole inbound is worse
@@ -3337,7 +3341,7 @@ func (p *Pipeline) ResubmitAuthorized(ctx context.Context, sess *spiceboxv1alpha
 	}
 	content := p.attachmentContent(ctx, ev, sess.Spec.Class, sess.Namespace, sess.Name)
 	if err := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef,
+		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef, SessionUID: string(sess.UID),
 	}); err != nil {
 		return fmt.Errorf("resubmit memory append: %w", err)
 	}

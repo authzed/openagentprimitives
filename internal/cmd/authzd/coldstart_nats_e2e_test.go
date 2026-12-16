@@ -180,7 +180,7 @@ func TestColdStartMetaagentRequest_RealNATSRoundTrip(t *testing.T) {
 	)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		c, ok, gerr := coldstarttask.Get(approvedCtx(), mem, scopeRef)
+		c, ok, gerr := coldstarttask.Get(approvedCtx(), mem, scopeRef, memory.SessionInstance{})
 		require.NoError(t, gerr)
 		if ok {
 			cst, found = c, true

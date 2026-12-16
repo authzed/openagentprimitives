@@ -84,6 +84,17 @@ func resolveColdStartPolicy(ctx context.Context, mem memory.Memory, scopeRef mem
 	return coldStartPolicy{autoApply: cfg.ColdStart == coldStartAutoApplyMode}, nil
 }
 
+// sessionFromSnapshot identifies the session currently holding scopeRef's name,
+// from the same operator-written snapshot. Zero when there is no snapshot, or
+// the snapshot predates the field.
+func sessionFromSnapshot(ctx context.Context, mem memory.Memory, scopeRef memory.Scope) (memory.SessionInstance, error) {
+	cfg, _, err := asc.Get(ctx, mem, scopeRef)
+	if err != nil {
+		return memory.SessionInstance{}, fmt.Errorf("identify session from authz_session_config: %w", err)
+	}
+	return cfg.Session(), nil
+}
+
 // coldStartAlreadyDecided reports whether this session's cold-start review has
 // already produced a decision.
 //
@@ -95,8 +106,11 @@ func resolveColdStartPolicy(ctx context.Context, mem memory.Memory, scopeRef mem
 // metaagent_audit record attesting an approval that no human gave. A read error
 // counts as "decided": authzd refuses rather than replaying on an unverifiable
 // read.
-func coldStartAlreadyDecided(ctx context.Context, mem memory.Memory, scopeRef memory.Scope) (bool, error) {
-	_, found, err := coldstarttask.Get(ctx, mem, scopeRef)
+//
+// "This session" is the AgentSession instance: a decision left by a deleted
+// session of the same name does not answer for this one.
+func coldStartAlreadyDecided(ctx context.Context, mem memory.Memory, scopeRef memory.Scope, session memory.SessionInstance) (bool, error) {
+	_, found, err := coldstarttask.Get(ctx, mem, scopeRef, session)
 	if err != nil {
 		return true, fmt.Errorf("cold-start policy: read cold_start_task: %w", err)
 	}
