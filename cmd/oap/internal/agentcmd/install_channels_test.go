@@ -618,12 +618,13 @@ func TestWireChannels_ASeededKeyTheKindNeverAsksForIsNotRefused(t *testing.T) {
 	// The key nothing in bento's flow asks for — seeded by every plan.
 	plan.Seeded[wizardkeys.KeyExternalBaseURL] = "https://ap.demo.test"
 	plan.SeededFrom[wizardkeys.KeyExternalBaseURL] = "ConfigMap spicebox-webd-external-url"
-	// bento's remaining three questions, so the run needs no terminal. In
+	// bento's remaining four questions, so the run needs no terminal. In
 	// production these are asked; here they stand in for what an operator
 	// would have typed.
 	plan.Seeded[wizardkeys.KeyAuthzSubject] = "service:demo-agent-bot"
 	plan.Seeded["interval"] = "@every 168h"
 	plan.Seeded["mapping"] = `root = "demo"`
+	plan.Seeded["owner"] = "group:demo-leads#member"
 
 	rep, err := wireChannels(ctx, w, []channelplan.ChannelPlan{plan})
 
