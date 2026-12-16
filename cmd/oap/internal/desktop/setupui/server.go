@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/accountui"
 	"github.com/authzed/openagentprimitives/pkg/x/safehttp"
 )
 
@@ -139,8 +140,9 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("/progress", s.handleProgress)
 	mux.HandleFunc("/config", s.handleConfig)
 	if s.Accounts != nil {
-		mux.Handle("/accounts", s.Accounts)
-		mux.Handle("/accounts/", s.Accounts)
+		// Method-qualified (accountui.Routes): a method-less "/accounts" would
+		// conflict with a "GET /" pattern and ServeMux panics at registration.
+		accountui.Mount(mux, s.Accounts)
 	}
 	mux.HandleFunc("/open-dashboard", s.handleOpenDashboard)
 	// The install-progress page OAP Desktop shows in a small native window

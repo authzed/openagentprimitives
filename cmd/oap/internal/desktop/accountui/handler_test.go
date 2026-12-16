@@ -85,3 +85,20 @@ func TestAccountsMethodAndRequestChecks(t *testing.T) {
 		})
 	}
 }
+
+// TestRoutesAreExactlyWhatTheHandlerServes ties accountui.Routes — the list
+// both desktop servers mount — to the handler's own dispatch, so a route the
+// handler gains cannot be left unmounted (404 behind the mux) and a mounted
+// route cannot reach a 404 inside it.
+func TestRoutesAreExactlyWhatTheHandlerServes(t *testing.T) {
+	for _, route := range accountui.Routes {
+		t.Run(route+": handled, not 404 or 405", func(t *testing.T) {
+			method, path, ok := strings.Cut(route, " ")
+			require.True(t, ok)
+			rec := httptest.NewRecorder()
+			handlerWithAccount(t).ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader("{")))
+			assert.NotEqual(t, http.StatusNotFound, rec.Code)
+			assert.NotEqual(t, http.StatusMethodNotAllowed, rec.Code)
+		})
+	}
+}

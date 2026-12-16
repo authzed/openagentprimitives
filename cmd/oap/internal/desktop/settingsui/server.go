@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/accountui"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/kube"
 	"github.com/authzed/openagentprimitives/pkg/web/webui"
 	"github.com/authzed/openagentprimitives/pkg/web/webui/webassets"
@@ -124,8 +125,9 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("GET /api/cluster/install-info", s.handleClusterInstallInfoGet)
 	mux.HandleFunc("POST /api/kubectl/use", s.handleKubectlUse)
 	if s.Accounts != nil {
-		mux.Handle("/accounts", s.Accounts)
-		mux.Handle("/accounts/", s.Accounts)
+		// Method-qualified (accountui.Routes): a method-less "/accounts" would
+		// conflict with a "GET /" pattern and ServeMux panics at registration.
+		accountui.Mount(mux, s.Accounts)
 	}
 	mux.HandleFunc("POST /api/reveal/config", s.handleRevealConfig)
 	mux.HandleFunc("POST /api/reveal/logs", s.handleRevealLogs)

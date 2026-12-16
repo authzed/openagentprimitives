@@ -14,6 +14,26 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/chatgpt"
 )
 
+// Routes are the method-qualified ServeMux patterns Handler serves — the one
+// list both desktop servers mount it under (see Mount). They are
+// method-qualified on purpose: a method-less "/accounts" pattern conflicts
+// with a "GET /" pattern on the same mux, and ServeMux panics at
+// registration.
+var Routes = []string{
+	"GET /accounts",
+	"GET /accounts/models",
+	"POST /accounts/login",
+	"POST /accounts/logout",
+	"POST /accounts/acknowledge-plan",
+}
+
+// Mount registers h under every route in Routes.
+func Mount(mux *http.ServeMux, h http.Handler) {
+	for _, route := range Routes {
+		mux.Handle(route, h)
+	}
+}
+
 type Handler struct {
 	Client      *chatgpt.Client
 	OpenBrowser func(string) error
