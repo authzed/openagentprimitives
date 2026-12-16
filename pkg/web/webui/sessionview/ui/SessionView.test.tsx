@@ -610,3 +610,153 @@ describe("SessionView – a widget updated in place starts at the old one's heig
     expect(box(frames[1]!).style.height).toBe("480px");
   });
 });
+
+describe("SessionView – a dashboard comes first, the conversation after it", () => {
+  let socket: { onmessage?: (ev: { data: string }) => void };
+  const frame = (f: unknown) => act(() => socket.onmessage!({ data: JSON.stringify(f) }));
+  const event = (kind: string, payload: unknown) => frame({ type: "event", event: { kind, payload } });
+  const widget = (artifactId: string, key?: string) => ({ artifactId, hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`, key });
+  const says = (text: string, role = "agent") => ({ kind: "message", role, text });
+
+  function open(activeWidgets: ReturnType<typeof widget>[], snapshot: Record<string, unknown> = {}) {
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        onmessage?: (ev: { data: string }) => void;
+        constructor() {
+          socket = this;
+        }
+        close() {}
+      },
+    );
+    const view = render(<SessionView {...baseProps} activeWidgets={activeWidgets} />);
+    frame({ type: "snapshot", history: [says("hello", "user"), says("**Dashboard** refreshed")], ...snapshot });
+    const region = (name: string) => view.queryByRole("region", { name });
+    return {
+      ...view,
+      dashboard: () => region("Dashboard"),
+      panel: () => view.container.querySelector("#conversation") as HTMLElement,
+      toggle: () => view.getByRole("button", { name: "Conversation" }),
+      status: () => view.getByRole("status").textContent,
+      iframe: (id: string) => view.container.querySelector(`iframe[src$="ct=${id}"]`) as HTMLIFrameElement,
+    };
+  }
+
+  // Records every iframe taken out of the document. Moving one counts: the
+  // browser reloads it, though React still holds the same element.
+  async function removedIframes(root: HTMLElement, during: () => void): Promise<number> {
+    let removed = 0;
+    const count = (records: MutationRecord[]) => {
+      for (const r of records)
+        for (const n of r.removedNodes) if (n instanceof HTMLElement && (n.matches("iframe") || n.querySelector("iframe"))) removed++;
+    };
+    const o = new MutationObserver(count);
+    o.observe(root, { childList: true, subtree: true });
+    during();
+    count(o.takeRecords());
+    o.disconnect();
+    return removed;
+  }
+
+  it("a session without one keeps the plain layout, ordinary widgets included", () => {
+    const v = open([widget("chart")]);
+    expect(v.dashboard()).toBeNull();
+    expect(v.queryByRole("button", { name: "Conversation" })).toBeNull();
+    expect(v.panel().contains(v.iframe("chart"))).toBe(true);
+    expect(v.panel().className).toContain("flex-1");
+  });
+
+  it("after a load: dashboards lead in order, the conversation is closed and comes before the message box", () => {
+    const v = open([widget("chart"), widget("dash1", "k1"), widget("dash2", "k2")]);
+    const shown = Array.from(v.dashboard()!.querySelectorAll("iframe")).map((f) => f.src.split("ct=")[1]);
+    expect(shown).toEqual(["dash1", "dash2"]);
+    expect(v.panel().contains(v.iframe("chart"))).toBe(true);
+    expect(v.toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(v.panel().className).toContain("invisible");
+    expect(v.status()).toBe("Dashboard refreshed");
+
+    const order = [v.dashboard()!, v.toggle(), v.panel(), v.container.querySelector("textarea")!];
+    for (let i = 1; i < order.length; i++)
+      expect(order[i - 1]!.compareDocumentPosition(order[i]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(v.toggle());
+    expect(v.toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(v.panel().className).not.toContain("invisible");
+  });
+
+  it("no iframe leaves the document when the first dashboard arrives, on messages, on a resync, or on open and close", async () => {
+    const v = open([widget("chart")]);
+    const removed = await removedIframes(v.container, () => {
+      event("widget_offer", widget("dash", "k"));
+      expect(v.dashboard()!.contains(v.iframe("dash"))).toBe(true);
+      event("user_message", { text: "one more" });
+      event("widget_offer", widget("chart2"));
+      fireEvent.click(v.toggle());
+      frame({ type: "snapshot", history: [says("a"), says("b"), says("c")] });
+      fireEvent.click(v.toggle());
+      event("turn_activity", { active: true });
+      event("turn_activity", { active: false, cause: "awaiting_reply" });
+    });
+    expect(removed).toBe(0);
+    expect(v.container.querySelectorAll("iframe")).toHaveLength(3);
+  });
+
+  it("the conversation stays open when the first dashboard arrives while someone is reading it", () => {
+    const v = open([]);
+    event("widget_offer", widget("dash", "k"));
+    expect(v.toggle().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("messages never scroll a dashboard page; an ordinary page still follows them", () => {
+    const scroll = vi.fn();
+    const had = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scroll;
+    try {
+      const plain = open([]);
+      scroll.mockClear();
+      event("user_message", { text: "new" });
+      expect(scroll).toHaveBeenCalled();
+      plain.unmount();
+
+      const v = open([widget("dash", "k")]);
+      v.dashboard()!.scrollTop = 120;
+      scroll.mockClear();
+      event("user_message", { text: "new" });
+      expect(scroll).not.toHaveBeenCalled();
+      expect(v.dashboard()!.scrollTop).toBe(120);
+    } finally {
+      Element.prototype.scrollIntoView = had;
+    }
+  });
+
+  it.each([
+    ["awaiting_reply", "Waiting for a reply"],
+    ["awaiting_approval", "Waiting for an approval"],
+    ["awaiting_leakage_approval", "Waiting for approval to share data"],
+    ["awaiting_identity_choice", "Waiting for a choice of identity"],
+    ["failed", "The agent hit an error"],
+    ["idle", "Dashboard refreshed"],
+  ])("closed, the bar shows %s, both live and after a reload", (cause, want) => {
+    const v = open([widget("dash", "k")], { waitingCause: cause });
+    expect(v.status()).toBe(want);
+    event("turn_activity", { active: true });
+    expect(v.status()).toBe("The agent is working…");
+    event("notification", { text: "Reading accounts" });
+    expect(v.status()).toBe("Reading accounts");
+    event("turn_activity", { active: false, cause });
+    expect(v.status()).toBe(want);
+  });
+
+  it("closed, an unanswered question is shown in full until the session moves on", () => {
+    const v = open([widget("dash", "k")]);
+    event("user_message", { text: "First line.\n\nWhich region should I use?" });
+    expect(v.queryByTestId("waiting-question")).toBeNull();
+    event("turn_activity", { active: false, cause: "awaiting_reply" });
+    expect(v.getByTestId("waiting-question").textContent).toContain("Which region should I use?");
+    fireEvent.click(v.toggle());
+    expect(v.queryByTestId("waiting-question")).toBeNull();
+    fireEvent.click(v.toggle());
+    event("turn_activity", { active: true });
+    expect(v.queryByTestId("waiting-question")).toBeNull();
+  });
+});

@@ -49,6 +49,12 @@ type Deps interface {
 	// silently showing none forever.
 	ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error)
 
+	// WaitingCause reads what the session is stopped on right now, as a
+	// channelevents.PauseCause* value, or "" when nothing needs a person. The
+	// live turn_activity event says the same thing but is never replayed, so a
+	// page opened after it fired would show no sign of an unanswered question.
+	WaitingCause(ctx context.Context, ns, sess string) (string, error)
+
 	// SignWidgetToken mints the content-capability token gating /mcpui-content
 	// + /mcpui-host for one widget artifact (Kind=widget). Distinct from
 	// artifactview.Deps.SignContentToken's Kind, so a token minted for one

@@ -53,6 +53,9 @@ func (f *fakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]sessio
 	}
 	return f.activeWidgets(ctx, ns, sess)
 }
+func (f *fakeDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	return "", nil
+}
 func (f *fakeDeps) SignWidgetToken(ns, sess, artifactID string) (string, error) {
 	if f.signWidgetToken == nil {
 		return "tok-" + artifactID, nil

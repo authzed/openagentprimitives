@@ -37,6 +37,7 @@ type liveFakeDeps struct {
 	trustedOrigin   func() string
 	sandboxBaseURL  string
 	signWidgetToken func(ns, sess, artifactID string) (string, error)
+	waitingCause    func() (string, error)
 	logger          logr.Logger
 }
 
@@ -52,6 +53,12 @@ func (f *liveFakeDeps) Logger() logr.Logger   { return f.logger }
 func (f *liveFakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
 func (f *liveFakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error) {
 	return nil, nil
+}
+func (f *liveFakeDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	if f.waitingCause == nil {
+		return "", nil
+	}
+	return f.waitingCause()
 }
 func (f *liveFakeDeps) SignWidgetToken(ns, sess, artifactID string) (string, error) {
 	if f.signWidgetToken == nil {
@@ -189,6 +196,33 @@ func TestLive_ReplaysHistoryThenForwardsPublishedEnvelope(t *testing.T) {
 	var pl channelevents.OutboundUserMessagePayload
 	require.NoError(t, json.Unmarshal(evt.Event.Payload, &pl))
 	assert.Equal(t, "live update", pl.Text)
+}
+
+// A page opened after the agent asked its question never sees the live
+// turn_activity event, so the snapshot has to say the session is waiting.
+func TestLive_SnapshotCarriesWaitingCause(t *testing.T) {
+	cases := []struct {
+		name  string
+		cause string
+		err   error
+		want  string
+	}{
+		{name: "waiting for a reply: in the snapshot", cause: channelevents.PauseCauseReply, want: "awaiting_reply"},
+		{name: "not waiting: absent"},
+		{name: "status read fails: snapshot still sent, without it", cause: "ignored", err: assert.AnError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var trusted string
+			d := liveTestDeps(&trusted)
+			d.waitingCause = func() (string, error) { return tc.cause, tc.err }
+			conn, _ := dialLive(t, d, &trusted, "default", "sess1")
+			require.NotNil(t, conn)
+			snap := readLive(t, conn)
+			assert.Equal(t, "snapshot", snap.Type)
+			assert.Equal(t, tc.want, snap.WaitingCause)
+		})
+	}
 }
 
 // TestLive_NoMemoryAccess_SendsEmptySnapshotThenStillForwardsLive covers the
