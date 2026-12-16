@@ -114,6 +114,7 @@ interface WidgetOfferClientPayload {
   artifactId: string;
   tool?: string;
   rendererKind?: string;
+  key?: string;
   hostUrl: string;
 }
 
@@ -286,7 +287,7 @@ function ConnectionIndicator({ state }: { state: ConnState }) {
 // turn, agent reply, plan snapshot, system/error note, or MCP-UI widget.
 // Never sent to the server; built entirely from the history snapshot + live
 // envelopes + the activeWidgets bootstrap prop.
-interface Line {
+export interface Line {
   id: string;
   role: "user" | "agent" | "system" | "error" | "plan" | "widget";
   text: string;
@@ -295,6 +296,22 @@ interface Line {
   // hostUrl is set only for role "widget": the sandbox-origin /mcpui-host
   // URL this widget's OUTER iframe frames (see WidgetFrame below).
   hostUrl?: string;
+  // widgetKey is set only on a widget its server updates in place: a later
+  // widget with the same key takes this line's position (placeWidget).
+  widgetKey?: string;
+}
+
+// placeWidget adds a widget to the timeline. One sharing a key with a widget
+// already shown takes its position, so a refreshed dashboard changes where the
+// viewer is looking instead of appearing again further down. The line's id
+// changes with the artifact: it names which widget an app-tool call comes from,
+// and it remounts the frame.
+export function placeWidget(lines: Line[], w: { artifactId: string; hostUrl: string; key?: string }): Line[] {
+  const id = widgetLineID(w.artifactId);
+  if (lines.some((l) => l.id === id)) return lines;
+  const line: Line = { id, role: "widget", text: "", hostUrl: w.hostUrl, widgetKey: w.key };
+  const at = w.key ? lines.findIndex((l) => l.widgetKey === w.key) : -1;
+  return at < 0 ? [...lines, line] : lines.map((l, i) => (i === at ? line : l));
 }
 
 // widgetLineID is the stable Line.id for one widget's timeline entry, keyed
@@ -762,8 +779,7 @@ export function SessionView(props: SessionViewProps) {
         case "widget_offer": {
           const p = env.payload as WidgetOfferClientPayload;
           if (!p.hostUrl) break; // server-side mint failed (logged) — nothing to frame yet
-          const id = widgetLineID(p.artifactId);
-          setLines((prev) => (prev.some((l) => l.id === id) ? prev : [...prev, { id, role: "widget", text: "", hostUrl: p.hostUrl }]));
+          setLines((prev) => placeWidget(prev, p));
           break;
         }
         default:
@@ -784,13 +800,7 @@ export function SessionView(props: SessionViewProps) {
   useEffect(() => {
     const widgets = props.activeWidgets ?? [];
     if (widgets.length === 0) return;
-    setLines((prev) => {
-      const existing = new Set(prev.map((l) => l.id));
-      const seeded = widgets
-        .filter((w) => !existing.has(widgetLineID(w.artifactId)))
-        .map((w) => ({ id: widgetLineID(w.artifactId), role: "widget" as const, text: "", hostUrl: w.hostUrl }));
-      return seeded.length ? [...prev, ...seeded] : prev;
-    });
+    setLines((prev) => widgets.reduce(placeWidget, prev));
     // Bootstrap props are the initial page load only — deliberately runs once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
