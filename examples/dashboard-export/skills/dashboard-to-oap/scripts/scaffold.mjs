@@ -42,6 +42,7 @@ export function scaffold(exportDir, dec, out) {
   const x = readExport(exportDir);
   need(/^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/.test(dec.name || ''), 'decisions.name must be a short Kubernetes name, such as usage-dashboard');
   need(/^[a-z0-9_/-]+:[^#\s]+#[a-z0-9_]+$/.test(dec.audience || ''), 'decisions.audience must be a SpiceDB subject set, such as group:data-team#member');
+  need(/^[a-z0-9_/-]+:[^#\s]+#[a-z0-9_]+$/.test(dec.owner || ''), 'decisions.owner must be a SpiceDB subject set, such as group:data-leads#member: the people who can approve what the agent asks for');
   need(typeof dec.schedule === 'string' && dec.schedule.trim(), 'decisions.schedule is required, such as "TZ=America/New_York 0 7 * * *"');
   need(x.page.some((f) => f.name === 'index.html'), `${exportDir}/page/index.html is missing`);
   need(x.datasets.length, `${exportDir}/datasets is empty`);
@@ -120,14 +121,42 @@ requires:
         dockerfile: server/Dockerfile
         context: server
   channels:
-    - kind: bento
-      role: input
-      name: ${dec.name}-schedule
-      purpose: "Refreshes the dashboard on a schedule. SETUP.md has the answers to paste."
-    - kind: browser
+    - kind: slack
       role: output
-      name: ${dec.name}-page
-      purpose: "Where people open the dashboard."
+      name: ${dec.name}-output
+      purpose: "Hears about each refresh. OAP won't run a schedule without an output channel."
+`;
+  files['schedule.yaml'] = `# Refreshes the dashboard. Apply it after installing: see SETUP.md.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${dec.name}-schedule-creds # Empty. The Channel kind requires one.
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: Channel
+metadata:
+  name: ${dec.name}-schedule
+spec:
+  kind: bento
+  role: input
+  agentClass: ${dec.name}
+  authzSubject: service:${dec.name}-bot
+  credentialsRef:
+    secretName: ${dec.name}-schedule-creds
+  # A schedule has no person behind it, so someone must own its sessions. Owners
+  # can approve what the agent asks for.
+  owner:
+    ownerless:
+      permission: ${q(dec.owner)}
+  bento:
+    generate:
+      interval: ${q(dec.schedule)}
+      # The fixed key keeps every run in one session, so the link stays the same.
+      # Keep the blank line: OAP joins two lines with nothing between them.
+      mapping: |-
+        root = "Refresh the dashboard."
+
+        meta routing_key = "${dec.name}"
 `;
   files['manifests/agentclass.yaml'] = `apiVersion: agentprimitives.authzed.com/v1alpha1
 kind: AgentClass
@@ -203,8 +232,11 @@ spec:
       intent: "Refresh the dashboard and show it."
       args:
         allowedFields: []
+      # No per-call check: the call takes no input and always runs the same reads.
+      # Who can open the session decides who sees them. \`readonly\` would need a
+      # SpiceDB check, and without one OAP refuses every call.
       permission:
-        stateImpact: readonly
+        stateImpact: stateless
 `;
   files['manifests/spiceboxclass.yaml'] = `# Only resources, network and pidsLimit apply to a sidecar. The image and the tool
 # are required by the kind and unused. allowedHosts is recorded, not enforced, unless
@@ -250,37 +282,38 @@ spec:
    oap agent install . --build-missing
    \`\`\`
 
-2. For the schedule channel, \`${dec.name}-schedule\`, answer:
-
-   Subject:
-
-   \`\`\`text
-   service:${dec.name}-bot
-   \`\`\`
-
-   Interval:
-
-   \`\`\`text
-   ${dec.schedule}
-   \`\`\`
-
-   Mapping, both lines. The fixed key keeps every run in one session, so the
-   link stays the same:
-
-   \`\`\`text
-   root = "Refresh the dashboard."
-   meta routing_key = "${dec.name}"
-   \`\`\`
+   When it asks about the output channel, \`${dec.name}-output\`, pick the Slack
+   channel that should hear about each refresh. OAP won't run a schedule without
+   one, and only Slack can be it. Skipped it? Run
+   \`oap channel create --kind slack --role output --name ${dec.name}-output\`.
 ${cred ? `
-3. Store the credential. A session already running keeps the old one.
+2. Store the credential. A session already running keeps the old one.
 
    \`\`\`bash
    oap identity put-token ${dec.name}-creds --credential ${dec.name}-dash-creds --from-file <key file>
    \`\`\`
 ` : ''}
-${cred ? 4 : 3}. Open the session as someone in \`${dec.audience}\`, then as someone outside it, who
-   must be refused. Press Refresh as the first: the load time at the top changes.
-   Within a minute of the last load it stays the same.
+${cred ? 3 : 2}. Start the schedule, in the namespace you installed into. The install doesn't
+   create it, because OAP's own questions can't set an owner:
+
+   \`\`\`bash
+   kubectl --context <cluster> -n <namespace> apply -f schedule.yaml
+   oap channel show ${dec.name}-schedule
+   \`\`\`
+
+   It must say \`Valid=True\`. Anyone in \`${dec.owner}\` can approve what the agent
+   asks for, so keep that group small.
+
+${cred ? 4 : 3}. After the first run, the same \`oap channel show\` lists the session. Its page is \`<OAP address>/session-view/<namespace>/<session>\`. Someone signed out
+   gets a 401 there, with no link: have them sign in at \`<OAP address>/sessions\`.
+
+   Open it as someone in \`${dec.audience}\`, then as someone outside it, who must be
+   refused. Press Refresh as the first: the load time at the top changes. Within a
+   minute of the last load it stays the same.
+
+To start over, don't delete the session and reuse its name. The new one picks up
+the old conversation and can ignore its first message. Change \`routing_key\` in
+\`schedule.yaml\` instead, which also changes the link.
 `;
 
   fs.cpSync(path.join(TEMPLATE, 'server'), path.join(out, 'server'), { recursive: true, filter: (p) => !/[\\/](node_modules|test)$/.test(p) });

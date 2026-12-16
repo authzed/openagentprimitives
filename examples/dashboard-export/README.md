@@ -52,6 +52,11 @@ and install.
 - **More than one credential per dashboard.**
 - **Pages over 1 MiB**, OAP's limit for one widget.
 
+- **A schedule without Slack.** OAP runs one only for an agent with a Slack
+  output channel. Without it, people can still refresh from the page.
+- **A page with only the dashboard on it.** It sits below the agent's messages,
+  which grow with every refresh.
+
 It also depends on the OAP version you run. The session view must be able to
 show MCP widgets. On versions that don't size a widget to its content or replace
 it in place, the dashboard scrolls inside a short box and each refresh adds

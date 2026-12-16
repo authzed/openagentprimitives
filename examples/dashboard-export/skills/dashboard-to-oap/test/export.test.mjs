@@ -13,7 +13,7 @@ import { createServer, showDashboard } from '../template/server/server.mjs';
 const fixture = path.join(import.meta.dirname, 'fixture');
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'dash-')); t.after(() => fs.rmSync(d, { recursive: true })); return d; };
 const decisions = () => ({
-  name: 'signups', audience: 'group:growth#member', schedule: '0 14 * * *',
+  name: 'signups', audience: 'group:growth#member', owner: 'group:growth-leads#member', schedule: '0 14 * * *',
   connectors: {
     BigQuery: { adapter: 'bigquery', project: 'demo-project', location: 'US', maxBytesBilled: 1e9, credential: { provider: 'google-service-account', env: 'GOOGLE_KEY' } },
     Tracker: { adapter: 'mcp', url: 'https://tracker.example/mcp' },
@@ -41,7 +41,7 @@ test('inventory reports whose access ran each connector and what the page cannot
   assert.match(inv.connectors.Tracker.ranAs, /Alex/);
   assert.deepEqual(inv.page.calcs, ['total']);
   assert.deepEqual(inv.page.loaders, ['issues']);
-  assert.deepEqual(inv.questions.map((q) => q.id), ['identity:Tracker', 'identity:BigQuery', 'twoAccounts', 'audience', 'schedule', 'files', 'filters']);
+  assert.deepEqual(inv.questions.map((q) => q.id), ['identity:Tracker', 'identity:BigQuery', 'twoAccounts', 'audience', 'schedule', 'owner', 'slack', 'files', 'filters']);
 });
 
 test('scaffold writes the fixed queries and the credential name OAP looks up', (t) => {
@@ -60,6 +60,7 @@ test('scaffold refuses to guess', async (t) => {
   for (const [name, change, want] of [
     ['a source with no decision', (d) => { delete d.sources; }, /no decision for source targets/],
     ['no audience', (d) => { delete d.audience; }, /audience/],
+    ['no owner', (d) => { delete d.owner; }, /owner/],
     ['no spending limit', (d) => { delete d.connectors.BigQuery.maxBytesBilled; }, /maxBytesBilled/],
     ['two different credentials', (d) => { d.connectors.Tracker.credential = { provider: 'github-pat', env: 'T' }; }, /can hold one/],
   ]) await t.test(name, (t2) => { const d = decisions(); change(d); assert.throws(() => scaffold(fixture, d, path.join(tmp(t2), 'b')), want); });
@@ -178,4 +179,15 @@ test('the button, the agent class and the agent instructions agree on one signal
   assert.match(read('server/dash-runtime.js'), /type: 'intent'.*intent: 'refresh_dashboard'/);
   assert.match(read('manifests/agentclass.yaml'), /intent is "refresh_dashboard"/);
   assert.match(read('manifests/agentclass.yaml'), /interactions: \[user_message, mcp_ui_action\]/);
+});
+
+// Each of these stopped a real install: found by running one, not by lint.
+test('the bundle asks for what a running cluster insists on', (t) => {
+  const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
+  const read = (f) => fs.readFileSync(path.join(out, f), 'utf8');
+  assert.match(read('manifests/sidecartoolbox.yaml'), /stateImpact: stateless/);
+  assert.match(read('oap.yaml'), /kind: slack\n\s+role: output/);
+  assert.doesNotMatch(read('oap.yaml'), /kind: (browser|bento)/);
+  assert.match(read('schedule.yaml'), /ownerless:\n\s+permission: "group:growth-leads#member"/);
+  assert.match(read('schedule.yaml'), /dashboard\."\n\n\s+meta routing_key/);
 });
