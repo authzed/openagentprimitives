@@ -106,7 +106,7 @@ export function scaffold(exportDir, dec, out) {
   const cred = [...creds.values()][0];
 
   const title = dec.title || x.artifact.title || dec.name, image = dec.image || `${dec.name}-sidecar:dev`;
-  files['server/dashboard.json'] = `${JSON.stringify({ name: dec.name, title, lang: x.artifact.lang || 'en', maxPageBytes: dec.maxPageBytes || 1_000_000, params: x.params, queryParams: [...queryParams].sort(), pageFilters: [...pageFilters].sort(), datasets }, null, 2)}\n`;
+  files['server/dashboard.json'] = `${JSON.stringify({ name: dec.name, title, lang: x.artifact.lang || 'en', maxPageBytes: dec.maxPageBytes || 5_000_000, params: x.params, queryParams: [...queryParams].sort(), pageFilters: [...pageFilters].sort(), datasets }, null, 2)}\n`;
   for (const f of x.page) files[`server/page/${f.name}`] = f.text;
 
   files['oap.yaml'] = `# ${title.replace(/\s+/g, ' ')}, exported from a Claude dashboard.

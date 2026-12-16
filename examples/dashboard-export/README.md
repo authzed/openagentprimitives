@@ -50,7 +50,8 @@ and install.
 - **Connectors that only sign people in with OAuth**, unless the product also
   offers an API key.
 - **More than one credential per dashboard.**
-- **Pages over 1 MiB**, OAP's limit for one widget.
+- **Pages over 5 MiB**, OAP's limit for one widget. Older versions stop near 1
+  MiB.
 
 It also depends on the OAP version you run. The session view must be able to
 show MCP widgets. Older versions show the dashboard in a short box below the

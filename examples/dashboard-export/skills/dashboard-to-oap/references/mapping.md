@@ -41,8 +41,9 @@
 
 `connectors` decides for every dataset of that connector; `sources` decides for
 one dataset and wins. `title`, `image` (default `<name>-sidecar:dev`) and
-`maxPageBytes` (default 1,000,000, just under OAP's 1 MiB widget limit) are
-optional. Paths are relative to the export folder.
+`maxPageBytes` (default 5,000,000, just under OAP's 5 MiB widget limit; use
+1,000,000 on older versions) are optional. Paths are relative to the export
+folder.
 
 ## Adapters
 
