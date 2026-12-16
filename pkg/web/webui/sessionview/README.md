@@ -12,7 +12,7 @@ to verify. There is no send path here — that is [`interact`](../interact)'s jo
 
 | Route                                                 | Origin      | Auth                                                  |
 | ----------------------------------------------------- | ----------- | ----------------------------------------------------- |
-| `GET /session-view/{ns}/{name}`                       | trusted     | `AuthAuthenticated` (frames the sandbox)              |
+| `GET /session-view/{ns}/{name}`                       | trusted     | `AuthLoginIfNecessary` (frames the sandbox)           |
 | `GET /session-view/{ns}/{name}/live`                  | trusted     | `AuthAuthenticated` (websocket)                       |
 | `GET /mcpui-content`, `/mcpui-host`, `/mcpui-host.js` | **sandbox** | `AuthNone` — the content token _is_ the authorization |
 

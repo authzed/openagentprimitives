@@ -759,10 +759,11 @@ func TestSessionsRoutes_DegradedWebdDeps_NoCheckInteract_FailsClosedAndLogsLoudl
 // registry.All() (populated by every blank-imported WebUI, including
 // sessionview once main.go blank-imports it) mounted behind the umbrella deps
 // — and proves GET /session-view/{ns}/{name} is (a) actually registered
-// (never a bare 404) and (b) gated behind AuthAuthenticated: a cookie-less
-// request must get 401, never reach the page handler's own CheckInteract
-// logic (that logic is sessionview's own package tests' job — see
-// pkg/web/webui/sessionview/sessionview_test.go).
+// (never a bare 404) and (b) gated: a cookie-less request must get 401, never
+// reach the page handler's own CheckInteract logic (that logic is sessionview's
+// own package tests' job — see pkg/web/webui/sessionview/sessionview_test.go).
+// beginLogin is nil here, so this is also the "no login provider" arm: the 401
+// page stays. The redirect to sign-in is TestSignedOutVisit_*'s job.
 func TestSessionViewRoute_MountedAndRequiresAuthCookie(t *testing.T) {
 	// identityd is ALSO blank-imported by main.go (and so is present in
 	// registry.All() here) and its Routes() panics at server-build time
@@ -1158,8 +1159,9 @@ func TestDerivePause(t *testing.T) {
 
 // TestNeedsSessionlessLogin covers which cookie-less AuthLoginIfNecessary routes
 // get a session-less login link minted on the fly (vs. a hard 401): the /admin
-// console, the platform-admin artifact viewer opened with unsigned artifactId
-// params, and the /sessions dashboard. A signed artifact link (d+sig) never
+// console, the artifact viewer and download opened with unsigned artifactId
+// params, the /sessions dashboard, a shared /session-view/{ns}/{name} link, and
+// the OAuth authorize page. A signed artifact link (d+sig) never
 // reaches this decision, and a bare /artifact-view with no artifactId must NOT
 // mint one. /chat and /chat/ws are asserted as ordinary no-mint paths:
 // pkg/web/webui/chat's own Page route is gone, so nothing routes there anymore —
@@ -1179,6 +1181,13 @@ func TestNeedsSessionlessLogin(t *testing.T) {
 		{"/admin subpath → mint", "/admin/sessions", "", true},
 		{"/sessions dashboard → mint", "/sessions", "", true},
 		{"/sessions/api/sessions (AuthAuthenticated, not this page) → no mint", "/sessions/api/sessions", "", false},
+		{"shared session-view link → mint", "/session-view/ns1/sess1", "", true},
+		{"session-view live socket (AuthAuthenticated) → no mint", "/session-view/ns1/sess1/live", "", false},
+		{"session-view with no session → no mint", "/session-view/ns1", "", false},
+		{"OAuth authorize page → mint", "/oauth/authorize", "", true},
+		{"/oauth/consent (POST, AuthAuthenticated) → no mint", "/oauth/consent", "", false},
+		{"unsigned artifact download (artifactId set) → mint", "/artifact-download", "art-1", true},
+		{"bare /artifact-download (no artifactId) → no mint", "/artifact-download", "", false},
 		{"/chat (no route serves it anymore) → no mint", "/chat", "", false},
 		{"/chat/ws (no route serves it anymore) → no mint", "/chat/ws", "", false},
 		{"unsigned artifact viewer (artifactId set) → mint", "/artifact-view", "art-1", true},
