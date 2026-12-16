@@ -323,11 +323,14 @@ func TestDeleteChatK8sObjects_KeepsASharedOutputChannel(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "view", Namespace: newChatSessionNamespace},
 		Spec:       spiceboxv1alpha1.ChannelSpec{Kind: browser.KindName, AgentClass: "demo-agent", Role: spiceboxv1alpha1.ChannelRoleOutput},
 	}
-	k8s := newFakeK8sClient(t, sess, viewCh)
+	creds := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "view-creds", Namespace: newChatSessionNamespace}}
+	k8s := newFakeK8sClient(t, sess, viewCh, creds)
 
-	deleteChatK8sObjects(context.Background(), &fakeDeps{k8s: k8s}, sess, viewCh,
-		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "view-creds", Namespace: newChatSessionNamespace}})
+	deleteChatK8sObjects(context.Background(), &fakeDeps{k8s: k8s}, sess, viewCh, creds)
 
-	var got spiceboxv1alpha1.Channel
-	assert.NoError(t, k8s.Get(context.Background(), client.ObjectKeyFromObject(viewCh), &got), "the shared output Channel must survive")
+	ctx := context.Background()
+	assert.NoError(t, k8s.Get(ctx, client.ObjectKeyFromObject(viewCh), &spiceboxv1alpha1.Channel{}), "the shared output Channel must survive")
+	assert.NoError(t, k8s.Get(ctx, client.ObjectKeyFromObject(creds), &corev1.Secret{}), "and so must its Secret")
+	err := k8s.Get(ctx, client.ObjectKeyFromObject(sess), &spiceboxv1alpha1.AgentSession{})
+	assert.True(t, apierrors.IsNotFound(err), "the conversation itself must be deleted; err=%v", err)
 }
