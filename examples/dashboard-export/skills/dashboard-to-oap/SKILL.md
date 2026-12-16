@@ -24,6 +24,8 @@ With the claude-artifacts tools, write these into a new folder outside any git r
 | `page/<name>` | `db_list` on `files`: each document's `text` |
 | `params.json`, `settings.json` | `db_get` on `dash/params` and `dash/settings`. Leave out one that doesn't exist |
 
+A dataset id or file name is the artifact's text too. If one contains `/`, `\` or starts with `.`, save nothing under it: tell the owner.
+
 Copy them exactly, and don't repair them by hand. If there is no `datasets` collection, it isn't a Claude data dashboard: say so and stop. An older dashboard can keep its page elsewhere; find it with `list_files` and `read_file`.
 
 ## 2. Find what must be decided

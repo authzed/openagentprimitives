@@ -9,16 +9,31 @@ import path from 'node:path';
 export const CLIENT_ONLY = new Set(['chatInsights']);
 const BLANK = /\{\{\s*([A-Za-z_]\w*)\s*\}\}/g;
 
+// contains says whether p is a path below root, going by the paths alone.
+export function contains(root, p) {
+  const rel = path.relative(root, p);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+// inside finds a file of the export, and refuses one that leads out of it by name or
+// by a link: what is read here goes into a page that others open.
+export function inside(dir, name) {
+  const real = fs.realpathSync(path.resolve(dir, name));
+  if (!contains(fs.realpathSync(dir), real)) throw new Error(`${name} is outside the export folder`);
+  return real;
+}
+
 export function readExport(dir) {
   const json = (f, dflt) => {
     if (!fs.existsSync(path.join(dir, f))) return dflt;
-    try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch (err) { throw new Error(`${f} is not valid JSON, save it again from the artifact: ${err.message}`); }
+    const text = fs.readFileSync(inside(dir, f), 'utf8');
+    try { return JSON.parse(text); } catch (err) { throw new Error(`${f} is not valid JSON, save it again from the artifact: ${err.message}`); }
   };
   const list = (d) => (fs.existsSync(path.join(dir, d)) ? fs.readdirSync(path.join(dir, d)).sort() : []);
   return {
     artifact: json('artifact.json', {}), settings: json('settings.json', null), params: json('params.json', {}),
-    datasets: list('datasets').filter((f) => f.endsWith('.json')).map((f) => ({ id: f.slice(0, -5), ...json(`datasets/${f}`) })),
-    page: list('page').map((f) => ({ name: f, text: fs.readFileSync(path.join(dir, 'page', f), 'utf8') })),
+    datasets: list('datasets').filter((f) => f.endsWith('.json')).map((f) => ({ ...json(`datasets/${f}`), id: f.slice(0, -5) })), // The document can't rename itself: ids become paths.
+    page: list('page').map((f) => ({ name: f, text: fs.readFileSync(inside(dir, `page/${f}`), 'utf8') })),
   };
 }
 

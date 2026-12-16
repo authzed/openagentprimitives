@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { inventory, readExport } from '../scripts/inventory.mjs';
-import { scaffold, fill, checkDefault } from '../scripts/scaffold.mjs';
+import { scaffold, bundlePath, fill, checkDefault } from '../scripts/scaffold.mjs';
 import { loadAll, context, requireSelect } from '../template/server/sources.mjs';
 import { buildPage } from '../template/server/page.mjs';
 import { createServer, showDashboard } from '../template/server/server.mjs';
@@ -76,6 +76,75 @@ test('scaffold refuses to guess', async (t) => {
     ['no spending limit', (d) => { delete d.connectors.BigQuery.maxBytesBilled; }, /maxBytesBilled/],
     ['two different credentials', (d) => { d.connectors.Tracker.credential = { provider: 'github-pat', env: 'T' }; }, /can hold one/],
   ]) await t.test(name, (t2) => { const d = decisions(); change(d); assert.throws(() => scaffold(fixture, d, path.join(tmp(t2), 'b')), want); });
+});
+
+// copyExport gives a test its own export folder to spoil, as a hostile artifact would.
+function copyExport(t) {
+  const top = tmp(t), dir = path.join(top, 'export'), out = path.join(top, 'out/bundle');
+  fs.cpSync(fixture, dir, { recursive: true });
+  fs.writeFileSync(path.join(top, 'private.txt'), 'not part of the dashboard');
+  const edit = (f, change) => { const p = path.join(dir, f), v = JSON.parse(fs.readFileSync(p, 'utf8')); change(v); fs.writeFileSync(p, JSON.stringify(v)); };
+  const tree = () => fs.readdirSync(top, { recursive: true }).filter((f) => !f.startsWith('export') && !f.startsWith('out/bundle')).sort();
+  return { top, dir, out, edit, tree };
+}
+
+test('nothing in an artifact can place a file outside the bundle', async (t) => {
+  for (const format of ['/../../../../escaped', '../../../../escaped', 'csv/../../../../../escaped', 'sh', { a: 1 }]) {
+    await t.test(`source.format ${JSON.stringify(format)}: refused, and nothing is written`, (t2) => {
+      const x = copyExport(t2);
+      x.edit('datasets/targets.json', (d) => { d.source.format = format; });
+      assert.throws(() => scaffold(x.dir, decisions(), x.out), /targets: snapshot format must be one of csv, tsv, json, text/);
+      assert.deepEqual(x.tree(), ['private.txt']);
+    });
+  }
+  await t.test('a format in capitals, or from the file name: accepted', (t2) => {
+    const x = copyExport(t2);
+    x.edit('datasets/targets.json', (d) => { d.source.format = 'CSV'; });
+    scaffold(x.dir, decisions(), x.out);
+    assert.ok(fs.existsSync(path.join(x.out, 'server/data/targets.csv')));
+  });
+  await t.test('an id inside a dataset document: ignored, the file name is the id', (t2) => {
+    const x = copyExport(t2);
+    for (const f of ['signups', 'targets']) x.edit(`datasets/${f}.json`, (d) => { d.id = '../../../../escaped'; });
+    scaffold(x.dir, decisions(), x.out);
+    assert.ok(fs.existsSync(path.join(x.out, 'server/queries/signups.sql')));
+    assert.deepEqual(x.tree(), ['out', 'private.txt']);
+  });
+  await t.test('a title with a path in it: stays text', (t2) => {
+    const x = copyExport(t2);
+    x.edit('artifact.json', (a) => { a.title = '../../../../escaped'; });
+    scaffold(x.dir, decisions(), x.out);
+    assert.deepEqual(x.tree(), ['out', 'private.txt']);
+  });
+});
+
+test('a bundle path that leaves the bundle is refused', () => {
+  for (const f of ['../x', 'server/../../x', '/etc/x', '.', '../bundle-2/x']) assert.throws(() => bundlePath('/tmp/bundle', f), /outside/, f);
+  assert.equal(bundlePath('/tmp/bundle', 'server/..x'), '/tmp/bundle/server/..x');
+});
+
+test('nothing outside the export folder is read into a bundle', async (t) => {
+  for (const name of ['page/leak.js', 'datasets/leak.json', 'params.json']) {
+    await t.test(`${name} is a link to a file elsewhere: refused`, (t2) => {
+      const x = copyExport(t2);
+      fs.rmSync(path.join(x.dir, name), { force: true });
+      fs.symlinkSync(path.join(x.top, 'private.txt'), path.join(x.dir, name));
+      assert.throws(() => readExport(x.dir), /outside the export folder/);
+    });
+  }
+  for (const file of ['../private.txt', 'linked.txt', 'ABSOLUTE']) {
+    await t.test(`a snapshot of ${file}: refused`, (t2) => {
+      const x = copyExport(t2), d = decisions();
+      fs.symlinkSync('../private.txt', path.join(x.dir, 'linked.txt'));
+      d.sources.targets = { adapter: 'snapshot', format: 'text', file: file === 'ABSOLUTE' ? path.join(x.top, 'private.txt') : file };
+      assert.throws(() => scaffold(x.dir, d, x.out), /outside the export folder/);
+    });
+  }
+  await t.test('an export folder that is itself reached through a link: accepted', (t2) => {
+    const x = copyExport(t2), link = path.join(x.top, 'link');
+    fs.symlinkSync(x.dir, link);
+    scaffold(link, decisions(), x.out);
+  });
 });
 
 test('a filter default goes into a query only when its rule allows it', () => {

@@ -4,10 +4,11 @@
 // have a decision, and nothing is dropped in silence.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readExport, blanksIn, sqlOf, CLIENT_ONLY } from './inventory.mjs';
+import { readExport, contains, inside, blanksIn, sqlOf, CLIENT_ONLY } from './inventory.mjs';
 
 const TEMPLATE = path.join(import.meta.dirname, '../template');
 const need = (ok, msg) => { if (!ok) throw new Error(msg); };
+const FORMATS = ['csv', 'tsv', 'json', 'text'];
 const q = JSON.stringify; // A JSON string is a valid YAML string.
 
 // checkDefault holds a filter's default to the rule that guarded it in Claude. The
@@ -38,6 +39,13 @@ export function fill(args, rules, params) {
   return walk(args);
 }
 
+// bundlePath is where a bundle's file goes. Names in it can come from the artifact.
+export function bundlePath(out, f) {
+  const p = path.resolve(out, f);
+  need(contains(path.resolve(out), p), `${f} would be written outside ${out}`);
+  return p;
+}
+
 export function scaffold(exportDir, dec, out) {
   const x = readExport(exportDir);
   need(/^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/.test(dec.name || ''), 'decisions.name must be a short Kubernetes name, such as usage-dashboard');
@@ -50,6 +58,8 @@ export function scaffold(exportDir, dec, out) {
   need(x.datasets.length, `${exportDir}/datasets is empty`);
   need(!fs.existsSync(out) || !fs.readdirSync(out).length, `${out} already has files in it`);
 
+  // A full path is the owner's own choice. A relative one can repeat a name the artifact supplied.
+  const decided = (file) => (path.isAbsolute(file) ? file : inside(exportDir, file));
   const files = {}, datasets = [], creds = new Map(), hosts = new Set(), queryParams = new Set(), pageFilters = new Set(), dropped = [];
   for (const d of x.datasets) {
     const s = d.source || {}, choice = dec.sources?.[d.id] ?? (s.connector ? dec.connectors?.[s.connector] : undefined);
@@ -66,7 +76,7 @@ export function scaffold(exportDir, dec, out) {
       need(choice.maxBytesBilled, `${d.id}: bigquery needs maxBytesBilled, the most one run may scan`);
       let text;
       if (choice.sqlFile) {
-        text = fs.readFileSync(path.resolve(exportDir, choice.sqlFile), 'utf8');
+        text = fs.readFileSync(decided(choice.sqlFile), 'utf8');
         need(!blanksIn(text).length, `${d.id}: ${choice.sqlFile} still has a {{filter}} in it`);
         blanksIn(s.args).forEach((b) => pageFilters.add(b));
       }
@@ -86,15 +96,16 @@ export function scaffold(exportDir, dec, out) {
       Object.assign(src, { url: choice.url, tool: choice.tool || s.tool, args: fill(args, s.rules, x.params) });
       hosts.add(new URL(choice.url).hostname);
     } else if (choice.adapter === 'snapshot') {
-      const from = path.resolve(exportDir, choice.file || '');
-      need(choice.file && fs.existsSync(from), `${d.id}: snapshot needs file, a copy saved in the export folder`);
-      const format = choice.format || s.format || path.extname(from).slice(1);
+      need(choice.file && fs.existsSync(path.resolve(exportDir, choice.file)), `${d.id}: snapshot needs file, a copy saved in the export folder`);
+      const from = inside(exportDir, choice.file);
+      const format = String(choice.format || s.format || path.extname(from).slice(1)).toLowerCase();
+      need(FORMATS.includes(format), `${d.id}: snapshot format must be one of ${FORMATS.join(', ')}, not ${q(format)}; set format in its decision`);
       files[`server/data/${d.id}.${format}`] = fs.readFileSync(from, 'utf8');
       Object.assign(src, { file: `data/${d.id}.${format}`, format });
     } else if (choice.adapter === 'module') {
       need(choice.file, `${d.id}: module needs file`);
       blanksIn(s.args).forEach((b) => pageFilters.add(b));
-      files[`server/sources/${d.id}.mjs`] = fs.readFileSync(path.resolve(exportDir, choice.file), 'utf8');
+      files[`server/sources/${d.id}.mjs`] = fs.readFileSync(decided(choice.file), 'utf8');
       src.module = `sources/${d.id}.mjs`;
       (choice.hosts || []).forEach((h) => hosts.add(h));
     } else need(false, `${d.id}: unknown adapter ${choice.adapter}`);
@@ -317,10 +328,11 @@ ${cred ? 4 : 3}. After the first run, the same \`oap channel show\` lists the se
    minute of the last load it stays the same.
 `;
 
+  const writes = Object.entries(files).map(([f, text]) => [bundlePath(out, f), text]);
   fs.cpSync(path.join(TEMPLATE, 'server'), path.join(out, 'server'), { recursive: true, filter: (p) => !/[\\/](node_modules|test)$/.test(p) });
-  for (const [f, text] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(out, f)), { recursive: true });
-    fs.writeFileSync(path.join(out, f), text);
+  for (const [p, text] of writes) {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, text);
   }
   const code = x.page.map((f) => f.text).join('\n');
   const mentions = (id) => new RegExp(`['"\`\\s]${id}['"\`\\s]`).test(code);

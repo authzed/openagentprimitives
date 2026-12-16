@@ -43,7 +43,8 @@
 one dataset and wins. `title`, `image` (default `<name>-sidecar:dev`) and
 `maxPageBytes` (default 5,000,000, just under OAP's 5 MiB widget limit; use
 1,000,000 on older versions) are optional. Paths are relative to the export
-folder.
+folder, and files named that way must be in it. Only `sqlFile` and a module's
+`file` can be a full path to somewhere else.
 
 ## Adapters
 
