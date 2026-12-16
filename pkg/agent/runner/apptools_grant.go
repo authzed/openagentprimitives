@@ -155,20 +155,32 @@ func appToolOriginOf(t tool.Tool) string {
 
 // AppToolSources accumulates what MaterializeAppTools and the per-origin rate
 // limiter need from each origin. Shared by internal/cmd/runner and test/e2e's
-// in-process harness, so a toolbox is wired the same way in both.
+// in-process harness, so an origin is wired the same way in both.
 type AppToolSources struct {
 	Tools       []tool.Tool
 	Origins     []uigrant.Origin
 	CallsPerMin map[string]int32 // keyed by tool.OriginTool.Origin()
 }
 
+// AddMCPServer records one MCPServer's app tools. cr is the server as fetched,
+// not the copy renamed to the AgentClass's prefix: an origin is keyed by the
+// server's own name.
+func (s *AppToolSources) AddMCPServer(cr *spiceboxv1alpha1.MCPServer, appTools []tool.Tool) {
+	s.add(cr.Name, originfmt.ForMCPServer(cr.Name), cr.Spec.MCPUIAppTools, appTools)
+}
+
 // AddSidecar records one synthesized toolbox's app tools.
 func (s *AppToolSources) AddSidecar(rt spiceboxv1alpha1.ResolvedSidecarToolbox, appTools []tool.Tool) {
 	origin := originfmt.ForSidecar(rt)
-	ui := rt.Spec.MCPUIAppTools
+	s.add(origin, origin, rt.Spec.MCPUIAppTools, appTools)
+}
+
+// add records one origin. name is what a grant denial calls it (see
+// AppToolOrigin); origin is the limiter's key.
+func (s *AppToolSources) add(name, origin string, ui *spiceboxv1alpha1.MCPUIAppToolsSpec, appTools []tool.Tool) {
 	enabled := ui != nil && ui.Enabled
 	s.Tools = append(s.Tools, appTools...)
-	s.Origins = append(s.Origins, AppToolOrigin(origin, enabled, appTools))
+	s.Origins = append(s.Origins, AppToolOrigin(name, enabled, appTools))
 	if enabled && ui.MaxCallsPerMin != nil && *ui.MaxCallsPerMin > 0 {
 		if s.CallsPerMin == nil {
 			s.CallsPerMin = map[string]int32{}
