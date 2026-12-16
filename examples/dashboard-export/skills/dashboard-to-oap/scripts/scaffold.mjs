@@ -117,10 +117,12 @@ export function scaffold(exportDir, dec, out) {
   const cred = [...creds.values()][0];
 
   const title = dec.title || x.artifact.title || dec.name, image = dec.image || `${dec.name}-sidecar:dev`;
+  // YAML also ends a line at U+0085, which \s leaves alone.
+  const titleLine = title.replace(/[\s\u0085]+/g, ' ');
   files['server/dashboard.json'] = `${JSON.stringify({ name: dec.name, title, lang: x.artifact.lang || 'en', maxPageBytes: dec.maxPageBytes || 5_000_000, params: x.params, queryParams: [...queryParams].sort(), pageFilters: [...pageFilters].sort(), datasets }, null, 2)}\n`;
   for (const f of x.page) files[`server/page/${f.name}`] = f.text;
 
-  files['oap.yaml'] = `# ${title.replace(/\s+/g, ' ')}, exported from a Claude dashboard.
+  files['oap.yaml'] = `# ${titleLine}, exported from a Claude dashboard.
 oapFormatVersion: "1"
 agent:
   version: "0.1.0"
@@ -285,7 +287,7 @@ spec:
           key: token
 `;
 
-  files['SETUP.md'] = `# Setting up ${title.replace(/\s+/g, ' ')}
+  files['SETUP.md'] = `# Setting up ${titleLine}
 
 1. Install from this folder. A packed \`.oap\` file leaves out \`server/\`, so it
    can't build the image. Don't pass \`--name\`: it renames the toolbox, and OAP

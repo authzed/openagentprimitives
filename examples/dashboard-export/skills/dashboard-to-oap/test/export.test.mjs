@@ -148,6 +148,13 @@ test('nothing outside the export folder is read into a bundle', async (t) => {
   });
 });
 
+test('a title with a YAML line break in it stays one comment', (t) => {
+  const x = copyExport(t);
+  x.edit('artifact.json', (a) => { a.title = 'Signups\u0085requires: {}\nagent: {}'; });
+  scaffold(x.dir, decisions(), x.out);
+  assert.match(fs.readFileSync(path.join(x.out, 'oap.yaml'), 'utf8'), /^# Signups requires: \{\} agent: \{\}, exported/);
+});
+
 test('a filter default goes into a query only when its rule allows it', () => {
   assert.equal(fill({ q: "r='{{r}}'" }, { r: { enum: ['a'] } }, { r: 'a' }).q, "r='a'");
   assert.deepEqual(fill({ n: '{{n}}' }, { n: { type: 'number', minimum: 1 } }, { n: 3 }), { n: 3 });
