@@ -179,6 +179,7 @@ sidecar directly, which fails while the session is asleep.
 | "over this cluster's … byte limit"                | Too many rows. Aggregate in SQL, or select fewer columns                                                                                                  |
 | "must be a single SELECT"                         | The stored SQL is a script. Rewrite it as one query                                                                                                       |
 | "bytes billed" error                              | The query scans more than `maxBytesBilled`. Check why before raising it                                                                                   |
+| "did not finish within 240 seconds"               | The query is slow, or BigQuery had no free slots. Aggregate or filter more in SQL                                                                         |
 | Refresh says it can't ask                         | The page was opened outside the session view                                                                                                              |
 | A click or a typed message is refused             | `session_views.interactions` lacks `mcp_ui_action` or `user_message`                                                                                      |
 | Link stops working or changes                     | The session was deleted: the next run starts one with a new link. Or the schedule's mapping lacks the fixed `routing_key`, or the class archives sessions |

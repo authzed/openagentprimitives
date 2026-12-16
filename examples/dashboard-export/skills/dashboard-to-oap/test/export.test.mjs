@@ -21,14 +21,24 @@ const decisions = () => ({
   sources: { targets: { adapter: 'snapshot', file: 'targets.csv' } },
 });
 
+// These answer getQueryResults as @google-cloud/bigquery 9.7.2 does: [rows, nextQuery,
+// response]. A job still running is no rows and no error, and a page can be cut by size.
+const pageOf = (rows, pageToken) => ({ maxResults, ...q }) => {
+  const more = pageToken || (rows.length > maxResults ? 'more' : undefined);
+  return [rows.slice(0, maxResults), more ? { ...q, maxResults, pageToken: more } : null, { jobComplete: true, pageToken: more }];
+};
+const stillRunning = (q) => [[], { ...q }, { jobComplete: false }];
+const days = (...ns) => ns.map((n) => ({ n }));
+
 // fakeCtx stands in for BigQuery and the MCP server, recording what they're asked.
-function fakeCtx(dir, { statementType = 'SELECT', rows = [{ day: '2026-01-01', n: 4 }, { day: '2026-01-02', n: 6 }], annotations = {}, mcpError = false } = {}) {
-  const asked = [];
-  return { asked, ...context(dir, {
+function fakeCtx(dir, { statementType = 'SELECT', rows = [{ day: '2026-01-01', n: 4 }, { day: '2026-01-02', n: 6 }], annotations = {}, mcpError = false, queryWaitMs, pages } = {}) {
+  const asked = [], reads = [];
+  return { asked, reads, ...context(dir, {
+    queryWaitMs,
     bigquery: async () => ({ createQueryJob: async (o) => {
       asked.push(o);
       if (o.dryRun) return [{ metadata: { statistics: { query: { statementType, referencedTables: [{ projectId: 'p', datasetId: 'd', tableId: 't' }] } } } }];
-      return [{ getQueryResults: async ({ maxResults }) => [rows.slice(0, maxResults)] }];
+      return [{ getQueryResults: async (q) => { reads.push(q); return (pages ? pages[Math.min(reads.length, pages.length) - 1] : pageOf(rows))(q); } }];
     } }),
     mcpClient: async () => ({ listTools: async () => ({ tools: [{ name: 'list_issues', annotations }] }), close: async () => {},
       callTool: async (c) => { asked.push(c); return mcpError ? { isError: true, content: [{ type: 'text', text: 'secret detail' }] } : { content: [{ type: 'text', text: '{"nodes":[{"id":1},{"id":2}]}' }] }; } }),
@@ -99,6 +109,33 @@ test('a result over the row cap is marked truncated', async (t) => {
   const got = await loadAll(cfg, fakeCtx(path.join(out, 'server')));
   assert.equal(got.signups.truncated, true);
   assert.equal(got.signups.data.length, 1);
+});
+
+test('BigQuery rows count as complete only when the job is done and no page is left', async (t) => {
+  const out = path.join(tmp(t), 'b'), d = decisions(); d.connectors.BigQuery.maxRows = 3; scaffold(fixture, d, out);
+  const cfg = JSON.parse(fs.readFileSync(path.join(out, 'server/dashboard.json')));
+  const failed = () => { throw new Error('Resources exceeded during query execution'); };
+  for (const [name, fake, want] of [
+    ['a job that is still running at first: waits, then returns its rows', { pages: [stillRunning, pageOf(days(1, 2))] }, { n: [1, 2], truncated: false, tokens: [undefined, undefined] }],
+    ['a job that fails while running: error', { pages: [stillRunning, failed] }, { error: /Resources exceeded/ }],
+    ['a job that never finishes: error, not an empty result', { pages: [stillRunning], queryWaitMs: 50 }, { error: /did not finish/ }],
+    ['a request that never answers: error', { pages: [() => new Promise(() => {})], queryWaitMs: 50 }, { error: /did not finish/ }],
+    ['a short page with a token: reads the next one', { pages: [pageOf(days(1), 'p2'), pageOf(days(2))] }, { n: [1, 2], truncated: false, tokens: [undefined, 'p2'] }],
+    ['an empty page with a token: reads the next one', { pages: [pageOf([], 'p2'), pageOf(days(1))] }, { n: [1], truncated: false, tokens: [undefined, 'p2'] }],
+    ['exactly the cap: complete', { rows: days(1, 2, 3) }, { n: [1, 2, 3], truncated: false, tokens: [undefined] }],
+    ['exactly the cap, then a token: reads on, and is complete if nothing follows', { pages: [pageOf(days(1, 2, 3), 'p2'), pageOf([])] }, { n: [1, 2, 3], truncated: false, tokens: [undefined, 'p2'] }],
+    ['over the cap across pages: cut to the cap and marked', { pages: [pageOf(days(1, 2), 'p2'), pageOf(days(3, 4), 'p3')] }, { n: [1, 2, 3], truncated: true, tokens: [undefined, 'p2'] }],
+    ['over the cap in one page: cut to the cap and marked', { rows: days(1, 2, 3, 4, 5) }, { n: [1, 2, 3], truncated: true, tokens: [undefined] }],
+  ]) await t.test(name, async () => {
+    const ctx = fakeCtx(path.join(out, 'server'), fake), { signups } = await loadAll(cfg, ctx);
+    if (want.error) { assert.equal(signups.kind, 'error'); assert.match(signups.error, want.error); return; }
+    assert.deepEqual([signups.data?.map((r) => r.n), signups.truncated], [want.n, want.truncated]);
+    assert.deepEqual(ctx.reads.map((q) => q.pageToken), want.tokens);
+    // The cost limits reach the job that is billed.
+    const job = ctx.asked.find((a) => a.query && !a.dryRun);
+    assert.equal(job.maximumBytesBilled, '1000000000');
+    assert.ok(job.jobTimeoutMs > 0);
+  });
 });
 
 test('one failed source: the agent gets the reason, viewers do not', async (t) => {

@@ -3,9 +3,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { dsvFormat } from 'd3-dsv';
 
 const DEFAULT_MAX_ROWS = 50_000;
+// The page stops waiting for a refresh after five minutes. Stopping sooner lets the
+// agent say why.
+const QUERY_WAIT_MS = 4 * 60_000;
 
 // plain turns the BigQuery client's value objects into what the page expects:
 // dates as text, exact decimals as numbers where no digits are lost.
@@ -25,6 +29,28 @@ export function requireSelect(stats) {
   if (type !== 'SELECT') throw new Error(`the query must be a single SELECT, BigQuery says it is ${type || 'unknown'}`);
 }
 
+// queryRows reads a job's rows, stopping once there are more than max. The client
+// reports a running job as no rows and a page cut by size as a short one, neither
+// with an error, so only a finished job with no page left is a whole result. Its
+// autoPaginate does nothing when maxResults is set.
+async function queryRows(job, max, waitMs) {
+  let timer, late = false;
+  const tooLong = new Promise((_, reject) => {
+    timer = setTimeout(() => { late = true; reject(new Error(`the query did not finish within ${waitMs / 1000} seconds`)); }, waitMs);
+  });
+  const read = async () => {
+    let rows = [], next = { maxResults: max + 1, autoPaginate: false };
+    while (next && rows.length <= max && !late) {
+      const [page, nextQuery, response] = await job.getQueryResults(next);
+      if (!response?.jobComplete) { await sleep(250); continue; }
+      rows = rows.concat(page);
+      next = nextQuery;
+    }
+    return rows;
+  };
+  try { return await Promise.race([read(), tooLong]); } finally { clearTimeout(timer); }
+}
+
 async function bigquery(src, ctx) {
   const query = await fs.readFile(path.join(ctx.dir, src.sql), 'utf8');
   const bq = await ctx.bigquery(src);
@@ -34,9 +60,11 @@ async function bigquery(src, ctx) {
   const tables = (dry.metadata.statistics.query.referencedTables || []).map((t) => `${t.projectId}.${t.datasetId}.${t.tableId}`);
   const scanned = Number(dry.metadata.statistics.query.totalBytesProcessed || 0);
   const max = src.maxRows || DEFAULT_MAX_ROWS;
-  const [job] = await bq.createQueryJob(opts);
-  // One page past the cap tells a full result from a cut one.
-  const [rows] = await job.getQueryResults({ maxResults: max + 1, autoPaginate: false });
+  const waitMs = ctx.queryWaitMs ?? QUERY_WAIT_MS;
+  // jobTimeoutMs has BigQuery stop a job nobody is waiting for any more.
+  const [job] = await bq.createQueryJob({ ...opts, jobTimeoutMs: waitMs });
+  // One row past the cap tells a full result from a cut one.
+  const rows = await queryRows(job, max, waitMs);
   const data = rows.slice(0, max).map(plain);
   return { kind: 'rows', data, columns: Object.keys(data[0] || {}), truncated: rows.length > max, tables, scanned };
 }
