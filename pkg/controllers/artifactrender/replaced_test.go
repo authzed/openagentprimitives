@@ -101,3 +101,41 @@ func TestReconcile_ReplacedWidgetRender(t *testing.T) {
 		})
 	}
 }
+
+// A dashboard refreshed every minute replaces its page again before the grace of
+// the page before has run out. Each page's grace runs from its OWN replacement,
+// so the later ones must not keep it alive.
+func TestReconcile_ReplacedWidgetRender_LaterReplacementsDoNotExtendTheGrace(t *testing.T) {
+	const grace = 5 * time.Minute
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+	start := time.Now().Truncate(time.Second)
+
+	cr := artifacts.NewRender("ar", "ns", "sess", "uid-1", "first", spiceboxv1alpha1.ArtifactRenderSpec{Kind: "mcpui"}, nil)
+	cr.Labels[artifacts.LabelWidgetKey] = "k"
+	cr.CreationTimestamp = metav1.NewTime(start.Add(-time.Hour))
+	cr.Finalizers = []string{spiceboxv1alpha1.FinalizerArtifactRender}
+	cr.Status.Phase = spiceboxv1alpha1.ArtifactRenderPhaseReady
+	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "sess", Namespace: "ns", UID: "uid-1"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr, sess).WithStatusSubresource(cr, sess).Build()
+	r := &artifactrender.Reconciler{Client: c, Store: blobstore.NewMem(), ReplacedWidgetGrace: grace}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}
+	show := func(id string, at time.Time) {
+		recorded := metav1.NewTime(at)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), sess))
+		sess.Status.ActiveWidgets = []spiceboxv1alpha1.WidgetRef{{ArtifactID: id, Key: "k", RecordedAt: &recorded}}
+		require.NoError(t, c.Status().Update(ctx, sess))
+	}
+
+	show("second", start.Add(-4*time.Minute))
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.InDelta(t, time.Minute, res.RequeueAfter, float64(10*time.Second))
+
+	show("third", start)
+	res, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Greater(t, res.RequeueAfter, time.Duration(0), "not deleted early either")
+	assert.InDelta(t, time.Minute, res.RequeueAfter, float64(10*time.Second), "the grace must still end a minute from now")
+}

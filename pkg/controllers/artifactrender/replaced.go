@@ -8,6 +8,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -16,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 )
 
@@ -41,6 +43,11 @@ const defaultReplacedWidgetGrace = 5 * time.Minute
 //   - this render's own creation, because the runner creates a render BEFORE
 //     recording it. In that window the session still names the previous widget,
 //     and the newest render would otherwise be the one that looks replaced.
+//
+// The session remembers only its LATEST replacement, so the first one seen is
+// kept on the render as a Replaced condition. Reading the session's time on
+// every pass would restart the grace at each refresh, and a dashboard refreshed
+// more often than the grace would keep every page it ever showed.
 //
 // A stale read of the session is safe: it can only show an older list, which
 // either still names this render or names nothing newer than is true.
@@ -72,11 +79,24 @@ func (r *Reconciler) deleteIfReplaced(ctx context.Context, cr *spiceboxv1alpha1.
 	}
 	current := sess.Status.ActiveWidgets[i]
 
-	since := cr.CreationTimestamp.Time
-	if at := current.RecordedAt; at != nil && at.After(since) {
-		since = at.Time
+	since, record := cr.CreationTimestamp.Time, false
+	if c := conditions.Find(cr.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionReplaced); c != nil {
+		since = c.LastTransitionTime.Time
+	} else if at := current.RecordedAt; at != nil && !at.Time.Before(since) {
+		// One recorded before this render existed did not replace it.
+		since, record = at.Time, true
 	}
 	if wait := time.Until(since.Add(r.replacedWidgetGrace())); wait > 0 {
+		if record {
+			conditions.Set(cr, &cr.Status.Conditions, metav1.Condition{
+				Type: spiceboxv1alpha1.ArtifactRenderConditionReplaced, Status: metav1.ConditionTrue,
+				Reason: spiceboxv1alpha1.ReasonArtifactRenderWidgetReplaced, LastTransitionTime: metav1.NewTime(since),
+				Message: "the session shows a later widget in this one's place",
+			})
+			if err := r.Client.Status().Update(ctx, cr); err != nil {
+				return ctrl.Result{}, fmt.Errorf("record when a widget render was replaced: %w", err)
+			}
+		}
 		return ctrl.Result{RequeueAfter: wait}, nil
 	}
 	if err := r.Client.Delete(ctx, cr, client.Preconditions{UID: &cr.UID}); err != nil && !apierrors.IsNotFound(err) {
