@@ -81,7 +81,14 @@ so nothing falls in between.
 A refresh button works the same way. When a widget calls one of its own
 read-only tools and the result is a `ui://` page with this flag, that page
 replaces the widget for everyone viewing the session. It only updates a widget
-already shown, and `mcpUiAppTools.maxCallsPerMin` limits the calls.
+already shown.
+
+The first refresh is saved at once. The next save of the same widget starts at
+least five seconds after that one ends, and saves the page requested last, so a
+quick second click shows up a few seconds late and the pages in between are
+skipped. This limit is always on. It covers saving, not the tool calls
+themselves: those are unlimited unless the server sets
+`mcpUiAppTools.maxCallsPerMin`.
 
 ## A widget can ask for the height it needs
 

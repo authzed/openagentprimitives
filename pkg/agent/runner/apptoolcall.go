@@ -532,13 +532,16 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 	// an agent-UI action, which is metered like any other tool call.
 	if autoRun {
 		callCtx := l.appToolExecCtx(ctx, sess, operationID)
+		// Taken before the call, so overlapping refreshes rank by when they were
+		// asked for and not by which answers first.
+		ticket := l.widgetSaves.ticket()
 		res, oc := l.executeToolContained(callCtx, sess, t, toolName, envArgs, operationID, appToolAutoJustification,
 			containParams{requester: subj, subjects: []string{subj.String()}, proxyExec: true, uiDataBinding: s.dataBinding})
 		resp := appToolResponseFor(res, oc)
 		// Only for a call from a widget: a data binding and an agent-UI action
 		// have no widget to update.
 		if res.UIResource != nil && req.WidgetOrigin != "" && oc.Phase == containRanOK && !res.IsError {
-			l.saveWidgetRefresh(ctx, req.WidgetOrigin, res.UIResource)
+			l.saveWidgetRefresh(ctx, req.WidgetOrigin, ticket, res.UIResource)
 		}
 		s.uiAction.settle(ctx, resp)
 		return resp

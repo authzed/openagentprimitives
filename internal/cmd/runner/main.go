@@ -3109,6 +3109,7 @@ func run(cfg *config) error {
 	// loads a non-nil loopRef also observes the SessionContext write (the atomic
 	// store establishes the happens-before). Must precede loop.Run below.
 	loopRef.Store(loop)
+	defer loop.LogUnsavedWidgets(rootCtx)
 
 	// Mid-session re-synthesis of secret-gated separate-pod sidecars. The
 	// headline flow is same-session: the agent runs a producer tool (CLI) that
