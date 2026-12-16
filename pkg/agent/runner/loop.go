@@ -632,6 +632,9 @@ func (l *Loop) Run(ctx context.Context) error {
 				slog.Default().Info("mid-session tool advisory injected",
 					"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "advisory", adv)
 			}
+			if rerr == nil && len(refreshed.AppTools) > 0 {
+				l.refreshAppTools(refreshed.AppTools)
+			}
 			if added := refreshed.Added; rerr == nil && len(added) > 0 {
 				// Replacement semantics: a refresher-returned tool whose name
 				// collides with an already-live tool REPLACES it, keeping the

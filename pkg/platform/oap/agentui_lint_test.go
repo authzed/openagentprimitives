@@ -205,6 +205,43 @@ func TestAppVisibilityMeansTheSameThingToTheLintAndTheRuntime(t *testing.T) {
 	}
 }
 
+// A SidecarToolbox is an origin like an MCPServer is, held to the same checks.
+func TestLintAgentUIs_SidecarToolboxOrigin(t *testing.T) {
+	asToolbox := func(y string) string {
+		y = strings.Replace(y, "kind: MCPServer", "kind: SidecarToolbox", 1)
+		return strings.Replace(y, "  mcpServers:", "  sidecarToolboxes:", 1)
+	}
+	clean := asToolbox(string(visibilityFixtureManifests("visibility: [app]")))
+	cases := []struct {
+		name      string
+		manifests string
+		want      string // "" means no findings at all
+	}{
+		{name: "app-visible and opted in: no findings", manifests: clean},
+		{name: "not opted in: reported against the toolbox", manifests: strings.Replace(clean, "enabled: true", "enabled: false", 1),
+			want: "SidecarToolbox/demo-crm has not opted into spec.mcpUiAppTools.enabled"},
+		{name: "visible to the model: reported", manifests: asToolbox(string(visibilityFixtureManifests(""))),
+			want: "is not app-visible on SidecarToolbox/demo-crm"},
+		{name: "toolbox not bundled, an MCPServer of that name is: not mistaken for it",
+			manifests: strings.Replace(clean, "kind: SidecarToolbox", "kind: MCPServer", 1),
+			want:      "(SidecarToolbox/demo-crm), which is not carried by this bundle"},
+		{name: "one prefix for an MCPServer and a toolbox: reported",
+			manifests: strings.Replace(clean, "  sidecarToolboxes:", "  mcpServers:\n    - name: demo\n      ref: demo-crm\n  sidecarToolboxes:", 1),
+			want:      `MCPServer/demo-crm and SidecarToolbox/demo-crm are both referenced as "demo"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := LintAgentUIs(&Bundle{Manifests: []byte(tc.manifests)})
+			require.NoError(t, err)
+			if tc.want == "" {
+				assert.Empty(t, findings)
+				return
+			}
+			assert.Equal(t, 1, countContaining(findings, tc.want), "findings: %v", findings)
+		})
+	}
+}
+
 // TestLintAgentUIsExternalOriginFindingIsInformational pins that the ONE
 // lint-only finding that is advisory rather than a hard error — an AgentUI
 // naming an origin the bundle legitimately expects to find pre-installed on

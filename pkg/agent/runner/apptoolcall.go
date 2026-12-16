@@ -357,7 +357,8 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 	// no-op for widget callers, whose ToolName is already a synthesized
 	// t.Name().
 	toolName := synthesize.NormalizeName(req.ToolName)
-	t, found := l.AppTools[toolName]
+	appTools := l.appToolRegistry()
+	t, found := appTools[toolName]
 	if !found {
 		// The most likely cause is not a bad request but the three-way grant:
 		// the tool exists on some origin and never made the intersection, so
@@ -365,7 +366,7 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 		// between what the UI asked for and what it got is visible in one line.
 		slog.Default().Info("app-tool call rejected: tool not in the browser-callable registry",
 			"session", ns+"/"+name, "tool", req.ToolName, "requester", subj.String(),
-			"registered", slices.Sorted(maps.Keys(l.AppTools)))
+			"registered", slices.Sorted(maps.Keys(appTools)))
 		resp := channelevents.AppToolCallResponse{Status: channelevents.AppToolCallStatusNotFound, Message: "unknown app tool"}
 		s.uiAction.settle(ctx, resp)
 		return resp

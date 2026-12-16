@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -268,8 +269,8 @@ func (l *Loop) hasMCPTools() bool {
 // Concurrency: reached from the NATS app-tool handler goroutine
 // (HandleAppToolCall → executeToolContained → the pipeline hooks), which races
 // ToolRefresher's mid-turn `l.Tools = …` reassignment on the Run goroutine —
-// hence the snapshot under toolsMu.RLock before ranging. l.AppTools needs no
-// lock: it is populated once at Loop setup and never reassigned.
+// hence the snapshot under toolsMu.RLock before ranging. l.AppTools is read the
+// same way (appToolRegistry): refreshAppTools replaces the map.
 // resolveToolPermission resolves the Permission (StateImpact + Check) a call
 // to toolName with argsMap runs under.
 //
@@ -334,10 +335,39 @@ func (l *Loop) lookupTool(name string) (tool.Tool, bool) {
 			return t, true
 		}
 	}
-	if t, ok := l.AppTools[name]; ok {
+	if t, ok := l.appToolRegistry()[name]; ok {
 		return t, true
 	}
 	return nil, false
+}
+
+// appToolRegistry returns the current AppTools map, which callers must not
+// modify. A refresh swaps in a new map (refreshAppTools), so the read takes the
+// same lock as l.Tools.
+func (l *Loop) appToolRegistry() map[string]tool.Tool {
+	l.toolsMu.RLock()
+	defer l.toolsMu.RUnlock()
+	return l.AppTools
+}
+
+// refreshAppTools points already-registered app tools at a sidecar's new pod.
+// It only ever replaces: which tools a browser may call was decided once, at
+// boot, by MaterializeAppTools. A toolbox that first comes up mid-session
+// therefore has no callable app tools until the runner next starts.
+func (l *Loop) refreshAppTools(fresh []tool.Tool) {
+	l.toolsMu.Lock()
+	defer l.toolsMu.Unlock()
+	next := maps.Clone(l.AppTools)
+	for _, t := range fresh {
+		cur, ok := next[t.Name()]
+		if !ok || appToolOriginOf(cur) != appToolOriginOf(t) {
+			slog.Default().Info("app tool from a refreshed sidecar is not in this session's browser-tool grant; not callable until the runner restarts",
+				"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "tool", t.Name(), "origin", appToolOriginOf(t))
+			continue
+		}
+		next[t.Name()] = t
+	}
+	l.AppTools = next
 }
 
 // mcpSpecLookup returns an MCPSpecResolver that resolves, for a given tool name,

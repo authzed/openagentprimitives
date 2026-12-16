@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
@@ -1399,6 +1400,7 @@ func run(cfg *config) error {
 	const sidecarBootProbeDefaultTimeout = 30 * time.Second
 
 	sidecarTools := []tool.Tool{}
+	var sidecarApps runner.AppToolSources
 	// bootSynthedSidecars records every sidecar synthesized in THIS boot pass,
 	// keyed by ResolvedSidecarToolbox.Name and valued by the SidecarPodIP it was
 	// synthesized against (empty for in-pod, which has no pod IP). It seeds the
@@ -1513,9 +1515,14 @@ func run(cfg *config) error {
 			}
 			return nil
 		}
-		sidecarTools = append(sidecarTools, built...)
+		sidecarTools = append(sidecarTools, built.LLMTools...)
+		sidecarApps.AddSidecar(rt, built.AppTools)
 		bootSynthedSidecars[rt.Name] = rt.SidecarPodIP
 	}
+
+	mcpAppTools = append(mcpAppTools, sidecarApps.Tools...)
+	mcpAppOrigins = append(mcpAppOrigins, sidecarApps.Origins...)
+	maps.Copy(appToolRateCfg, sidecarApps.CallsPerMin)
 
 	// Resolve opted-in skills for this agent class. The ceiling enforcement
 	// (AllowedSkills/DeniedSkills) is already done upstream by the webhook and

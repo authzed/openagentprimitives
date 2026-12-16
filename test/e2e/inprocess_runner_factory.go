@@ -1176,7 +1176,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// the reconciler computes it and passes it on the same call, so it's the
 	// authoritative source (vs. re-reading sess.Status, which may lag the
 	// informer cache).
-	sidecarTools, err := f.buildSidecarTools(resolvedSidecars, sessionCache, authFailureByOrigin)
+	sidecarTools, sidecarApps, err := f.buildSidecarTools(resolvedSidecars, sessionCache, authFailureByOrigin)
 	if err != nil {
 		return nil, err
 	}
@@ -1970,7 +1970,8 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 			Session:    sess.Namespace + "/" + sess.Name,
 			AgentClass: sess.Namespace + "/" + sess.Spec.Class,
 			AgentUI:    agentUIKey,
-		}, agentUIRequestedTools, mcpAppOrigins, class.Spec.AgentUI, mcpAppTools)),
+		}, agentUIRequestedTools, append(mcpAppOrigins, sidecarApps.Origins...), class.Spec.AgentUI, append(mcpAppTools, sidecarApps.Tools...))),
+		AppToolRateLimiter: runner.NewAppToolRateLimiter(sidecarApps.CallsPerMin, time.Now),
 
 		// Plan gate. Slice 1 synthesizes one phase over the whole surface, so
 		// the ceiling equals today's and the gate cannot change behavior.
@@ -3172,9 +3173,10 @@ func (f *InProcessRunnerFactory) mcpArgsHashKey(ctx context.Context, sess *spice
 //
 // Like buildMCPTools, a probe/synthesis failure surfaces as a buildLoop
 // error rather than a runner that silently runs without the sidecar tools.
-func (f *InProcessRunnerFactory) buildSidecarTools(resolved []spiceboxv1alpha1.ResolvedSidecarToolbox, sessionCache *mcpprobe.SessionCache, authFailureByOrigin runner.AuthFailureOrigins) ([]tool.Tool, error) {
+func (f *InProcessRunnerFactory) buildSidecarTools(resolved []spiceboxv1alpha1.ResolvedSidecarToolbox, sessionCache *mcpprobe.SessionCache, authFailureByOrigin runner.AuthFailureOrigins) ([]tool.Tool, runner.AppToolSources, error) {
+	var apps runner.AppToolSources
 	if len(resolved) == 0 {
-		return nil, nil
+		return nil, apps, nil
 	}
 	ctx := context.Background()
 
@@ -3210,11 +3212,12 @@ func (f *InProcessRunnerFactory) buildSidecarTools(resolved []spiceboxv1alpha1.R
 		// SSRF-guarded client correctly refuses).
 		built, err := runner.ProbeSynthSidecar(ctx, probeURL, rt2, e2ePlainProber, nil, nil, nil, sessionCache)
 		if err != nil {
-			return nil, fmt.Errorf("buildSidecarTools: sidecar %q: %w", rt.Ref, err)
+			return nil, apps, fmt.Errorf("buildSidecarTools: sidecar %q: %w", rt.Ref, err)
 		}
-		out = append(out, built...)
+		out = append(out, built.LLMTools...)
+		apps.AddSidecar(rt, built.AppTools)
 	}
-	return out, nil
+	return out, apps, nil
 }
 
 // partitionHeldTools splits a non-meta tool list into the tools that go into
@@ -3322,7 +3325,7 @@ func (f *InProcessRunnerFactory) newSidecarToolRefresher(sessKey types.Namespace
 			secretExists = true
 		}
 
-		var added []tool.Tool
+		var added, appTools []tool.Tool
 		for _, rt := range sess.Status.ResolvedSidecarToolboxes {
 			if rt.RunMode != agentsession.RunModeSeparatePod {
 				continue
@@ -3352,9 +3355,10 @@ func (f *InProcessRunnerFactory) newSidecarToolRefresher(sessKey types.Namespace
 				return runner.ToolRefreshResult{Added: added}, fmt.Errorf("inprocess sidecar refresh: %w", err)
 			}
 			synthed[rt.Name] = rt.SidecarPodIP
-			added = append(added, built...)
+			added = append(added, built.LLMTools...)
+			appTools = append(appTools, built.AppTools...)
 		}
-		return runner.ToolRefreshResult{Added: added}, nil
+		return runner.ToolRefreshResult{Added: added, AppTools: appTools}, nil
 	}
 }
 

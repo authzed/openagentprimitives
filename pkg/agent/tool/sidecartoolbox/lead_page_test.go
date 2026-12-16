@@ -55,7 +55,7 @@ func TestWidget_LeadPageComesFromTheCR(t *testing.T) {
 				Spec: spiceboxv1alpha1.SidecarToolboxSpec{Name: "dash", Tools: tools, MCPUIWidgets: w},
 			}, live, nil)
 			require.NoError(t, err)
-			return built
+			return built.LLMTools
 		},
 	}
 	cases := []struct {
