@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -47,6 +49,10 @@ type uiResourceDeps struct {
 	Inputs       renderinput.Uploader
 	Status       uiResourceStatusWriter
 	PollInterval time.Duration
+	// Mu, when set, is held while a widget is recorded and offered. A widget's
+	// own refresh does that off the loop goroutine, and AppendActiveWidget reads
+	// the list before writing it.
+	Mu sync.Locker
 }
 
 // uiResourcePollInterval / uiResourceRenderTimeout mirror artifact_prepare's
@@ -125,6 +131,10 @@ func applyUIResource(
 			}
 			r.Content = withWidgetNote(r.Content, note)
 		} else {
+			if deps.Mu != nil {
+				deps.Mu.Lock()
+				defer deps.Mu.Unlock()
+			}
 			if deps.Status != nil {
 				// Origin travels with the ref because the browser has to be
 				// told which server authored this widget, and only the runner
@@ -187,6 +197,74 @@ func withWidgetNote(content, note string) string {
 		return note
 	}
 	return content + "\n\n" + note
+}
+
+// uiDeps returns the loop's widget backend. l.Status is a *StatusPatcher, so it
+// is assigned only when non-nil: a nil one in the interface field would pass
+// applyUIResource's nil check and then panic.
+func (l *Loop) uiDeps() uiResourceDeps {
+	deps := uiResourceDeps{Client: l.Client, Artifacts: l.Artifacts, Inputs: l.RenderInputs, Mu: &l.widgetsMu}
+	if l.Status != nil {
+		deps.Status = l.Status
+	}
+	return deps
+}
+
+func (l *Loop) sessionUID() types.UID {
+	if l.AgentSession == nil {
+		return ""
+	}
+	return l.AgentSession.UID
+}
+
+// saveWidgetRefresh handles a ui:// page returned by an app tool: a widget's
+// refresh button. The new page is saved and takes the widget's place for
+// everyone viewing the session, through the same path as a widget the agent
+// showed. Without this it would be dropped, and only a later agent run could
+// update what other viewers see.
+//
+// It updates and never adds. The page must carry the key of a widget this
+// session already shows, so a viewer's clicks cannot fill the session with
+// widgets or push another one out. Keys cover the server's origin, so it can
+// only be the calling server's own widget.
+//
+// The save runs in the background: the caller already has its answer, and
+// rendering can take longer than a browser waits. One save per key runs at a
+// time; a click during it is dropped, as the page being saved is as new.
+// maxCallsPerMin has already been applied to the call itself.
+func (l *Loop) saveWidgetRefresh(ctx context.Context, origin string, widget *tool.UIResourceSpec) {
+	logger := ctrllog.FromContext(ctx).WithValues("session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "origin", origin)
+	key := widgetKey(ctx, widget)
+	if key == "" || widget.Origin != origin || l.Client == nil {
+		logger.Info("app tool returned a page that does not replace a widget; not saved", "uri", widget.URI)
+		return
+	}
+	if _, busy := l.widgetRefreshes.LoadOrStore(key, struct{}{}); busy {
+		logger.Info("app tool returned a page while an earlier one is being saved; not saved", "uri", widget.URI)
+		return
+	}
+	go func() {
+		defer l.widgetRefreshes.Delete(key)
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Info("saving a refreshed widget panicked", "err", fmt.Sprint(r))
+			}
+		}()
+		var sess spiceboxv1alpha1.AgentSession
+		if err := l.Client.Get(ctx, k8sclient.ObjectKey{Namespace: l.SessionKey.Namespace, Name: l.SessionKey.Name}, &sess); err != nil {
+			logger.Info("saving a refreshed widget: reading the session failed", "err", err.Error())
+			return
+		}
+		if !slices.ContainsFunc(sess.Status.ActiveWidgets, func(w spiceboxv1alpha1.WidgetRef) bool { return w.Key == key }) {
+			logger.Info("app tool returned a page for a widget this session does not show; not saved", "uri", widget.URI)
+			return
+		}
+		// Already escalated: whoever clicked is looking at the page, so no
+		// "open the session view" message is posted to the channel.
+		escalated := true
+		applyUIResource(ctx, l.uiDeps(), l.EchoPublish, l.EnvelopeSigner, l.SessionKey.Namespace, l.SessionKey.Name,
+			l.sessionUID(), &escalated, tool.Result{UIResource: widget})
+	}()
 }
 
 // persistWidget creates an ArtifactRender{Kind:"mcpui"} CR for widget, polls

@@ -192,6 +192,12 @@ type Loop struct {
 	// map, never edits it, and readers go through appToolRegistry.
 	toolsMu sync.RWMutex
 
+	// widgetsMu serializes recording a widget in status.activeWidgets between
+	// the loop goroutine and saveWidgetRefresh. widgetRefreshes holds the key of
+	// each refresh being saved.
+	widgetsMu       sync.Mutex
+	widgetRefreshes sync.Map
+
 	// PublishTurnActivity, when non-nil, publishes a planless KindTurnActivity
 	// envelope at active⇄paused transitions so channelsd's silence watchdog can
 	// arm or tear its indicator down without inferring from status polling.

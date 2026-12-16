@@ -78,6 +78,11 @@ current widgets. That is how a page learns of a replacement made before its
 socket opened or while it was down. The handler subscribes before it reads them,
 so nothing falls in between.
 
+A refresh button works the same way. When a widget calls one of its own
+read-only tools and the result is a `ui://` page with this flag, that page
+replaces the widget for everyone viewing the session. It only updates a widget
+already shown, and `mcpUiAppTools.maxCallsPerMin` limits the calls.
+
 ## A widget can ask for the height it needs
 
 A widget frame is 480px tall until the widget reports its content height with

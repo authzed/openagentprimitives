@@ -535,6 +535,11 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 		res, oc := l.executeToolContained(callCtx, sess, t, toolName, envArgs, operationID, appToolAutoJustification,
 			containParams{requester: subj, subjects: []string{subj.String()}, proxyExec: true, uiDataBinding: s.dataBinding})
 		resp := appToolResponseFor(res, oc)
+		// Only for a call from a widget: a data binding and an agent-UI action
+		// have no widget to update.
+		if res.UIResource != nil && req.WidgetOrigin != "" && oc.Phase == containRanOK && !res.IsError {
+			l.saveWidgetRefresh(ctx, req.WidgetOrigin, res.UIResource)
+		}
 		s.uiAction.settle(ctx, resp)
 		return resp
 	}

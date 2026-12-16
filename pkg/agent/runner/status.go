@@ -894,10 +894,9 @@ func (s *StatusPatcher) ClearParentPending(ctx context.Context) error {
 //
 // Computing the capped list needs the current value, so this does one plain Get
 // before the patch, NOT wrapped in mutate's optimistic-lock retry loop. Safe
-// because status.activeWidgets is runner-owned and applyUIResource calls this
-// only from the single per-tool-result loop goroutine (the single-writer
-// invariant documented on Loop.uiEscalated), so nothing races the read against
-// the patch.
+// because status.activeWidgets is runner-owned and applyUIResource, the only
+// caller, holds Loop.widgetsMu across it, so nothing races the read against the
+// patch.
 func (s *StatusPatcher) AppendActiveWidget(ctx context.Context, ref spiceboxv1alpha1.WidgetRef) error {
 	if s.local {
 		return nil
