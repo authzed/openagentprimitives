@@ -3,15 +3,22 @@ package httpsrv_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/httpclient"
@@ -75,6 +82,7 @@ func TestRenderInput_Refusals(t *testing.T) {
 		{name: "encoded slash smuggling another key: 401", path: "/render-input/ns1/sess/a%2fb", token: "mine", body: "x", want: http.StatusUnauthorized},
 		{name: "a name no render can have: 400", path: "/render-input/ns1/sess/Not_A_Name", token: "mine", body: "x", want: http.StatusBadRequest},
 		{name: "empty body: 400", path: "/render-input/ns1/sess/ar-1", token: "mine", want: http.StatusBadRequest},
+		{name: "empty body with no declared length: 400", path: "/render-input/ns1/sess/ar-1", token: "mine", chunked: true, want: http.StatusBadRequest},
 		{name: "GET: 405", method: http.MethodGet, path: "/render-input/ns1/sess/ar-1", token: "mine", want: http.StatusMethodNotAllowed},
 		{name: "one byte over the limit: 413", path: "/render-input/ns1/sess/ar-1", token: "mine", body: big, want: http.StatusRequestEntityTooLarge},
 		{name: "over the limit with no declared length: 413", path: "/render-input/ns1/sess/ar-1", token: "mine", body: big, chunked: true, want: http.StatusRequestEntityTooLarge},
@@ -92,6 +100,9 @@ func TestRenderInput_Refusals(t *testing.T) {
 			}
 			req, err := http.NewRequest(method, srv.URL+tc.path, body)
 			require.NoError(t, err)
+			if tc.chunked {
+				req.ContentLength = -1 // else the client notices an empty body and declares it
+			}
 			if tc.token != "" {
 				req.Header.Set("Authorization", "Bearer "+tc.token)
 			}
@@ -102,6 +113,76 @@ func TestRenderInput_Refusals(t *testing.T) {
 			assert.Zero(t, storeItemCount(t, store), "a refused upload must leave nothing behind, not even a partial object")
 		})
 	}
+}
+
+// uploadStatus posts one small upload as session sess and returns the status.
+func uploadStatus(t *testing.T, srv *httptest.Server, token, sess, render string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/render-input/ns1/"+sess+"/"+render, strings.NewReader("x"))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// The store is shared by every session, so one session may not fill it with
+// uploads nothing uses. Uploads its renders do use are not held against it.
+func TestRenderInput_LimitsUploadsNoRenderUses(t *testing.T) {
+	const limit = 16
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+	ctx := context.Background()
+	store := blobstore.NewMem()
+	k8s := fake.NewClientBuilder().WithScheme(scheme).Build()
+	reg := tokens.NewRegistry()
+	reg.Set(memory.NamespacedName{Namespace: "ns1", Name: "sess"}, "mine", "")
+	reg.Set(memory.NamespacedName{Namespace: "ns1", Name: "other"}, "theirs", "")
+	srv := httptest.NewServer(httpsrv.NewHandler(memory.NewLocal(memoryinmem.NewBackend()), reg, httpsrv.WithArtifact(k8s, store)))
+	t.Cleanup(srv.Close)
+
+	// A session that has rendered well past the limit, as a long one does.
+	for i := range 2 * limit {
+		name := fmt.Sprintf("ar-used-%d", i)
+		ref, err := store.Put(ctx, artifactstore.RenderInputKey("ns1", "sess", name), strings.NewReader("x"))
+		require.NoError(t, err)
+		require.NoError(t, k8s.Create(ctx, &spiceboxv1alpha1.ArtifactRender{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: name},
+			Spec:       spiceboxv1alpha1.ArtifactRenderSpec{PayloadRef: string(ref)},
+		}))
+	}
+
+	// More than the limit at once: each must see the ones beside it.
+	var stored atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 3 * limit {
+		wg.Go(func() {
+			switch code := uploadStatus(t, srv, "mine", "sess", fmt.Sprintf("ar-%d", i)); code {
+			case http.StatusOK:
+				stored.Add(1)
+			case http.StatusTooManyRequests:
+			default:
+				t.Errorf("unexpected status %d", code)
+			}
+		})
+	}
+	wg.Wait()
+	assert.LessOrEqual(t, int(stored.Load()), limit)
+	assert.Equal(t, 2*limit+int(stored.Load()), storeItemCount(t, store), "a refused upload stores nothing")
+
+	// One at a time, the session gets exactly the limit.
+	last := ""
+	for i := 0; int(stored.Load()) < limit; i++ {
+		last = fmt.Sprintf("ar-more-%d", i)
+		require.Equal(t, http.StatusOK, uploadStatus(t, srv, "mine", "sess", last))
+		stored.Add(1)
+	}
+	assert.Equal(t, http.StatusTooManyRequests, uploadStatus(t, srv, "mine", "sess", "ar-over"))
+	if last != "" {
+		assert.Equal(t, http.StatusOK, uploadStatus(t, srv, "mine", "sess", last), "a retry replaces its own upload, so it is never over")
+	}
+	assert.Equal(t, http.StatusOK, uploadStatus(t, srv, "theirs", "other", "ar-1"), "another session is unaffected")
 }
 
 // Right after an operator restart a live session's token may not be registered

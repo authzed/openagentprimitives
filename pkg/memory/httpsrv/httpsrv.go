@@ -376,6 +376,8 @@ type handler struct {
 	// Optional, set by WithArtifact: enables /artifact/{ns}/{sess}/{render}/output.
 	k8sClient     client.Client
 	artifactStore artifactstore.Store
+	// renderUploads counts each session's /render-input uploads in progress.
+	renderUploads uploadCounter
 
 	deleter     EntryDeleter
 	reindexer   EntryReindexer

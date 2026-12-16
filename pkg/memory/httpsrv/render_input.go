@@ -1,20 +1,36 @@
 package httpsrv
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/dustin/go-humanize"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/tokens"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 )
+
+// maxUnclaimedRenderInputs is how many uploads one session may hold that no
+// ArtifactRender names yet. A runner creates the render right after its upload,
+// so an honest one holds about as many as it has tool calls in flight. Without a
+// limit, a compromised one could fill the store, which every session shares,
+// faster than the hourly sweep empties it. Uploads a render names are not
+// counted: a long session may keep many, and they are deleted with their render.
+const maxUnclaimedRenderInputs = 16
 
 // renderInputResponse is the body of a successful /render-input upload.
 type renderInputResponse struct {
@@ -43,8 +59,8 @@ type renderInputResponse struct {
 //
 // Statuses: 401 for a bearer that does not own {ns}/{sess}; 503 while the token
 // registry is still warming after an operator restart; 405 non-POST; 400
-// malformed path or empty body; 413 over channelassets.MaxArtifactBytes; 500
-// store write failure.
+// malformed path or empty body; 413 over channelassets.MaxArtifactBytes; 429 over
+// maxUnclaimedRenderInputs; 500 store or API server failure.
 func (h *handler) serveRenderInput(w http.ResponseWriter, r *http.Request) {
 	// A path that does not split yields no session, which no token owns, so a
 	// malformed path is refused as unauthorized before it is called malformed.
@@ -79,14 +95,32 @@ func (h *handler) serveRenderInput(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, tooLarge, http.StatusRequestEntityTooLarge)
 		return
 	}
-	if r.ContentLength == 0 {
+	defer r.Body.Close()
+	body := bufio.NewReader(http.MaxBytesReader(w, r.Body, channelassets.MaxArtifactBytes))
+	// Looked at rather than read off Content-Length, which a chunked request
+	// does not carry. Any other error comes back from Put below.
+	if _, err := body.Peek(1); errors.Is(err, io.EOF) {
 		http.Error(w, "empty body", http.StatusBadRequest)
 		return
 	}
 
-	defer r.Body.Close()
-	ref, err := h.artifactStore.Put(r.Context(), artifactstore.RenderInputKey(ns, sess, render),
-		http.MaxBytesReader(w, r.Body, channelassets.MaxArtifactBytes))
+	key := artifactstore.RenderInputKey(ns, sess, render)
+	inFlight, done := h.renderUploads.begin(ns + "/" + sess)
+	defer done()
+	full, err := h.renderInputsFull(r.Context(), ns, sess, key, inFlight)
+	if err != nil {
+		logger.Info("render-input: counting the session's uploads failed", "err", err.Error())
+		http.Error(w, "counting the session's uploads failed", http.StatusInternalServerError)
+		return
+	}
+	if full {
+		logger.Info("render-input: refused an upload from a session with too many that no render uses", "limit", maxUnclaimedRenderInputs)
+		http.Error(w, fmt.Sprintf("this session already has %d uploads that no render uses; they are cleared within two hours", maxUnclaimedRenderInputs),
+			http.StatusTooManyRequests)
+		return
+	}
+
+	ref, err := h.artifactStore.Put(r.Context(), key, body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -104,8 +138,91 @@ func (h *handler) serveRenderInput(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// parseRenderInputPath splits /render-input/{ns}/{sess}/{render}. ok is false
-// unless there are exactly three non-empty segments, and then all are empty.
+// renderInputsFull reports whether storing key would take the session over
+// maxUnclaimedRenderInputs. inFlight counts this upload and those running beside
+// it, whose objects the listing may not show yet. Replacing an object is not
+// adding one, so key itself is not counted.
+func (h *handler) renderInputsFull(ctx context.Context, ns, sess, key string, inFlight int) (bool, error) {
+	var others []artifactstore.Item
+	opts := artifactstore.ListOpts{Prefix: artifactstore.RenderInputKey(ns, sess, "")}
+	for {
+		items, next, err := h.artifactStore.List(ctx, opts)
+		if err != nil {
+			return false, fmt.Errorf("list the session's render inputs: %w", err)
+		}
+		for _, it := range items {
+			if it.Key != key {
+				others = append(others, it)
+			}
+		}
+		if next == "" {
+			break
+		}
+		opts.Continue = next
+	}
+
+	unclaimed := inFlight
+	for i, it := range others {
+		// Few enough that it no longer matters which are claimed.
+		if unclaimed+len(others)-i <= maxUnclaimedRenderInputs {
+			return false, nil
+		}
+		claimed, err := h.renderInputClaimed(ctx, ns, it)
+		if err != nil {
+			return false, err
+		}
+		if !claimed {
+			unclaimed++
+		}
+	}
+	return unclaimed > maxUnclaimedRenderInputs, nil
+}
+
+// renderInputClaimed reports whether the render an upload was stored for exists
+// and names it.
+func (h *handler) renderInputClaimed(ctx context.Context, ns string, it artifactstore.Item) (bool, error) {
+	_, _, render, ok := artifactstore.ParseRenderInputKey(it.Key)
+	if !ok || h.k8sClient == nil {
+		return false, nil
+	}
+	var cr spiceboxv1alpha1.ArtifactRender
+	if err := h.k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: render}, &cr); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read ArtifactRender %s/%s: %w", ns, render, err)
+	}
+	return cr.Spec.PayloadRef == string(it.Ref), nil
+}
+
+// uploadCounter counts the uploads each session has running, so that many sent
+// at once cannot all pass a limit none of them has reached yet. One operator
+// replica serves this route, so a count in memory is the whole count.
+type uploadCounter struct {
+	mu      sync.Mutex
+	running map[string]int
+}
+
+// begin counts one upload for session and returns the count including it. The
+// caller must call done once the upload has been stored or refused.
+func (c *uploadCounter) begin(session string) (running int, done func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.running == nil {
+		c.running = map[string]int{}
+	}
+	c.running[session]++
+	return c.running[session], func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.running[session]--; c.running[session] == 0 {
+			delete(c.running, session)
+		}
+	}
+}
+
+// parseRenderInputPath splits /render-input/{ns}/{sess}/{render}. ok is false,
+// and every part empty, unless there are exactly three non-empty segments.
 func parseRenderInputPath(path string) (ns, sess, render string, ok bool) {
 	parts := strings.Split(strings.TrimPrefix(path, "/render-input/"), "/")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
