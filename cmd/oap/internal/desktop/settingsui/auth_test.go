@@ -16,6 +16,13 @@ import (
 
 func startTestServer(t *testing.T, deps Deps) *Server {
 	t.Helper()
+	return startTestServerWith(t, deps, nil)
+}
+
+// startTestServerWith is startTestServer with a hook to set exported fields
+// (such as Accounts) between New and Start, as the desktop app does.
+func startTestServerWith(t *testing.T, deps Deps, configure func(*Server)) *Server {
+	t.Helper()
 	if deps.SupportDir == "" {
 		deps.SupportDir = t.TempDir()
 	}
@@ -34,6 +41,9 @@ func startTestServer(t *testing.T, deps Deps) *Server {
 	}
 	s, err := New(deps)
 	require.NoError(t, err)
+	if configure != nil {
+		configure(s)
+	}
 	require.NoError(t, s.Start(0))
 	t.Cleanup(func() { _ = s.Close() })
 	return s

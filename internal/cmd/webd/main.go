@@ -36,6 +36,7 @@ import (
 	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/agentcaps"
+	"github.com/authzed/openagentprimitives/pkg/agent/llm/models"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/spicedb"
@@ -1912,6 +1913,17 @@ func (d *artifactViewDeps) ActiveWidgets(ctx context.Context, ns, sess string) (
 		out = append(out, sessionview.WidgetRef{ArtifactID: w.ArtifactID, Tool: w.Tool, RendererKind: w.RendererKind})
 	}
 	return out, nil
+}
+
+// UsesChatGPTPlan implements sessionview.Deps: whether the session's resolved
+// model is served from the user's ChatGPT plan.
+func (d *artifactViewDeps) UsesChatGPTPlan(ctx context.Context, ns, sess string) (bool, error) {
+	var cur spiceboxv1alpha1.AgentSession
+	if err := d.K8s().Get(ctx, client.ObjectKey{Namespace: ns, Name: sess}, &cur); err != nil {
+		return false, err
+	}
+	es := cur.Status.EffectiveSettings
+	return es != nil && models.UsesChatGPTPlan(es.Model.Provider), nil
 }
 
 // WidgetOriginOf implements interact.Deps: reads the MCPServer origin the

@@ -62,7 +62,7 @@ and the resolved snapshot is stamped onto AgentClass/AgentSession status.
 | `spec.defaults.model.apiKey.name` \* | `string` | Name is the Secret's name, in the referring object's own namespace. |
 | `spec.defaults.model.fromCatalog` | `string` | FromCatalog lets a tier default to a catalog entry by name (alternative to inline Provider/Name). |
 | `spec.defaults.model.name` \* | `string` | Name is the provider's model identifier. |
-| `spec.defaults.model.provider` \* | `string` | Provider is the LLM provider serving this model. _(enum: anthropic \| openai \| openrouter \| test)_ |
+| `spec.defaults.model.provider` \* | `string` | Provider is the LLM provider serving this model. _(enum: anthropic \| openai \| openrouter \| chatgpt \| test)_ |
 | `spec.defaults.reportSessionCost` | `boolean` | ReportSessionCost toggles the end-of-session cost estimate (a closing channel message + status.estimatedCost). Optional, on by default: nil at every tier ⇒ on. A lower tier's explicit value wins (namespace over cluster). A behavioral default, so it lives in Defaults, not Limits. |
 | `spec.defaults.sandbox` | `object` | Sandbox is the default sandbox backend for agents in scope. A lower tier that names its own backend overrides this; a bundle that names none inherits it. |
 | `spec.defaults.sandbox.config` | `object (free-form)` | Config is passed through to the backend verbatim. Opaque to AP: each kind parses its own. Unset for the built-in pod backend, which takes all of its configuration from the pod-vocabulary fields above. |
@@ -150,7 +150,7 @@ and the resolved snapshot is stamped onto AgentClass/AgentSession status.
 | `spec.modelCatalog[].inputPerMTok` | `number` | InputPerMTok / OutputPerMTok are best-effort USD list prices per million input / output tokens, surfaced by the admin dashboard's cost estimator (labelled "estimated"). Optional; unset ⇒ no catalog price for this model and the dashboard shows "est. (no price)". _(min 0)_ |
 | `spec.modelCatalog[].name` \* | `string` | Name is the model identifier, e.g. "claude-opus-4-8". |
 | `spec.modelCatalog[].outputPerMTok` | `number` | OutputPerMTok is the output half of the same best-effort list price. _(min 0)_ |
-| `spec.modelCatalog[].provider` | `string` | Provider is the LLM provider serving this model. _(enum: anthropic \| openai \| openrouter \| test)_ |
+| `spec.modelCatalog[].provider` | `string` | Provider is the LLM provider serving this model. _(enum: anthropic \| openai \| openrouter \| chatgpt \| test)_ |
 | `spec.modelCatalog[].routing` | `object` | Routing configures OpenRouter dynamic model selection (auto/fallback/provider routing). Only consulted when Provider == "openrouter". Optional. |
 | `spec.modelCatalog[].routing.allowFallbacks` | `boolean` |  |
 | `spec.modelCatalog[].routing.allowedModels` | `[]string` | Auto-router hints — apply when the model is "openrouter/auto". |

@@ -209,3 +209,22 @@ func ProviderFor(id string) (string, bool) {
 	}
 	return found, found != ""
 }
+
+// ProviderFamily identifies the upstream model catalog for an authentication route.
+func ProviderFamily(provider string) string {
+	families := map[string]string{"chatgpt": "openai"}
+	if family, ok := families[provider]; ok {
+		return family
+	}
+	return provider
+}
+
+// chatGPTPlanProviders are the providers whose requests are served from the
+// signed-in user's ChatGPT plan rather than an API key's billing, so every
+// surface that sends to them must say so (OpenAI's Sign in with ChatGPT UI
+// guidelines: https://developers.openai.com/siwc/ui-ux-guidelines).
+var chatGPTPlanProviders = map[string]bool{"chatgpt": true}
+
+// UsesChatGPTPlan reports whether a session on provider spends the user's
+// ChatGPT plan. Surfaces read this rather than comparing provider names.
+func UsesChatGPTPlan(provider string) bool { return chatGPTPlanProviders[provider] }

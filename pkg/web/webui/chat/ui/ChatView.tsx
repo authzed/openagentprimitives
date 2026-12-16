@@ -40,6 +40,7 @@ import { useSessionSignals } from "./sessionSignals";
 import { ConnectionIndicator } from "./ConnectionIndicator";
 import { MessageList } from "./MessageList";
 import { ChatInput } from "./ChatInput";
+import { PlanUsageIndicator } from "./PlanUsageIndicator";
 import { failureText, sessionPath } from "./sessionMessage";
 import { useInteractionDecision } from "./useInteractionDecision";
 import { interactionRejectionText } from "./interactionText";
@@ -210,6 +211,9 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
   // envelopes are never sent here and this surface must speak for itself.
   // Without it the transcript simply stops and the person sits looking at it.
   const [notices, setNotices] = useState<SessionNotice[]>([]);
+  // chatgptPlan mirrors the session detail's flag: this session's requests use
+  // the viewer's ChatGPT plan, so the composer says so (PlanUsageIndicator).
+  const [chatgptPlan, setChatgptPlan] = useState(false);
   // The shell's startup line (SessionShell, over the same session socket) says
   // the pre-start blocker in its own words while signals.startup is set; while
   // it is showing, the matching sessionnotice cards yield rather than repeat
@@ -411,6 +415,7 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
       // would otherwise have cleared, so the UI doesn't hang on "working".
       if (detail.phase !== "Running") resetLiveTurn();
       setNotices(detail.notices ?? []);
+      setChatgptPlan(detail.chatgptPlan === true);
     } catch (err) {
       // The live socket is still attached, so a later frame or a manual reload
       // will reconcile — but the attempt failing is never silent.
@@ -434,6 +439,7 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
     // old session can tell (stillOpen) that its result is no longer wanted.
     openRef.current = `${ns}/${name}`;
     setLines([]);
+    setChatgptPlan(false);
     interactionOutcomes.current.clear();
     setEndedLive(false);
     resetLiveTurn();
@@ -449,7 +455,10 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
             const d = await fetch(`${sessionPath(ns, name)}/detail`);
             if (cancelled || !d.ok) return;
             const detail = (await d.json()) as SessionDetail;
-            if (!cancelled) setNotices(detail.notices ?? []);
+            if (!cancelled) {
+              setNotices(detail.notices ?? []);
+              setChatgptPlan(detail.chatgptPlan === true);
+            }
           } catch (err) {
             console.error("chat: load session detail errored", { ns, name, err });
           }
@@ -1027,6 +1036,7 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
             ))}
           </div>
         )}
+        {chatgptPlan && !ended && <PlanUsageIndicator />}
         <ChatInput disabled={ended} placeholder={placeholder} onSend={handleSend} />
       </div>
     </TooltipProvider>

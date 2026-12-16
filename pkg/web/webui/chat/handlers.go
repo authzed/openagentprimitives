@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/llm/models"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
@@ -74,6 +75,11 @@ type sessionDetail struct {
 	// Phase is the AgentSession's lifecycle phase; empty before first status.
 	Phase string `json:"phase"`
 
+	// ChatGPTPlan is true when this session's model is served from the
+	// signed-in user's ChatGPT plan; the composer then shows the "Using
+	// ChatGPT plan" indicator OpenAI's guidelines require.
+	ChatGPTPlan bool `json:"chatgptPlan"`
+
 	// Notices are the user-facing statements this session's status implies —
 	// "starting up", "waiting for capacity", "paused, retry to continue".
 	//
@@ -127,6 +133,7 @@ func sessionDetailHandler(d Deps, reg *Registry) http.Handler {
 			Notices:    sessionnotice.Derive(&sess),
 		}
 		fillModelAndBudget(r.Context(), d, &sess, &detail)
+		detail.ChatGPTPlan = models.UsesChatGPTPlan(detail.Model.Provider)
 		writeJSON(d.Logger(), w, http.StatusOK, detail)
 	})
 }

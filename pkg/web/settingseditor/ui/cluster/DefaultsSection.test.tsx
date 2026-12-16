@@ -171,4 +171,12 @@ describe("DefaultsSection", () => {
       expect.objectContaining({ defaults: expect.objectContaining({ sandbox: expect.objectContaining({ kind: "pod" }) }) }),
     );
   });
+
+  // OAP Desktop writes a "chatgpt" default for a ChatGPT-plan install; the
+  // editor must show it rather than a blank provider a save would overwrite.
+  it("shows a chatgpt provider the desktop wrote, instead of a blank select", () => {
+    const spec: SettingsSpec = { ...fixtureSpec, defaults: { ...fixtureSpec.defaults, model: { provider: "chatgpt", name: "account-model" } } };
+    render(<DefaultsSection spec={spec} onChange={vi.fn()} />);
+    expect(screen.getByLabelText(/^provider$/i)).toHaveTextContent("chatgpt");
+  });
 });

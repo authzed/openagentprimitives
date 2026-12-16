@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -83,4 +84,45 @@ func TestMaterializeCatalogToken(t *testing.T) {
 			Key:       "token",
 		})
 	assert.Error(t, err, "key present but empty value must error, not silently return empty")
+}
+
+// TestResolveCatalogToken covers a catalog token that goes empty or missing
+// after sessions were started from it (an OAuth account signed out, or its
+// refresh failed past expiry). A session not yet minted must still fail —
+// there is nothing to run it with — but one whose per-session Secret already
+// exists must keep reconciling, since the central value is no longer read.
+func TestResolveCatalogToken(t *testing.T) {
+	src := &spiceboxv1alpha1.NamespacedSecretKeyRef{Namespace: "agentprimitives-system", Name: "model-chatgpt-abc", Key: "token"}
+	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "s1"}}
+	central := func(v string) client.Object {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: src.Namespace, Name: src.Name}, Data: map[string][]byte{"token": []byte(v)}}
+	}
+	perSession := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: MemoryTokenSecretName(sess)}, Data: map[string][]byte{"llm-api-key": []byte("old")}}
+
+	cases := []struct {
+		name    string
+		objs    []client.Object
+		want    string
+		wantErr bool
+	}{
+		{name: "central token present: returned", objs: []client.Object{central("live")}, want: "live"},
+		{name: "central token empty, session not minted: error", objs: []client.Object{central("")}, wantErr: true},
+		{name: "central Secret missing, session not minted: error", wantErr: true},
+		{name: "central token empty, session already minted: no error, nothing to write", objs: []client.Object{central(""), perSession}},
+		{name: "central Secret missing, session already minted: no error, nothing to write", objs: []client.Object{perSession}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			r := &Reconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.objs...).Build()}
+			got, err := r.resolveCatalogToken(context.Background(), sess, src)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

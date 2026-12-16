@@ -450,6 +450,18 @@ func BuildRunnerRBAC(
 			Verbs:         []string{"get"},
 		})
 	}
+	// A catalog-sourced session's model token lives in the operator-owned
+	// per-session Secret (the reconciler repoints Model.APIKey at it), and an
+	// OAuth-backed one is rotated in place there. The runner mounts that key by
+	// SubPath, which the kubelet never refreshes, so it re-reads the key through
+	// the API. That Secret is already mounted whole into the runner, so the
+	// rule exposes nothing new. A bring-your-own Model.APIKey names a user
+	// Secret that may hold other keys the pod deliberately mounts only one of,
+	// so it gets no rule.
+	if es := s.Status.EffectiveSettings; es != nil && es.ModelTokenSource != nil && es.Model.APIKey.Name != "" {
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{s.Status.EffectiveSettings.Model.APIKey.Name}, Verbs: []string{"get"}})
+	}
+
 	rb := &rbacv1.RoleBinding{
 		TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -485,6 +497,10 @@ func BuildRunnerRBAC(
 	}
 	if llmAPIKey != "" {
 		sec.Data[agentSessionSecretLLMAPIKey] = []byte(llmAPIKey)
+		if s.Status.EffectiveSettings != nil && s.Status.EffectiveSettings.ModelTokenSource != nil {
+			src := s.Status.EffectiveSettings.ModelTokenSource
+			sec.Annotations = map[string]string{spiceboxv1alpha1.ModelTokenSourceAnnotation: src.Namespace + "/" + src.Name + "/" + src.Key}
+		}
 	}
 	// Per-session ClusterRoleBinding granting this session's runner SA
 	// read access to the cluster-scoped spiceboxtoolspecs CRD via the

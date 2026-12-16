@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/accountui"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/setupui"
 )
 
@@ -527,4 +528,82 @@ func TestServer_InstallingWrongMethod(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
+}
+
+// TestServer_ChatGPTPlanUX pins the copy and assets OpenAI's Sign in with
+// ChatGPT guidelines require on the setup page
+// (https://developers.openai.com/siwc/ui-ux-guidelines,
+// https://developers.openai.com/siwc/website): the branded button with the
+// tracking attribute and the approved logo, the "Using ChatGPT plan"
+// indicator with its "Manage usage" link, and the first-sign-in welcome.
+func TestServer_ChatGPTPlanUX(t *testing.T) {
+	_, base := startServer(t, setupui.NewTimeline(nil), nil)
+
+	resp, err := http.Get(base + "/")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	html := string(body)
+
+	button := regexp.MustCompile(`(?s)<button[^>]*id="account-login"[^>]*>.*?</button>`).FindString(html)
+	require.NotEmpty(t, button)
+	assert.Contains(t, button, "data-oai-siwc-button")
+	assert.Contains(t, button, `src="/chatgpt-logo-black.svg"`)
+	assert.Contains(t, button, "Continue with ChatGPT")
+
+	assert.Contains(t, html, `Using ChatGPT plan<a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">Manage usage</a>`)
+	assert.Contains(t, html, "You’re using your ChatGPT plan")
+	assert.Contains(t, html, "Eligible usage in this app uses your ChatGPT plan. Manage usage in your ChatGPT settings.")
+	assert.Contains(t, html, `id="plan-welcome-ack" class="primary">Got it</button>`)
+	assert.Contains(t, html, "/accounts/acknowledge-plan")
+
+	logo, err := http.Get(base + "/chatgpt-logo-black.svg")
+	require.NoError(t, err)
+	defer logo.Body.Close()
+	assert.Equal(t, http.StatusOK, logo.StatusCode)
+	assert.Equal(t, "image/svg+xml", logo.Header.Get("Content-Type"))
+	svg, err := io.ReadAll(logo.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(svg), "<svg")
+}
+
+// TestServer_StartWithAccounts_RegistersEveryAccountRoute is the setup-page
+// half of the settings server's test of the same name: with the account
+// handler attached, Start must register without a ServeMux conflict panic and
+// every accountui route must reach the handler, while "/" still serves the
+// page.
+func TestServer_StartWithAccounts_RegistersEveryAccountRoute(t *testing.T) {
+	var reached []string
+	srv := setupui.New(setupui.NewTimeline(nil), nil)
+	srv.Accounts = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = append(reached, r.Method+" "+r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	require.NotPanics(t, func() { require.NoError(t, srv.Start(0)) })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	for _, route := range accountui.Routes {
+		t.Run(route+": reaches the account handler", func(t *testing.T) {
+			method, path, ok := strings.Cut(route, " ")
+			require.True(t, ok)
+			reached = nil
+			req, err := http.NewRequest(method, srv.URL()+path, strings.NewReader("{}"))
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+			assert.Equal(t, []string{route}, reached)
+		})
+	}
+
+	resp, err := http.Get(srv.URL() + "/")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "the page itself still serves")
 }

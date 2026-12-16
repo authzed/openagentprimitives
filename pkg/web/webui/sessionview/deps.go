@@ -49,6 +49,12 @@ type Deps interface {
 	// silently showing none forever.
 	ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error)
 
+	// UsesChatGPTPlan reports whether the session's requests are served from
+	// the signed-in user's ChatGPT plan, so the composer shows OpenAI's
+	// required "Using ChatGPT plan" indicator. A Get failure is returned; the
+	// page logs it and shows no indicator.
+	UsesChatGPTPlan(ctx context.Context, ns, sess string) (bool, error)
+
 	// SignWidgetToken mints the content-capability token gating /mcpui-content
 	// + /mcpui-host for one widget artifact (Kind=widget). Distinct from
 	// artifactview.Deps.SignContentToken's Kind, so a token minted for one

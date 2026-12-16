@@ -164,7 +164,7 @@ session closed rather than starting it degraded.
 | `spec.model.apiKey.name` \* | `string` | Name is the Secret's name, in the referring object's own namespace. |
 | `spec.model.fromCatalog` | `string` | FromCatalog references a model catalog entry by name. Mutually exclusive with an inline Provider/Name. When set, Provider and the token come from the catalog entry. |
 | `spec.model.name` | `string` |  |
-| `spec.model.provider` | `string` | _(enum: anthropic \| openai \| openrouter \| test)_ |
+| `spec.model.provider` | `string` | _(enum: anthropic \| openai \| openrouter \| chatgpt \| test)_ |
 | `spec.model.routingMetadata` | `object` | RoutingMetadata refines dynamic model selection for this agent. Merged over the resolved catalog entry's routing with narrowing-only semantics: an AgentClass may constrain, never loosen, admin policy. Inert unless the resolved model performs dynamic selection (Provider == "openrouter"). |
 | `spec.model.routingMetadata.allowFallbacks` | `boolean` |  |
 | `spec.model.routingMetadata.allowedModels` | `[]string` | Auto-router hints — apply when the model is "openrouter/auto". |
@@ -317,7 +317,7 @@ Status is controller-owned (observed state).
 | `status.effectiveSettings.model.apiKey.name` \* | `string` | Name is the Secret's name, in the referring object's own namespace. |
 | `status.effectiveSettings.model.fromCatalog` | `string` | FromCatalog references a model catalog entry by name. Mutually exclusive with an inline Provider/Name. When set, Provider and the token come from the catalog entry. |
 | `status.effectiveSettings.model.name` | `string` |  |
-| `status.effectiveSettings.model.provider` | `string` | _(enum: anthropic \| openai \| openrouter \| test)_ |
+| `status.effectiveSettings.model.provider` | `string` | _(enum: anthropic \| openai \| openrouter \| chatgpt \| test)_ |
 | `status.effectiveSettings.model.routingMetadata` | `object` | RoutingMetadata refines dynamic model selection for this agent. Merged over the resolved catalog entry's routing with narrowing-only semantics: an AgentClass may constrain, never loosen, admin policy. Inert unless the resolved model performs dynamic selection (Provider == "openrouter"). |
 | `status.effectiveSettings.model.routingMetadata.allowFallbacks` | `boolean` |  |
 | `status.effectiveSettings.model.routingMetadata.allowedModels` | `[]string` | Auto-router hints — apply when the model is "openrouter/auto". |

@@ -8,6 +8,7 @@ import { useLiveSocket } from "./useLiveSocket";
 import { useHostBridge } from "./useHostBridge";
 import { StatusBar } from "./StatusBar";
 import { ThreadLink } from "./ThreadLink";
+import { useChatGPTPlan } from "../../chat/ui/PlanUsageIndicator";
 import { ConnectionIndicator } from "./ConnectionIndicator";
 import { RevisionList } from "./RevisionList";
 import { ChatPanel } from "./ChatPanel";
@@ -49,6 +50,9 @@ function reauthReload(pendingRev?: string): boolean {
 
 export function ArtifactView(props: ArtifactViewProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  // Only a page that composes into the session needs the ChatGPT plan
+  // disclosure, and only it has the standing the detail read requires.
+  const chatgptPlan = useChatGPTPlan(props.ns, props.name, props.interactions.includes("user_message"));
   const showRevision = useHostBridge(iframeRef, props.sandboxOrigin);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -333,7 +337,7 @@ export function ArtifactView(props: ArtifactViewProps) {
           </div>
           {props.interactions.length > 0 && (
             <div className="w-[320px] shrink-0 h-full">
-              <ChatPanel messages={messages} canCompose={props.interactions.includes("user_message")} onSend={onSend} />
+              <ChatPanel messages={messages} canCompose={props.interactions.includes("user_message")} chatgptPlan={chatgptPlan} onSend={onSend} />
             </div>
           )}
         </div>

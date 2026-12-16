@@ -57,6 +57,9 @@ export interface SessionDetail {
   // healthy. See SessionNotice for why they ride on detail rather than arriving
   // as channel envelopes.
   notices?: SessionNotice[];
+  // chatgptPlan is true when the session's requests use the signed-in user's
+  // ChatGPT plan; the composer then shows the "Using ChatGPT plan" indicator.
+  chatgptPlan?: boolean;
 }
 
 // TimelineItem is one ordered entry of a replayed conversation from

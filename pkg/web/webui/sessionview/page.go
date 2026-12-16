@@ -29,6 +29,10 @@ type sessionViewProps struct {
 	// ActiveWidgets are the widgets persisted BEFORE this page loaded; ones
 	// offered after arrive live over the socket (live.go).
 	ActiveWidgets []widgetProp `json:"activeWidgets"`
+	// ChatGPTPlan is true when the session's requests use the viewer's ChatGPT
+	// plan; the composer then shows the "Using ChatGPT plan" indicator
+	// (https://developers.openai.com/siwc/ui-ux-guidelines).
+	ChatGPTPlan bool `json:"chatgptPlan,omitempty"`
 }
 
 // shellBuild is the Page.Build for /session-view/{ns}/{name}. It runs after
@@ -59,6 +63,7 @@ func shellBuild(d Deps) func(context.Context, *http.Request) (any, webui.PageMet
 			Name:          name,
 			SandboxOrigin: sandboxOrigin(d),
 			ActiveWidgets: activeWidgetProps(ctx, d, ns, name),
+			ChatGPTPlan:   chatGPTPlan(ctx, d, ns, name),
 		}, webui.PageMeta{Title: "Session view — " + ns + "/" + name}, nil
 	}
 }
@@ -110,4 +115,16 @@ func activeWidgetProps(ctx context.Context, d Deps, ns, name string) []widgetPro
 		out = append(out, widgetProp{ArtifactID: w.ArtifactID, HostURL: base + "/mcpui-host?ct=" + ct})
 	}
 	return out
+}
+
+// chatGPTPlan reads whether the session spends the user's ChatGPT plan. A read
+// failure is logged and shows no indicator rather than failing the page: the
+// session view is still fully usable without it.
+func chatGPTPlan(ctx context.Context, d Deps, ns, name string) bool {
+	plan, err := d.UsesChatGPTPlan(ctx, ns, name)
+	if err != nil {
+		d.Logger().Error(err, "sessionview page: UsesChatGPTPlan errored; omitting the plan indicator", "ns", ns, "name", name)
+		return false
+	}
+	return plan
 }

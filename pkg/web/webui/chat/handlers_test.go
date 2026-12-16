@@ -100,6 +100,32 @@ func TestSessionDetailHandler_AuthorizedReturnsFields(t *testing.T) {
 	assert.Equal(t, "30m0s", got.MaxDuration)
 	assert.Equal(t, "user:owner", got.Owner)
 	assert.Equal(t, "Running", got.Phase)
+	assert.False(t, got.ChatGPTPlan, "an API-key provider never shows the ChatGPT plan indicator")
+}
+
+// TestSessionDetailHandler_ChatGPTPlanSession pins the flag the composer's
+// "Using ChatGPT plan" indicator reads: set for a session whose model is
+// served from the user's ChatGPT plan.
+func TestSessionDetailHandler_ChatGPTPlanSession(t *testing.T) {
+	const name = "demo-agent-plan"
+	sess := &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: newChatSessionNamespace},
+		Spec:       spiceboxv1alpha1.AgentSessionSpec{Class: "demo-agent"},
+	}
+	sess.Status.Phase = "Running"
+	sess.Status.EffectiveSettings = &spiceboxv1alpha1.EffectiveSettings{
+		Model:  spiceboxv1alpha1.ModelConfig{Provider: "chatgpt", Name: "account-model"},
+		Budget: spiceboxv1alpha1.BudgetConfig{MaxTurns: 4},
+	}
+	k8s := newFakeK8sClient(t, sess)
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: k8s}, newFakeBuilder().build)
+	seedLiveSession(t, reg, newChatSessionNamespace, name, "demo-agent", "hi", "user:owner", time.Now())
+
+	w := serveDetail("user:owner", newChatSessionNamespace, name, sessionDetailHandler(&fakeDeps{k8s: k8s}, reg))
+	require.Equal(t, http.StatusOK, w.Code)
+	var got sessionDetail
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.True(t, got.ChatGPTPlan)
 }
 
 func TestSessionDetailHandler_FallsBackToClassSpecWhenEffectiveUnset(t *testing.T) {

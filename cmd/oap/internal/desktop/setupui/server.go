@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/accountui"
 	"github.com/authzed/openagentprimitives/pkg/x/safehttp"
 )
 
@@ -20,7 +21,12 @@ import (
 // inside a webview. See static/index.html for the page's own notes on how it
 // consumes the routes below.
 //
-//go:embed static/index.html static/installing.html static/relay.js static/relay.css
+// chatgpt-logo-black.svg is OpenAI's approved Sign in with ChatGPT button
+// logo (the variant for the white button format), unmodified, from
+// https://developers.openai.com/assets/siwc/sign-in-buttons/chatgpt-logo-black.svg
+// (see https://developers.openai.com/siwc/website).
+//
+//go:embed static/index.html static/installing.html static/relay.js static/relay.css static/chatgpt-logo-black.svg
 var staticFS embed.FS
 
 // OnConfigFunc is invoked with a validated desktop.Config when the setup
@@ -53,6 +59,7 @@ type OnOpenDashboardFunc func() error
 // it is read here and handed straight to onConfig as its own argument.
 type configRequest struct {
 	Provider string `json:"provider"`
+	Account  string `json:"account"`
 	APIKey   string `json:"apiKey"`
 	// Model is optional: blank means the selected provider's recommended
 	// model (see desktop.Config.EffectiveModel).
@@ -68,6 +75,8 @@ type Server struct {
 	timeline        *Timeline
 	onConfig        OnConfigFunc
 	onOpenDashboard OnOpenDashboardFunc
+	Accounts        http.Handler
+	ValidateConfig  func(context.Context, desktop.Config) error
 	// logf records a failure the client cannot be told about (a response
 	// write that failed). nil means the standard logger; see SetLogf.
 	logf func(format string, args ...any)
@@ -130,12 +139,18 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("/events", s.handleEvents)
 	mux.HandleFunc("/progress", s.handleProgress)
 	mux.HandleFunc("/config", s.handleConfig)
+	if s.Accounts != nil {
+		// Method-qualified (accountui.Routes): a method-less "/accounts" would
+		// conflict with a "GET /" pattern and ServeMux panics at registration.
+		accountui.Mount(mux, s.Accounts)
+	}
 	mux.HandleFunc("/open-dashboard", s.handleOpenDashboard)
 	// The install-progress page OAP Desktop shows in a small native window
 	// while it installs an agent, plus the relay mark both pages share.
 	mux.HandleFunc("/installing", s.serveStatic("static/installing.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("/relay.js", s.serveStatic("static/relay.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("/relay.css", s.serveStatic("static/relay.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("/chatgpt-logo-black.svg", s.serveStatic("static/chatgpt-logo-black.svg", "image/svg+xml"))
 
 	srv := &http.Server{Handler: desktop.LoopbackGuard(mux)}
 	safehttp.HardenServer(srv)
@@ -308,12 +323,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := desktop.Config{Model: desktop.ModelConfig{Provider: req.Provider, APIKey: req.APIKey, Name: req.Model}}
+	cfg := desktop.Config{Model: desktop.ModelConfig{Provider: req.Provider, APIKey: req.APIKey, Name: req.Model, Account: req.Account}}
 	if err := cfg.Validate(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
+	if s.ValidateConfig != nil {
+		if err := s.ValidateConfig(r.Context(), cfg); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+	}
 	if s.onConfig != nil {
 		if err := s.onConfig(cfg, req.Password); err != nil {
 			http.Error(w, fmt.Sprintf("apply config: %v", err), http.StatusInternalServerError)
