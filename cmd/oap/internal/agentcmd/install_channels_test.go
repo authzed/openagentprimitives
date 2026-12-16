@@ -516,6 +516,37 @@ func TestWireChannels_NonInteractiveSkipsAndNamesTheCommands(t *testing.T) {
 	assert.Empty(t, dyn.Actions(), "an install that cannot prompt creates no Channel")
 }
 
+// TestWireChannels_UnattendedRunAsksNothingItDidNotCheckFor: bento drops its
+// optional owner question when nobody is there, so a schedule with every other
+// answer needs nobody. The run that follows must drop it too. Otherwise it reads
+// an answer from a stdin nobody is writing to.
+func TestWireChannels_UnattendedRunAsksNothingItDidNotCheckFor(t *testing.T) {
+	ctx := context.Background()
+	w, dyn := wiringForTest(t)
+	in := &countingReader{}
+	w = installChannelWiring(w.kube, in, w.out, nil, nil)
+	plan := planFor(questionsKind, "demo-agent-trigger")
+	plan.Seeded[wizardkeys.KeyAuthzSubject] = "service:demo-bot"
+	plan.Seeded["interval"] = "1h"
+	plan.Seeded["mapping"] = `root.prompt = "go"`
+
+	rep, err := wireChannels(ctx, w, []channelplan.ChannelPlan{plan})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"demo-agent-trigger"}, rep.Wired())
+	assert.Zero(t, in.reads, "an unattended run must not read an answer from stdin")
+
+	got, err := dyn.Resource(channelGVR).Namespace("default").Get(ctx, "demo-agent-trigger", metav1.GetOptions{})
+	require.NoError(t, err)
+	_, declared, err := unstructured.NestedMap(got.Object, "spec", "owner")
+	require.NoError(t, err)
+	assert.False(t, declared, "nobody named an owner, so it is left to the output Channel")
+}
+
+// countingReader is an empty stdin that records being asked.
+type countingReader struct{ reads int }
+
+func (r *countingReader) Read([]byte) (int, error) { r.reads++; return 0, io.EOF }
+
 // TestPrepareAndWire_UnattendedCreatesAChannelTheBundleAnswersInFull: a bundle
 // declaring `{kind: browser, role: output}` has said everything there is to say,
 // so an install nobody is watching creates it. The schedule beside it still asks

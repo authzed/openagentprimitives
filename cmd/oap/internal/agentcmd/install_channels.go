@@ -559,9 +559,7 @@ func (w channelWiring) prepareDeclaredChannels(
 			credentialPreflight = &preflight
 			credentialPreflights = append(credentialPreflights, preflight)
 		}
-		run, _, err := channelwizard.PrepareRun(ctx, kind.Wizard(), channelkinds.WizardInput{
-			Namespace: w.kube.Namespace, Seeded: p.Seeded, WorkingDir: ".", OperatorShell: true,
-		}, p.Required.Kind, tui.NewState(), p.Required.Role, channelWizardSeeds(p), map[string]bool{
+		run, _, err := channelwizard.PrepareRun(ctx, kind.Wizard(), w.wizardInput(p), p.Required.Kind, tui.NewState(), p.Required.Role, channelWizardSeeds(p), map[string]bool{
 			wizardkeys.KeyExternalBaseURL: endpoint.NeedsReadyURL(),
 		}, w.runOptions(p))
 		if err != nil {
@@ -1049,9 +1047,8 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 // accepting one is how an unattended install would wire a schedule no one chose.
 func (w channelWiring) needsNobody(ctx context.Context, kind channelkinds.Kind, p channelplan.ChannelPlan) (bool, error) {
 	wiz := kind.Wizard()
-	in := channelkinds.WizardInput{
-		Namespace: w.kube.Namespace, Role: p.Required.Role, Seeded: p.Seeded, NonInteractive: true,
-	}
+	in := w.wizardInput(p)
+	in.Role = p.Required.Role
 	questions, err := wiz.Inputs(ctx, in)
 	if err != nil {
 		return false, err
@@ -1066,6 +1063,33 @@ func (w channelWiring) needsNobody(ctx context.Context, kind channelkinds.Kind, 
 		return false, err
 	}
 	return handoff == nil, nil
+}
+
+// wizardInput is what a plan's wizard is told, whether this pass is asking if
+// the flow needs anybody (needsNobody) or running it (prepare, drive).
+//
+// One builder, because a kind shapes its question set around these fields. A
+// check that described a different run than the one it approves would let that
+// run ask a question nobody is there to answer.
+//
+// The cluster client is not here: drive alone passes one, so the other two stay
+// offline. The role is set by whoever runs the flow.
+func (w channelWiring) wizardInput(p channelplan.ChannelPlan) channelkinds.WizardInput {
+	return channelkinds.WizardInput{
+		Namespace: w.kube.Namespace,
+		// The SAME map the driver consults to decide which questions to drop,
+		// so a kind that shapes its question set around what is already
+		// answered sees exactly what the run will see.
+		Seeded: p.Seeded,
+		// No driver is the one fact that makes a run unattended here.
+		NonInteractive: w.driver == nil,
+		// "." and not os.Getwd(): a kind that writes beside the run wants the
+		// operator's current directory, whatever it is.
+		WorkingDir: ".",
+		// This command IS the operator's shell — the process they typed it
+		// into, on their machine, with their PATH and their terminal.
+		OperatorShell: true,
+	}
 }
 
 // drive runs one kind's flow and lands what it produced.
@@ -1092,25 +1116,8 @@ func (w channelWiring) drive(ctx context.Context, kind channelkinds.Kind, o *cha
 		wizardrun.NormalizeOutputIdentity(&wizOut, w.kube.Namespace, prepared.channelName, prepared.credentialName, prepared.agentClass)
 	} else {
 		w.announce(p)
-		wizIn := channelkinds.WizardInput{
-			K8s:       w.kube.Controller,
-			Namespace: w.kube.Namespace,
-			// The SAME map the driver consults to decide which questions to drop,
-			// so a kind that shapes its question set around what is already
-			// answered sees exactly what the run will see.
-			Seeded: p.Seeded,
-			// NonInteractive is deliberately left false, and it stays false even
-			// though this command HAS an unattended mode: a run that reaches this
-			// line either has a driver somebody is at or asks nothing at all
-			// (needsNobody).
-			//
-			// "." and not os.Getwd(): a kind that writes beside the run wants the
-			// operator's current directory, whatever it is.
-			WorkingDir: ".",
-			// This command IS the operator's shell — the process they typed it
-			// into, on their machine, with their PATH and their terminal.
-			OperatorShell: true,
-		}
+		wizIn := w.wizardInput(p)
+		wizIn.K8s = w.kube.Controller
 
 		// The declared role travels with the run rather than being stamped onto
 		// its output here: wizardrun.Finish is where both this client and admind
