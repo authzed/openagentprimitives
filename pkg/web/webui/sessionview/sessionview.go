@@ -41,9 +41,9 @@ func (ui) Routes(deps webui.Deps) []webui.Route {
 		// visit would.
 		//
 		// AuthLoginIfNecessary: this link is shared with people who may not be
-		// signed in yet, so a cookie-less visit goes to sign-in and comes back
-		// (webd's needsSessionlessLogin names this path). The socket below stays
-		// AuthAuthenticated, since a websocket cannot follow a login redirect.
+		// signed in yet, so a cookie-less visit goes to sign-in and comes back.
+		// The socket below stays AuthAuthenticated, since a websocket cannot
+		// follow a login redirect.
 		{Origin: webui.OriginTrusted, Pattern: "/session-view/{ns}/{name}", Methods: []string{http.MethodGet},
 			Auth: webui.AuthLoginIfNecessary,
 			Page: &webui.Page{App: "session-view", FramesSandbox: true, EmbeddableSameOrigin: true, Build: shellBuild(d)}},
