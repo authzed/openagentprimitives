@@ -636,10 +636,12 @@ type Loop struct {
 	// stamps every later message. Empty when the kind supplied none.
 	StarterMention string
 
-	// ChannelKind / LastInboundExternalID feed the Requester field of the
-	// ToolApprovalRequestPayload. Empty values flow through as empty strings
-	// (channelsd's sender tolerates that for kubectl-driven approval prompts,
-	// where there is no inbound channel user).
+	// ChannelKind is the Kind on the tool-approval card's Requester. Empty
+	// values flow through as empty strings (channelsd's sender tolerates that
+	// for kubectl-driven approval prompts, where there is no inbound channel
+	// user). LastInboundExternalID feeds the identity_choice card's
+	// InitiatingUser; internal/cmd/runner never sets it, and the tool-approval
+	// card's Requester deliberately does not read it (llmPathRequester).
 	//
 	// LastInboundExternalID has no paired "last inbound email" field — fine for
 	// tool_call approvals (DecideApprovers resolves standing via SpiceDB owner
@@ -1140,7 +1142,26 @@ type Loop struct {
 	// currentRequester/both, so under startedBy mode (or with authz disabled) it
 	// is frozen at the initiator or empty. Attribution for display must not
 	// inherit an authorization mode's gating.
+	//
+	// An authorless drained turn (a notice: subagent-ended, Workshop, a
+	// restart notice) leaves it at the previous human, so its fail-closed readers
+	// (CurrentSpeakerCanInteract, the speaker profile) keep their meaning;
+	// lastInboundAuthorless records that the newest batch had no Author instead.
+	//
+	// Survives a restart: Run seeds it from the transcript (lastInboundSpeaker)
+	// before the first call, so after a resume those readers see the speaker
+	// whose turn was already placed rather than failing closed on nobody.
 	lastInboundAuthor identity.Subject
+
+	// lastInboundAuthorless is true when the most recently drained inbound
+	// batch carried no authored turn at all — "nobody is speaking right now,
+	// though someone did earlier". Display only: llmPathRequester reads it so a
+	// notice-driven call's approval card names nobody rather than the last
+	// human. Written by drainInbox and Run's resume seed (lastInboundSpeaker),
+	// under the same Run-goroutine ordering as lastInboundAuthor. The turn-0
+	// placement leaves it at the seed's false: a session's first turn is never
+	// a notice.
+	lastInboundAuthorless bool
 
 	// turnRef is the channelsd InboundRef of the inbound that started the
 	// current turn (see TurnRef). Atomic because the goals client reads it

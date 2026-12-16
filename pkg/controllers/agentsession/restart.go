@@ -249,6 +249,17 @@ func lastParentTurnIndex(ctx context.Context, m memory.Memory, scope memory.Scop
 // the child session's own creation time, which identifies this child rather
 // than the request for it.
 //
+// author is the person who asked for the child (PendingRestart.TriggeredBy),
+// stamped as the inbox turn's Author: newUserText is their message, so the
+// child's runner drains it exactly as it would the same text sent into the
+// thread. Without it the turn reads as a notice nobody sent, and the child
+// keeps treating the parent's last speaker as the person it is answering.
+// TriggeredBy is trustworthy here because ReconcileRestart verifies the
+// marker's signature (restartmarker.Verify) before calling this. Like any
+// authored turn, it also advances a currentRequester/both session's acting
+// subject to that person (Loop.advanceRequester), which is what the same text
+// typed into the thread would have done.
+//
 // Idempotent, so an interrupted seed can be finished by running it again. The
 // inbox turn is written LAST and is the seed's own record: once it is in dst,
 // the copy and the plan-gate root before it are complete, and a later call
@@ -271,7 +282,7 @@ func lastParentTurnIndex(ctx context.Context, m memory.Memory, scope memory.Scop
 //
 // It must only run while the child's runner is withheld (ReconcileRestart
 // runs it under the operator start hold).
-func CopyMemoryPrefix(ctx context.Context, m memory.Memory, src, dst memory.Scope, cutTurn int, newUserText string, seededAt time.Time, forkMode plangate.ForkMode) error {
+func CopyMemoryPrefix(ctx context.Context, m memory.Memory, src, dst memory.Scope, cutTurn int, newUserText string, author identity.Subject, seededAt time.Time, forkMode plangate.ForkMode) error {
 	inboxID := turn.EntryID(cutTurn+1, "inbox")
 	seeded, err := m.Query(ctx, memory.Query{Scope: dst, Kinds: []string{turn.KindName}, IDs: []string{inboxID}})
 	if err != nil {
@@ -302,6 +313,7 @@ func CopyMemoryPrefix(ctx context.Context, m memory.Memory, src, dst memory.Scop
 		Index: cutTurn + 1, Role: "inbox",
 		Content:   []memory.ContentBlock{{Type: "text", Text: newUserText}},
 		CreatedAt: inboxTurnTime(seededAt),
+		Author:    author,
 	}); err != nil {
 		return fmt.Errorf("CopyMemoryPrefix: append inbox: %w", err)
 	}
@@ -942,7 +954,7 @@ func (r *Reconciler) ReconcileRestart(ctx context.Context, sess *spiceboxv1alpha
 
 		// Step 5: seed the child's memory: the transcript prefix, the inbox
 		// turn and the plan-gate root, then the lineage edges.
-		if err := CopyMemoryPrefix(ctx, r.RestartMemory, parentScope, childScope, effectiveCut, pr.NewUserText, child.CreationTimestamp.Time, forkModeFor(takeover)); err != nil {
+		if err := CopyMemoryPrefix(ctx, r.RestartMemory, parentScope, childScope, effectiveCut, pr.NewUserText, pr.TriggeredBy, child.CreationTimestamp.Time, forkModeFor(takeover)); err != nil {
 			if errors.Is(err, errChildScopeHasHistory) {
 				return r.refuseChildWithHistory(ctx, sess, child, err)
 			}
