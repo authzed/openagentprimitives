@@ -1289,7 +1289,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Information-leakage binding validation: ensure each bound channel's
 	// kind satisfies the capability level required by the policy.
-	r.reconcileInfoLeakageCondition(ctx, &ac)
+	r.reconcileInfoLeakageCondition(ctx, &ac, outputChannels)
 
 	// Validate the effective model after settings resolution. The explicit
 	// spec.model (when set) is checked for the test-provider guard first
@@ -1675,12 +1675,15 @@ func userLessChannelMissingAuthz(
 // Rules (only when mode=enforcing):
 //   - CapabilityUnsupported + onUnsupportedChannel=blockBinding → False/ChannelKindLacksAudienceResolver
 //   - CapabilitySingleUser + singleUserBypass=false → False/SingleUserBypassDisabled
+//   - CapabilitySingleUser role=output channel + status.userlessInput →
+//     False/UserlessAudienceUnresolvable: the audience is the session's starter,
+//     and these sessions have none
 //   - All other capability/policy combinations → True
 //
 // When mode=logging, the condition is always True; a warning log line is
 // emitted for any channel that would block under enforcing (per AGENTS.md
 // "Never silently drop errors"). When mode=disabled, always True, no log.
-func (r *Reconciler) reconcileInfoLeakageCondition(ctx context.Context, ac *spiceboxv1alpha1.AgentClass) {
+func (r *Reconciler) reconcileInfoLeakageCondition(ctx context.Context, ac *spiceboxv1alpha1.AgentClass, outputChannels []*spiceboxv1alpha1.Channel) {
 	logger := log.FromContext(ctx).WithValues("agentclass", ac.Name)
 	policy := ac.Spec.GetAuthz().InformationLeakage
 	mode := policy.ResolvedMode()
@@ -1702,8 +1705,12 @@ func (r *Reconciler) reconcileInfoLeakageCondition(ctx context.Context, ac *spic
 				}
 			}
 
+			isOutput := slices.ContainsFunc(outputChannels, func(ch *spiceboxv1alpha1.Channel) bool { return ch.Name == bc.Name })
 			var blockReason, blockMsg string
 			switch {
+			case cap == channelkinds.CapabilitySingleUser && isOutput && ac.Status.UserlessInput:
+				blockReason = spiceboxv1alpha1.ReasonUserlessAudienceUnresolvable
+				blockMsg = fmt.Sprintf("channel %q is single-user, so its audience is whoever started the session, but this class has an input no human starts: informationLeakage.mode=enforcing would deny every reply of such a session", bc.Name)
 			case cap == channelkinds.CapabilityUnsupported && onUnsup == "blockBinding":
 				blockReason = spiceboxv1alpha1.ReasonChannelKindLacksAudienceResolver
 				blockMsg = fmt.Sprintf("channel %q kind %q has no AudienceResolver; required by informationLeakage.mode=enforcing", bc.Name, bc.Kind)

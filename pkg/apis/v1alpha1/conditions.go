@@ -487,6 +487,11 @@ const (
 	// reports CapabilitySingleUser but informationLeakage.singleUserBypass
 	// is false.
 	ReasonSingleUserBypassDisabled = "SingleUserBypassDisabled"
+	// ReasonUserlessAudienceUnresolvable is set when a role=output Channel's
+	// kind reports CapabilitySingleUser (its audience IS the session's
+	// starter) but the AgentClass has an input no human starts. Such a session
+	// has no starter, so under mode=enforcing every reply would be denied.
+	ReasonUserlessAudienceUnresolvable = "UserlessAudienceUnresolvable"
 
 	// ReasonCapabilitiesValid is the Reason on
 	// AgentClassConditionCapabilitiesValid when status=True.
