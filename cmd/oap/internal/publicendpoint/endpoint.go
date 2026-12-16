@@ -35,10 +35,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/cliout"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/wait"
 	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 )
@@ -699,7 +699,7 @@ func ensureWebdOnDemandReadyTracked(ctx context.Context, out io.Writer, c client
 	// A caller that gets an endpoint back from here undoes it when this fails
 	// (AppliedWebdOnDemand.Rollback), so the refusal must not send the operator
 	// to inspect an object that is about to be gone.
-	return created, awaitWebdReady(ctx, out, c, timeout, created != nil)
+	return created, awaitWebdReady(ctx, out, c, publicEndpointPollInterval, timeout, created != nil)
 }
 
 // publicEndpointPollInterval is how often the wait re-reads the endpoint.
@@ -707,7 +707,12 @@ func ensureWebdOnDemandReadyTracked(ctx context.Context, out io.Writer, c client
 // re-reads the same object.
 const publicEndpointPollInterval = 2 * time.Second
 
-// awaitWebdReady polls until the endpoint publishes a URL, or until timeout.
+// awaitWebdReady polls every interval until the endpoint publishes a URL, or
+// until timeout.
+//
+// Running out of time always ends in the refusal that quotes the last state
+// read, including when the bound cuts a read short. A read that fails for a
+// reason of its own, and a caller that cancels ctx, are each reported as that.
 //
 // A non-positive timeout is refused rather than treated as "forever" or as "do
 // not wait": both are silent, and one of them is the hang this bound exists to
@@ -716,7 +721,7 @@ const publicEndpointPollInterval = 2 * time.Second
 // undoneOnFailure says the endpoint was created by this run and is removed when
 // the run fails, which changes what the refusal can usefully tell the operator
 // to do next — see notReadyAdvice.
-func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout time.Duration, undoneOnFailure bool) error {
+func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, interval, timeout time.Duration, undoneOnFailure bool) error {
 	if timeout <= 0 {
 		return fmt.Errorf("cannot wait for the public endpoint %q: the wait was given no bound (%s)", WebdName, timeout)
 	}
@@ -727,7 +732,7 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	// than only that it did not happen in time, and so its advice follows the
 	// reason the controller gave rather than a guess at the usual one.
 	lastSeen, lastReason := "the endpoint was never read", ""
-	pollErr := wait.PollUntilContextTimeout(ctx, publicEndpointPollInterval, timeout, true,
+	pollErr := wait.Until(ctx, interval, timeout,
 		func(ctx context.Context) (bool, error) {
 			var pe v1alpha1.PublicEndpoint
 			if err := c.Get(ctx, types.NamespacedName{Name: WebdName}, &pe); err != nil {
@@ -751,7 +756,12 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	if pollErr == nil {
 		return nil
 	}
-	if !wait.Interrupted(pollErr) {
+	if !errors.Is(pollErr, wait.ErrTimeout) {
+		if errors.Is(pollErr, ctx.Err()) {
+			// The caller stopped the wait (Ctrl-C). The bound never ran out, so
+			// the refusal below would claim a wait that did not happen.
+			return fmt.Errorf("stopped waiting for PublicEndpoint %s to publish a public URL: %w", WebdName, pollErr)
+		}
 		return pollErr
 	}
 	return fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
