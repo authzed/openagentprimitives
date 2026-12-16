@@ -10,6 +10,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/browser"
 
 	// Register the github kind: it is the trigger that can describe itself.
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"
@@ -126,4 +127,35 @@ func TestDeliverStampsNoSessionOpeningWhenTheTriggerCannotDescribeItself(t *test
 	sess := onlySession(t, p)
 	assert.NotContains(t, sess.Annotations, spiceboxv1alpha1.AnnotationSessionOpening,
 		"a kind with no trigger sentence must leave the session untouched")
+}
+
+// TestDeliverBindsAUserlessTriggerToTheSessionView: with a browser output there
+// is no thread to root, and the trigger's prompt already opens the transcript
+// the view reads, so no opening line is derived. Stamping one would leave it
+// permanently unposted: channelsd has no sender for a client-hosted kind and
+// logs the skip on every envelope of the session.
+func TestDeliverBindsAUserlessTriggerToTheSessionView(t *testing.T) {
+	const subj = "service:demo-reviewer"
+	ch := newGitHubChannel("gh-in", subj)
+	p, _, _, _, _ := newPipeline(t, ch, &spiceboxv1alpha1.Channel{
+		ObjectMeta: metav1.ObjectMeta{Name: "view", Namespace: "default"},
+		Spec: spiceboxv1alpha1.ChannelSpec{
+			Kind: browser.KindName, Role: spiceboxv1alpha1.ChannelRoleOutput, AgentClass: "ac1",
+		},
+	})
+
+	dec, err := p.Deliver(context.Background(), channelkinds.InboundEvent{
+		Channel:      ch,
+		ChannelKey:   "pr:demo-org/demo-repo#2",
+		MessageText:  "review this pull request",
+		AuthzSubject: subj,
+	})
+	require.NoError(t, err, "Deliver")
+	require.Equal(t, channelkinds.OutcomeRouted, dec.Outcome)
+
+	sess := onlySession(t, p)
+	require.NotNil(t, sess.Spec.OutputChannel)
+	assert.Equal(t, "view", sess.Spec.OutputChannel.Name)
+	assert.Equal(t, browser.KindName, sess.Spec.OutputChannel.Kind)
+	assert.NotContains(t, sess.Annotations, spiceboxv1alpha1.AnnotationSessionOpening)
 }
