@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { inspect } from 'node:util';
 import { inventory, readExport } from '../scripts/inventory.mjs';
 import { scaffold, bundlePath, fill, checkDefault } from '../scripts/scaffold.mjs';
 import { loadAll, context, requireSelect } from '../template/server/sources.mjs';
@@ -264,6 +265,30 @@ test('the page says so when an answer was cut short, whatever its shape', async 
       assert.equal(await drawPage({ a: { kind: 'answer', answer } }, script), '');
     }
   }
+});
+
+test('a credential never shows up in an error or a log', async (t) => {
+  const dir = tmp(t), logged = [];
+  fs.writeFileSync(path.join(dir, 'q.sql'), 'SELECT 1');
+  fs.writeFileSync(path.join(dir, 'm.mjs'), 'export const load = async ({ env }) => { throw new Error(`401 for key ${env.DASH_TEST_KEY}`); };');
+  t.mock.method(console, 'error', (...a) => logged.push(a.map((v) => (typeof v === 'string' ? v : inspect(v))).join(' ')));
+  t.after(() => { delete process.env.DASH_TEST_KEY; });
+  const bigquery = { adapter: 'bigquery', sql: 'q.sql', project: 'demo-project', credentialEnv: 'DASH_TEST_KEY' };
+  const mcp = { adapter: 'mcp', url: 'https://tracker.example/mcp', tool: 'x', credentialEnv: 'DASH_TEST_KEY' };
+  const module = { adapter: 'module', module: 'm.mjs', credentialEnv: 'DASH_TEST_KEY' };
+  for (const [name, source, value, want] of [
+    ['a key that is not JSON: says so', bigquery, 'SEKRETabcdef', /DASH_TEST_KEY is not a valid JSON service account key/],
+    ['a key damaged in the middle: says so', bigquery, '{"private_key": SEKRETabcdef}', /DASH_TEST_KEY is not a valid JSON/],
+    ['a key that is JSON but not an object: says so', bigquery, '"SEKRETabcdef"', /DASH_TEST_KEY is not a valid JSON/],
+    ['a token with a line break: says so', mcp, 'SEKRETabc\ndef', /DASH_TEST_KEY has a character a token can't have/],
+    ['a module that repeats its key: hidden', module, 'SEKRETabcdef', /401 for key \[credential\]/],
+  ]) await t.test(name, async () => {
+    process.env.DASH_TEST_KEY = value; logged.length = 0;
+    const { a } = await loadAll({ datasets: [{ id: 'a', source }] }, context(dir));
+    assert.match(a.error, want);
+    assert.doesNotMatch(`${a.error} ${logged.join(' ')}`, /SEKR/);
+    assert.match(logged.join(' '), /dataset a failed/);
+  });
 });
 
 test('one failed source: the agent gets the reason, viewers do not', async (t) => {

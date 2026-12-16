@@ -3,6 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { inspect } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { dsvFormat } from 'd3-dsv';
 
@@ -144,6 +145,27 @@ function credential(src) {
   return v;
 }
 
+// Parser and HTTP errors quote what they were given, and loadAll's errors go to the
+// agent. So a bad key or token is named here, never quoted.
+function serviceAccountKey(src) {
+  const raw = credential(src);
+  if (!raw) return undefined;
+  let key;
+  try { key = JSON.parse(raw); } catch { /* refused below */ }
+  if (!key || typeof key !== 'object') throw new Error(`${src.credentialEnv} is not a valid JSON service account key`);
+  return key;
+}
+function bearerToken(src) {
+  const token = credential(src)?.trim();
+  if (token && !/^[\x20-\x7e]+$/.test(token)) throw new Error(`${src.credentialEnv} has a character a token can't have, such as a line break`);
+  return token;
+}
+// hideCredential covers code this file doesn't control, a module's above all.
+function hideCredential(src, text) {
+  const v = process.env[src.credentialEnv]?.trim();
+  return v ? text.replaceAll(v, '[credential]') : text;
+}
+
 export function context(dir, overrides = {}) {
   const clients = new Map();
   return {
@@ -152,16 +174,16 @@ export function context(dir, overrides = {}) {
       const key = `${src.project}`;
       if (!clients.has(key)) {
         const { BigQuery } = await import('@google-cloud/bigquery');
-        const raw = credential(src);
+        const credentials = serviceAccountKey(src);
         // Without credentialEnv the client uses the machine's own login: preview only.
-        clients.set(key, new BigQuery({ projectId: src.project, ...(raw ? { credentials: JSON.parse(raw) } : {}) }));
+        clients.set(key, new BigQuery({ projectId: src.project, ...(credentials ? { credentials } : {}) }));
       }
       return clients.get(key);
     },
     async mcpClient(src) {
       const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
       const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
-      const token = credential(src);
+      const token = bearerToken(src);
       const client = new Client({ name: 'dashboard-sidecar', version: '0.1.0' });
       await client.connect(new StreamableHTTPClientTransport(new URL(src.url), token ? { requestInit: { headers: { authorization: `Bearer ${token}` } } } : {}));
       return client;
@@ -179,8 +201,8 @@ export async function loadAll(config, ctx) {
       if (!run) throw new Error(`unknown adapter ${d.source.adapter}`);
       return [d.id, await run(d.source, ctx)];
     } catch (err) {
-      console.error(`dataset ${d.id} failed:`, err);
-      return [d.id, { kind: 'error', error: String(err?.message || err) }];
+      console.error(`dataset ${d.id} failed:`, hideCredential(d.source, inspect(err)));
+      return [d.id, { kind: 'error', error: hideCredential(d.source, String(err?.message || err)) }];
     }
   }));
   return Object.fromEntries(entries);
