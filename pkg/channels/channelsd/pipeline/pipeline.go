@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -40,6 +41,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/notice"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/goalactor"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/parkedprompt"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/passthroughcatalog"
@@ -81,6 +83,23 @@ type Authz interface {
 	// adoption to seed the values a trusted author already put in the thread,
 	// so the agent may reach them without a prompt. Present on *spicedb.Client.
 	GrantSlots(ctx context.Context, ns, name string, bindings []authz.SlotBinding, expiresAt time.Time) error
+	// DeleteSlotGrants removes every slot grant AND pin a session holds. The
+	// mint path calls it to sweep whatever a DEAD PREDECESSOR with this same
+	// ns/name left in SpiceDB, BEFORE it creates the session — because this
+	// path pre-stamps the operator's finalizer (see the Create site), which
+	// suppresses the operator's own admission sweep for a channelsd mint. A pin
+	// never expires, so a leftover would otherwise refuse the new session its
+	// own first bind and leak the predecessor's authority under the reused
+	// name. Present on *spicedb.Client (same method finalize + the operator's
+	// admission sweep use).
+	DeleteSlotGrants(ctx context.Context, ns, name string) error
+	// DeleteDataSlotGrants removes every data-slot grant
+	// (pt_tag:<T>#granted_to@agentsession:<ns/name>) a session holds. The mint
+	// sweep calls it beside DeleteSlotGrants for the same reason: it is keyed by
+	// ns/name, and DeleteSlotGrants does not reach it. Present on
+	// *spicedb.Client (same method finalize + the operator's admission sweep
+	// use).
+	DeleteDataSlotGrants(ctx context.Context, ns, name string) error
 	// Relations is the authz.RelWriter view of the same client, needed so an
 	// approval can narrow scope through authz.BindApproved rather than writing
 	// a grant alone. Present on *spicedb.Client.
@@ -95,6 +114,15 @@ type Memory interface {
 	// session with no turns yet returns empty and a nil error; the HTTP impl
 	// cannot tell an empty session from a non-existent one — both read as none.
 	ReadAll(ctx context.Context, ns, name string) ([]MemTurn, error)
+
+	// ScopeHasEntries reports whether the (ns, name) session scope holds any
+	// entry at all, of ANY kind — turns, trigger_delivery, channel_msg_ref and
+	// the rest. freshSessionName's occupancy probe: a scope can hold a deleted
+	// session's records without ever having held a turn (a webhook session
+	// deleted before turn 0 leaves its trigger_delivery), and ReadAll sees
+	// turns only. One entry is enough to answer, so implementations read at
+	// most one.
+	ScopeHasEntries(ctx context.Context, ns, name string) (bool, error)
 
 	// RecordChannelMsgRef maps (kind, ref) → turnIndex at the (ns, name) scope,
 	// so the channel kind's restart UI can resolve a message the user clicked
@@ -169,11 +197,14 @@ type MemTurn struct {
 	Author identity.Subject `json:"author,omitempty"`
 	// Signed view URN of the surface it arrived through; empty for the channel.
 	Via string `json:"via,omitempty"`
+	// InboundRef is the per-inbound ref the goal_actor attestation for this
+	// message also carries; empty for turns no attestation was recorded for.
+	InboundRef string `json:"inboundRef,omitempty"`
 }
 
 // MemContent is one content block within a MemTurn.
 type MemContent struct {
-	// Block discriminator: "text" or "attachment".
+	// Block discriminator: "text", "attachment" or memory.BlockTypeSenderMention.
 	Type string `json:"type"`
 	// Block body; set for Type "text".
 	Text string `json:"text,omitempty"`
@@ -236,7 +267,12 @@ func init() {
 
 // Pipeline implements channelkinds.InboundPipeline.
 type Pipeline struct {
-	K8s client.Client
+	// Terminal interaction transitions share a lock because decision and timeout
+	// envelopes arrive on independent subscriptions.
+	interactionTransitions [64]sync.Mutex
+
+	RecordGoalActor GoalActorRecorder
+	K8s             client.Client
 
 	// envVerify enforces the inter-agent envelope contract (signature,
 	// session-window binding, freshness, anti-replay) at the top of
@@ -271,7 +307,13 @@ type Pipeline struct {
 	// same *httpclient.Client the memory facade already holds. Nil disables
 	// the handler with a loud, non-silent programming-error return rather than
 	// a nil-interface panic — see preferenceCommitHandler's committer==nil check.
-	PreferenceCommitter PreferenceCommitter
+	PreferenceCommitter  PreferenceCommitter
+	GoalConsentCommitter GoalConsentCommitter
+
+	// GroupGoalRuns tells the decision pipe whether a goal-execution session
+	// is a live group goal run, from the operator's occurrence record. Nil
+	// keeps every goal run on component-only decision ingress.
+	GroupGoalRuns GroupGoalRunChecker
 
 	// resolvedCache remembers recently-resolved interaction/approval decisions
 	// so a late spectator click (after the matching pending entry has been
@@ -477,6 +519,10 @@ func (p *Pipeline) clearPendingPrompt(ctx context.Context, ns, name, requestID s
 //     session through the labels.
 //   - otherwise — the (LabelChannelName, LabelChannelKey) lookup a Listener
 //     depends on, which turns a channel-side key into the session that owns it.
+//     A session that is being deleted is left out of it (dropDeleting): it
+//     still carries its labels while its finalizer runs, and an inbound
+//     routed into it is gone with it. Left out, the inbound takes the fresh
+//     path, where freshSessionName counts that session as a predecessor.
 func (p *Pipeline) correlateSessions(
 	ctx context.Context, ev channelkinds.InboundEvent, keyHash string,
 ) (spiceboxv1alpha1.AgentSessionList, error) {
@@ -507,6 +553,7 @@ func (p *Pipeline) correlateSessions(
 	); err != nil {
 		return sessions, fmt.Errorf("list sessions: %w", err)
 	}
+	dropDeleting(ctx, &sessions, ev.Channel)
 	if len(sessions.Items) > 0 {
 		return sessions, nil
 	}
@@ -528,6 +575,7 @@ func (p *Pipeline) correlateSessions(
 	); err != nil {
 		return sessions, fmt.Errorf("list sessions by output key: %w", err)
 	}
+	dropDeleting(ctx, &sessions, ev.Channel)
 	// That namespace-wide match ignores which agent owns the thread. A Slack
 	// conversation can hold several agents' apps, each listener delivering
 	// its own copy of every event, so without this filter all of them
@@ -540,8 +588,102 @@ func (p *Pipeline) correlateSessions(
 	return sessions, nil
 }
 
+// dropDeleting removes the sessions that are being deleted from a correlation
+// lookup's result. A deletion cannot be undone, so such a session will never
+// serve another turn: routing an inbound into it loses the message with no
+// reply. Each one dropped is logged, so a message that starts a fresh session
+// while its old one is still finalizing can be traced to that.
+func dropDeleting(ctx context.Context, sessions *spiceboxv1alpha1.AgentSessionList, ch *spiceboxv1alpha1.Channel) {
+	sessions.Items = slices.DeleteFunc(sessions.Items, func(s spiceboxv1alpha1.AgentSession) bool {
+		if s.DeletionTimestamp == nil {
+			return false
+		}
+		log.FromContext(ctx).Info("inbound correlates to a session that is being deleted; not routing into it",
+			"session", s.Namespace+"/"+s.Name, "channel", channelRefForLog(ch))
+		return true
+	})
+}
+
+// classifyCorrelated splits the sessions correlated to an inbound by their
+// continuation disposition (see the comment at its call in Deliver): the newest
+// one a runner will still serve, and the newest one it will not, with that
+// one's disposition. Either may be nil.
+func (p *Pipeline) classifyCorrelated(
+	ctx context.Context, sessions *spiceboxv1alpha1.AgentSessionList,
+) (active, archived *spiceboxv1alpha1.AgentSession, archivedDisp lifecyclecore.Disposition) {
+	return classifySessions(sessions, func(s *spiceboxv1alpha1.AgentSession) bool {
+		// Resume needs history. Retention can reclaim a swept session's
+		// transcript; waking an amnesiac agent in a thread full of prior
+		// context is worse than forking and seeding from what survives.
+		turns, terr := p.Memory.ReadAll(ctx, s.Namespace, s.Name)
+		if terr != nil {
+			// Fail closed toward the fork: it seeds from memory too, and a
+			// read error must not silently strand the inbound.
+			log.FromContext(ctx).Info("archived-session resume: transcript read failed; forking instead",
+				"session", s.Namespace+"/"+s.Name, "err", terr.Error())
+			return false
+		}
+		return len(turns) > 0
+	})
+}
+
+// classifySessions is classifyCorrelated without its I/O. sweptResumable
+// answers the one question the session objects cannot: whether a session
+// archived by the idle sweep can still be resumed in place. It is asked only
+// about such sessions.
+func classifySessions(
+	sessions *spiceboxv1alpha1.AgentSessionList,
+	sweptResumable func(*spiceboxv1alpha1.AgentSession) bool,
+) (active, archived *spiceboxv1alpha1.AgentSession, archivedDisp lifecyclecore.Disposition) {
+	for i := range sessions.Items {
+		s := &sessions.Items[i]
+		disp := lifecyclecore.ContinuationDisposition(lifecyclecore.State{
+			Phase:         lifecyclecore.Phase(s.Status.Phase),
+			FailureReason: s.Status.FailureReason,
+			Archived:      spiceboxv1alpha1.ArchivedBySweep(s) && sweptResumable(s),
+		})
+		if disp == lifecyclecore.DispResume || disp == lifecyclecore.DispQueue {
+			if active == nil || s.CreationTimestamp.After(active.CreationTimestamp.Time) {
+				active = s
+			}
+			continue
+		}
+		if archived == nil || s.CreationTimestamp.After(archived.CreationTimestamp.Time) {
+			archived = s
+			archivedDisp = disp
+		}
+	}
+	return active, archived, archivedDisp
+}
+
+// freshChannel re-reads ch, which a listener caches at start and passes on
+// every event, so an in-place spec patch (spec.agentClass) takes effect without
+// a channelsd restart. A failed read returns ch as it was — better stale than
+// failing the inbound — logged at V(1) so a persistent failure, which silently
+// serves the cached spec, is diagnosable.
+func (p *Pipeline) freshChannel(ctx context.Context, ch *spiceboxv1alpha1.Channel) *spiceboxv1alpha1.Channel {
+	if ch == nil {
+		return nil
+	}
+	var fresh spiceboxv1alpha1.Channel
+	if err := p.K8s.Get(ctx, client.ObjectKey{Namespace: ch.Namespace, Name: ch.Name}, &fresh); err != nil {
+		log.FromContext(ctx).V(1).Info("channel re-Get failed; using cached spec",
+			"channel", ch.Namespace+"/"+ch.Name, "err", err.Error())
+		return ch
+	}
+	return &fresh
+}
+
 // Deliver implements channelkinds.InboundPipeline.
 func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (channelkinds.InboundDecision, error) {
+	// An aside was addressed to someone else. It leaves here, ahead of every
+	// step below, because every one of them is a step toward a turn: identity
+	// linkage, the permission check and its join request, the append, the
+	// requester stamp, the wake, a fork or a fresh session.
+	if ev.Aside {
+		return p.noteAside(ctx, ev)
+	}
+
 	canonical := canonicalID(ev.ExternalIDs)
 	// nonHumanSubject marks the no-user-identity branch below: the acting
 	// subject came from Channel.spec.authzSubject and names a "service:<id>"
@@ -601,20 +743,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	// 0. Re-Get the Channel CR: listeners cache it at start time and pass that
 	// copy on every event, so without this an in-place spec.agentClass patch
 	// would not reach new sessions until channelsd restarted.
-	if ev.Channel != nil {
-		var fresh spiceboxv1alpha1.Channel
-		if err := p.K8s.Get(ctx, client.ObjectKey{
-			Namespace: ev.Channel.Namespace, Name: ev.Channel.Name,
-		}, &fresh); err == nil {
-			ev.Channel = &fresh
-		} else {
-			// On Get error, fall back to ev.Channel as-is — better stale than
-			// failing the inbound entirely. Log at V(1) so a persistent re-Get
-			// failure (which silently serves the cached spec) is diagnosable.
-			log.FromContext(ctx).V(1).Info("channel re-Get failed; using cached spec",
-				"channel", ev.Channel.Namespace+"/"+ev.Channel.Name, "err", err.Error())
-		}
-	}
+	ev.Channel = p.freshChannel(ctx, ev.Channel)
 
 	// Identity resolves via identity.Principal at the pipeline boundary; SpiceDB
 	// sees only `user:<canonicalID>` from here down. There is deliberately no
@@ -647,42 +776,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	//
 	// The most recent archived session carries its disposition forward so the
 	// terminal-continuation block below picks the right branch.
-	var active, archived *spiceboxv1alpha1.AgentSession
-	var archivedDisp lifecyclecore.Disposition
-	for i := range sessions.Items {
-		s := &sessions.Items[i]
-		archivedBySweep := spiceboxv1alpha1.ArchivedBySweep(s)
-		if archivedBySweep {
-			// Resume needs history. Retention can reclaim a swept session's
-			// transcript; waking an amnesiac agent in a thread full of prior
-			// context is worse than forking and seeding from what survives.
-			turns, terr := p.Memory.ReadAll(ctx, s.Namespace, s.Name)
-			if terr != nil {
-				// Fail closed toward the fork: it seeds from memory too, and a
-				// read error must not silently strand the inbound.
-				log.FromContext(ctx).Info("archived-session resume: transcript read failed; forking instead",
-					"session", s.Namespace+"/"+s.Name, "err", terr.Error())
-				archivedBySweep = false
-			} else if len(turns) == 0 {
-				archivedBySweep = false
-			}
-		}
-		disp := lifecyclecore.ContinuationDisposition(lifecyclecore.State{
-			Phase:         lifecyclecore.Phase(s.Status.Phase),
-			FailureReason: s.Status.FailureReason,
-			Archived:      archivedBySweep,
-		})
-		if disp == lifecyclecore.DispResume || disp == lifecyclecore.DispQueue {
-			if active == nil || s.CreationTimestamp.After(active.CreationTimestamp.Time) {
-				active = s
-			}
-			continue
-		}
-		if archived == nil || s.CreationTimestamp.After(archived.CreationTimestamp.Time) {
-			archived = s
-			archivedDisp = disp
-		}
-	}
+	active, archived, archivedDisp := p.classifyCorrelated(ctx, &sessions)
 
 	if active != nil {
 		// 1a. Attended-child redirect: while a LIVE `attended` delegation child
@@ -858,6 +952,11 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			}
 		}
 		// Allow (or a service subject, which skips the check) means fall through.
+		// inboundRef ties the attestation to the inbox item appended below.
+		inboundRef := newInboundRef()
+		if err := p.recordGoalActor(ctx, active, ev, inboundRef); err != nil {
+			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
+		}
 
 		// Portal-access chat trigger: "manage my accounts" and friends are UI
 		// commands, not work for the agent. The triggerer publishes an
@@ -980,12 +1079,18 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		}
 
 		// An adopted (mention_only) thread seeds the messages missed since the
-		// last turn before the live message is appended. Default-routing
-		// sessions skip this entirely.
-		if p.ReadHistory != nil &&
-			active.Spec.InputChannel != nil &&
-			active.Spec.InputChannel.RoutingMode == "mention_only" {
-			p.catchUp(ctx, active, ev)
+		// last turn before the live message is appended. A default-routing
+		// session was already handed every reply but the asides — the ones
+		// people addressed to each other — so it seeds only those, and only
+		// when one was noted (noteAside). The two never both run: a
+		// mention_only thread's asides are ordinary missed messages, and the
+		// catch-up already carries them.
+		if p.ReadHistory != nil {
+			if mentionOnly(active) {
+				p.catchUp(ctx, active, ev)
+			} else if active.Annotations[spiceboxv1alpha1.AnnotationAsidesSinceTS] != "" {
+				p.catchUpAsides(ctx, active, ev)
+			}
 		}
 
 		// 3. Memory append + (respawn-on-wake ? annotation patch :) NATS publish.
@@ -995,7 +1100,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// controls bytes, never awareness, but a denied sender gets neither.
 		content := p.attachmentContent(ctx, ev, active.Spec.Class, active.Namespace, active.Name)
 		if err := p.Memory.Append(ctx, active.Namespace, active.Name, MemTurn{
-			Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content,
+			Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef,
 		}); err != nil {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
 				fmt.Errorf("memory append: %w", err)
@@ -1229,6 +1334,12 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			startedBy != ev.ExternalIDs.ExternalID.String() &&
 			archived.Status.Phase != spiceboxv1alpha1.AgentSessionPhaseHeld {
 			inheritHistory := !lifecyclecore.IsPolicyHalt(archived.Status.FailureReason)
+			// Asides ride with the transcript: a child that inherits it gets
+			// them ahead of this message, and a fresh one (a policy halt) gets
+			// neither. See seedAsidesBeforeFork.
+			if inheritHistory {
+				p.seedAsidesBeforeFork(ctx, archived, ev)
+			}
 			wrote, werr := p.writeTakeoverForkTrigger(ctx, archived, ev, canonical, inheritHistory)
 			if werr != nil {
 				return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
@@ -1341,6 +1452,9 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 				}, nil
 			}
 		}
+		// After the sender is known to be allowed to continue this session, and
+		// before the trigger that lets the operator copy its transcript.
+		p.seedAsidesBeforeFork(ctx, archived, ev)
 		wrote, err := p.writeInheritForkTrigger(ctx, archived, ev.MessageText, canonical)
 		if err != nil {
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
@@ -1371,8 +1485,6 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 
 	// Fresh-session path (no terminal predecessor: archived == nil below).
 	caps := bindingCaps(p.Capabilities(ev.Channel.Spec.Kind))
-	sessName := makeSessionName(ev.Channel, ev.ChannelKey)
-	prefix := channelevents.SubjectPrefix(ev.Channel.Namespace, sessName)
 
 	// No InheritFrom on this path: a terminal predecessor is either forked
 	// (NewInheriting) or refused above, so nothing reaching here has one.
@@ -1408,6 +1520,21 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeThreadOwnedByAnotherAgent}, nil
 		}
 	}
+
+	// The name to mint under — never makeSessionName directly: its answer can
+	// name a scope a DELETED predecessor's transcript still occupies (see
+	// freshSessionName). AFTER the thread-ownership guard, so a message another
+	// agent's session owns keeps its silent refusal even while memory is
+	// unreadable. Fail CLOSED, like sweepBeforeMint below: the scope's contents
+	// could not be established, and minting anyway is exactly how a
+	// predecessor's transcript becomes this session's working context.
+	sessName, err := p.freshSessionName(ctx, ev.Channel, ev.ChannelKey)
+	if err != nil {
+		log.FromContext(ctx).Info("fresh session: could not establish an unoccupied name; refusing to mint",
+			"channel", channelRefForLog(ev.Channel), "channelKey", ev.ChannelKey, "err", err.Error())
+		return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
+	}
+	prefix := channelevents.SubjectPrefix(ev.Channel.Namespace, sessName)
 
 	// Session-START gate (start_gate.go): on an org-membership-attributing
 	// channel, a non-member needs agentclass#start_session — or a platform
@@ -1504,6 +1631,21 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      sessName,
 			Namespace: ev.Channel.Namespace,
+			// Pre-stamp the operator's finalizer at Create. The operator runs
+			// its admission slot-tuple sweep before EnsureFinalizer whenever the
+			// finalizer is ABSENT, and skips it when a trusted creator
+			// pre-stamped it. Left unstamped, that sweep would race the mint-time
+			// slot binds this path performs right after the session exists
+			// (BindTriggerSlots, seedThreadSlots): the two are unordered, so the
+			// sweep could delete the legitimate authority — including the pin —
+			// those binds just wrote, deterministically when the operator is
+			// briefly backlogged. With the finalizer present the operator never
+			// sweeps a channelsd mint; this path sweeps stale tuples itself,
+			// BEFORE the Create (see sweepBeforeMint below). Only the operator
+			// and channelsd service accounts may add this finalizer at all —
+			// config/admission/agentsession-finalizer-policy.yaml enforces it —
+			// so the skip cannot be forged by an ordinary session creator.
+			Finalizers: []string{spiceboxv1alpha1.FinalizerAgentSession},
 			Labels: map[string]string{
 				spiceboxv1alpha1.LabelChannelName: ev.Channel.Name,
 				spiceboxv1alpha1.LabelChannelKind: ev.Channel.Spec.Kind,
@@ -1561,6 +1703,11 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	if sessionOpening != "" {
 		sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening] = sessionOpening
 	}
+	// The first message's sender token, on the Create for the same reason:
+	// turn 0 is placed from spec.prompt by the runner, not appended here.
+	if ev.SenderMention != "" {
+		sess.Annotations[spiceboxv1alpha1.AnnotationStarterMention] = ev.SenderMention
+	}
 	// The acting subject for a session with no human in it, on the Create for
 	// the same reason as the two above: the runner resolves the subject it
 	// authorizes tool calls as from the object the operator spawned it off.
@@ -1582,6 +1729,15 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	// exists without it.
 	if startParked {
 		sess.Annotations[spiceboxv1alpha1.AnnotationStartApprovalRequestRef] = startRequestRef
+	}
+	// Admission sweep for a channelsd mint, run BEFORE the Create. See
+	// sweepBeforeMint. Fail CLOSED: no session is created over a name whose
+	// predecessor's authority may still be live, and the inbound errors so a
+	// redelivery retries the whole mint — sweep included.
+	if err := p.sweepBeforeMint(ctx, sess.Namespace, sess.Name); err != nil {
+		log.FromContext(ctx).Info("mint admission sweep failed; refusing to create the session over unverified authority",
+			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+		return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
 	}
 	created := false
 	if err := p.K8s.Create(ctx, sess); err != nil {
@@ -1620,12 +1776,17 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// those operator-owned fields directly. The error still propagates.
 		log.FromContext(ctx).Info("TouchStartedBy: authz write failed; setting startFailure signal",
 			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
-		failed := sess.DeepCopy()
-		failed.Status.StartFailure = &spiceboxv1alpha1.AgentSessionStartFailure{
-			Reason:  spiceboxv1alpha1.ReasonAgentSessionAuthzWriteFail,
-			Message: err.Error(),
-		}
-		if werr := applyApprovalStatus(ctx, p.K8s, failed, sess); werr != nil {
+		// Redone on a write conflict (updateApprovalStatus): the operator is
+		// writing this just-created session too, and the signal is the only
+		// thing that turns this failure into a Failed session.
+		authzFailure := err.Error()
+		if _, werr := updateApprovalStatus(ctx, p.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+			cur.Status.StartFailure = &spiceboxv1alpha1.AgentSessionStartFailure{
+				Reason:  spiceboxv1alpha1.ReasonAgentSessionAuthzWriteFail,
+				Message: authzFailure,
+			}
+			return nil
+		}); werr != nil {
 			log.FromContext(ctx).Info("set startFailure signal after authz write failure",
 				"session", sess.Namespace+"/"+sess.Name, "err", werr.Error())
 		}
@@ -1696,7 +1857,6 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 				slotSeedExpiration = class.Status.EffectiveSettings.Budget.SessionExpiration.Duration
 			}
 
-			patched := sess.DeepCopy()
 			// The EFFECTIVE policy — what the class declared, or what its
 			// reconciler derived onto status from the single role=output
 			// Channel's membership. Reading only the declared half snapshotted
@@ -1705,32 +1865,51 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			// session it announced.
 			interactPerm := class.EffectiveSessionInteractPermission()
 			appliedInteractPolicy = interactPerm
-			patched.Status.AppliedInteractPermission = interactPerm
 			now := metav1.NewTime(p.Now())
-			patched.Status.AppliedInteractPermissionAt = &now
 
-			if interactPerm == "" {
-				conditions.SetTrue(patched, &patched.Status.Conditions,
-					spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-					spiceboxv1alpha1.ReasonInteractPolicyNotConfigured)
-			} else {
-				writeErr := p.Engine.TouchInteractParticipant(ctx, authz.SessionRef{Namespace: sess.Namespace, Name: sess.Name}, interactPerm)
+			// The SpiceDB write runs once, here; its result is what the status
+			// write below records, however many times that write is redone.
+			var writeErr error
+			if interactPerm != "" {
+				writeErr = p.Engine.TouchInteractParticipant(ctx, authz.SessionRef{Namespace: sess.Namespace, Name: sess.Name}, interactPerm)
 				if writeErr != nil {
 					logger.Info("interact-policy participant write failed; condition recorded",
 						"session", sess.Name, "subject", interactPerm, "error", writeErr)
-					conditions.SetFalse(patched, &patched.Status.Conditions,
-						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-						spiceboxv1alpha1.ReasonInteractPolicySpiceDBWriteFailed,
-						writeErr.Error())
-				} else {
-					conditions.SetTrue(patched, &patched.Status.Conditions,
-						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
-						spiceboxv1alpha1.ReasonInteractPolicyApplied)
 				}
 			}
 
-			besteffort.Log(log.FromContext(ctx).Info, "apply InteractPolicyApplied status", applyApprovalStatus(ctx, p.K8s, patched, sess),
+			// Redone from a fresh read on a write conflict (updateApprovalStatus):
+			// the operator is writing this just-created session at the same time.
+			_, applyErr := updateApprovalStatus(ctx, p.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+				cur.Status.AppliedInteractPermission = interactPerm
+				cur.Status.AppliedInteractPermissionAt = &now
+				switch {
+				case interactPerm == "":
+					conditions.SetTrue(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicyNotConfigured)
+				case writeErr != nil:
+					conditions.SetFalse(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicySpiceDBWriteFailed,
+						writeErr.Error())
+				default:
+					conditions.SetTrue(cur, &cur.Status.Conditions,
+						spiceboxv1alpha1.AgentSessionConditionInteractPolicyApplied,
+						spiceboxv1alpha1.ReasonInteractPolicyApplied)
+				}
+				return nil
+			})
+			besteffort.Log(log.FromContext(ctx).Info, "apply InteractPolicyApplied status", applyErr,
 				"session", sess.Namespace+"/"+sess.Name)
+		}
+	}
+
+	if created {
+		// The message is spec.prompt, the runner's turn 0, so it is named by
+		// the fixed initial-prompt ref rather than a minted one.
+		if err := p.recordGoalActor(ctx, sess, ev, goalactor.InitialPromptRef); err != nil {
+			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
 		}
 	}
 
@@ -1774,7 +1953,7 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			}
 			content = append(content, blocks...)
 			if err := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-				Role: "inbox", Author: authorSubject(ev), Via: ev.Via, Content: content,
+				Role: "inbox", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: goalactor.InitialPromptRef,
 			}); err != nil {
 				// Best-effort: the session was already created — the expensive,
 				// hard-to-retry part — so failing the whole inbound is worse
@@ -2167,9 +2346,7 @@ func (p *Pipeline) writeInheritForkTrigger(ctx context.Context, parent *spicebox
 		return false, nil
 	}
 	target := deterministicInheritName(parent.Name, newText)
-	base := parent.DeepCopy()
-	patched := parent.DeepCopy()
-	patched.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
+	wrote, err := p.armForkTrigger(ctx, parent, spiceboxv1alpha1.PendingRestart{
 		Mode:        spiceboxv1alpha1.PendingRestartModeInherit,
 		NewUserText: newText,
 		// Subject form ("user:<canonical>"); the fork gate strips the prefix
@@ -2179,14 +2356,41 @@ func (p *Pipeline) writeInheritForkTrigger(ctx context.Context, parent *spicebox
 		TargetSessionName: target,
 		// CutTurnIndex is unused in inherit mode — the reconciler recomputes
 		// the cut as the parent's last turn so the whole transcript carries.
+	})
+	if err != nil {
+		return false, fmt.Errorf("inherit fork-trigger: %w", err)
 	}
-	if err := p.signMarker(patched, patched.Status.PendingRestart); err != nil {
-		return false, fmt.Errorf("sign inherit fork-trigger: %w", err)
+	return wrote, nil
+}
+
+// armForkTrigger writes marker as the parent's PendingRestart, signed, unless
+// one is already there, and reports whether it wrote.
+//
+// First-writer-wins is decided against the parent as it is AT THE WRITE, not as
+// the caller read it: the write is locked on its own read and redone from a
+// fresh one on a conflict (updateApprovalStatus), so of two inbounds racing to
+// arm a fork exactly one writes and the other finds the winner's marker. The
+// caller's own check on its (older) read is only the cheap early exit.
+func (p *Pipeline) armForkTrigger(ctx context.Context, parent *spiceboxv1alpha1.AgentSession, marker spiceboxv1alpha1.PendingRestart) (bool, error) {
+	wrote := false
+	if _, err := updateApprovalStatus(ctx, p.K8s, client.ObjectKeyFromObject(parent), func(cur *spiceboxv1alpha1.AgentSession) error {
+		wrote = false
+		if existing := cur.Status.PendingRestart; existing != nil {
+			log.FromContext(ctx).Info("fork-trigger already pending by the time of the write; not overwriting",
+				"session", cur.Namespace+"/"+cur.Name, "target", existing.TargetSessionName)
+			return nil
+		}
+		pending := marker
+		if err := p.signMarker(cur, &pending); err != nil {
+			return fmt.Errorf("sign: %w", err)
+		}
+		cur.Status.PendingRestart = &pending
+		wrote = true
+		return nil
+	}); err != nil {
+		return false, fmt.Errorf("apply status: %w", err)
 	}
-	if err := applyApprovalStatus(ctx, p.K8s, patched, base); err != nil {
-		return false, fmt.Errorf("apply inherit fork-trigger status: %w", err)
-	}
-	return true, nil
+	return wrote, nil
 }
 
 // writeTakeoverForkTrigger stamps a takeover PendingRestart on the terminal
@@ -2202,9 +2406,7 @@ func (p *Pipeline) writeTakeoverForkTrigger(ctx context.Context, parent *spicebo
 		return false, nil
 	}
 	target := deterministicTakeoverName(parent.Name, canonical.String(), ev.MessageText)
-	base := parent.DeepCopy()
-	patched := parent.DeepCopy()
-	patched.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
+	wrote, err := p.armForkTrigger(ctx, parent, spiceboxv1alpha1.PendingRestart{
 		Mode:        spiceboxv1alpha1.PendingRestartModeTakeover,
 		NewUserText: ev.MessageText,
 		// Subject form ("user:<canonical>"); the reconciler strips the prefix
@@ -2214,14 +2416,11 @@ func (p *Pipeline) writeTakeoverForkTrigger(ctx context.Context, parent *spicebo
 		InheritHistory:     inheritHistory,
 		RequestedAt:        metav1.NewTime(p.Now()),
 		TargetSessionName:  target,
+	})
+	if err != nil {
+		return false, fmt.Errorf("takeover fork-trigger: %w", err)
 	}
-	if err := p.signMarker(patched, patched.Status.PendingRestart); err != nil {
-		return false, fmt.Errorf("sign takeover fork-trigger: %w", err)
-	}
-	if err := applyApprovalStatus(ctx, p.K8s, patched, base); err != nil {
-		return false, fmt.Errorf("apply takeover fork-trigger status: %w", err)
-	}
-	return true, nil
+	return wrote, nil
 }
 
 // signMarker stamps the pipeline's attestation onto a freshly-built
@@ -2614,16 +2813,244 @@ func authorSubject(ev channelkinds.InboundEvent) identity.Subject {
 	return canonicalID(ev.ExternalIDs).Subject()
 }
 
+// sweepBeforeMint is the admission sweep for a channelsd mint: it wipes
+// whatever a DEAD PREDECESSOR with this same ns/name left in SpiceDB — slot
+// grants, the never-expiring slot pin, and data-slot grants, all keyed by
+// ns/name rather than UID — before the session exists. A stale pin would refuse
+// the new session its own first bind, and a stale grant would resolve for the
+// new session: leaked authority under a reused name (makeSessionName is
+// deterministic).
+//
+// This IS the operator's admission sweep, MOVED to the creator: this path
+// pre-stamps the operator's finalizer, which makes the operator skip its own.
+//
+// BEFORE the Create, and only while the session does not exist, so it is
+// retry-safe on its own. The previous rule — sweep after Create, gated on
+// having won the Create — ran exactly once: a crash or a failed sweep between
+// Create and the sweep left a pre-stamped (so operator-skipped), unswept
+// session, and a redelivery hit AlreadyExists and never swept either. Here a
+// crash anywhere before the Create leaves no session, so the redelivery sweeps
+// again; a crash after it leaves a session that was already swept. A session
+// that already exists (an AlreadyExists race loser, a redelivery after a
+// successful mint, a parked start awaiting approval) is LIVE and owns its own
+// tuples — it is never swept here. p.K8s is the uncached client, so the
+// existence check reads the apiserver, not a lagging cache.
+//
+// RESIDUAL: two replicas minting the same session concurrently can both find
+// it absent; the loser's sweep can then land after the winner's Create and
+// mint-time binds, deleting them. That only removes authority the winner just
+// wrote — the session re-asks — and never leaves a predecessor's behind.
+//
+// A nil Authz is a no-op (nothing binds, so there is nothing to sweep).
+func (p *Pipeline) sweepBeforeMint(ctx context.Context, ns, name string) error {
+	if p.Authz == nil {
+		return nil
+	}
+	var existing spiceboxv1alpha1.AgentSession
+	err := p.K8s.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &existing)
+	switch {
+	case err == nil:
+		return nil
+	case !apierrors.IsNotFound(err):
+		return fmt.Errorf("mint admission sweep: check whether %s/%s exists: %w", ns, name, err)
+	}
+	if err := p.Authz.DeleteSlotGrants(ctx, ns, name); err != nil {
+		return fmt.Errorf("mint admission sweep: delete stale slot grants/pins %s/%s: %w", ns, name, err)
+	}
+	if err := p.Authz.DeleteDataSlotGrants(ctx, ns, name); err != nil {
+		return fmt.Errorf("mint admission sweep: delete stale data-slot grants %s/%s: %w", ns, name, err)
+	}
+	return nil
+}
+
+// maxSessionNameGenerations bounds freshSessionName's walk. Each step past the
+// first is a session for this exact (channel, key) that was deleted after it
+// had written anything to memory. Memory scopes are never deleted, so this
+// counts every such deletion over the key's whole lifetime — but session GC
+// only deletes a session --session-gc-after past its finish (30 days by
+// default), so a key that is archived and collected at the default pace takes
+// decades to get here, and reaching it means something is deleting sessions
+// in a loop rather than a busy conversation — say so instead of walking
+// forever. An install that sets a much shorter GC gets here proportionally
+// sooner. It also caps the name suffix at three digits, which the session-name
+// limit depends on (see sessionNameGeneration).
+const maxSessionNameGenerations = 512
+
+// freshSessionName picks the name a fresh session for (ch, key) is minted
+// under: the first generation (see sessionNameGeneration) that no other
+// session — live or dead — has claimed.
+//
+// Why it cannot simply be makeSessionName. A memory scope is keyed by
+// namespace/name, not by the CR's UID, and its contents outlive the CR on
+// purpose: the turns are append-only, signed audit evidence that session
+// deletion and GC cannot remove. makeSessionName is deterministic, so once the
+// session it names has been deleted — by hand, or by the archive sweep followed
+// by session GC — the next message on the same key would mint a session INTO
+// its predecessor's transcript. The runner then reads that as a resume: turn 0
+// already exists, so the new message (spec.prompt, placed only when no turn 0
+// exists) is never placed. What follows depends on how the old conversation
+// ended — on the agent's reply, it parks without a word; on a tool result
+// (agent_work_complete's, say), it runs the OLD conversation again. Either way
+// the person's message is lost, and the predecessor's tool output — never
+// re-authorized for whoever is asking now — is the new session's working
+// context. sweepBeforeMint already clears what a reused
+// name leaves in SpiceDB; this is the memory half, and since the memory cannot
+// be cleared, the name moves instead.
+//
+// "Claimed" is ANY entry in the scope, not just turns: a webhook session
+// deleted before its runner wrote turn 0 still leaves its trigger_delivery,
+// whose fixed id would then refuse the successor's own and be read back as
+// the successor's opening evidence.
+//
+// Per generation, a name is:
+//   - joined when a session CR holds it and is not being deleted, whatever its
+//     scope holds — a concurrent mint of this conversation (or a session that
+//     has not written yet). The Create below meets AlreadyExists and joins it,
+//     exactly as for the base name;
+//   - free when its scope is empty and no CR holds it;
+//   - skipped otherwise: a CR being deleted (joining one about to vanish would
+//     strand the inbound), or no CR but a non-empty scope (a dead
+//     predecessor's records).
+//
+// Deterministic across replicas, so the AlreadyExists race the base name relies
+// on still collapses two replicas onto one session: every replica reads the
+// same retained scopes and walks the same sequence. Follow-up messages never
+// recompute the name — correlateSessions finds the session by its channel
+// labels, which a successor carries exactly as the first generation did.
+//
+// One input is not stable: a session being deleted that never wrote anything
+// is skipped while its finalizer runs and reads as free once it is gone. A
+// replica walking after that would stop one generation short of a replica
+// that walked before it. So a free name is returned only after looking past
+// it, through every following name that is claimed, for a live session that
+// carries this conversation's channel labels: one found there was minted for
+// it by a walk that saw the earlier name still held, and is joined. (Only a
+// labelled one: a look-ahead must not widen what the walk will join.) RESIDUAL: a replica whose look-ahead
+// runs before the other's Create lands still mints its own; two replicas
+// handling the same inbound across the end of a finalizer, each within that
+// Create's round trip, is the whole window.
+//
+// The order of the two reads per step is what keeps the race safe. The scope
+// is read FIRST and the CR second, so a replica that sees another's entries is
+// guaranteed to see that replica's CR too (it was created before anything was
+// written under its name) and joins it rather than walking past it to mint a
+// duplicate. p.K8s is the uncached client.
+//
+// Any read error is returned, never guessed past: the caller refuses to mint.
+func (p *Pipeline) freshSessionName(ctx context.Context, ch *spiceboxv1alpha1.Channel, key string) (string, error) {
+	base := makeSessionName(ch, key)
+	free := 0
+	for g := 1; g <= maxSessionNameGenerations; g++ {
+		name := sessionNameGeneration(base, g)
+		claim, existing, err := p.nameClaim(ctx, ch.Namespace, name)
+		if err != nil {
+			return "", err
+		}
+		switch {
+		case claim == nameLive && (free == 0 || correlatesTo(existing, ch, key)):
+			p.logSkippedGenerations(ctx, ch, key, base, g)
+			return name, nil
+		case claim == nameFree && free == 0:
+			free = g // keep looking past it for a live successor (see above)
+		case claim == nameFree:
+			p.logSkippedGenerations(ctx, ch, key, base, free)
+			return sessionNameGeneration(base, free), nil
+		}
+	}
+	if free != 0 {
+		p.logSkippedGenerations(ctx, ch, key, base, free)
+		return sessionNameGeneration(base, free), nil
+	}
+	return "", fmt.Errorf("every one of %d candidate names for %s key %q is held by a deleted session",
+		maxSessionNameGenerations, channelRefForLog(ch), key)
+}
+
+// nameClaim is what freshSessionName finds under one candidate name.
+type nameClaim int
+
+const (
+	// nameFree: an empty memory scope and no session.
+	nameFree nameClaim = iota
+	// nameLive: a session that is not being deleted, whatever its scope holds.
+	nameLive
+	// nameHeld: a deleted predecessor's records, or a session being deleted.
+	nameHeld
+)
+
+// nameClaim reads one candidate name: its memory scope FIRST, then its session
+// (see freshSessionName for why that order), which is returned when it is
+// live. Any read error is returned.
+func (p *Pipeline) nameClaim(ctx context.Context, ns, name string) (nameClaim, *spiceboxv1alpha1.AgentSession, error) {
+	occupied, err := p.Memory.ScopeHasEntries(ctx, ns, name)
+	if err != nil {
+		return nameHeld, nil, fmt.Errorf("read memory scope %s/%s before minting a session under it: %w", ns, name, err)
+	}
+	var existing spiceboxv1alpha1.AgentSession
+	switch err := p.K8s.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &existing); {
+	case err == nil && existing.DeletionTimestamp == nil:
+		return nameLive, &existing, nil
+	case err != nil && !apierrors.IsNotFound(err):
+		return nameHeld, nil, fmt.Errorf("check whether %s/%s exists: %w", ns, name, err)
+	case err != nil && !occupied:
+		return nameFree, nil, nil
+	default:
+		return nameHeld, nil, nil
+	}
+}
+
+// correlatesTo reports whether sess carries the channel labels the label route
+// of correlateSessions looks (ch, key) up by.
+func correlatesTo(sess *spiceboxv1alpha1.AgentSession, ch *spiceboxv1alpha1.Channel, key string) bool {
+	return sess.Labels[spiceboxv1alpha1.LabelChannelName] == ch.Name &&
+		sess.Labels[spiceboxv1alpha1.LabelChannelKey] == channelkey.LabelValue(key)
+}
+
+// logSkippedGenerations logs, once per mint, that the name a fresh session
+// gets is not makeSessionName's own because earlier names are still held by
+// deleted sessions. Silent for the first generation, the ordinary case.
+func (p *Pipeline) logSkippedGenerations(ctx context.Context, ch *spiceboxv1alpha1.Channel, key, base string, g int) {
+	if g <= 1 {
+		return
+	}
+	log.FromContext(ctx).Info("fresh session: earlier names for this conversation are held by deleted sessions; using a later one",
+		"base", ch.Namespace+"/"+base, "name", sessionNameGeneration(base, g), "skipped", g-1,
+		"channel", channelRefForLog(ch), "channelKey", key)
+}
+
 // makeSessionName produces a deterministic-ish name based on the channel
-// and key. Truncated + suffixed with a hash so k8s names stay valid.
+// and key. Truncated + suffixed with a hash so k8s names stay valid. A fresh
+// mint goes through freshSessionName, which starts here.
+//
+// A Channel's name may contain dots and a session's may not
+// (AgentSessionNameMaxLength), so they become dashes. The hash is over the
+// channel's real name, so two channels that differ only in a dot still get
+// different sessions.
 func makeSessionName(ch *spiceboxv1alpha1.Channel, key string) string {
 	h := sha256.Sum256([]byte(ch.Name + "/" + key))
 	suffix := hex.EncodeToString(h[:])[:8]
-	base := strings.ReplaceAll(strings.ToLower(ch.Name), "_", "-")
+	base := strings.NewReplacer("_", "-", ".", "-").Replace(strings.ToLower(ch.Name))
 	if len(base) > 40 {
 		base = base[:40]
 	}
 	return base + "-" + suffix
+}
+
+// sessionNameGeneration names the g-th session minted for one (channel, key):
+// base itself (makeSessionName's answer) for the first, base-g<g> after it. A
+// counter rather than a hash so the sequence is the same on every replica and
+// readable in `kubectl get agentsessions`.
+//
+// The result must fit spiceboxv1alpha1.AgentSessionNameMaxLength (54): base is
+// at most 49 bytes (40 of channel name, "-", 8 hex), and
+// maxSessionNameGenerations keeps the suffix to at most "-g512", 5 bytes — so
+// the longest name is exactly 54. A larger bound, or a longer suffix, must
+// shorten base to match. A child of a successor (fork, continuation, takeover)
+// is held to the same limit by RestartChildName.
+func sessionNameGeneration(base string, g int) string {
+	if g <= 1 {
+		return base
+	}
+	return base + "-g" + strconv.Itoa(g)
 }
 
 // renderMention returns the channel kind's clickable mention syntax for
@@ -2639,6 +3066,24 @@ func renderMention(kind, externalID string) string {
 		}
 	}
 	return externalID
+}
+
+// senderMentionFor returns the token that mentions externalID on the named
+// channel kind, for an inbound rebuilt from a stored identity rather than
+// received from a listener (which stamps InboundEvent.SenderMention itself).
+// "" when the kind is not registered or has no such token — unlike
+// renderMention there is no bare-id fallback, because the result is handed to
+// the agent as something that pings a person, and a bare id does not.
+func senderMentionFor(kind, externalID string) string {
+	k, ok := chregistry.Get(kind)
+	if !ok {
+		return ""
+	}
+	sm, ok := k.(channelkinds.SenderMentioner)
+	if !ok {
+		return ""
+	}
+	return sm.SenderMention(externalID)
 }
 
 // archivedSessionNotYoursNotice builds the notice for someone trying to revive
@@ -2912,7 +3357,6 @@ func (p *Pipeline) handlePermissionDeny(
 	// an Approve button resolves against exists before the approver can see it.
 	// Publishing first would let a status-patch failure leave a live Approve
 	// button with nothing behind it.
-	updated := sess.DeepCopy()
 	now := metav1.NewTime(p.Now())
 	// Stash the message text + channel key so the approve path can replay it
 	// and the user need not retype. Deliberately NOT truncated: the approver
@@ -2925,28 +3369,49 @@ func (p *Pipeline) handlePermissionDeny(
 	if len(stashedText) > maxStashedText {
 		stashedText = "" // signal "too long, ask user to re-send"
 	}
-	updated.Status.PendingRequesters = append(updated.Status.PendingRequesters,
-		spiceboxv1alpha1.PendingRequester{
-			Kind:        ev.ExternalIDs.Kind.String(),
-			TeamScope:   ev.ExternalIDs.TeamScope.String(),
-			ExternalID:  ev.ExternalIDs.ExternalID.String(),
-			Email:       ev.ExternalIDs.Email.String(),
-			RequestRef:  requestRef, // matches the published interaction_request's RequestRef
-			RequestedAt: now,
-			MessageText: stashedText,
-			ChannelKey:  ev.ChannelKey,
+	// The entry is appended to the queue as it is at the write, and the count
+	// taken from that queue; a conflict redoes both from a fresh read
+	// (updateApprovalStatus), so another requester's entry stamped in the
+	// meantime is kept rather than overwritten. The dedup of step 2 is repeated
+	// against that read: sess may be older than a request this same user's
+	// previous message has just stamped, and a second entry for them would be a
+	// second card for the owner.
+	alreadyPending := false
+	stampCtx := log.IntoContext(ctx, log.FromContext(ctx).WithValues("requestRef", requestRef))
+	if _, err := updateApprovalStatus(stampCtx, p.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+		alreadyPending = pendingRequestersContains(cur.Status.PendingRequesters, ev.ExternalIDs.Kind.String(), ev.ExternalIDs.ExternalID.String())
+		if alreadyPending {
+			return nil
+		}
+		cur.Status.PendingRequesters = append(cur.Status.PendingRequesters,
+			spiceboxv1alpha1.PendingRequester{
+				Kind:        ev.ExternalIDs.Kind.String(),
+				TeamScope:   ev.ExternalIDs.TeamScope.String(),
+				ExternalID:  ev.ExternalIDs.ExternalID.String(),
+				Email:       ev.ExternalIDs.Email.String(),
+				RequestRef:  requestRef, // matches the published interaction_request's RequestRef
+				RequestedAt: now,
+				MessageText: stashedText,
+				ChannelKey:  ev.ChannelKey,
+			})
+		conditions.Set(cur, &cur.Status.Conditions, metav1.Condition{
+			Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
+			Status:  metav1.ConditionTrue,
+			Reason:  "RequesterPending",
+			Message: fmt.Sprintf("%d pending request(s)", len(cur.Status.PendingRequesters)),
 		})
-	conditions.Set(updated, &updated.Status.Conditions, metav1.Condition{
-		Type:    spiceboxv1alpha1.AgentSessionConditionPermissionRequestPending,
-		Status:  metav1.ConditionTrue,
-		Reason:  "RequesterPending",
-		Message: fmt.Sprintf("%d pending request(s)", len(updated.Status.PendingRequesters)),
-	})
-	if err := applyApprovalStatus(ctx, p.K8s, updated, sess); err != nil {
+		return nil
+	}); err != nil {
 		log.FromContext(ctx).Error(err, "apply agentsession approval status",
-			"session", sess.Name, "requester", ev.ExternalIDs.ExternalID)
+			"session", sess.Name, "requester", ev.ExternalIDs.ExternalID, "requestRef", requestRef)
 		return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError},
-			fmt.Errorf("apply agentsession approval status on %s/%s: %w", sess.Namespace, sess.Name, err)
+			fmt.Errorf("apply agentsession approval status on %s/%s (requestRef %q): %w", sess.Namespace, sess.Name, requestRef, err)
+	}
+	if alreadyPending {
+		return channelkinds.InboundDecision{
+			Outcome: channelkinds.OutcomeDeniedByPermission,
+			Notice:  notice.Suppressed("requester already has a pending join request in this thread"),
+		}, nil
 	}
 	// Verify the patch actually persisted PendingRequesters. kube-apiserver
 	// SILENTLY prunes fields the CRD's OpenAPI schema does not declare, so a
@@ -3074,12 +3539,16 @@ func (p *Pipeline) handlePermissionDeny(
 // written and the matching PendingRequester confirmed removed. Otherwise this
 // smuggles an unauthorized message past the permission check.
 func (p *Pipeline) ResubmitAuthorized(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ev channelkinds.InboundEvent) error {
+	inboundRef := newInboundRef()
+	if err := p.recordGoalActor(ctx, sess, ev, inboundRef); err != nil {
+		return err
+	}
 	if ev.MessageText == "" && len(ev.Attachments) == 0 {
 		return nil // nothing to replay
 	}
 	content := p.attachmentContent(ctx, ev, sess.Spec.Class, sess.Namespace, sess.Name)
 	if err := p.Memory.Append(ctx, sess.Namespace, sess.Name, MemTurn{
-		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content,
+		Role: "user", Author: authorSubject(ev), Via: ev.Via, Content: content, InboundRef: inboundRef,
 	}); err != nil {
 		return fmt.Errorf("resubmit memory append: %w", err)
 	}
@@ -3213,4 +3682,13 @@ type InboundAssetMember struct {
 	Ref       string
 	TextRef   string
 	Pages     int
+}
+
+// lockInteraction bounds lock storage while serializing competing outcomes for
+// the same request, including recovery.
+func (p *Pipeline) lockInteraction(namespace, session, request string) func() {
+	digest := sha256.Sum256([]byte(namespace + "/" + session + "/" + request))
+	lock := &p.interactionTransitions[int(digest[0])%len(p.interactionTransitions)]
+	lock.Lock()
+	return lock.Unlock
 }

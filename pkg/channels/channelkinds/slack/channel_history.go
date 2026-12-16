@@ -81,7 +81,7 @@ func (k *Kind) ReadChannelHistory(
 		msgs[len(resp.Messages)-1-i] = m
 	}
 	return channelkinds.HistoryPage{
-		Messages:   resolveAuthors(ctx, cli, msgs, selfBotUserID(deps), k.resolveInstalledTeamID(ctx, cli)),
+		Messages:   resolveAuthors(ctx, cli, msgs, recordedBotUserID(deps), k.resolveInstalledTeamID(ctx, cli)),
 		HasMore:    resp.HasMore,
 		NextCursor: resp.ResponseMetaData.NextCursor,
 	}, nil

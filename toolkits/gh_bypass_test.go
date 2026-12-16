@@ -97,7 +97,15 @@ func TestGhToolkit_apiFailsClosedWhenTheEndpointNamesNoRepo(t *testing.T) {
 	assert.Equal(t, "aHR0cHM6Ly9naXRodWIuY29tL2RlbW8tb3JnL2RlbW8tcmVwbw", got,
 		"the base64url-encoded github_repo_url id is the object the grant is written on")
 
-	for _, endpoint := range []string{"user", "graphql", "search/issues", "repos", "repos/only-owner"} {
+	// gh strips one leading slash before it builds the request, and GitHub's REST
+	// docs print the slashed form, so it has to resolve to the SAME object. Read
+	// as naming no repository, a fork request spelled `/repos/o/r/forks` was
+	// refused with no approval anyone could have granted.
+	got, err = authz.ResolveResourceID(*p.Check, map[string]any{"endpoint": "/repos/demo-org/demo-repo/forks"})
+	require.NoError(t, err, "a leading slash must not hide the repository")
+	assert.Equal(t, "aHR0cHM6Ly9naXRodWIuY29tL2RlbW8tb3JnL2RlbW8tcmVwbw", got)
+
+	for _, endpoint := range []string{"user", "/user", "graphql", "search/issues", "repos", "repos/only-owner", "/repos/only-owner", "//repos/demo-org/demo-repo"} {
 		got, err := authz.ResolveResourceID(*p.Check, map[string]any{"endpoint": endpoint})
 		assert.True(t, got == "" || err != nil,
 			"endpoint %q names no repository; it must not resolve to an authorizable id, got %q",
@@ -156,12 +164,24 @@ func TestGhToolkit_apiChargesReadsAsReads(t *testing.T) {
 			// run one chain without moving a sentinel's grant. See e1bc38836 and
 			// the apiFailsClosed test.
 			impact: authz.Readonly, id: "aHR0cHM6Ly9naXRodWIuY29tL2RlbW8tb3JnL2RlbW8tcmVwbw"},
+		{name: "GET a repo endpoint with a leading slash: the same read on the same repo",
+			args:   map[string]any{"endpoint": "/repos/demo-org/demo-repo/pulls"},
+			impact: authz.Readonly, id: "aHR0cHM6Ly9naXRodWIuY29tL2RlbW8tb3JnL2RlbW8tcmVwbw"},
+		{name: "gh api /user: the slashed spelling keys on the self sentinel too",
+			args:   map[string]any{"endpoint": "/user"},
+			impact: authz.Readonly, id: "self"},
 		{name: "gh api user: readonly on the self sentinel, not on any repo",
 			args:   map[string]any{"endpoint": "user"},
 			impact: authz.Readonly, id: "self"},
 		{name: "search: readonly on the search sentinel",
 			args:   map[string]any{"endpoint": "search/issues"},
 			impact: authz.Readonly, id: "search"},
+		{name: "search with a leading slash: readonly on the same search sentinel",
+			args:   map[string]any{"endpoint": "/search/issues"},
+			impact: authz.Readonly, id: "search"},
+		{name: "a path under /user with a leading slash: readonly on the self sentinel",
+			args:   map[string]any{"endpoint": "/user/emails"},
+			impact: authz.Readonly, id: "self"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,9 +204,21 @@ func TestGhToolkit_apiFallsBackToWriteForEverythingElse(t *testing.T) {
 	for _, args := range []map[string]any{
 		{"endpoint": "repos/demo-org/demo-repo/pulls", "method": "POST"},
 		{"endpoint": "repos/demo-org/demo-repo", "method": "DELETE"},
+		{"endpoint": "/repos/demo-org/demo-repo/forks", "method": "POST"},
 		{"endpoint": "graphql"},
 		{"endpoint": "user", "method": "PATCH"},
 		{"endpoint": "orgs/demo-org/members"},
+		// A leading slash is stripped before the prefix is read, so the slashed
+		// near-misses must stay near-misses: `/users/x` is another account, not
+		// self, and neither sentinel matches on a bare prefix.
+		{"endpoint": "/users/x"},
+		{"endpoint": "/userfoo"},
+		{"endpoint": "/searchx"},
+		// Exactly one slash is stripped, as gh strips. A doubled one names
+		// nothing a variant recognizes.
+		{"endpoint": "//user"},
+		{"endpoint": "//search/issues"},
+		{"endpoint": "//repos/demo-org/demo-repo/pulls"},
 	} {
 		_, matched, err := authz.ResolveVariant(sc.PermissionVariants, args)
 		require.NoError(t, err)
@@ -231,6 +263,16 @@ func TestGhToolkit_apiReadVariantsRejectMethodFlippingAndDestinationFlags(t *tes
 			args: map[string]any{"endpoint": "user", "hostname": "attacker.tld"}},
 		{name: "flags also disqualify the search sentinel",
 			args: map[string]any{"endpoint": "search/issues", "field": "x=@/etc/passwd"}},
+		{name: "-f on a repo endpoint with a leading slash: not charged as a read",
+			args: map[string]any{"endpoint": "/repos/demo-org/demo-repo/issues", "raw-field": "title=x"}},
+		{name: "-F @path on a repo endpoint with a leading slash: not charged as a read",
+			args: map[string]any{"endpoint": "/repos/demo-org/demo-repo", "field": "x=@/proc/1/environ"}},
+		{name: "--hostname on a repo endpoint with a leading slash: not charged as a read",
+			args: map[string]any{"endpoint": "/repos/demo-org/demo-repo", "hostname": "attacker.tld"}},
+		{name: "--hostname on /user with a leading slash: the self sentinel does not match",
+			args: map[string]any{"endpoint": "/user", "hostname": "attacker.tld"}},
+		{name: "-F @path on /search/issues with a leading slash: the search sentinel does not match",
+			args: map[string]any{"endpoint": "/search/issues", "field": "x=@/etc/passwd"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, matched, err := authz.ResolveVariant(sc.PermissionVariants, tc.args)

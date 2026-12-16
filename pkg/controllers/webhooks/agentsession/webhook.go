@@ -332,6 +332,22 @@ type pinnedStatusField struct {
 // credentials or control of the audit log's trust root.
 var pinnedStatusFields = []pinnedStatusField{
 	{
+		name: "outstandingAllotments",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.OutstandingAllotments },
+		why: "it is what a goal run's still-running children were allotted, written by the SubagentRequest controller and " +
+			"read back both by the run's own budget check and by the controller when it sizes the next child. A runner that " +
+			"could erase it would stop counting children still spending the limits its managers approved, and hand its next " +
+			"child a share those children already hold",
+	},
+	{
+		name: "delegatedUsage",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.DelegatedUsage },
+		why: "it is what a goal run's finished children spent, charged by the SubagentRequest controller, and the controller " +
+			"reads it back to decide what the run's next child may be given: an entry also tells it a sibling is already " +
+			"counted. A runner that could erase or rewrite it, or add an entry naming a sibling that is still running, would " +
+			"hand its next child a share of limits its managers approved and its earlier children already spent",
+	},
+	{
 		name: "closureDenied",
 		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.ClosureDenied },
 		why: "it says some member of this session's delegation closure has already been DENIED, and the trifecta dispatch gate " +
@@ -487,7 +503,13 @@ var runnerWritableStatusFields = map[string]string{
 	"startedAt":  "stamped by the runner's first PatchProgress when the phase leaves Pending",
 	"finishedAt": "stamped by the runner at terminal transition, alongside phase",
 	"runDuration": "the runner's own accumulated active run-time (PatchRunDuration); the operator reads it against the " +
-		"class's maxDuration budget, so inflating it only ends the forging session sooner",
+		"maxDuration it reports enforcing (reconcileRunDuration fails a Running session past it), so inflating it " +
+		"only ends the forging session sooner. Under-reporting or freezing it evades that backstop, which is why " +
+		"the backstop is scoped to a stuck-but-honest runner and not offered as a bound on a hostile one",
+	"enforcedMaxDuration": "the maxDuration the runner read at pod start, written with runDuration (PatchRunDuration) so " +
+		"the operator's backstop compares against the cap the runner actually holds. Same trust as runDuration: " +
+		"lowering it ends the forging session sooner, raising or clearing it only evades the backstop a hostile " +
+		"runner could already evade by freezing runDuration",
 	"progress": "the per-turn/per-tool caption the runner publishes for the status surface",
 	"result":   "the agent's own summary + artifact refs, written by WriteSucceeded",
 	"pinnedMessage": "the runner's projection of the triggered session's opening-message status (badge/body/link), " +
@@ -594,6 +616,10 @@ var runnerWritableStatusFields = map[string]string{
 		"session's own retry of an already-idempotent write, denying its own starter no more than the runner could " +
 		"already withhold by declining to run at all — self-scoped, and any other session sharing that class/subject " +
 		"still attempts the same touch",
+	"slotPins": "a display-only mirror of slot pin state written by StatusPatcher (pkg/agent/runner/status.go). " +
+		"Every enforcement decision reads SpiceDB directly (the slot_pin tuple and the MUST_MATCH preconditions on " +
+		"grant writes), and the approval card derives move state from a live SpiceDB ReadPin rather than this field, " +
+		"so a forged value only misdescribes the forging session's own `oap session show` output and buys no authority anywhere",
 }
 
 // Webhook validates AgentSession update admission requests.

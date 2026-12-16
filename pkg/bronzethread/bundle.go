@@ -65,6 +65,17 @@ type Bundle struct {
 	// recursion into one) has to state the durable edge directly.
 	SeedRelationships []SeedRelationship `json:"seedRelationships,omitempty"`
 
+	// SeedUserIdentities pre-seeds platform users a channel has already seen,
+	// before the run starts: a UserIdentity for each email's canonical subject
+	// carrying one channel identity with that email VOUCHED and the given full
+	// name — the record channelsd writes when a full member of a chat
+	// workspace messages an agent.
+	//
+	// For the directory a "name:" user reference matches against, which a
+	// triggered bundle has no other way to populate: nobody in the run talks
+	// through a chat channel before the trigger fires.
+	SeedUserIdentities []SeedUserIdentity `json:"seedUserIdentities,omitempty"`
+
 	// ExtraManifests are per-scenario overrides. NOTE these REPLACE the object
 	// rather than patching it, so an override must restate the whole spec — a
 	// partial one silently drops required fields and the class fails Valid.
@@ -275,6 +286,11 @@ type Bundle struct {
 	// raises a warning naming what stopped running.
 	MetaToolReplies map[string]MetaToolReply `json:"metaToolReplies,omitempty"`
 
+	// Goals carries what a goal-execution scenario needs: the runtime that
+	// schedules and runs occurrences, the group a conversation belongs to, and
+	// the explicit clicks on its cards. See goals.go.
+	Goals *Goals `json:"goals,omitempty"`
+
 	// LLM is the model's side, POSITIONAL: the nth Send gets the nth entry.
 	LLM []LLMStep `json:"llm"`
 
@@ -326,6 +342,9 @@ func (b Bundle) Validate() error {
 	if len(b.UserTurns) == 0 && b.Trigger == nil {
 		return fmt.Errorf("a bundle needs either userTurns or a trigger; nothing would start the run")
 	}
+	if len(b.UserTurns) > 0 && b.UserTurns[0].DeleteSessionFirst {
+		return fmt.Errorf("userTurns[0]: deleteSessionFirst needs a session to delete, and none exists before the first turn")
+	}
 	if b.Trigger != nil {
 		if b.Trigger.Channel == "" {
 			return fmt.Errorf("trigger needs a channel")
@@ -361,6 +380,10 @@ func (b Bundle) Validate() error {
 		return err
 	}
 
+	if err := b.validateGoals(); err != nil {
+		return err
+	}
+
 	return b.ValidateToolOutputs()
 }
 
@@ -381,6 +404,14 @@ func (b Bundle) validateSeeds() error {
 		}
 		if len(s.Value) == 0 {
 			return fmt.Errorf("seedUserPreferences[%d] has no value", i)
+		}
+	}
+	for i, u := range b.SeedUserIdentities {
+		if u.Email == "" {
+			return fmt.Errorf("seedUserIdentities[%d] has no email", i)
+		}
+		if u.RealName == "" {
+			return fmt.Errorf("seedUserIdentities[%d] has no realName", i)
 		}
 	}
 	for i, r := range b.SeedRelationships {
@@ -669,6 +700,16 @@ type Expect struct {
 	// denied nothing.
 	LastToolResultNotContains string `json:"lastToolResultNotContains,omitempty"`
 
+	// RequestNotContains asserts something appears NOWHERE in the request — not
+	// in the system prompt, and in no message: no text, no tool input, no tool
+	// result, however far back. Document blocks and tool definitions are not
+	// scanned, and tool input is matched as raw JSON, so a value with a
+	// character JSON escapes (a quote, <, >, &) may not be found there.
+	// LastToolResultNotContains says one result was clean; this says a value
+	// is not in the model's context at all, which is the claim to make when the
+	// question is whether another session's conversation leaked into this one.
+	RequestNotContains string `json:"requestNotContains,omitempty"`
+
 	// LastToolResultIsError is a pointer so a bundle can assert "must NOT be an
 	// error" (false) distinctly from not caring (unset).
 	LastToolResultIsError *bool `json:"lastToolResultIsError,omitempty"`
@@ -781,6 +822,17 @@ type Assertions struct {
 	// planGate.approvalPrompts sibling requires plan-gate audit records a
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
+
+	// ApprovalCardRequestedBy, when set, is what the "Requested by" row of
+	// EVERY published tool_approval card must read: the person whose message
+	// the agent was answering, as the approver sees them. "" claims the cards
+	// carry no such row at all. At least one tool_approval card must have been
+	// published, or the claim would hold vacuously.
+	//
+	// It reads the published card, not the runner's state, for the reason
+	// planGate.cardWhatContains does: the row is only worth anything if it
+	// reaches the approver.
+	ApprovalCardRequestedBy *string `json:"approvalCardRequestedBy,omitempty"`
 
 	// AgentReplyNotContains is the negative companion, checked against the SAME
 	// per-turn reply, in order: the reply to turn i must NOT contain
@@ -959,6 +1011,10 @@ type Assertions struct {
 	// label). Asserting the handle form here matches nothing and fails with a
 	// message naming what did arrive.
 	ArtifactsDelivered []string `json:"artifactsDelivered,omitempty"`
+
+	// GoalRuns asserts on the durable record of every goal occurrence the run
+	// executed, in due order. See goals.go.
+	GoalRuns []GoalRunAssertion `json:"goalRuns,omitempty"`
 }
 
 // SeedUserPreference is one saved preference value written into a user's own
@@ -977,6 +1033,17 @@ type SeedUserPreference struct {
 	// Value is the saved value, matching the key's declared type — the same
 	// shape set_preference's own `value` argument takes.
 	Value json.RawMessage `json:"value"`
+}
+
+// SeedUserIdentity is one platform user recorded before the run — see
+// Bundle.SeedUserIdentities.
+type SeedUserIdentity struct {
+	// Email is the address the channel vouched for; the UserIdentity's
+	// subject is its canonical id, the same one a SeedUserPreference naming
+	// "email:<address>" lands on.
+	Email string `json:"email"`
+	// RealName is the full name the channel recorded for the person.
+	RealName string `json:"realName"`
 }
 
 // SeedRelationship is one SpiceDB relationship written before the run

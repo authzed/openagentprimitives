@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
+	"github.com/authzed/openagentprimitives/pkg/agent/llm/openaicompat"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm/providers"
 	oa "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -25,7 +26,7 @@ func New(token string) (*Provider, error) {
 	if token == "" {
 		return nil, fmt.Errorf("chatgpt: access token required")
 	}
-	return &Provider{client: oa.NewClient(option.WithAPIKey(token), option.WithBaseURL("https://api.openai.com/v1/"), option.WithMaxRetries(0))}, nil
+	return &Provider{client: openaicompat.NewClient(token, "https://api.openai.com/v1/", nil)}, nil
 }
 func (*Provider) Name() string           { return "chatgpt" }
 func (*Provider) SupportedFromEnv() bool { return false }
@@ -133,7 +134,8 @@ func (p *Provider) Send(ctx context.Context, req llm.Request) (llm.Response, err
 	if err != nil {
 		return llm.Response{}, fmt.Errorf("chatgpt: encode request: %w", err)
 	}
-	stream := p.client.Responses.NewStreaming(ctx, responses.ResponseNewParams{}, option.WithRequestBody("application/json", encoded))
+	stream := p.client.Responses.NewStreaming(ctx, responses.ResponseNewParams{},
+		option.WithRequestBody("application/json", encoded), option.WithMaxRetries(0))
 	defer func() {
 		if err := stream.Close(); err != nil {
 			log.Printf("chatgpt: close response stream: %v", err)

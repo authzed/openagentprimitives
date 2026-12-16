@@ -5,18 +5,16 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"log/slog"
-	"net/http"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/completion"
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
 
@@ -49,6 +47,11 @@ type StatusPatcher struct {
 	// WithDirectReader when c reads through an informer cache.
 	reader client.Reader
 
+	// pod is this serving pod's name (its HOSTNAME), the upsert key for
+	// PatchEstimatedCost's per-pod cost accumulation. Empty for in-process /
+	// test patchers, which collapse to a single "" entry.
+	pod string
+
 	// local, when true, makes mutate and Get short-circuit to nil. Used by
 	// in-process callers (the gen-agent loop) that have no AgentSession CR
 	// to patch. localResult captures the AgentResult passed to
@@ -71,36 +74,12 @@ type StatusPatcher struct {
 	// outage is the schedule patchWithRetry uses to wait out a server-side
 	// outage. A field rather than a constant so in-package tests can shrink it;
 	// production wiring never sets it (NewStatusPatcher installs the default).
-	outage outageWait
-}
-
-// outageWait is how long, and how patiently, a write waits out an API-server
-// outage before giving up. See defaultOutageWait for the sizing argument.
-type outageWait struct {
-	initial time.Duration
-	cap     time.Duration
-	budget  time.Duration
-}
-
-// defaultOutageWait is sized to outlive an operator restart.
-//
-// The agentsessionidentity webhook is failurePolicy: Fail, matches the
-// `-runner-sa` principals, and is served BY THE OPERATOR, which runs replicas: 1
-// with strategy: Recreate (its memory PVC is ReadWriteOnce). Every `oap install`,
-// image bump, eviction and drain therefore takes the webhook's endpoints to zero
-// for a teardown + schedule + image-pull + boot window; two minutes covers that
-// with room. The cap keeps a long outage from becoming one sparse poll; the
-// jitter keeps every runner in the cluster from retrying in lockstep.
-//
-// The budget is finite because a runner blocked forever on a status write shows
-// no progress and nothing times it out. At expiry the error is returned and the
-// runner exits, which is survivable: the operator does not terminalize a session
-// for a crash it did not witness (shouldFastFailRunner in the AgentSession
-// reconciler), so the pod restarts until the operator is back.
-var defaultOutageWait = outageWait{
-	initial: time.Second,
-	cap:     15 * time.Second,
-	budget:  2 * time.Minute,
+	//
+	// At the end of its budget the error is returned and the runner exits,
+	// which is survivable: the operator does not terminalize a session for a
+	// crash it did not witness (shouldFastFailRunner in the AgentSession
+	// reconciler), so the pod restarts until the operator is back.
+	outage outage.Schedule
 }
 
 // LocalFailure carries the (reason, message) pair WriteFailed was called
@@ -116,7 +95,7 @@ type LocalFailure struct {
 // reader, or RequestWake will decide from a phase that predates its own
 // WriteIdle.
 func NewStatusPatcher(c client.Client, key types.NamespacedName) *StatusPatcher {
-	return &StatusPatcher{c: c, key: key, reader: c, outage: defaultOutageWait}
+	return &StatusPatcher{c: c, key: key, reader: c, outage: outage.Default}
 }
 
 // WithDirectReader points the read-your-own-writes reads (today: RequestWake's
@@ -133,6 +112,14 @@ func (s *StatusPatcher) WithDirectReader(r client.Reader) *StatusPatcher {
 	if r != nil {
 		s.reader = r
 	}
+	return s
+}
+
+// WithPod sets this patcher's pod name, the upsert key PatchEstimatedCost uses
+// to accumulate session cost across pods. Left empty, per-pod entries collapse
+// to a single "" key (correct for a single-process in-process run).
+func (s *StatusPatcher) WithPod(pod string) *StatusPatcher {
+	s.pod = pod
 	return s
 }
 
@@ -163,10 +150,18 @@ func (s *StatusPatcher) PatchProgress(ctx context.Context, p Progress) error {
 // Unlike PatchProgress (which overwrites per-pod counters), this is the
 // monotonic session-lifetime accumulator the next pod seeds from. Optimistic-
 // lock retried; no-op in local mode.
-func (s *StatusPatcher) PatchRunDuration(ctx context.Context, d time.Duration) error {
+//
+// enforcedMax is the maxDuration this pod is enforcing (0 ⇒ none), written in
+// the same patch as status.enforcedMaxDuration so the operator's backstop never
+// pairs a run-time with a cap the runner does not hold.
+func (s *StatusPatcher) PatchRunDuration(ctx context.Context, d, enforcedMax time.Duration) error {
 	return s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
 		rd := metav1.Duration{Duration: d}
 		sess.Status.RunDuration = &rd
+		sess.Status.EnforcedMaxDuration = nil
+		if enforcedMax > 0 {
+			sess.Status.EnforcedMaxDuration = &metav1.Duration{Duration: enforcedMax}
+		}
 	})
 }
 
@@ -178,28 +173,131 @@ func (s *StatusPatcher) PatchToolGuard(ctx context.Context, tg *spiceboxv1alpha1
 	})
 }
 
-// PatchEstimatedCost stamps the end-of-session cost estimate. Optimistic-lock
-// retried, same mutate path as PatchProgress.
+// PatchEstimatedCost folds THIS pod's cost estimate into the session total and
+// returns the resulting SESSION aggregate. Optimistic-lock retried, same mutate
+// path as PatchProgress.
 //
-// MONOTONIC: a lower amount never replaces a higher one. The cost hook stamps on
-// every terminal path (including idle) from the loop's per-POD token counters,
-// which restart at zero after an idle→reap→wake cycle; without the guard a woken
-// pod that made no LLM calls of its own overwrites a real session cost with
-// AmountMicroUSD: 0 and a nil breakdown. The whole prior record is kept (rather
-// than max-ing the amount alone) so ByModel stays consistent with the amount it
-// explains.
+// ACCUMULATES across pods. status.estimatedCost.perPod is the per-pod source of
+// truth; this pod upserts only its OWN entry (keyed by s.pod), then the
+// aggregate (amount, byModel, byTool, pricingKnown) is recomputed as the sum /
+// merge-by-key / AND over every entry. The cost hook stamps on every terminal
+// path (including idle) from the loop's per-POD counters, which restart at zero
+// after an idle→reap→wake cycle — but a woken pod now writes a $0 entry for
+// ITSELF and leaves earlier pods' entries untouched, so the session total is
+// preserved and grows rather than being clobbered. That is why this needs no
+// "keep the higher total" guard: summation over immutable per-pod truth is
+// inherently monotonic and double-count-free (a re-stamp overwrites the same
+// pod's entry).
 //
-// This bounds the damage without making the figure cumulative across pods: a
-// woken pod that DOES spend still reports only its own spend. Full accumulation
-// needs the loop to seed its usage counters from durable state at boot.
-func (s *StatusPatcher) PatchEstimatedCost(ctx context.Context, c spiceboxv1alpha1.EstimatedSessionCost) error {
-	return s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
-		if prev := sess.Status.EstimatedCost; prev != nil && prev.AmountMicroUSD > c.AmountMicroUSD {
-			return
+// Returns the recomputed aggregate so the cost reporter can show the SESSION
+// total in the end-of-session notice (notice and status then agree). In local
+// mode (no CR) the pod cost is returned unchanged — a single in-process run is
+// its own and only pod.
+func (s *StatusPatcher) PatchEstimatedCost(ctx context.Context, podCost spiceboxv1alpha1.EstimatedSessionCost) (spiceboxv1alpha1.EstimatedSessionCost, error) {
+	if s.local {
+		return podCost, nil
+	}
+	var agg spiceboxv1alpha1.EstimatedSessionCost
+	err := s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
+		ec := spiceboxv1alpha1.EstimatedSessionCost{}
+		if prev := sess.Status.EstimatedCost; prev != nil {
+			ec = *prev
 		}
-		cc := c
-		sess.Status.EstimatedCost = &cc
+		ec.Model = podCost.Model
+		ec.PerPod = upsertPerPod(ec.PerPod, perPodFrom(s.pod, podCost))
+		recomputeCostAggregate(&ec)
+		sess.Status.EstimatedCost = &ec
+		agg = ec
 	})
+	if err != nil {
+		return spiceboxv1alpha1.EstimatedSessionCost{}, err
+	}
+	return agg, nil
+}
+
+// perPodFrom projects one pod's EstimatedSessionCost into its PerPodCost entry.
+func perPodFrom(pod string, c spiceboxv1alpha1.EstimatedSessionCost) spiceboxv1alpha1.PerPodCost {
+	return spiceboxv1alpha1.PerPodCost{
+		Pod:            pod,
+		AmountMicroUSD: c.AmountMicroUSD,
+		Currency:       c.Currency,
+		PricingKnown:   c.PricingKnown,
+		AsOf:           c.AsOf,
+		ByModel:        c.ByModel,
+		ByTool:         c.ByTool,
+	}
+}
+
+// upsertPerPod returns a fresh slice with e replacing any same-Pod entry
+// (preserving order) or appended when new — so a re-stamp by the same pod is
+// idempotent and the caller never mutates the prior status slice in place.
+func upsertPerPod(entries []spiceboxv1alpha1.PerPodCost, e spiceboxv1alpha1.PerPodCost) []spiceboxv1alpha1.PerPodCost {
+	out := make([]spiceboxv1alpha1.PerPodCost, 0, len(entries)+1)
+	replaced := false
+	for _, p := range entries {
+		if p.Pod == e.Pod {
+			out = append(out, e)
+			replaced = true
+			continue
+		}
+		out = append(out, p)
+	}
+	if !replaced {
+		out = append(out, e)
+	}
+	return out
+}
+
+// recomputeCostAggregate derives c's top-level fields from its PerPod entries:
+// amount = Σ, byModel/byTool merged by key, pricingKnown = AND, currency = first
+// non-empty, asOf = latest. ByModel/ByTool are rebuilt into fresh slices so no
+// per-pod entry's buckets are aliased or mutated.
+func recomputeCostAggregate(c *spiceboxv1alpha1.EstimatedSessionCost) {
+	var total int64
+	pricingKnown := len(c.PerPod) > 0
+	var currency string
+	var asOf metav1.Time
+	modelIdx := map[string]int{}
+	toolIdx := map[string]int{}
+	var byModel []spiceboxv1alpha1.ModelCostBucket
+	var byTool []spiceboxv1alpha1.ToolCostBucket
+	for _, p := range c.PerPod {
+		total += p.AmountMicroUSD
+		pricingKnown = pricingKnown && p.PricingKnown
+		if currency == "" {
+			currency = p.Currency
+		}
+		if asOf.IsZero() || p.AsOf.Time.After(asOf.Time) {
+			asOf = p.AsOf
+		}
+		for _, b := range p.ByModel {
+			if i, ok := modelIdx[b.Model]; ok {
+				byModel[i].InputTokens += b.InputTokens
+				byModel[i].OutputTokens += b.OutputTokens
+				byModel[i].AmountMicroUSD += b.AmountMicroUSD
+				byModel[i].PricingKnown = byModel[i].PricingKnown && b.PricingKnown
+			} else {
+				modelIdx[b.Model] = len(byModel)
+				byModel = append(byModel, b)
+			}
+		}
+		for _, b := range p.ByTool {
+			if i, ok := toolIdx[b.Tool]; ok {
+				byTool[i].AmountMicroUSD += b.AmountMicroUSD
+				byTool[i].PricingKnown = byTool[i].PricingKnown && b.PricingKnown
+				byTool[i].Anomalous = byTool[i].Anomalous || b.Anomalous
+			} else {
+				toolIdx[b.Tool] = len(byTool)
+				byTool = append(byTool, b)
+			}
+		}
+	}
+	c.AmountMicroUSD = total
+	c.PricingKnown = pricingKnown
+	c.Currency = currency
+	c.AsOf = asOf
+	c.ByModel = byModel
+	c.ByTool = byTool
 }
 
 // WriteSucceeded writes the terminal success state.
@@ -285,6 +383,7 @@ func (s *StatusPatcher) WriteFailed(ctx context.Context, reason, message string)
 	return s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
 		// Idempotent: don't overwrite a prior terminal state.
 		if isTerminal(sess.Status.Phase) {
+			fillFoldedFailure(sess, reason, message)
 			return
 		}
 		sess.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseFailed
@@ -467,6 +566,19 @@ func (s *StatusPatcher) RequestWake(ctx context.Context) (WakeRequest, error) {
 func (s *StatusPatcher) RecordObservedPin(ctx context.Context, name string, pin spiceboxv1alpha1.PinRecord) error {
 	return s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
 		sess.Status.ObservedPins = spiceboxv1alpha1.UpsertObservedPin(sess.Status.ObservedPins, name, pin)
+	})
+}
+
+// RecordSlotPin upserts (by pin.ResourceType) one per-session slot-pin
+// observation onto status.slotPins. DISPLAY-ONLY, mirroring the slot_pin
+// relation SpiceDB already enforces — see SlotPin's doc comment. Callers must
+// treat a non-nil error as advisory: log it (no-silent-errors) and continue,
+// never fail the bind that already succeeded in SpiceDB on account of a
+// status-mirror write failing. See recordSlotPin in slot_pin_mirror.go for
+// the logging wrapper every mirror path routes through.
+func (s *StatusPatcher) RecordSlotPin(ctx context.Context, pin spiceboxv1alpha1.SlotPin) error {
+	return s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
+		sess.Status.SlotPins = spiceboxv1alpha1.UpsertSlotPin(sess.Status.SlotPins, pin)
 	})
 }
 
@@ -807,9 +919,52 @@ func (s *StatusPatcher) AppendActiveWidget(ctx context.Context, ref spiceboxv1al
 		client.RawPatch(types.MergePatchType, []byte(patch)))
 }
 
+// fillFoldedFailure completes a Failed phase that carries no failure record,
+// without overwriting any record already written.
+//
+// Loop.fail emits the RunnerTerminal lifecycle event before it calls
+// WriteFailed, and the operator folds that event into phase=Failed and
+// FinishedAt but writes neither FailureReason nor the Failed condition. When
+// the operator's reconcile lands between the two, WriteFailed finds the phase
+// already terminal; skipping it there would lose the reason for good, leaving a
+// Failed session that never says why. Only the empty fields are filled, so a
+// failure another writer recorded (RunnerCrash, an expiry, a timeout backstop)
+// keeps its own reason, and a Succeeded session is never touched.
+func fillFoldedFailure(sess *spiceboxv1alpha1.AgentSession, reason, message string) {
+	if sess.Status.Phase != spiceboxv1alpha1.AgentSessionPhaseFailed {
+		return
+	}
+	if meta.FindStatusCondition(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionFailed) == nil {
+		meta.SetStatusCondition(&sess.Status.Conditions, metav1.Condition{
+			Type: spiceboxv1alpha1.AgentSessionConditionFailed, Status: metav1.ConditionTrue,
+			Reason: reason, Message: message, ObservedGeneration: sess.Generation,
+		})
+	}
+	if sess.Status.FailureReason == "" {
+		sess.Status.FailureReason = reason
+	}
+}
+
 func isTerminal(phase string) bool {
 	return phase == spiceboxv1alpha1.AgentSessionPhaseSucceeded ||
 		phase == spiceboxv1alpha1.AgentSessionPhaseFailed
+}
+
+// DelegatedUsage returns what this session's budget counts for its children:
+// the usage charged for finished ones (status.delegatedUsage) plus the
+// allotments of those not yet charged (status.outstandingAllotments). Read
+// through the direct reader: a budget check right after a delegate call
+// returns must see what the controller wrote before resolving the request.
+// Zero in local mode.
+func (s *StatusPatcher) DelegatedUsage(ctx context.Context) (spiceboxv1alpha1.AgentSessionProgress, error) {
+	if s.local {
+		return spiceboxv1alpha1.AgentSessionProgress{}, nil
+	}
+	var sess spiceboxv1alpha1.AgentSession
+	if err := s.reader.Get(ctx, s.key, &sess); err != nil {
+		return spiceboxv1alpha1.AgentSessionProgress{}, err
+	}
+	return sess.Status.DelegatedCommitted(), nil
 }
 
 // Get returns the current AgentSession (used in tests).
@@ -870,26 +1025,19 @@ func (s *StatusPatcher) mutate(ctx context.Context, fn func(*spiceboxv1alpha1.Ag
 //     typically a failurePolicy: Fail admission webhook whose Service has no
 //     endpoints, which is what the agentsessionidentity gate looks like while
 //     the operator serving it is replaced. The write is VALID and will be
-//     admitted once the webhook is back, so wait it out with capped, jittered
-//     exponential backoff inside s.outage.budget.
+//     admitted once the webhook is back, so wait it out; see package outage.
 //
 // Everything else — a denial (403), NotFound, an invalid patch — is a verdict
-// about this write, not a transient condition, and is returned at once. Both
-// boundaries of the wait are logged at INFO (no-silent-errors) so a paused
-// session and its recovery are visible in runner logs rather than inferred.
+// about this write, not a transient condition, and is returned at once.
 func (s *StatusPatcher) patchWithRetry(ctx context.Context, what string, attempt func() error) error {
 	session := s.key.Namespace + "/" + s.key.Name
 	conflicts := 0
-	var waited time.Duration
-	delay := s.outage.initial
+	waiter := s.outage.NewWaiter("session", session, "write", what)
 	for {
 		err := attempt()
 		switch {
 		case err == nil:
-			if waited > 0 {
-				slog.Default().Info("API write admitted after waiting out a server outage",
-					"session", session, "write", what, "waited", waited.String())
-			}
+			waiter.Admitted()
 			return nil
 
 		case errors.IsConflict(err):
@@ -898,64 +1046,8 @@ func (s *StatusPatcher) patchWithRetry(ctx context.Context, what string, attempt
 				return errors.NewConflict(spiceboxv1alpha1.Resource("agentsessions"), s.key.Name, nil)
 			}
 
-		case isServerOutage(err):
-			// This check is also what terminates the loop: it guarantees
-			// waited < budget below, so the clamp yields a strictly positive
-			// d and waited grows by at least that much every pass. Weaken it
-			// and the clamp goes non-positive and the loop spins.
-			if waited >= s.outage.budget {
-				slog.Default().Info("giving up on an API write after waiting out the server-outage budget; the runner will exit and be restarted",
-					"session", session, "write", what, "waited", waited.String(), "err", err.Error())
-				return err
-			}
-			d := min(wait.Jitter(delay, 0.2), s.outage.budget-waited)
-			if waited == 0 {
-				slog.Default().Info("API write refused because the server could not complete it (admission webhook unreachable during an operator restart?); waiting it out rather than failing the session",
-					"session", session, "write", what, "budget", s.outage.budget.String(), "err", err.Error())
-			}
-			timer := time.NewTimer(d)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				slog.Default().Info("context cancelled while waiting out a server outage; surfacing the original write error",
-					"session", session, "write", what, "err", err.Error())
-				return err
-			case <-timer.C:
-			}
-			waited += d
-			if delay < s.outage.cap {
-				delay = min(delay*2, s.outage.cap)
-			}
-
-		default:
+		case !outage.Is(err) || !waiter.Wait(ctx, err):
 			return err
 		}
 	}
-}
-
-// isServerOutage reports whether err is the API server saying it could not
-// COMPLETE the request for a server-side reason the caller can outlive.
-//
-// Classified by HTTP status, not by k8s reason string: an undialable
-// failurePolicy: Fail webhook comes back as 500 ("Internal error occurred:
-// failed calling webhook …"), and that status's reason field is not dependable
-// across API-server versions.
-//
-// A webhook DENIAL (403 Forbidden) is deliberately excluded: it is a verdict, so
-// retrying would spin for the whole budget on a write that will never be
-// admitted and blunt the identity-pinning gate into a slow failure.
-func isServerOutage(err error) bool {
-	var status errors.APIStatus
-	if !stderrors.As(err, &status) {
-		return false
-	}
-	switch status.Status().Code {
-	case http.StatusInternalServerError,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout,
-		http.StatusRequestTimeout,
-		http.StatusTooManyRequests:
-		return true
-	}
-	return false
 }

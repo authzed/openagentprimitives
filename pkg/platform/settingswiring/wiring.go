@@ -265,6 +265,13 @@ func ResolveForClass(ctx context.Context, r client.Reader, class *v1.AgentClass)
 	if err != nil {
 		return v1.EffectiveSettings{}, nil, err
 	}
+	return ResolveForClassWithTiers(ctx, r, class, cluster, ns)
+}
+
+// ResolveForClassWithTiers is ResolveForClass for a caller that already holds
+// the two tiers FetchTiers returns, so one reconcile that needs a tier-only
+// answer early and the full resolution later reads them once.
+func ResolveForClassWithTiers(ctx context.Context, r client.Reader, class *v1.AgentClass, cluster, ns *v1.SettingsSpec) (v1.EffectiveSettings, []settings.Violation, error) {
 	toolkits, mcp, classPins, err := ClassRefs(ctx, r, class)
 	if err != nil {
 		return v1.EffectiveSettings{}, nil, err

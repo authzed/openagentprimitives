@@ -774,10 +774,11 @@ func humanizeCredName(credName string) string {
 }
 
 // markPublished stamps the dedup condition True on the AgentSession's
-// status sub-resource. Uses a status patch so it doesn't conflict with
-// spec edits in flight elsewhere.
+// status sub-resource, as a patch of that one condition. A write that collides
+// with another writer is redone from a fresh read (updateApprovalStatus): the
+// prompt has already been delivered, and a stamp that gave up would have it
+// delivered again on the next tick.
 func (w *CredentialRequestWatcher) markPublished(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, missingCount int, linkURL string) error {
-	patched := sess.DeepCopy()
 	msg := fmt.Sprintf("Delivered credential link prompt covering %d missing credential(s).", missingCount)
 	// Include a hint of the link in the condition message for debug
 	// observability — the link is signed but not secret, and the
@@ -790,14 +791,18 @@ func (w *CredentialRequestWatcher) markPublished(ctx context.Context, sess *spic
 		}
 		msg = msg + " URL prefix=" + linkURL[:end]
 	}
-	conditions.Set(patched, &patched.Status.Conditions, metav1.Condition{
-		Type:               spiceboxv1alpha1.AgentSessionConditionCredentialRequestPublished,
-		Status:             metav1.ConditionTrue,
-		Reason:             spiceboxv1alpha1.ReasonCredentialRequestPublished,
-		Message:            msg,
-		LastTransitionTime: metav1.NewTime(w.now()),
+	published := metav1.NewTime(w.now())
+	_, err := updateApprovalStatus(ctx, w.K8s, client.ObjectKeyFromObject(sess), func(cur *spiceboxv1alpha1.AgentSession) error {
+		conditions.Set(cur, &cur.Status.Conditions, metav1.Condition{
+			Type:               spiceboxv1alpha1.AgentSessionConditionCredentialRequestPublished,
+			Status:             metav1.ConditionTrue,
+			Reason:             spiceboxv1alpha1.ReasonCredentialRequestPublished,
+			Message:            msg,
+			LastTransitionTime: published,
+		})
+		return nil
 	})
-	return applyApprovalStatus(ctx, w.K8s, patched, sess)
+	return err
 }
 
 // alreadyPublished reports whether the dedup condition is already True

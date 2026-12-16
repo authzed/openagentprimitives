@@ -3,6 +3,7 @@ package llmagent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -224,4 +225,32 @@ func TestAgentAbortWithoutStore(t *testing.T) {
 		strings.Contains(err.Error(), "aborted")
 	assert.True(t, matches, "expected ErrUserAborted (or 'aborted' in message); got: %v", err)
 	assert.False(t, storeCalled, "store should not have been called")
+}
+
+// TestAgentReportsAMissingLLMProviderBySentinel: the engine tells "there was no
+// LLM to run this with" apart from every other failure by this sentinel, and
+// only that one may be answered by obtaining the credential another way. The
+// factory's own reason must survive alongside it, because for a credential the
+// engine cannot obtain another way it is the whole error the user sees.
+func TestAgentReportsAMissingLLMProviderBySentinel(t *testing.T) {
+	llmagent.LLMProviderFactory = func(context.Context) (llm.Provider, error) {
+		return nil, errors.New("no key in this environment")
+	}
+	t.Cleanup(func() { llmagent.LLMProviderFactory = llmagent.DefaultProviderFactory })
+
+	stored := 0
+	err := llmagent.Run(context.Background(), llmagent.Request{
+		Request: builtins.Request{
+			Store: func(context.Context, builtins.StoreValue) error {
+				stored++
+				return nil
+			},
+		},
+		Stdin:  strings.NewReader(""),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	require.ErrorIs(t, err, llmagent.ErrNoLLMProvider)
+	assert.Contains(t, err.Error(), "no key in this environment")
+	assert.Zero(t, stored)
 }

@@ -250,3 +250,45 @@ func TestRosterWorkshop_ModeCeilingIsTheWorkshopsTestingSurface(t *testing.T) {
 		})
 	}
 }
+
+// TestRosterWorkshop_DigestPinRequiredDoesNotBlameASelector: a workshop child
+// is off the builder's roster and so carries no pin, which settings requiring
+// pinned delegation refuse. That refusal must not send the reader to
+// spec.subagentSelector: R1 admitted the class, no selector did, and the
+// builder here declares none.
+func TestRosterWorkshop_DigestPinRequiredDoesNotBlameASelector(t *testing.T) {
+	const (
+		builderNS    = "ns"
+		builderName  = "ws-pin-parent"
+		builderClass = "ws-pin-builder-class"
+		wsNS         = "ws-pin-workshop"
+		childClsName = "ws-pin-child-class"
+	)
+	sch := newScheme(t)
+	require.NoError(t, corev1.AddToScheme(sch))
+	req := wsRosterCrossNamespaceRequest(wsNS, "req-pin-workshop", builderNS, builderName, childClsName)
+	c := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(
+			clusterSettingsRequiringDigestPins(t, true),
+			parentClass(t, builderClass), // roster deliberately empty, no selector
+			parentSession(t, builderName, builderClass),
+			wsRosterNamespace(wsNS, builderNS, builderName),
+			wsRosterClassInNamespace(wsNS, childClsName),
+			req,
+		).
+		WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).
+		Build()
+	r := &Reconciler{Client: c, Scheme: sch, Authz: &fakeAuthz{}, WorkshopBuild: alwaysAllowWorkshopBuild{}, MaxDelegationDepth: 3}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: wsNS, Name: req.Name}})
+	require.NoError(t, err)
+
+	var got v1.SubagentRequest
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: wsNS, Name: req.Name}, &got))
+	assert.Equal(t, v1.SubagentRequestPhaseDenied, got.Status.Phase)
+	assert.Equal(t, "DigestPinRequired", got.Status.FailureReason)
+	assert.Contains(t, got.Status.Determination, childClsName)
+	assert.NotContains(t, got.Status.Determination, "subagentSelector")
+	assert.Nil(t, got.Status.ChildRef, "a required-but-missing pin must not create a child")
+}

@@ -42,6 +42,15 @@ func (l *Loop) drainInbox(ctx context.Context, nextIndex int) (placed []memory.T
 	// session's first message — that arrives as spec.Prompt and is placed as
 	// turn 0 by Run (where the runner drives the cold-start flow). drainInbox
 	// therefore replays every inbox turn verbatim.
+	// Advance the turn's originating-inbound ref for this batch (see
+	// noteDrainForTurn) before placing it.
+	l.noteDrainForTurn(inbox)
+	// batchHasAuthor makes lastInboundAuthorless a property of the whole
+	// batch, not of its last item: the agent answers every turn drained here
+	// at once, so a notice queued behind Bob's message must not erase that Bob
+	// asked. Set per item (not after the loop) so an append error part-way
+	// through still leaves the flag describing what was actually placed.
+	batchHasAuthor := false
 	for _, it := range inbox {
 		// The raw inbox turn is ALWAYS marked inbox_done below (preserved in
 		// memory for audit; never re-drained), and only after the real user turn
@@ -53,6 +62,9 @@ func (l *Loop) drainInbox(ctx context.Context, nextIndex int) (placed []memory.T
 			CreatedAt: time.Now().UTC(),
 			Author:    it.Author,
 			Via:       it.Via,
+			// Kept on the placed turn so a runner restarted mid-turn can
+			// recover which inbound opened it (resumeTurnState).
+			InboundRef: it.InboundRef,
 		}
 		if aerr := l.Memory.Append(ctx, real); aerr != nil {
 			return placed, nextIndex, fmt.Errorf("drain inbox: append user turn: %w", aerr)
@@ -71,7 +83,10 @@ func (l *Loop) drainInbox(ctx context.Context, nextIndex int) (placed []memory.T
 		// once the last iteration's call wins — the most-recent sender
 		// becomes the subject for the tool calls the LLM is about to make
 		// in response to this batch (see advanceRequester's doc for the
-		// multi-turn-batch limitation).
+		// multi-turn-batch limitation). The display-only "Requested by"
+		// attribution follows the same last-human-wins rule: the newest
+		// authored turn in the batch names the requester, and only a batch
+		// with no authored turn at all names nobody (lastInboundAuthorless).
 		l.advanceRequester(it.Author)
 		// Same "last iteration wins" advance for the CURRENT USER TURN
 		// index, unconditional (unlike advanceRequester's authz-mode gate):
@@ -83,7 +98,11 @@ func (l *Loop) drainInbox(ctx context.Context, nextIndex int) (placed []memory.T
 			// Unconditional, unlike advanceRequester: display attribution must
 			// not inherit the authorization mode's gating.
 			l.lastInboundAuthor = it.Author
+			batchHasAuthor = true
 		}
+		// A batch of authorless notices keeps lastInboundAuthor (see its doc)
+		// but means nobody asked for what the agent does next.
+		l.lastInboundAuthorless = !batchHasAuthor
 
 		marker := memory.Turn{
 			Index:     it.Index,

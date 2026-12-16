@@ -170,7 +170,9 @@ type ArtifactRenderStatus struct {
 	// +optional
 	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 
-	// Conditions carries Ready; see ArtifactRenderConditionReady.
+	// Conditions carries Ready and, for a render with spec.payloadRef,
+	// PayloadRefInScope; see ArtifactRenderConditionReady and
+	// ArtifactRenderConditionPayloadRefInScope.
 	// +patchStrategy=merge
 	// +patchMergeKey=type
 	// +optional
@@ -179,6 +181,14 @@ type ArtifactRenderStatus struct {
 
 const (
 	ArtifactRenderConditionReady = "Ready"
+	// ArtifactRenderConditionPayloadRefInScope is set only on a render with
+	// spec.payloadRef. True means the controller matched the sole AgentSession
+	// owner's UID against the live session and found the ref under that
+	// session's key prefix, for the condition's observedGeneration; finalize
+	// relies on it to delete the ref after the session itself is gone (by then
+	// metadata.generation is one higher, because the delete bumps it). False
+	// carries the refusal (Reason PayloadRefOutOfScope).
+	ArtifactRenderConditionPayloadRefInScope = "PayloadRefInScope"
 )
 
 func init() {

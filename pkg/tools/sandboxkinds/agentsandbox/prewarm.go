@@ -254,14 +254,22 @@ func (r *Runtime) SweepOrphanedPools(ctx context.Context, className string, clas
 	return nil
 }
 
+// prewarmSkippedForHostnameMsg is logged when a session is kept out of its
+// class's warm pool because its pod's name is too long to serve as a hostname.
+const prewarmSkippedForHostnameMsg = "pod name is too long to be a hostname and needs a bounded one; " +
+	"not claiming a pre-warmed sandbox, starting a cold one"
+
 // tryAdopt claims a pre-warmed sandbox for this session when it may safely
 // take one, reporting whether it did. p is the session's already-rendered pod
 // (podspec.Build) and claimName is the name Ensure resolves the handle to.
 //
 // A false return with a nil error is an ORDINARY COLD START, not a failure —
-// no prewarming CRDs, no pool for the class, or a session whose rendered
-// PodSpec is not the class's. Each still gets a correct sandbox, just not an
-// instant one, so none sets a Failed condition or logs at error level.
+// no prewarming CRDs, no pool for the class, a session whose rendered PodSpec
+// is not the class's, or a claim name too long to serve as a hostname. Each
+// still gets a correct sandbox, just not an instant one, so none sets a Failed
+// condition or logs at error level. The last is logged at INFO when the class
+// has a pool: it turns on the session's name alone, which nothing about the
+// class or its pool explains.
 func (r *Runtime) tryAdopt(
 	ctx context.Context, req sandboxkinds.EnsureRequest, p *corev1.Pod, claimName string,
 ) (bool, error) {
@@ -271,6 +279,60 @@ func (r *Runtime) tryAdopt(
 		// A pool is named for its class, so a session with no class name has
 		// nothing to claim against. Not an error — the class spec still
 		// rendered, so a cold sandbox is the right answer.
+		return false, nil
+	}
+
+	// A CLAIM IS ONLY SAFE UNDER A NAME THAT IS ALREADY A USABLE HOSTNAME. The
+	// claim's name is not just a lookup key: when the pool has no ready sandbox
+	// to hand over, the agent-sandbox claim controller cold-starts one itself,
+	// names that Sandbox after the claim, and the Sandbox controller names the
+	// pod after the Sandbox. That pod is built from the pool's class-only
+	// template, and a claim can add labels, annotations and env to it but no
+	// PodSpec field, so nothing AP writes can give it a hostname. Past 63 bytes
+	// the kubelet would truncate the name into one, which is exactly what
+	// podspec.HostnameFor exists to prevent.
+	//
+	// So a session whose name needs a hostname does not claim at all. It takes
+	// the direct Sandbox Ensure creates, whose pod template carries the bounded
+	// hostname Build rendered, and gives up a warm start: the price of the
+	// hostname holding on EVERY path. "Claim only when the pool has a sandbox
+	// ready" is not an alternative, because it cannot be decided here: the
+	// controller picks a candidate on its own queue, after other claims may
+	// have drained the pool, so any answer read before the claim is written is
+	// already stale.
+	//
+	// The spec comparison below would turn such a session away too (Build's
+	// hostname is not in the class spec), but only as a side effect of how the
+	// hostname happens to be carried. This states the rule on the name it is
+	// actually about.
+	//
+	// Logged, because it is a decision about a session nobody would otherwise
+	// be told of: an operator who provisioned a warm pool for this class has
+	// to be able to find out why its long-named sessions still start cold.
+	// Once per sandbox, not per reconcile: Ensure returns on the direct
+	// Sandbox this pass goes on to create before it gets here again.
+	//
+	// Only when the class HAS a pool. Without one the session starts cold
+	// whatever it is named, so the line would report a decision that was never
+	// made, on every long-named session of every class that never asked for
+	// pre-warming. The lookup is for the log alone: the answer here is "do not
+	// claim" either way, so a lookup that fails is reported on the same line
+	// rather than failing a session that needs nothing from the pool.
+	if podspec.HostnameFor(claimName) != "" {
+		var pool sandboxextv1beta1.SandboxWarmPool
+		err := r.deps.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: poolNameFor(className)}, &pool)
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		kv := []any{
+			"session", ns + "/" + req.Session.Name, "class", className,
+			"pod", claimName, "podNameLength", len(claimName),
+			"maxHostnameLength", validation.DNS1123LabelMaxLength,
+		}
+		if err != nil {
+			kv = append(kv, "warmPoolLookupErr", err.Error())
+		}
+		r.deps.Logger.Info(prewarmSkippedForHostnameMsg, kv...)
 		return false, nil
 	}
 

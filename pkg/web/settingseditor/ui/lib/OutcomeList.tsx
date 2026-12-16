@@ -26,6 +26,7 @@ const FIELD_LABEL: Record<string, string> = {
   password: "Password",
   ngrok: "ngrok",
   healthNotifications: "Health notifications",
+  installSources: "Install links",
 };
 
 // OutcomeList renders the per-field-group result of a config PUT

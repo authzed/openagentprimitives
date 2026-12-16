@@ -15,6 +15,7 @@ package testspicedb
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"strconv"
@@ -116,12 +117,64 @@ func startContainer() (string, *dockertest.Resource, *dockertest.Pool, error) {
 	return "", nil, nil, fmt.Errorf("after %d attempts: %w", containerStartAttempts, lastErr)
 }
 
+const (
+	// minContainerLifetime is the backstop's floor: the cap this fixture used
+	// before it followed the test timeout, kept so a short -test.timeout does
+	// not shorten what a killed run leaves behind to clean up after.
+	minContainerLifetime = 20 * time.Minute
+	// containerLifetimeMargin is how long past the test binary's own deadline
+	// the container is kept, so the binary is always the first of the two to
+	// give up and its failure names the test that was running.
+	containerLifetimeMargin = 2 * time.Minute
+	// untimedContainerLifetime applies when the test binary has no deadline to
+	// follow (-test.timeout=0, or the fixture started before flags were
+	// parsed). Long on purpose: the backstop exists for a process that died,
+	// and reapAbandoned removes such a container on the next run anyway.
+	untimedContainerLifetime = 2 * time.Hour
+)
+
+// containerLifetime is how long after creation the Docker daemon stops the
+// container, given the test binary's timeout (zero when it has none). It is
+// always longer than the timeout: the container must outlive every test that
+// can still be running.
+func containerLifetime(testTimeout time.Duration) time.Duration {
+	if testTimeout <= 0 {
+		return untimedContainerLifetime
+	}
+	return max(testTimeout+containerLifetimeMargin, minContainerLifetime)
+}
+
+// testBinaryTimeout reads the running test binary's -test.timeout, or zero
+// when there is none to read. An absent flag (not a test binary) is normal and
+// silent; a flag that exists but does not read as a duration means the testing
+// package changed how it exposes the timeout, so it is reported before the
+// fixture falls back to untimedContainerLifetime.
+func testBinaryTimeout() time.Duration {
+	f := flag.Lookup("test.timeout")
+	if f == nil {
+		return 0
+	}
+	g, ok := f.Value.(flag.Getter)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "testspicedb: -test.timeout flag value is %T, not a flag.Getter; container lifetime falls back to %s\n",
+			f.Value, untimedContainerLifetime)
+		return 0
+	}
+	d, ok := g.Get().(time.Duration)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "testspicedb: -test.timeout flag holds %T, not a time.Duration; container lifetime falls back to %s\n",
+			g.Get(), untimedContainerLifetime)
+		return 0
+	}
+	return d
+}
+
 // startContainerOnce makes ONE attempt to launch a spicedb container and wait
 // for it to be ready, returning the host:port address along with the resource
 // and pool handles so the caller can purge the container when it is no longer
-// needed. The Docker daemon also force-removes the container after 1200 s
-// (resource.Expire backstop) so a SIGKILLed process cannot leak it. A failed
-// readiness probe purges its own container before returning.
+// needed. The Docker daemon also stops the container once containerLifetime
+// has passed (resource.Expire backstop) so a SIGKILLed process cannot leave it
+// running. A failed readiness probe purges its own container before returning.
 func startContainerOnce() (addr string, res *dockertest.Resource, pool *dockertest.Pool, err error) {
 	pool, err = dockertest.NewPool("")
 	if err != nil {
@@ -172,15 +225,18 @@ func startContainerOnce() (addr string, res *dockertest.Resource, pool *dockerte
 	//   - It STOPS, it does not REMOVE. A killed run leaves an `Exited (137)`
 	//     container behind; `docker ps -a` accumulates them.
 	//   - The clock starts HERE, at container creation — not at last use. So
-	//     this doubles as a hard cap on a shared container's life: a single test
-	//     binary that runs longer than the TTL loses SpiceDB mid-run. 1200s is
-	//     an order of magnitude above the slowest package today (~150s), but it
-	//     is a ceiling, not a grace period.
+	//     this doubles as a hard cap on a shared container's life: a test
+	//     binary that outlives it loses SpiceDB mid-run. That is why the cap is
+	//     derived from the binary's own -test.timeout (containerLifetime) and
+	//     not a constant: a fixed 1200s was an order of magnitude above the
+	//     slowest package when it was written, the bronzethread package then
+	//     grew past it, and the bundles that ran last began failing with
+	//     "connection refused" on runs that were otherwise fine.
 	//
 	// Expire returns nil unconditionally in dockertest v3.12 (the stop happens
 	// in a goroutine whose error is dropped upstream), so there is nothing to
 	// check here.
-	_ = res.Expire(1200)
+	_ = res.Expire(uint(containerLifetime(testBinaryTimeout()).Seconds()))
 
 	port := res.GetPort("50051/tcp")
 	addr = "localhost:" + port
@@ -305,6 +361,20 @@ func WriteSchemaWithExtra(t *testing.T, endpoint, token, extra string) {
 	WriteSchemaText(t, endpoint, token, Schema+"\n"+extra)
 }
 
+// SchemaOpTimeout bounds one schema read or write against the shared SpiceDB
+// container.
+//
+// 30s, not 5s: under the full -race integration suite the container is
+// CPU-starved, and a single-shot schema write (dozens of object definitions)
+// can exceed a tight deadline — flaking unrelated tests at fixture setup.
+// Generous headroom; in isolation the write is sub-second. A schema call is
+// not retried, so the deadline must absorb the load. Exported for tests that
+// make a schema call through a production client rather than through
+// WriteSchemaText, so a test that bounds such a call can use the same bound.
+// Not every schema call in the suites is bounded yet: some e2e scenarios still
+// make theirs on an unbounded context.
+const SchemaOpTimeout = 30 * time.Second
+
 // WriteSchemaText writes arbitrary schema text to the given token's datastore.
 func WriteSchemaText(t *testing.T, endpoint, token, schema string) {
 	t.Helper()
@@ -316,12 +386,7 @@ func WriteSchemaText(t *testing.T, endpoint, token, schema string) {
 		t.Fatalf("dial spicedb: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	// 30s (not 5s): under the full -race integration suite the SpiceDB
-	// container is CPU-starved, and a single-shot schema write (dozens of
-	// object definitions) can exceed a tight deadline — flaking unrelated
-	// tests at fixture setup. Generous headroom; in isolation the write is
-	// sub-second. This call is not retried, so the deadline must absorb load.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), SchemaOpTimeout)
 	defer cancel()
 	if _, err := v1.NewSchemaServiceClient(conn).WriteSchema(ctx, &v1.WriteSchemaRequest{
 		Schema: schema,

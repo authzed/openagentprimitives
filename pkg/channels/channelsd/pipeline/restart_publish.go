@@ -61,25 +61,28 @@ func NewRestartPublisher(publish channelevents.PublishFunc, k8s client.Client, s
 
 		// 1. Patch AgentSession.Status.PendingRestart — the authoritative
 		//    trigger for the operator's restart reconciler.
-		var sess spiceboxv1alpha1.AgentSession
-		if err := k8s.Get(ctx, types.NamespacedName{Namespace: t.SessionRef.Namespace, Name: t.SessionRef.Name}, &sess); err != nil {
-			return fmt.Errorf("NewRestartPublisher: get session: %w", err)
-		}
-		patched := sess.DeepCopy()
-		patched.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
-			CutTurnIndex:      t.CutTurnIndex,
-			NewUserText:       t.NewUserText,
-			TriggeredBy:       canonical,
-			RequestedAt:       metav1.Now(),
-			TargetSessionName: target,
-		}
 		if signer == nil {
 			return fmt.Errorf("NewRestartPublisher: no restart-marker signer configured; refusing to write a marker the operator will reject")
 		}
-		if err := signer.Sign(patched, patched.Status.PendingRestart); err != nil {
-			return fmt.Errorf("NewRestartPublisher: sign marker: %w", err)
-		}
-		if err := applyApprovalStatus(ctx, k8s, patched, &sess); err != nil {
+		// Redone from a fresh read when the write collides with another writer
+		// (updateApprovalStatus): the user asked for this restart and nothing
+		// re-submits it. The marker is signed inside, against the session as read
+		// for that attempt.
+		requestedAt := metav1.Now()
+		key := types.NamespacedName{Namespace: t.SessionRef.Namespace, Name: t.SessionRef.Name}
+		if _, err := updateApprovalStatus(ctx, k8s, key, func(cur *spiceboxv1alpha1.AgentSession) error {
+			cur.Status.PendingRestart = &spiceboxv1alpha1.PendingRestart{
+				CutTurnIndex:      t.CutTurnIndex,
+				NewUserText:       t.NewUserText,
+				TriggeredBy:       canonical,
+				RequestedAt:       requestedAt,
+				TargetSessionName: target,
+			}
+			if err := signer.Sign(cur, cur.Status.PendingRestart); err != nil {
+				return fmt.Errorf("sign marker: %w", err)
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("NewRestartPublisher: apply agentsession approval status: %w", err)
 		}
 
@@ -93,12 +96,13 @@ func NewRestartPublisher(publish channelevents.PublishFunc, k8s client.Client, s
 	}
 }
 
-// maxParentLen is the maximum number of bytes taken from the parent
-// session name before appending the "-fk<6-hex>" suffix. K8s names are
-// capped at 253 chars; the suffix is 9 chars ("-fk" + 6 hex digits),
-// so the parent prefix may be at most 244 chars.
-const maxParentLen = 244 // 253 - len("-fk") - 6 (hex) = 244
-
+// The fork, continuation and takeover names below are all
+// spiceboxv1alpha1.RestartChildName: the parent's name (shortened when it
+// would not leave room for the suffix within AgentSessionNameMaxLength) plus a
+// 9-byte suffix. The operator names the child from the same function when it
+// reads a marker an older channelsd wrote (RestartChildNameFromMarker), so a
+// marker always maps to one child name whichever release wrote it.
+//
 // deterministicForkName computes the child session name. Schema:
 //
 //	<parent>-fk<6-hex-of-sha256(cutTurn || newText)>
@@ -108,17 +112,14 @@ const maxParentLen = 244 // 253 - len("-fk") - 6 (hex) = 244
 // replicas yields the same name, so the controller's Create returns
 // AlreadyExists harmlessly.
 //
-// If parent exceeds maxParentLen bytes it is truncated before the
-// suffix is appended so the resulting name never exceeds 253 chars.
+// A parent too long to leave room for the suffix is shortened first
+// (RestartChildName) so the result never exceeds AgentSessionNameMaxLength.
 func deterministicForkName(parent string, cutTurn int, newText string) string {
-	if len(parent) > maxParentLen {
-		parent = parent[:maxParentLen]
-	}
 	h := sha256.New()
 	fmt.Fprintf(h, "%d|", cutTurn)
 	h.Write([]byte(newText))
 	sum := h.Sum(nil)
-	return fmt.Sprintf("%s-fk%s", parent, hex.EncodeToString(sum[:3])) // 6 hex chars
+	return spiceboxv1alpha1.RestartChildName(parent, "-fk"+hex.EncodeToString(sum[:3])) // 6 hex chars
 }
 
 // deterministicInheritName computes the child session name for a
@@ -133,13 +134,10 @@ func deterministicForkName(parent string, cutTurn int, newText string) string {
 // cut turn in inherit mode (the whole transcript carries), so newText is the
 // only hashed input.
 func deterministicInheritName(parent, newText string) string {
-	if len(parent) > maxParentLen {
-		parent = parent[:maxParentLen]
-	}
 	h := sha256.New()
 	h.Write([]byte(newText))
 	sum := h.Sum(nil)
-	return fmt.Sprintf("%s-ic%s", parent, hex.EncodeToString(sum[:3])) // 6 hex chars
+	return spiceboxv1alpha1.RestartChildName(parent, "-ic"+hex.EncodeToString(sum[:3])) // 6 hex chars
 }
 
 // deterministicTakeoverName computes the child session name for a different-user
@@ -154,13 +152,10 @@ func deterministicInheritName(parent, newText string) string {
 // (parent, owner, newText) so a duplicate inbound from two channelsd replicas
 // yields the same name — Create then returns AlreadyExists harmlessly.
 func deterministicTakeoverName(parent, ownerCanonical, newText string) string {
-	if len(parent) > maxParentLen {
-		parent = parent[:maxParentLen]
-	}
 	h := sha256.New()
 	h.Write([]byte(ownerCanonical))
 	h.Write([]byte{0})
 	h.Write([]byte(newText))
 	sum := h.Sum(nil)
-	return fmt.Sprintf("%s-tk%s", parent, hex.EncodeToString(sum[:3])) // 6 hex chars
+	return spiceboxv1alpha1.RestartChildName(parent, "-tk"+hex.EncodeToString(sum[:3])) // 6 hex chars
 }

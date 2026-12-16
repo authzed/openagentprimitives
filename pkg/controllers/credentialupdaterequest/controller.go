@@ -829,10 +829,7 @@ func (r *Reconciler) resolveIdentity(ctx context.Context, cr *spiceboxv1alpha1.C
 	}
 
 	// agent mode (static agent/unset, or ask|dynamic provisional/resolved-agent).
-	identityName := sess.Spec.AgentIdentity
-	if identityName == "" {
-		identityName = ac.Spec.AgentIdentity
-	}
+	identityName := ac.Spec.SessionAgentIdentity(&sess)
 	if identityName == "" {
 		// No class/session-level identity configured at all: nothing to
 		// resolve against. ResolveOrigin refuses NoCredential on its own for

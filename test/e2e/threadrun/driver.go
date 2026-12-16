@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +43,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
 	bt "github.com/authzed/openagentprimitives/pkg/bronzethread"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	fakekind "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"
 	"github.com/authzed/openagentprimitives/pkg/controllers/artifactrender"
@@ -54,6 +56,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 	blobstore "github.com/authzed/openagentprimitives/pkg/platform/artifactstore/blob"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity/useridentity"
 	"github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/pod"
 	"github.com/authzed/openagentprimitives/test/e2e"
 )
@@ -183,6 +186,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 		HoldToolsFromAssembly:         toolCatalog.HeldFromAssembly(),
 		FilterOfferedTools:            toolCatalog.Filter(),
 		ReplaceAssembledTool:          metaCanner.Replacer(),
+		WithGoalExecution:             b.Goals != nil && b.Goals.Execution,
 	})
 
 	// Canned outputs for the tools whose disposition is ReplayOutput. Keyed by
@@ -365,8 +369,11 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// point a session — and so a get_preferences call — can exist.
 	seedRelationships(t, h, b)
 	seedUserPreferences(t, h, b)
+	seedUserIdentities(t, h, b)
 
 	startAutoApprover(t, h, b)
+	setGoalAudience(t, h, b)
+	awaitGoalDecisions := startGoalDecisions(t, h, b)
 
 	tr := registerTranscript(t, h, b)
 
@@ -427,7 +434,17 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// than a per-bundle hook, and for the no-op it is for every other bundle.
 	workshopSessionBound := false
 	for i, turn := range b.UserTurns {
-		h.SendUserMessage(turn.Text, e2e.InThread("bt-"+b.Name), e2e.WithAttachments(bundleAttachments(t, dir, i, turn)...))
+		if turn.DeleteSessionFirst {
+			deleteSessionBeforeTurn(t, h, i)
+		}
+		sendOpts := []e2e.SendOption{e2e.InThread("bt-" + b.Name), e2e.WithAttachments(bundleAttachments(t, dir, i, turn)...)}
+		if turn.User != "" {
+			sendOpts = append(sendOpts, e2e.AsUser(turn.User))
+		}
+		if b.Goals != nil && len(b.Goals.Conversation) > 0 {
+			sendOpts = append(sendOpts, e2e.WithExternal(b.Goals.Conversation))
+		}
+		h.SendUserMessage(turn.Text, sendOpts...)
 		// Contains and NotContains are positional and run on the SAME reply, so a
 		// turn asserting both awaits its reply once and checks presence + absence
 		// together. A turn with neither is not awaited (some turns produce no
@@ -445,6 +462,9 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 		bindWorkshopSessionOnce(t, h, &workshopSessionBound)
 	}
 
+	awaitGoalDecisions()
+	checkGoalRuns(t, h, b)
+
 	checkTranscriptConsumed(t, b, tr)
 	// The phase barrier runs FIRST among the state checks: for a bundle whose
 	// run ends without an agent reply (a denied guest start, a forensic hold)
@@ -454,6 +474,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// wantSessionPhaseFor is "" and this is a no-op.
 	checkSessionPhase(t, h, b)
 	checkApprovalPromptCount(t, h, b)
+	checkApprovalCardRequestedBy(t, h, b)
 	checkSystemPrompt(t, h, b)
 	checkTriggerStatus(t, h, b)
 	checkChannelPosts(t, h, b)
@@ -473,6 +494,21 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	checkMetaRepliesApplied(t, metaCanner)
 
 	return h
+}
+
+// deleteSessionBeforeTurn carries out a turn's deleteSessionFirst: the
+// conversation's one session is deleted, and gone, before the turn is sent.
+//
+// It waits for the session to come to rest first. The previous turn's reply can
+// land before the runner has written Idle, and deleting a session mid-write
+// would make the scenario about that race rather than about what the delete
+// leaves behind — the session's transcript, which outlives it by design.
+func deleteSessionBeforeTurn(t *testing.T, h *e2e.Harness, turnIdx int) {
+	t.Helper()
+	ns, name := h.SessionRef()
+	h.WaitForSessionPhase(ns, name, spiceboxv1alpha1.AgentSessionPhaseIdle, 60*time.Second)
+	h.DeleteSession(ns, name, 60*time.Second)
+	t.Logf("bronzethread: before turn %d, deleted session %s/%s (its transcript stays in memory)", turnIdx, ns, name)
 }
 
 // checkMetaRepliesApplied proves every canned meta reply was actually installed.
@@ -1009,6 +1045,39 @@ func seedRelationships(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 	}
 }
 
+// seedUserIdentities records each bundle-declared platform user the way
+// channelsd does when a full member of a chat workspace messages an agent: a
+// UserIdentity under the email's canonical subject, and a channel identity
+// on its status carrying that email as vouched and the person's full name.
+// The status write goes through the status subresource, as channelsd's own
+// merge patch does.
+func seedUserIdentities(t *testing.T, h *e2e.Harness, b bt.Bundle) {
+	t.Helper()
+	ctx := context.Background()
+	for i, u := range b.SeedUserIdentities {
+		c, err := identity.EmailReference(identity.Email(u.Email)).Canonical()
+		require.NoError(t, err, "seedUserIdentities[%d]: canonicalizing %q", i, u.Email)
+		subject := c.Subject()
+		ui := &spiceboxv1alpha1.UserIdentity{
+			ObjectMeta: metav1.ObjectMeta{Name: useridentity.NameForSubject(subject)},
+			Spec:       spiceboxv1alpha1.UserIdentitySpec{Subject: subject.String(), DisplayName: u.RealName},
+		}
+		require.NoError(t, h.K8s.Create(ctx, ui), "seedUserIdentities[%d]: create UserIdentity", i)
+		// UserIdentity is cluster-scoped: remove it so a later bundle on the
+		// same harness starts from the directory it declares, not this one's.
+		t.Cleanup(func() {
+			if err := client.IgnoreNotFound(h.K8s.Delete(context.Background(), ui)); err != nil {
+				t.Logf("seedUserIdentities: delete UserIdentity %s: %v", ui.Name, err)
+			}
+		})
+		ui.Status.ChannelIdentities = []spiceboxv1alpha1.ChannelIdentity{{
+			Kind: "slack", Domain: "T-bronze", ExternalID: fmt.Sprintf("U-SEED-%d", i),
+			DisplayName: u.RealName, RealName: u.RealName, Email: u.Email,
+		}}
+		require.NoError(t, h.K8s.Status().Update(ctx, ui), "seedUserIdentities[%d]: record channel identity", i)
+	}
+}
+
 // seedUserPreferences writes each bundle-declared saved preference value
 // directly into the named subject's own memory scope, before the run starts
 // — bypassing set_preference's confirm round-trip entirely, which an
@@ -1135,15 +1204,16 @@ func registerTranscript(t *testing.T, h *e2e.Harness, b bt.Bundle) *transcript {
 		}).ReplyFn(func() []e2e.ReplyPart { return renderReplyParts(t, i, parts, vars) })
 	}
 
-	// One trailing rule for the loop's own epilogue.
+	// One trailing rule for a call the transcript did not describe.
 	//
-	// After agent_work_complete the runner asks the model once more, handing it
-	// a "session complete" tool result — it is checking for further work, not
-	// continuing the conversation. That call belongs to the loop, not to the
-	// authored transcript, and in a MIDDLE turn it is invisible because the next
-	// turn's step absorbs it. On the LAST turn there is no next step, so whether
-	// it lands before or after the assertions decides the run: bundles passed
-	// alone and failed in company, with "no rule matched … rules pending: 0".
+	// It was added for an "epilogue": a runner resumed after agent_work_complete
+	// used to hand the model that tool's "session complete" result and ask once
+	// more. Whether it did depended on whether some wake landed after the runner
+	// reached Idle, so on the LAST turn bundles passed alone and failed in
+	// company, with "no rule matched … rules pending: 0". The runner no longer
+	// takes that turn (resumedWithNothingToDo), so an authored step for it would
+	// now go unconsumed and be taken by the next session's first request — do
+	// not script one.
 	//
 	// Repeating and last, so every authored step is still matched first and in
 	// order — this only catches what the bundle did not describe.
@@ -1368,7 +1438,35 @@ func renderReplyParts(t *testing.T, idx int, in []parsedPart, vars map[string]st
 }
 
 // placeholderRe matches a {{name}} interpolation in a tool argument.
-var placeholderRe = regexp.MustCompile(`\{\{([A-Za-z0-9_]+)\}\}`)
+//
+// Two built-in forms need no capture. {{now+90s}} (s, m or h; + or -) is the
+// match-time UTC clock, whole seconds, RFC 3339: a goal's dueAt must be in the
+// future when the call is made, so no literal a bundle could carry stays
+// valid. {{user:a@example.com}} is that person's canonical user id, the way a
+// goal's managers are named, so a bundle spells people as its fixtures do.
+var placeholderRe = regexp.MustCompile(`\{\{([A-Za-z0-9_]+|now[+-][0-9]+[smh]|user:[^{}]+)\}\}`)
+
+// intPlaceholderRe matches an argument that is exactly {{int:name}}.
+var intPlaceholderRe = regexp.MustCompile(`^\{\{int:([A-Za-z0-9_]+)\}\}$`)
+
+// builtinPlaceholder resolves the capture-free placeholder forms.
+func builtinPlaceholder(name string) (string, bool, error) {
+	switch {
+	case strings.HasPrefix(name, "now+") || strings.HasPrefix(name, "now-"):
+		d, err := time.ParseDuration(name[len("now"):])
+		if err != nil {
+			return "", true, err
+		}
+		return time.Now().UTC().Add(d).Truncate(time.Second).Format(time.RFC3339), true, nil
+	case strings.HasPrefix(name, "user:"):
+		c, err := identity.EmailReference(identity.Email(strings.TrimPrefix(name, "user:"))).Canonical()
+		if err != nil {
+			return "", true, err
+		}
+		return c.String(), true, nil
+	}
+	return "", false, nil
+}
 
 // substituteArgs walks the decoded args and interpolates captured values into
 // every string it finds, at any depth.
@@ -1378,8 +1476,29 @@ func substituteArgs(t *testing.T, idx int, args map[string]any, vars map[string]
 	walk = func(v any) any {
 		switch x := v.(type) {
 		case string:
+			// {{int:name}} as the WHOLE argument binds the captured value as a
+			// JSON number, for an integer field (a goal's revision) whose value
+			// only the run knows. Explicit, so an id that happens to be all
+			// digits is never retyped.
+			if sub := intPlaceholderRe.FindStringSubmatch(x); sub != nil {
+				val, ok := vars[sub[1]]
+				if !assert.True(t, ok, "llm step %d: %s is not bound; no earlier step captured it", idx, x) {
+					return x
+				}
+				n, err := strconv.ParseInt(val, 10, 64)
+				if !assert.NoError(t, err, "llm step %d: %s bound %q, not an integer", idx, x, val) {
+					return x
+				}
+				return n
+			}
 			return placeholderRe.ReplaceAllStringFunc(x, func(m string) string {
 				name := placeholderRe.FindStringSubmatch(m)[1]
+				if val, builtin, err := builtinPlaceholder(name); builtin {
+					if !assert.NoError(t, err, "llm step %d: %s", idx, m) {
+						return m
+					}
+					return val
+				}
 				val, ok := vars[name]
 				if !assert.True(t, ok,
 					"llm step %d: %s is not bound; no earlier step captured it", idx, m) {
@@ -1443,6 +1562,10 @@ func checkExpect(t *testing.T, idx int, e bt.Expect, req llm.Request) {
 			}
 		}
 	}
+	if e.RequestNotContains != "" {
+		assert.False(t, requestMentions(req, e.RequestNotContains),
+			"llm step %d: %q reached the model's context", idx, e.RequestNotContains)
+	}
 	if len(e.ToolResultCounts) > 0 {
 		assert.True(t, toolResultCountsMatch(req, e.ToolResultCounts),
 			"llm step %d: exact result counts: want=%v got=%v", idx,
@@ -1469,6 +1592,37 @@ func checkApprovalPromptCount(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 	}
 	assert.Len(t, h.PublishedApprovalPrompts(), *b.Assert.ApprovalPrompts,
 		"published interaction approval prompts")
+}
+
+// checkApprovalCardRequestedBy asserts the "Requested by" row of every
+// published tool_approval card (Assertions.ApprovalCardRequestedBy). Runs
+// beside checkApprovalPromptCount, after the phase barrier has settled the
+// published set.
+func checkApprovalCardRequestedBy(t *testing.T, h *e2e.Harness, b bt.Bundle) {
+	t.Helper()
+	want := b.Assert.ApprovalCardRequestedBy
+	if want == nil {
+		return
+	}
+	var cards int
+	for _, p := range h.PublishedApprovalPrompts() {
+		if p.Payload.Category != categories.ToolApproval {
+			continue
+		}
+		cards++
+		var got []string
+		for _, f := range p.Payload.Fields {
+			if f.Label == "Requested by" {
+				got = append(got, f.Value)
+			}
+		}
+		if *want == "" {
+			assert.Empty(t, got, "card %s must name no requester", p.Payload.RequestRef)
+			continue
+		}
+		assert.Equal(t, []string{*want}, got, "card %s must name who asked, once", p.Payload.RequestRef)
+	}
+	assert.NotZero(t, cards, "no tool_approval card was published; the requester claim would hold vacuously")
 }
 
 // checkPlanGate evaluates the plan-gate assertions against the recorded log.
@@ -2090,7 +2244,7 @@ func runArtifactRenders(t *testing.T, h *e2e.Harness, store artifactstore.Store)
 	// The same reconciler internal/cmd/operator constructs, over the same store
 	// the runner's artifact tools read through. MaxOutputAbsolute left zero
 	// takes the controller's own 10 MiB default, as in production.
-	r := &artifactrender.Reconciler{Client: h.K8s, Store: store}
+	r := &artifactrender.Reconciler{Client: h.K8s, APIReader: h.K8s, Store: store}
 
 	go func() {
 		defer close(done)

@@ -302,38 +302,6 @@ func TriggerStatusReporterFor(kindName string) (channelkinds.TriggerStatusReport
 	return r, true
 }
 
-// TriggerDescriberFor resolves the kind registered under kindName to its
-// channelkinds.TriggerDescriber, when it has one.
-//
-// THE lookup the opening_summary capability gates on: "does this input kind
-// post an opening line of its own" is exactly "does it implement
-// TriggerDescriber", and this is the one place that question is asked. A kind
-// gains the capability by implementing the interface; nothing here or in any
-// consumer is edited for it, matching TriggerStatusReporterFor above.
-//
-// It takes a NAME for the same reason TriggerStatusReporterFor does: the
-// caller holds a denormalized AgentSession.spec.inputChannel.kind /
-// ChannelBinding.Kind string, not a Kind. An unregistered name reports
-// (nil, false) — "this build has no describer for that" — rather than an
-// error: a kind missing from a binary's blank imports is a wiring bug that
-// surfaces far more loudly at the channel controller's `unknown kind %q`.
-//
-// The bool, not just a nil interface, is what callers branch on: a kind that
-// does not implement the interface is a normal, silent state (every
-// human-typed kind, Slack included), and conflating it with a nil describer
-// would invite the typed-nil trap this repo has already been bitten by.
-func TriggerDescriberFor(kindName string) (channelkinds.TriggerDescriber, bool) {
-	k, ok := Get(kindName)
-	if !ok {
-		return nil, false
-	}
-	d, ok := k.(channelkinds.TriggerDescriber)
-	if !ok {
-		return nil, false
-	}
-	return d, true
-}
-
 // SessionRelationLinks is the union of every registered kind's
 // channelkinds.SessionRelationLinker declaration — the subject-set link types
 // ("slack_channel#member") this build's channel kinds add to the
@@ -364,6 +332,41 @@ func SessionRelationLinks() []string {
 			continue
 		}
 		for _, l := range rl.SessionRelationLinks() {
+			if l == "" || seen[l] {
+				continue
+			}
+			seen[l] = true
+			links = append(links, l)
+		}
+	}
+	sort.Strings(links)
+	return links
+}
+
+// GroupGoalHostFor resolves the kind registered under kind to its
+// channelkinds.GroupGoalHost, when it has one. THE lookup for group goals: a
+// kind gains the capability by implementing the interface. An unregistered or
+// non-implementing kind reports (nil, false).
+func GroupGoalHostFor(kind string) (channelkinds.GroupGoalHost, bool) {
+	k, ok := Get(kind)
+	if !ok {
+		return nil, false
+	}
+	h, ok := k.(channelkinds.GroupGoalHost)
+	return h, ok
+}
+
+// GroupMemberLinks is the sorted, de-duplicated union of
+// GroupGoalHost.GroupMemberLinks over every registered kind.
+func GroupMemberLinks() []string {
+	var links []string
+	seen := map[string]bool{}
+	for _, k := range All() {
+		h, ok := k.(channelkinds.GroupGoalHost)
+		if !ok {
+			continue
+		}
+		for _, l := range h.GroupMemberLinks() {
 			if l == "" || seen[l] {
 				continue
 			}

@@ -2,8 +2,8 @@ export const meta = {
   title: 'ArtifactRender',
   section: 'Reference',
   group: 'CRD reference',
-  order: 3070,
-  description: 'ArtifactRender is one request to turn agent-supplied bytes into a',
+  order: 3080,
+  description: 'ArtifactRender is one request to turn agent-supplied bytes into a deliverable artifact -- an HTML page, an SVG, an image -- through a named renderer plug-in.',
 }
 
 # ArtifactRender
@@ -43,7 +43,7 @@ Status is controller-owned (observed state).
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `status.conditions` | `[]object` | Conditions carries Ready; see ArtifactRenderConditionReady. |
+| `status.conditions` | `[]object` | Conditions carries Ready and, for a render with spec.payloadRef, PayloadRefInScope; see ArtifactRenderConditionReady and ArtifactRenderConditionPayloadRefInScope. |
 | `status.conditions[].lastTransitionTime` \* | `string (date-time)` | lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the underlying condition changed. If that is not known, then using the time when the API field changed is acceptable. |
 | `status.conditions[].message` \* | `string` | message is a human readable message indicating details about the transition. This may be an empty string. |
 | `status.conditions[].observedGeneration` | `integer (int64)` | observedGeneration represents the .metadata.generation that the condition was set based upon. For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date with respect to the current state of the instance. _(min 0)_ |

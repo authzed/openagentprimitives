@@ -27,6 +27,21 @@ const (
 	// would trip a breaker is already denied; content inspection runs on
 	// surviving calls before an approval ask is raised.
 	OrderContentGuard = 18
+	// OrderUndispatchableCall slots the refusal of a call that can never be
+	// dispatched ahead of every gate that would act on it as though it could:
+	// the plan gate and trifecta (19), which record a call and can ask a human
+	// about it, and ToolCallAuthz (20), which checks it and can ask too. The
+	// executor publishes a hook's ask before the next hook runs, so this has to
+	// be a position, not a check inside one of them.
+	//
+	// It SHARES content-guard's value and runs after it. Content inspection
+	// stays first so that hostile content in a call is still seen and still
+	// trips an inspector even when the call could not have run. There is no
+	// integer between 18 and 19, and the registry is stable for ties, so the
+	// order between the two is the order their factories are registered in
+	// (pkg/agent/runner/hooks_dataplane.go) — pinned by
+	// TestUndispatchableCallRegistration_runsAheadOfEveryGate.
+	OrderUndispatchableCall = 18
 	// OrderPlanGate slots the plan gate between content inspection (18) and
 	// ToolCallAuthz (20). After content-guard, so content that would be blocked
 	// outright never reaches the gate and never lands in the plan-gate dataset
