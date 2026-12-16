@@ -143,6 +143,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/controllers/toolcall"
 	"github.com/authzed/openagentprimitives/pkg/controllers/useridentity"
 	websession "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/agentsession"
+	webartifactrender "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/artifactrender"
 	webgoalexecution "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/goalexecution"
 	websettings "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/settings"
 	webskill "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/skill"
@@ -2490,6 +2491,7 @@ func run(cfg *config) {
 
 	if err := (&artifactrender.Reconciler{
 		Client:            mgr.GetClient(),
+		APIReader:         mgr.GetAPIReader(),
 		Store:             store,
 		MaxOutputAbsolute: 10 << 20,
 	}).SetupWithManager(mgr); err != nil {
@@ -2979,8 +2981,8 @@ func run(cfg *config) {
 		// The child inherits its portion of the parent's plan as its own gate
 		// root. opSigned: plan_gate_audit is append-only, so the WRITE must be
 		// signed — the same facade the fork path (RestartMemory) writes through.
-		// The read→fold→derive→write (and the idempotency + the write-before-CR
-		// contract) lives in plangate.WriteChildRoot so this and the e2e harness
+		// The read→fold→derive→write (and the idempotency + the write-before-the-
+		// runner-starts contract) lives in plangate.WriteChildRoot so this and the e2e harness
 		// cannot drift. Scopes are fixed by the request's own parent/child refs.
 		DeriveChildPlanRoot: func(ctx context.Context, parent, child authz.SessionRef) error {
 			return plangate.WriteChildRoot(ctx, opSigned,
@@ -3145,6 +3147,7 @@ func run(cfg *config) {
 	ws.Register(websettings.PathClusterIdentityProvider, &admission.Webhook{Handler: websettings.NewClusterIdentityProviderWebhook(mgr.GetClient(), dec)})
 	ws.Register(webskill.PathSkill, &admission.Webhook{Handler: newSkillWebhook(mgr.GetClient(), dec, operatorSAUsername)})
 	ws.Register(webtoolcall.Path, &admission.Webhook{Handler: webtoolcall.New(dec)})
+	ws.Register(webartifactrender.Path, &admission.Webhook{Handler: webartifactrender.New(mgr.GetAPIReader(), dec)})
 	ws.Register(webskill.PathClusterSkill, &admission.Webhook{Handler: newClusterSkillWebhook(mgr.GetClient(), dec, operatorSAUsername)})
 	ws.Register(websession.Path, &admission.Webhook{Handler: websession.New(dec)})
 	ws.Register(webgoalexecution.Path, &admission.Webhook{Handler: &webgoalexecution.Handler{Decoder: dec, OperatorSubject: "system:serviceaccount:" + systemNS + ":spicebox-operator", ChannelsdSubject: "system:serviceaccount:" + systemNS + ":spicebox-channelsd"}})
@@ -3170,6 +3173,7 @@ func run(cfg *config) {
 		"subagentRequestParent", websubagentreq.Path,
 		"workspaceJob", webworkspacejob.Path,
 		"workshopObject", webworkshop.PathWorkshopObject,
+		"artifactRender", webartifactrender.Path,
 	)
 
 	// Framework monitoring: reuse the shared operator NATS connection

@@ -55,6 +55,11 @@ func TestBundle_ValidateSessions(t *testing.T) {
 			wantErr: "names a channel but no thread",
 		},
 		{
+			name:    "deleteSessionFirst in a bundle with named threads: refused",
+			doctor:  func(b bt.Bundle) bt.Bundle { b.UserTurns[1].DeleteSessionFirst = true; return b },
+			wantErr: "deleteSessionFirst deletes the conversation's one session",
+		},
+		{
 			name: "a barrier naming an unknown thread: refused",
 			doctor: func(b bt.Bundle) bt.Bundle {
 				b.UserTurns[2].WaitFor[0].Thread = "zz"

@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/sandbox"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -269,7 +270,9 @@ func (t *artifactPrepareTool) Execute(ctx context.Context, raw json.RawMessage, 
 	// One constructor for every render CR (artifacts.NewRender): the name is
 	// the model-facing `handle`, so the service mints it (see artifacts.RenderName).
 	cr := artifacts.NewRender(t.cfg.Artifacts.NewRenderName(sess.Name), sess.Namespace, sess.Name, sess.AgentSessionUID, headID, spec, artifactIntentAnnotations(args, parentRev))
-	if err := t.cfg.Client.Create(ctx, cr); err != nil {
+	// Waits out an operator restart: the operator serves the failurePolicy: Fail
+	// webhook this create must pass.
+	if err := outage.Default.Create(ctx, t.cfg.Client, cr); err != nil {
 		return tool.Result{Content: fmt.Sprintf("artifact_prepare: create CR: %v", err), IsError: true, Trusted: true}, nil
 	}
 

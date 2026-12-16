@@ -121,6 +121,9 @@ func (b Bundle) validateSessions() error {
 		if ut.Channel != "" && ut.Thread == "" {
 			return fmt.Errorf("userTurns[%d] names a channel but no thread", i)
 		}
+		if len(threads) > 0 && ut.DeleteSessionFirst {
+			return fmt.Errorf("userTurns[%d]: deleteSessionFirst deletes the conversation's one session, and a bundle with named threads has several", i)
+		}
 		for j, w := range ut.WaitFor {
 			if !threads[w.Thread] {
 				return fmt.Errorf("userTurns[%d].waitFor[%d] names thread %q, which no user turn opens", i, j, w.Thread)
