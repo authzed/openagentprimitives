@@ -4,7 +4,7 @@
 // have a decision, and nothing is dropped in silence.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readExport, contains, inside, blanksIn, sqlOf, CLIENT_ONLY } from './inventory.mjs';
+import { readExport, contains, inside, droppedFrom, blanksIn, sqlOf, CLIENT_ONLY } from './inventory.mjs';
 
 const TEMPLATE = path.join(import.meta.dirname, '../template');
 const need = (ok, msg) => { if (!ok) throw new Error(msg); };
@@ -339,6 +339,7 @@ ${cred ? 4 : 3}. After the first run, the same \`oap channel show\` lists the se
   const code = x.page.map((f) => f.text).join('\n');
   const mentions = (id) => new RegExp(`['"\`\\s]${id}['"\`\\s]`).test(code);
   const todo = [
+    ...droppedFrom(x).map((d) => d.what),
     ...dropped.filter(mentions).map((id) => `the page still refers to ${id}, which was left out: remove what draws it and any control for it`),
     ...[...queryParams].map((p) => `${p} is fixed at ${q(x.params[p])}: remove its control from the page`),
     ...[...pageFilters].map((p) => `${p} no longer filters the query: make the page filter by it, or every choice shows the same figures`),

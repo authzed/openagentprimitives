@@ -4,12 +4,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import vm from 'node:vm';
 import { inspect } from 'node:util';
 import { inventory, readExport } from '../scripts/inventory.mjs';
 import { scaffold, bundlePath, fill, checkDefault } from '../scripts/scaffold.mjs';
 import { loadAll, context, requireSelect } from '../template/server/sources.mjs';
-import { buildPage } from '../template/server/page.mjs';
+import { assemble, buildPage } from '../template/server/page.mjs';
 import { createServer, showDashboard } from '../template/server/server.mjs';
 
 const fixture = path.join(import.meta.dirname, 'fixture');
@@ -153,6 +154,64 @@ test('a title with a YAML line break in it stays one comment', (t) => {
   x.edit('artifact.json', (a) => { a.title = 'Signups\u0085requires: {}\nagent: {}'; });
   scaffold(x.dir, decisions(), x.out);
   assert.match(fs.readFileSync(path.join(x.out, 'oap.yaml'), 'utf8'), /^# Signups requires: \{\} agent: \{\}, exported/);
+});
+
+test('what a page loads and the export would leave out is reported', async (t) => {
+  const D3 = ['https://cdn.jsdelivr.net/npm/d3@7', 'https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js', 'https://d3js.org/d3.v7.min.js', 'https://unpkg.com/d3', '//unpkg.com/d3@7/dist/d3.js', 'https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js'];
+  const files = { 'helper.js': 'helper()', 'page.css': 'b{}' };
+  for (const [name, html, want] of [
+    ['a script saved with the page: kept', '<script src="./helper.js?v=2"></script>', { scripts: ['helper()'] }],
+    ['a script not saved with the page: stops the export', '<script src="lost.js"></script>', { breaks: [/lost\.js isn't in page\//] }],
+    ['a script at a web address: stops the export', '<script src="https://cdn.example/chart.umd.js"></script>', { breaks: [/https:\/\/cdn\.example\/chart\.umd\.js.*page\/chart\.umd\.js/] }],
+    ['an inline module script: stops the export', '<script type="module">dash.calc()</script>', { breaks: [/module/] }],
+    ['a saved module script: stops the export', '<script type=module src="helper.js"></script>', { breaks: [/helper\.js.*module/] }],
+    ['a script that needs a compiler: stops the export', '<script type="text/babel">x</script>', { breaks: [/text\/babel/] }],
+    ['d3, which the export supplies: no report', D3.map((u) => `<script src="${u}"></script>`).join(''), {}],
+    ['a d3 the export does not supply: stops the export', '<script src="https://d3js.org/d3.v5.min.js"></script><script src="https://unpkg.com/d3-sankey@0.12"></script>', { breaks: [/d3\.v5/, /d3-sankey/] }],
+    ['data and templates: kept in the page', '<script type="application/json" id="x">{}</script>', { html: /application\/json/ }],
+    ['a script in a comment: not run, no report', '<!-- <script src="lost.js"></script> <link rel="stylesheet" href="lost.css"> -->', {}],
+    ['a saved stylesheet: kept', '<link rel="stylesheet" href="page.css">', { html: /<style>b\{\}<\/style>/ }],
+    ['a stylesheet that is missing or has no address: reported, and the page still works', '<link rel="stylesheet" href="https://fonts.example/css?family=X"><link rel="stylesheet">', { looks: [/fonts\.example/, /no address/] }],
+    ['an icon or a connection hint: no report', '<link rel="icon" href="x.ico"><link rel="preconnect" href="https://fonts.example">', {}],
+  ]) await t.test(name, () => {
+    const got = assemble((f) => ({ 'index.html': html, ...files })[f] ?? null);
+    const check = (found, wanted = []) => { assert.equal(found.length, wanted.length, JSON.stringify(found)); wanted.forEach((re, i) => assert.match(found[i].what, re)); };
+    check(got.dropped.filter((d) => d.breaks), want.breaks);
+    check(got.dropped.filter((d) => !d.breaks), want.looks);
+    assert.deepEqual(got.scripts, want.scripts || []);
+    if (want.html) assert.match(got.html, want.html);
+  });
+});
+
+test('an export missing a script its page needs never reports success', async (t) => {
+  const x = copyExport(t), index = path.join(x.dir, 'page/index.html');
+  fs.appendFileSync(index, '<script src="lost.js"></script><link rel="stylesheet" href="https://fonts.example/css">');
+  const inv = inventory(readExport(x.dir));
+  assert.match(inv.page.unsupported.join('\n'), /lost\.js[\s\S]*fonts\.example/);
+  assert.equal(inv.questions.filter((q) => q.id.startsWith('page:')).length, 2);
+  assert.match(scaffold(x.dir, decisions(), x.out).todo.join('\n'), /lost\.js[\s\S]*fonts\.example/);
+
+  const dir = path.join(x.out, 'server'), ctx = fakeCtx(dir), rows = path.join(x.top, 'rows');
+  fs.symlinkSync(path.join(import.meta.dirname, '../template/server/node_modules'), path.join(dir, 'node_modules'));
+  fs.mkdirSync(rows);
+  for (const id of ['issues', 'signups']) fs.writeFileSync(path.join(rows, `${id}.json`), '[{"id":1}]');
+  const preview = () => spawnSync(process.execPath, [path.join(dir, 'preview.mjs'), '--rows', rows], { encoding: 'utf8' });
+  const res = await showDashboard({ dir, ctx });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /lost\.js/);
+  assert.equal(ctx.asked.length, 0, 'no query is paid for');
+  let run = preview();
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /lost\.js/);
+  assert.equal(fs.existsSync(path.join(dir, 'preview.html')), false);
+
+  // Once the owner has the tag removed, only the styling is still reported.
+  const page = path.join(dir, 'page/index.html');
+  fs.writeFileSync(page, fs.readFileSync(page, 'utf8').replace('<script src="lost.js"></script>', ''));
+  assert.equal((await showDashboard({ dir, ctx })).isError, undefined);
+  run = preview();
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /left out: .*fonts\.example/);
 });
 
 test('a filter default goes into a query only when its rule allows it', () => {

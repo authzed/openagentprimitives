@@ -7,7 +7,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { context, loadAll } from './sources.mjs';
-import { buildPage } from './page.mjs';
+import { buildPage, readPage } from './page.mjs';
 
 const TOOL = {
   name: 'show_dashboard',
@@ -18,6 +18,8 @@ const TOOL = {
 const errorResult = (text) => ({ isError: true, content: [{ type: 'text', text }] });
 
 export async function showDashboard({ dir, ctx = context(dir), config = JSON.parse(fs.readFileSync(path.join(dir, 'dashboard.json'), 'utf8')), now = new Date() }) {
+  // Before the queries: a page that can't be built shouldn't cost them.
+  try { readPage(path.join(dir, 'page')); } catch (err) { return errorResult(`The dashboard was not replaced. ${err.message}`); }
   const sources = await loadAll(config, ctx);
   const failed = Object.entries(sources).filter(([, s]) => s.kind === 'error');
   const told = failed.map(([id, s]) => `${id}: ${s.error}`).join('; ');

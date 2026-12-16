@@ -46,7 +46,7 @@ Put every entry of `questions` to them in one message, each with what the dashbo
 - **Owner.** A small SpiceDB group that can approve what the agent asks for. Not the audience.
 - **Schedule**, its time zone, and whether a Slack channel hears about each run. Without one, nobody is told when a refresh fails.
 - **Uploaded files and typed-in rows**: live query, fixed copy, or leave out.
-- Everything under `page.unsupported`.
+- Everything under `page.unsupported`. It includes scripts and stylesheets the page asks for that weren't saved with it. Look for a missing one in the artifact before you ask.
 
 Don't scaffold until they have answered. An answer already given in the conversation counts.
 
@@ -72,6 +72,8 @@ oap agent lint <new-bundle-dir>
 ```
 
 `preview.mjs` runs the real queries, so ask first. It needs the credential in the environment variable named in `decisions.json`. Before the service account exists, `--my-login` uses this machine's Google login for BigQuery. `--rows <dir>` draws saved rows from `<dir>/<id>.json` and queries nothing: use it to test the page, never as proof that the figures are right.
+
+It stops before any query when a script the page needs is missing or can't run, and so does the sidecar. Add the script to `server/page/`, rewrite it, or remove its tag if the owner agreed. `left out:` lines name missing styles.
 
 It prints row counts, truncated sources, gigabytes scanned, columns the page never uses, page size, and the exact tables read. That list of tables is what the service account needs.
 

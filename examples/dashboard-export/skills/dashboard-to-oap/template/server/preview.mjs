@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { context, loadAll } from './sources.mjs';
-import { buildPage } from './page.mjs';
+import { buildPage, readPage } from './page.mjs';
 
 const dir = import.meta.dirname;
 const config = JSON.parse(fs.readFileSync(path.join(dir, 'dashboard.json'), 'utf8'));
@@ -19,6 +19,9 @@ if (at > 0) {
   }
   console.log('SAVED ROWS: no query was run');
 }
+try {
+  for (const d of readPage(path.join(dir, 'page')).dropped) console.log(`left out: ${d.what}`);
+} catch (err) { console.error(`preview: ${err.message}. No query was run`); process.exit(1); }
 const sources = await loadAll(config, context(dir));
 const html = buildPage({ config, sources, asOf: `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`, pageDir: path.join(dir, 'page') });
 fs.writeFileSync(path.join(dir, 'preview.html'), html);

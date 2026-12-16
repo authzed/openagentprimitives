@@ -137,6 +137,12 @@ Without this, each choice shows the same total and nothing reports an error.
 Available: `d3`, `dash.data`, `calc`, `draw`, `onData`, `loader`, `params`,
 `setParams`, `resetParams`, `colors`, and the theme's CSS variables.
 
+Scripts and stylesheets must be in `page/`, under the file name the page uses.
+`d3` version 7 is the exception: the export supplies it, whatever address its
+tag has. Module scripts, `import()` and scripts that need a compiler don't run.
+Without a script the page asks for, no page is built, because its figures would
+stay blank with no error.
+
 Not available: `claude.use(...)`, a loader's `call()`, `read.governed`,
 `read.sheet`, images at `/_blob/`, and any request from the page itself.
 `dash.setLink` does nothing. `dash.refresh` works only from a click, like the
@@ -144,11 +150,11 @@ Refresh button. Setting a filter that was part of a query is refused, with a
 notice on the page: remove that control, or keep it as shown above.
 
 The page shows a notice at the top when a source failed or was cut short,
-because a chart with no rows can look like a real zero. An `mcp` answer or a JSON
-copy counts as cut short when it says so itself, with a next page or cursor, for
-example. A list that silently stops at its limit can't be detected: compare its
-count with the original, and use a `module` to read every page. Use one too when
-the page wants only the first rows, so that it carries no notice.
+because a chart with no rows can look like a real zero. An `mcp` answer or a
+JSON copy counts as cut short when it says so itself, with a next page or
+cursor, for example. A list that silently stops at its limit can't be detected:
+compare its count with the original, and use a `module` to read every page. Use
+one too when the page wants only the first rows, so that it carries no notice.
 
 Viewers can read every row and column sent to the page, drawn or not. Drop what
 they shouldn't see in the query, not in the page.
@@ -182,6 +188,7 @@ sidecar directly, which fails while the session is asleep.
 | Session won't start, missing credential           | The credential must be named `<SidecarToolbox name>-creds`                                                                                                |
 | `MissingStarterSubject`                           | `identityMode` was changed to `userPassthrough`. A schedule has no user                                                                                   |
 | "over this cluster's … byte limit"                | Too many rows. Aggregate in SQL, or select fewer columns                                                                                                  |
+| "needs code this export can't run"                | A script is missing from `server/page/`, or is a module. Add it, rewrite it, or remove its tag, then rebuild the image                                    |
 | "must be a single SELECT"                         | The stored SQL is a script. Rewrite it as one query                                                                                                       |
 | "bytes billed" error                              | The query scans more than `maxBytesBilled`. Check why before raising it                                                                                   |
 | "did not finish within 240 seconds"               | The query is slow, or BigQuery had no free slots. Aggregate or filter more in SQL                                                                         |

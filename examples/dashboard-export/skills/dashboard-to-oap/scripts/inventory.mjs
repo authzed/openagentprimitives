@@ -5,6 +5,7 @@
 // comes from what the dashboard stored; nothing is inferred about the data.
 import fs from 'node:fs';
 import path from 'node:path';
+import { assemble } from '../template/server/page.mjs';
 
 export const CLIENT_ONLY = new Set(['chatInsights']);
 const BLANK = /\{\{\s*([A-Za-z_]\w*)\s*\}\}/g;
@@ -37,6 +38,9 @@ export function readExport(dir) {
   };
 }
 
+// droppedFrom lists what index.html asks for and the exported page won't have.
+export const droppedFrom = (x) => (x.page.some((f) => f.name === 'index.html') ? assemble((name) => x.page.find((f) => f.name === name)?.text ?? null).dropped : []);
+
 export const blanksIn = (v) => [...new Set([...JSON.stringify(v ?? null).matchAll(BLANK)].map((m) => m[1]))];
 
 // sqlOf finds the argument holding SQL: the one the dashboard labels, else a usual name.
@@ -60,6 +64,7 @@ export function inventory(x) {
   }
   const ids = (re) => [...new Set([...code.matchAll(re)].map((m) => m[1]))].sort();
   const filters = [...new Set(Object.values(connectors).flatMap((c) => c.queries.flatMap((q) => q.filters)))].sort();
+  const dropped = droppedFrom(x);
   const page = {
     files: x.page.map((f) => ({ name: f.name, bytes: Buffer.byteLength(f.text) })),
     unusedParams: Object.keys(x.params).filter((p) => !filters.includes(p) && !new RegExp(`\\b${p}\\b`).test(code)),
@@ -70,7 +75,8 @@ export function inventory(x) {
       [/claude\.use\(\s*['"`]/, 'the page uses claude.use(): saved rows, connector actions or downloads'],
       [/read\.(governed|sheet)\b/, 'a loader uses read.governed or read.sheet: return rows from a module source'],
       [/\/_blob\//, 'the page shows an uploaded image by its claude.ai address: inline it as a data: URL'],
-    ].filter(([re]) => re.test(code)).map(([, why]) => why),
+      [/\bimport\s*\(/, 'the page loads a script with import(), which an exported page can\'t do: put its code in an ordinary script'],
+    ].filter(([re]) => re.test(code)).map(([, why]) => why).concat(dropped.map((d) => d.what)),
   };
 
   const questions = [];
@@ -96,7 +102,8 @@ export function inventory(x) {
   if (savedRows.length) questions.push({ id: 'savedRows', ask: `${savedRows.map((f) => f.dataset).join(', ')} hold rows people typed into the page. OAP has nowhere to save them from an exported page. Leave them out?`, recommend: 'Leave out, or keep a fixed copy.' });
   if (filters.length) questions.push({ id: 'filters', ask: `The filter(s) ${filters.join(', ')} change the query itself, which an exported page cannot do. Fix each at its default, or load every option and filter on the page?`,
     recommend: 'Load every option when the result stays small, else fix it.' });
-  for (const [i, why] of page.unsupported.entries()) questions.push({ id: `page:${i + 1}`, ask: `Part of the page can't work as it is: ${why}. Change it or remove it?`, recommend: 'Remove it unless someone relies on it.' });
+  for (const [i, why] of page.unsupported.entries()) questions.push({ id: `page:${i + 1}`, ask: `Part of the page can't work as it is: ${why}. Change it or remove it?`,
+    recommend: dropped.some((d) => d.breaks && d.what === why) ? 'Keep what it does. Remove it only if no figure or control needs it.' : 'Remove it unless someone relies on it.' });
   return { artifact: x.artifact, connectors, files, savedRows, page, questions };
 }
 
