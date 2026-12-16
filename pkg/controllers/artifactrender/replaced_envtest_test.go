@@ -45,8 +45,12 @@ func TestReplacedWidget_SessionStatusUpdateDeletesTheOldRender(t *testing.T) {
 	})
 	require.NoError(t, err)
 	store := blobstore.NewMem()
+	// A new render looks replaced until show records it, so the grace must outlast
+	// that on a slow machine. Creation times are cut to the second, which takes up
+	// to one more off it.
+	const grace = 10 * time.Second
 	require.NoError(t, (&artifactrender.Reconciler{
-		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Store: store, ReplacedWidgetGrace: time.Second,
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Store: store, ReplacedWidgetGrace: grace,
 	}).SetupWithManager(mgr))
 	go func() { assert.NoError(t, mgr.Start(ctx)) }()
 
@@ -81,7 +85,7 @@ func TestReplacedWidget_SessionStatusUpdateDeletesTheOldRender(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(first), &spiceboxv1alpha1.ArtifactRender{}))
-	}, 30*time.Second, 50*time.Millisecond, "the replaced render must be deleted")
+	}, grace+30*time.Second, 50*time.Millisecond, "the replaced render must be deleted")
 	assert.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(second), &spiceboxv1alpha1.ArtifactRender{}), "the one now shown stays")
 	assert.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(theirs), &spiceboxv1alpha1.ArtifactRender{}), "another session's stays, same key or not")
 }
