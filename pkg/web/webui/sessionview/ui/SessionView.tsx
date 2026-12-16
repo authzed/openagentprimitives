@@ -181,9 +181,9 @@ interface TimelineEntry {
 
 // LiveFrame mirrors pkg/web/webui/sessionview/live.go's liveMessage: "snapshot"
 // (the initial history replay, History set, plus the PauseCause* of a session
-// that is waiting on a person) or "event" (one live outbound
-// envelope, Event set).
-type LiveFrame = { type: "snapshot"; history?: TimelineEntry[]; waitingCause?: string } | { type: "event"; event?: Envelope };
+// that is waiting on a person and the widgets it shows now) or "event" (one
+// live outbound envelope, Event set).
+type LiveFrame = { type: "snapshot"; history?: TimelineEntry[]; waitingCause?: string; widgets?: WidgetProp[] } | { type: "event"; event?: Envelope };
 
 // parseLiveFrame safely parses one server frame; returns null on bad JSON or
 // a frame with no type (so the caller can ignore it without throwing).
@@ -808,8 +808,8 @@ export function SessionView(props: SessionViewProps) {
 
   // Starts with the MCP-UI widgets persisted BEFORE this page loaded
   // (status.activeWidgets, read server-side in page.go's shellBuild) — a widget
-  // offered AFTER load arrives live instead (the "widget_offer" case below). A
-  // fresh snapshot never wipes these (see the snapshot branch).
+  // offered AFTER load arrives in a snapshot or live (the "widget_offer" case
+  // below). A fresh snapshot never wipes these (see the snapshot branch).
   const [lines, setLines] = useState<Line[]>(() => (props.activeWidgets ?? []).reduce(placeWidget, []));
   const [working, setWorking] = useState(false);
   // The PauseCause* the session is stopped on, "" while it isn't.
@@ -861,13 +861,18 @@ export function SessionView(props: SessionViewProps) {
         // authoritative for the CONVERSATION: replace the transcript and
         // reset the live-turn state, since a durable snapshot carries no "is
         // a turn active right now" signal — the next live frame
-        // re-establishes it if so. Widget lines are NOT part of the
-        // snapshot (this page has no widget history replay — only the
-        // activeWidgets bootstrap prop + live widget_offer events produce
-        // them), so any already appended are preserved, re-appended after
-        // the replayed history since there's no ordering info to interleave
-        // them with.
-        setLines((prev) => [...timelineToLines(f.history ?? [], newId), ...prev.filter((l) => l.role === "widget")]);
+        // re-establishes it if so. Widgets are merged, not replaced: the
+        // snapshot brings the ones whose live offer this page missed, and
+        // placeWidget leaves one already shown alone, so its frame does not
+        // reload. The list is capped and empty when it could not be read, so
+        // a widget it does not name stays. They follow the replayed history,
+        // since there's no ordering info to interleave them with.
+        setLines((prev) =>
+          (f.widgets ?? []).reduce(placeWidget, [
+            ...timelineToLines(f.history ?? [], newId),
+            ...prev.filter((l) => l.role === "widget"),
+          ]),
+        );
         turnActiveRef.current = false;
         setWorking(false);
         setNotice("");

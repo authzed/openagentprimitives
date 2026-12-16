@@ -1877,7 +1877,11 @@ func (d *artifactViewDeps) ActiveWidgets(ctx context.Context, ns, sess string) (
 	}
 	out := make([]sessionview.WidgetRef, 0, len(cur.Status.ActiveWidgets))
 	for _, w := range cur.Status.ActiveWidgets {
-		out = append(out, sessionview.WidgetRef{ArtifactID: w.ArtifactID, Tool: w.Tool, RendererKind: w.RendererKind, Key: w.Key})
+		ref := sessionview.WidgetRef{ArtifactID: w.ArtifactID, Tool: w.Tool, RendererKind: w.RendererKind, Key: w.Key}
+		if w.RecordedAt != nil {
+			ref.RecordedAt = w.RecordedAt.Time
+		}
+		out = append(out, ref)
 	}
 	return out, nil
 }

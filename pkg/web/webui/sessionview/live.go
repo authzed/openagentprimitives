@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -26,6 +27,10 @@ const liveWriteTimeout = 10 * time.Second
 // Same value and reasoning as artifactview's maxLiveClientFrame and the chat
 // socket's maxWSClientFrame.
 const maxLiveClientFrame = 1024
+
+// liveSubscribeTimeout bounds the wait for NATS to confirm the live
+// subscription, so a bus outage delays the snapshot but never withholds it.
+const liveSubscribeTimeout = 2 * time.Second
 
 // liveKinds is the outbound envelope kind set the session-view mirror streams
 // live: user-facing messages (both directions), plan updates, notifications,
@@ -50,6 +55,10 @@ type liveMessage struct {
 	History []livemirror.TimelineEntry `json:"history,omitempty"`
 	// WaitingCause is Deps.WaitingCause at the time of a snapshot.
 	WaitingCause string `json:"waitingCause,omitempty"`
+	// Widgets are the widgets the session shows at the time of a snapshot. The
+	// client merges them into the ones it already has, so an absent list (none,
+	// or a failed read) removes nothing.
+	Widgets []widgetProp `json:"widgets,omitempty"`
 	// Event is one live outbound envelope.
 	Event *channelevents.Envelope `json:"event,omitempty"`
 }
@@ -109,8 +118,15 @@ func liveHandler(d Deps) http.Handler {
 	})
 }
 
-// runLiveMirror writes the initial history snapshot, then streams live
-// outbound envelopes until ctx is cancelled (client gone) or a write fails.
+// runLiveMirror writes the initial snapshot, then streams live outbound
+// envelopes until ctx is cancelled (client gone) or a write fails.
+//
+// The order is what keeps a replaced widget from being missed. The runner
+// records a widget in the session's status before it publishes the offer, so
+// once the subscription is live, a replacement is either in the widgets read
+// after it or arrives as an event. Reading first would leave a gap between the
+// two. History is read before subscribing instead: a message has no identity
+// the client could use to drop one it was given twice.
 func runLiveMirror(ctx context.Context, conn *websocket.Conn, d Deps, ns, name string) {
 	history, err := livemirror.ReadHistory(ctx, d.OperatorURL(), d.MemoryToken(), ns, name, d.Logger())
 	if err != nil {
@@ -126,14 +142,10 @@ func runLiveMirror(ctx context.Context, conn *websocket.Conn, d Deps, ns, name s
 		d.Logger().Error(err, "sessionview live: WaitingCause failed; sending the snapshot without it", "ns", ns, "name", name)
 		waiting = ""
 	}
-	if werr := writeLiveMessage(conn, liveMessage{Type: "snapshot", History: history.Timeline, WaitingCause: waiting}); werr != nil {
-		return
-	}
 
 	// A nil NATS connection or a subscribe failure degrades to "no live
 	// updates" (an always-nil channel never fires in the select below) rather
-	// than failing the whole socket — the history snapshot the client already
-	// has is still useful on its own.
+	// than failing the whole socket — the snapshot is still useful on its own.
 	var eventCh <-chan channelevents.Envelope
 	if nc := d.NATS(); nc != nil {
 		ch, werr := livemirror.WatchOutbound(ctx, nc, ns, name, liveKinds...)
@@ -141,9 +153,23 @@ func runLiveMirror(ctx context.Context, conn *websocket.Conn, d Deps, ns, name s
 			d.Logger().Error(werr, "sessionview live: WatchOutbound failed; live updates disabled", "ns", ns, "name", name)
 		} else {
 			eventCh = ch
+			// Subscribe only queues the request. The flush returns once the
+			// server has it.
+			fctx, cancel := context.WithTimeout(ctx, liveSubscribeTimeout)
+			if ferr := nc.FlushWithContext(fctx); ferr != nil && ctx.Err() == nil {
+				d.Logger().Error(ferr, "sessionview live: subscription not confirmed; a widget replaced right now may be missed until the next connect", "ns", ns, "name", name)
+			}
+			cancel()
 		}
 	} else {
 		d.Logger().Info("sessionview live: NATS not configured; live updates disabled", "ns", ns, "name", name)
+	}
+
+	widgets := currentWidgets(ctx, d, ns, name)
+	if werr := writeLiveMessage(conn, liveMessage{
+		Type: "snapshot", History: history.Timeline, WaitingCause: waiting, Widgets: widgetProps(d, ns, name, widgets),
+	}); werr != nil {
+		return
 	}
 
 	for {
@@ -157,6 +183,9 @@ func runLiveMirror(ctx context.Context, conn *websocket.Conn, d Deps, ns, name s
 			}
 			e := env
 			if e.Kind == channelevents.KindWidgetOffer {
+				if supersededOffer(widgets, e) {
+					continue
+				}
 				// The raw envelope carries only the artifact identity, and the
 				// browser holds no signing key, so the /mcpui-host URL is minted
 				// here at relay time.
@@ -167,6 +196,24 @@ func runLiveMirror(ctx context.Context, conn *websocket.Conn, d Deps, ns, name s
 			}
 		}
 	}
+}
+
+// supersededOffer reports whether env offers a widget older than the one the
+// snapshot already showed under the same key. Such an offer was waiting while
+// the snapshot was built, and relaying it would put the replaced widget back.
+//
+// Both times come from the session's runner. RecordedAt has whole-second
+// precision, rounded down, so a tie is relayed: that can show an old widget
+// briefly, until its replacement's own offer follows, but never drops a newer
+// one. A malformed payload is relayed for mintWidgetOfferHostURL to log.
+func supersededOffer(snapshot []WidgetRef, env channelevents.Envelope) bool {
+	var p channelevents.WidgetOfferPayload
+	if err := json.Unmarshal(env.Payload, &p); err != nil || p.Key == "" {
+		return false
+	}
+	return slices.ContainsFunc(snapshot, func(w WidgetRef) bool {
+		return w.Key == p.Key && w.ArtifactID != p.ArtifactID && env.PublishedAt.Before(w.RecordedAt)
+	})
 }
 
 // widgetOfferClientPayload is what the browser receives for a live

@@ -7,7 +7,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/web/webui"
 )
 
-// widgetProp is one bootstrap-time MCP-UI widget.
+// widgetProp is one MCP-UI widget in the bootstrap or in a live snapshot.
 type widgetProp struct {
 	// ArtifactID identifies the persisted widget within this session.
 	ArtifactID string `json:"artifactId"`
@@ -30,7 +30,7 @@ type sessionViewProps struct {
 	// cannot be framed safely and none is offered.
 	SandboxOrigin string `json:"sandboxOrigin"`
 	// ActiveWidgets are the widgets persisted BEFORE this page loaded; ones
-	// offered after arrive live over the socket (live.go).
+	// recorded after arrive over the socket, in a snapshot or live (live.go).
 	ActiveWidgets []widgetProp `json:"activeWidgets"`
 }
 
@@ -61,7 +61,7 @@ func shellBuild(d Deps) func(context.Context, *http.Request) (any, webui.PageMet
 			Ns:            ns,
 			Name:          name,
 			SandboxOrigin: sandboxOrigin(d),
-			ActiveWidgets: activeWidgetProps(ctx, d, ns, name),
+			ActiveWidgets: widgetProps(d, ns, name, currentWidgets(ctx, d, ns, name)),
 		}, webui.PageMeta{Title: "Session view — " + ns + "/" + name}, nil
 	}
 }
@@ -69,7 +69,7 @@ func shellBuild(d Deps) func(context.Context, *http.Request) (any, webui.PageMet
 // sandboxOrigin reduces the configured sandbox base URL to a bare
 // "scheme://host" origin, or "" when it is not an http(s) origin. One helper
 // for every read of Deps.SandboxBaseURL here, so the URL-minting sinks
-// (activeWidgetProps, live.go's mintWidgetOfferHostURL) and the props sink
+// (widgetProps, live.go's mintWidgetOfferHostURL) and the props sink
 // cannot disagree about what the sandbox origin is.
 //
 // Failing closed matters because hostUrl becomes the src of an iframe framing
@@ -80,33 +80,42 @@ func shellBuild(d Deps) func(context.Context, *http.Request) (any, webui.PageMet
 // origin, collapsing the two-origin split.
 func sandboxOrigin(d Deps) string { return webui.StrictOrigin(d.SandboxBaseURL()) }
 
-// activeWidgetProps reads status.activeWidgets and mints a /mcpui-host URL for
-// each — the bootstrap set the shell frames on load. A read failure degrades
-// to an empty list (logged) rather than failing the whole page: a session-view
-// with no widgets is still fully usable, and a widget offered after load still
-// arrives live (live.go). A per-widget mint failure skips that widget only.
-func activeWidgetProps(ctx context.Context, d Deps, ns, name string) []widgetProp {
+// currentWidgets reads status.activeWidgets, for the page's bootstrap and for
+// each live snapshot (live.go). A read failure degrades to none (logged) rather
+// than failing the whole page: a session-view with no widgets is still fully
+// usable, and a snapshot without them leaves those on the page alone.
+func currentWidgets(ctx context.Context, d Deps, ns, name string) []WidgetRef {
 	widgets, err := d.ActiveWidgets(ctx, ns, name)
 	if err != nil {
-		d.Logger().Error(err, "sessionview page: ActiveWidgets errored; bootstrapping with no widgets",
+		d.Logger().Error(err, "sessionview: ActiveWidgets errored; continuing with no widgets",
 			"ns", ns, "name", name)
-		return []widgetProp{} // non-nil: JSON "[]", never "null", on the client
+		return nil
 	}
+	return widgets
+}
+
+// widgetProps mints a /mcpui-host URL for each widget. A per-widget mint
+// failure skips that widget only. Never nil: JSON "[]", not "null", on the
+// client.
+func widgetProps(d Deps, ns, name string, widgets []WidgetRef) []widgetProp {
 	out := make([]widgetProp, 0, len(widgets))
+	if len(widgets) == 0 {
+		return out
+	}
 	base := sandboxOrigin(d)
 	if base == "" {
 		// No usable sandbox origin: minting anything here would frame widget
 		// content in the trusted origin. Degrade to no widgets, the same way
 		// an ActiveWidgets read failure does — the page stays usable and the
 		// widgets reappear once the origin lands.
-		d.Logger().Info("sessionview page: sandbox base URL is not an http(s) origin; bootstrapping with no widgets",
+		d.Logger().Info("sessionview: sandbox base URL is not an http(s) origin; continuing with no widgets",
 			"ns", ns, "name", name, "sandboxBaseURL", d.SandboxBaseURL())
 		return out
 	}
 	for _, w := range widgets {
 		ct, err := d.SignWidgetToken(ns, name, w.ArtifactID)
 		if err != nil {
-			d.Logger().Error(err, "sessionview page: SignWidgetToken errored; omitting widget",
+			d.Logger().Error(err, "sessionview: SignWidgetToken errored; omitting widget",
 				"ns", ns, "name", name, "artifactID", w.ArtifactID)
 			continue
 		}

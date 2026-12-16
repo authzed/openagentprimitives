@@ -2,6 +2,7 @@ package sessionview
 
 import (
 	"context"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/nats-io/nats.go"
@@ -86,6 +87,10 @@ type WidgetRef struct {
 	RendererKind string
 	// Key is set on a widget its server updates in place; see v1alpha1.WidgetRef.
 	Key string
+	// RecordedAt is when the runner recorded a widget that has a Key; zero for
+	// one that does not. The live handler uses it to recognise an offer older
+	// than the widget already on the page.
+	RecordedAt time.Time
 }
 
 // WidgetCSPMeta mirrors a widget's `_meta.ui.csp` (mcp-ui / MCP Apps

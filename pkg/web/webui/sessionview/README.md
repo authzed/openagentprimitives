@@ -73,6 +73,11 @@ the earlier one's place, on the next load and on pages already open. The flag is
 needed because servers commonly return one constant address for unrelated
 results. The operator deletes the replaced render a few minutes later.
 
+Live offers are not replayed, so each snapshot on the websocket also carries the
+current widgets. That is how a page learns of a replacement made before its
+socket opened or while it was down. The handler subscribes before it reads them,
+so nothing falls in between.
+
 ## A widget can ask for the height it needs
 
 A widget frame is 480px tall until the widget reports its content height with

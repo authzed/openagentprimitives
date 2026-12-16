@@ -371,12 +371,13 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
 
+	recorded := metav1.NewTime(time.Now().Truncate(time.Second))
 	as := &spiceboxv1alpha1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: sess},
 		Status: spiceboxv1alpha1.AgentSessionStatus{
 			ActiveWidgets: []spiceboxv1alpha1.WidgetRef{
 				{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"},
-				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui"},
+				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: &recorded},
 			},
 		},
 	}
@@ -387,12 +388,12 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"}, got[0])
-	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui"}, got[1])
+	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: recorded.Time}, got[1])
 }
 
 // TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors proves a Get
 // failure (e.g. the session vanished) is returned, never swallowed into an
-// empty list at this layer — page.go's activeWidgetProps is the layer that
+// empty list at this layer — page.go's currentWidgets is the layer that
 // degrades it to "no widgets" for the bootstrap props.
 func TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors(t *testing.T) {
 	scheme := runtime.NewScheme()

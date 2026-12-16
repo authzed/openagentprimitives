@@ -701,6 +701,35 @@ describe("SessionView – a dashboard comes first, the conversation after it", (
     expect(v.container.querySelectorAll("iframe")).toHaveLength(3);
   });
 
+  it("a resync shows what was replaced while the socket was down, and reloads nothing else", async () => {
+    const v = open([widget("chart"), widget("dash", "k"), widget("steady", "k2")]);
+    const chart = v.iframe("chart");
+    const steady = v.iframe("steady");
+    const removed = await removedIframes(v.container, () => {
+      // The server mints a new URL for the same artifact on every snapshot.
+      const again = { ...widget("steady", "k2"), hostUrl: "https://sandbox.example/mcpui-host?ct=newer" };
+      // "chart" is gone from the list, as when the runner's cap drops it.
+      frame({ type: "snapshot", history: [says("hi")], widgets: [widget("dash9", "k"), again, widget("chart2")] });
+      expect(v.iframe("dash9")).not.toBeNull();
+      expect(v.iframe("dash")).toBeNull();
+      // The offer for a widget the snapshot already placed.
+      event("widget_offer", widget("dash9", "k"));
+    });
+    const shown = Array.from(v.dashboard()!.querySelectorAll("iframe"));
+    expect(shown.map((f) => f.src.split("ct=")[1])).toEqual(["dash9", "steady"]);
+    expect(shown[1]).toBe(steady);
+    expect(v.iframe("chart")).toBe(chart);
+    expect(v.panel().contains(v.iframe("chart2"))).toBe(true);
+    expect(v.container.querySelectorAll("iframe")).toHaveLength(4);
+    expect(removed).toBe(1); // the replaced dashboard, and only it
+  });
+
+  it("a resync without widgets keeps the ones on the page", () => {
+    const v = open([widget("chart"), widget("dash", "k")]);
+    frame({ type: "snapshot", history: [] });
+    expect(v.container.querySelectorAll("iframe")).toHaveLength(2);
+  });
+
   it("the conversation stays open when the first dashboard arrives while someone is reading it", () => {
     const v = open([]);
     event("widget_offer", widget("dash", "k"));
