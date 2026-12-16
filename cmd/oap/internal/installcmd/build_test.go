@@ -189,18 +189,50 @@ func TestBuildParallelRich_AllTargetsBuiltAndCaptured(t *testing.T) {
 
 // TestBuildParallelRich_RunsConcurrently observes more than one build in flight
 // at once (the old loop was strictly sequential).
+//
+// Every build holds its slot until a second one is in flight alongside it, so
+// the overlap is something the test waits for rather than something a sleep
+// hopes for. A sequential implementation never produces that second build: the
+// first one gives up on the wait and the assertion reports it.
+//
+// The wait is bounded by ONE deadline shared by every build, not one per
+// build. A per-build bound let a sequential regression spend it four times
+// over, one build after another, before the assertion could report; shared,
+// the first build spends it and every later one finds it already gone. A
+// passing run never reaches the bound — the wait ends the instant a peer
+// arrives, and all four builds are started together — so its size is pure
+// headroom for a heavily loaded machine to schedule a second goroutine, and
+// costs a passing run nothing.
+//
+// A sequential regression therefore reports after the bound plus each build's
+// own settling — runPhase's progress row polls for completion every couple of
+// seconds, which the three later builds each pay once — so it fails in about
+// 36s rather than the 120s four per-build waits cost.
 func TestBuildParallelRich_RunsConcurrently(t *testing.T) {
 	var inFlight, maxInFlight int32
+	overlapped := make(chan struct{})
+	var overlapOnce sync.Once
+	noPeer, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(stop)
 	run := func(_ context.Context, _ buildTarget, _ string, _, _ io.Writer) (string, error) {
 		n := atomic.AddInt32(&inFlight, 1)
+		defer atomic.AddInt32(&inFlight, -1)
 		for {
 			m := atomic.LoadInt32(&maxInFlight)
 			if n <= m || atomic.CompareAndSwapInt32(&maxInFlight, m, n) {
 				break
 			}
 		}
-		time.Sleep(40 * time.Millisecond) // hold the slot so peers overlap
-		atomic.AddInt32(&inFlight, -1)
+		if n >= 2 {
+			overlapOnce.Do(func() { close(overlapped) })
+		}
+		select {
+		case <-overlapped:
+		case <-noPeer.Done():
+			// No peer joined any build before the shared deadline. Return
+			// rather than hang; the assertion below reports the missing
+			// overlap.
+		}
 		return "", nil
 	}
 	jobs := []buildJob{job("a"), job("b"), job("c"), job("d")}
@@ -238,6 +270,10 @@ func TestBuildParallelRich_FirstErrorAbortsAndSurfacesOutput(t *testing.T) {
 		started[tg.name] = true
 		mu.Unlock()
 		if tg.name == "beta" {
+			// Only beta waits here, so unlike the concurrency test above
+			// there is one wait to bound, not one per build: a regression
+			// spends it once and reports. A shared deadline would change
+			// nothing.
 			select {
 			case <-peersInFlight:
 			case <-time.After(30 * time.Second):

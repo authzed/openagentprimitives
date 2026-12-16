@@ -342,6 +342,43 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["toolcalls"]
         scope: Namespaced
+  - name: artifactrender.agentprimitives.authzed.com
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    # Fail closed. The operator follows an ArtifactRender with its own,
+    # unrestricted artifact store: it reads spec.payloadRef into a render the
+    # owning session may fetch back, and deletes spec.payloadRef on finalize.
+    # The runner Role grants artifactrenders create namespace-wide, so without
+    # this gate a compromised runner could name any session's artifact, in any
+    # namespace. The artifactrender controller re-checks payloadRef's scope
+    # before reading or deleting, so this is the early, attributable refusal
+    # and the controller is the backstop.
+    #
+    # matchConditions bounds the cost of `Fail` to runner ServiceAccounts: the
+    # operator, webd's workshop draft route (the one legitimate payloadRef
+    # writer) and humans are never dialed and cannot be wedged by a webhook
+    # outage. The suffix must stay in sync with
+    # pkg/controllers/webhooks/artifactrender's runnerSASuffix and with
+    # BuildRunnerRBAC's `<session>-runner-sa`.
+    failurePolicy: Fail
+    matchConditions:
+      - name: only-session-runner-serviceaccounts
+        expression: "request.userInfo.username.startsWith('system:serviceaccount:') && request.userInfo.username.endsWith('-runner-sa')"
+    clientConfig:
+      caBundle: ""
+      service:
+        name: spicebox-webhook
+        namespace: agentprimitives-system
+        path: /validate-artifactrender
+        port: 443
+    rules:
+      # The runner Role grants create only; UPDATE is listed as a backstop
+      # against a future widening of that Role.
+      - apiGroups: ["agentprimitives.authzed.com"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["artifactrenders"]
+        scope: Namespaced
 
 ---
 apiVersion: admissionregistration.k8s.io/v1

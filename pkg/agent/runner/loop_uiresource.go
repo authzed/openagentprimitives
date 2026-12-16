@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -171,7 +172,7 @@ func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, se
 			Payload:        widget.HTML,
 			CSP:            widgetDeclaredCSP(ctx, widget.Meta),
 		}, nil)
-	if err := deps.Client.Create(ctx, cr); err != nil {
+	if err := outage.Default.Create(ctx, deps.Client, cr); err != nil {
 		return "", fmt.Errorf("create ArtifactRender: %w", err)
 	}
 

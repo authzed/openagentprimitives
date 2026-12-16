@@ -5,18 +5,16 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"log/slog"
-	"net/http"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/completion"
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
 
@@ -76,36 +74,12 @@ type StatusPatcher struct {
 	// outage is the schedule patchWithRetry uses to wait out a server-side
 	// outage. A field rather than a constant so in-package tests can shrink it;
 	// production wiring never sets it (NewStatusPatcher installs the default).
-	outage outageWait
-}
-
-// outageWait is how long, and how patiently, a write waits out an API-server
-// outage before giving up. See defaultOutageWait for the sizing argument.
-type outageWait struct {
-	initial time.Duration
-	cap     time.Duration
-	budget  time.Duration
-}
-
-// defaultOutageWait is sized to outlive an operator restart.
-//
-// The agentsessionidentity webhook is failurePolicy: Fail, matches the
-// `-runner-sa` principals, and is served BY THE OPERATOR, which runs replicas: 1
-// with strategy: Recreate (its memory PVC is ReadWriteOnce). Every `oap install`,
-// image bump, eviction and drain therefore takes the webhook's endpoints to zero
-// for a teardown + schedule + image-pull + boot window; two minutes covers that
-// with room. The cap keeps a long outage from becoming one sparse poll; the
-// jitter keeps every runner in the cluster from retrying in lockstep.
-//
-// The budget is finite because a runner blocked forever on a status write shows
-// no progress and nothing times it out. At expiry the error is returned and the
-// runner exits, which is survivable: the operator does not terminalize a session
-// for a crash it did not witness (shouldFastFailRunner in the AgentSession
-// reconciler), so the pod restarts until the operator is back.
-var defaultOutageWait = outageWait{
-	initial: time.Second,
-	cap:     15 * time.Second,
-	budget:  2 * time.Minute,
+	//
+	// At the end of its budget the error is returned and the runner exits,
+	// which is survivable: the operator does not terminalize a session for a
+	// crash it did not witness (shouldFastFailRunner in the AgentSession
+	// reconciler), so the pod restarts until the operator is back.
+	outage outage.Schedule
 }
 
 // LocalFailure carries the (reason, message) pair WriteFailed was called
@@ -121,7 +95,7 @@ type LocalFailure struct {
 // reader, or RequestWake will decide from a phase that predates its own
 // WriteIdle.
 func NewStatusPatcher(c client.Client, key types.NamespacedName) *StatusPatcher {
-	return &StatusPatcher{c: c, key: key, reader: c, outage: defaultOutageWait}
+	return &StatusPatcher{c: c, key: key, reader: c, outage: outage.Default}
 }
 
 // WithDirectReader points the read-your-own-writes reads (today: RequestWake's
@@ -976,6 +950,23 @@ func isTerminal(phase string) bool {
 		phase == spiceboxv1alpha1.AgentSessionPhaseFailed
 }
 
+// DelegatedUsage returns what this session's budget counts for its children:
+// the usage charged for finished ones (status.delegatedUsage) plus the
+// allotments of those not yet charged (status.outstandingAllotments). Read
+// through the direct reader: a budget check right after a delegate call
+// returns must see what the controller wrote before resolving the request.
+// Zero in local mode.
+func (s *StatusPatcher) DelegatedUsage(ctx context.Context) (spiceboxv1alpha1.AgentSessionProgress, error) {
+	if s.local {
+		return spiceboxv1alpha1.AgentSessionProgress{}, nil
+	}
+	var sess spiceboxv1alpha1.AgentSession
+	if err := s.reader.Get(ctx, s.key, &sess); err != nil {
+		return spiceboxv1alpha1.AgentSessionProgress{}, err
+	}
+	return sess.Status.DelegatedCommitted(), nil
+}
+
 // Get returns the current AgentSession (used in tests).
 func (s *StatusPatcher) Get(ctx context.Context, into *spiceboxv1alpha1.AgentSession) error {
 	if s.local {
@@ -1034,26 +1025,19 @@ func (s *StatusPatcher) mutate(ctx context.Context, fn func(*spiceboxv1alpha1.Ag
 //     typically a failurePolicy: Fail admission webhook whose Service has no
 //     endpoints, which is what the agentsessionidentity gate looks like while
 //     the operator serving it is replaced. The write is VALID and will be
-//     admitted once the webhook is back, so wait it out with capped, jittered
-//     exponential backoff inside s.outage.budget.
+//     admitted once the webhook is back, so wait it out; see package outage.
 //
 // Everything else — a denial (403), NotFound, an invalid patch — is a verdict
-// about this write, not a transient condition, and is returned at once. Both
-// boundaries of the wait are logged at INFO (no-silent-errors) so a paused
-// session and its recovery are visible in runner logs rather than inferred.
+// about this write, not a transient condition, and is returned at once.
 func (s *StatusPatcher) patchWithRetry(ctx context.Context, what string, attempt func() error) error {
 	session := s.key.Namespace + "/" + s.key.Name
 	conflicts := 0
-	var waited time.Duration
-	delay := s.outage.initial
+	waiter := s.outage.NewWaiter("session", session, "write", what)
 	for {
 		err := attempt()
 		switch {
 		case err == nil:
-			if waited > 0 {
-				slog.Default().Info("API write admitted after waiting out a server outage",
-					"session", session, "write", what, "waited", waited.String())
-			}
+			waiter.Admitted()
 			return nil
 
 		case errors.IsConflict(err):
@@ -1062,64 +1046,8 @@ func (s *StatusPatcher) patchWithRetry(ctx context.Context, what string, attempt
 				return errors.NewConflict(spiceboxv1alpha1.Resource("agentsessions"), s.key.Name, nil)
 			}
 
-		case isServerOutage(err):
-			// This check is also what terminates the loop: it guarantees
-			// waited < budget below, so the clamp yields a strictly positive
-			// d and waited grows by at least that much every pass. Weaken it
-			// and the clamp goes non-positive and the loop spins.
-			if waited >= s.outage.budget {
-				slog.Default().Info("giving up on an API write after waiting out the server-outage budget; the runner will exit and be restarted",
-					"session", session, "write", what, "waited", waited.String(), "err", err.Error())
-				return err
-			}
-			d := min(wait.Jitter(delay, 0.2), s.outage.budget-waited)
-			if waited == 0 {
-				slog.Default().Info("API write refused because the server could not complete it (admission webhook unreachable during an operator restart?); waiting it out rather than failing the session",
-					"session", session, "write", what, "budget", s.outage.budget.String(), "err", err.Error())
-			}
-			timer := time.NewTimer(d)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				slog.Default().Info("context cancelled while waiting out a server outage; surfacing the original write error",
-					"session", session, "write", what, "err", err.Error())
-				return err
-			case <-timer.C:
-			}
-			waited += d
-			if delay < s.outage.cap {
-				delay = min(delay*2, s.outage.cap)
-			}
-
-		default:
+		case !outage.Is(err) || !waiter.Wait(ctx, err):
 			return err
 		}
 	}
-}
-
-// isServerOutage reports whether err is the API server saying it could not
-// COMPLETE the request for a server-side reason the caller can outlive.
-//
-// Classified by HTTP status, not by k8s reason string: an undialable
-// failurePolicy: Fail webhook comes back as 500 ("Internal error occurred:
-// failed calling webhook …"), and that status's reason field is not dependable
-// across API-server versions.
-//
-// A webhook DENIAL (403 Forbidden) is deliberately excluded: it is a verdict, so
-// retrying would spin for the whole budget on a write that will never be
-// admitted and blunt the identity-pinning gate into a slow failure.
-func isServerOutage(err error) bool {
-	var status errors.APIStatus
-	if !stderrors.As(err, &status) {
-		return false
-	}
-	switch status.Status().Code {
-	case http.StatusInternalServerError,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout,
-		http.StatusRequestTimeout,
-		http.StatusTooManyRequests:
-		return true
-	}
-	return false
 }

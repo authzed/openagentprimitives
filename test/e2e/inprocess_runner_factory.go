@@ -1808,6 +1808,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		runner.WithPlanningNotes(runner.PlanningNotesOf(class)),
 		runner.WithUserProfileActive(profileActive),
 		runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)),
+		runner.WithDocsURL(runner.DocsURLOf(slog.Default(), class)),
 	}
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -1921,6 +1922,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		Provider: f.LLM,
 		Memory:   runner.LocalMemoryAdapter(memSigned, memKey),
 		Status:   status,
+		// Mirrors internal/cmd/runner: a goal run reads what its children
+		// were charged before every budget check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(sess, status),
 		// EnvelopeSigner signs every envelope this Loop publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field.
@@ -1955,7 +1959,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// from every e2e scenario — including the delegation ones that exist to
 		// prove the ceiling is enforced.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(tools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),
@@ -2929,10 +2933,15 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // identityMode=agent (or unset)
+		// Read exactly the identity the production runner reads
+		// (AgentClassSpec.RunnerAgentIdentity: the session's own, else the
+		// class's, and none when no tool resolves credentials runner-side),
+		// which is also the one the per-session Role grants. Reading another
+		// here would let the harness pass where production fails.
 		var agentIdentity spiceboxv1alpha1.AgentIdentity
-		if class.Spec.AgentIdentity != "" {
-			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
-				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", class.Spec.AgentIdentity, err)
+		if identityName := class.Spec.RunnerAgentIdentity(sess, spiceboxv1alpha1.IdentityModeAgent); identityName != "" {
+			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: identityName}, &agentIdentity); err != nil {
+				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", identityName, err)
 			}
 			runtimeIdentity = runner.RuntimeIdentityFromAgentIdentity(&agentIdentity)
 		}
@@ -3448,13 +3457,13 @@ func (f *InProcessRunnerFactory) buildSandboxTools(
 		// Resolve the per-bundle RuntimeIdentity through the SAME shared helper
 		// internal/cmd/runner/main.go uses, so the harness exercises the real
 		// credential-source decision (passthrough → session-ns projected Secret;
-		// agent → bundle/class AgentIdentity) rather than a hardcoded
+		// agent → bundle/session/class AgentIdentity) rather than a hardcoded
 		// agent-identity path.
 		// Pass the RESOLVED effective mode (Task 10): a userPassthrough re-spawn of
 		// an ask|dynamic class must resolve per-bundle credentials from the
 		// SessionUserIdentity, not the class AgentIdentity. Static classes are
 		// unaffected (effMode == class.Spec.IdentityMode for them).
-		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, class, bundleCfg, effMode)
+		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, sess, class, bundleCfg, effMode)
 		if err != nil {
 			return nil, nil, fmt.Errorf("buildSandboxTools: %w", err)
 		}

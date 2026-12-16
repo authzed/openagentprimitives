@@ -71,6 +71,11 @@ func (l *Loop) Run(ctx context.Context) error {
 	// further for every turn drained after this point (see
 	// setCurrentUserTurnIndex's doc).
 	l.setCurrentUserTurnIndex(highestUserTurnIndex(prior))
+	// Same for "who is speaking right now": a resumed runner whose newest
+	// turn is already placed never re-drains it, so without this seed the
+	// approval card would fall back to the session starter for a call another
+	// participant asked for. The resume drain below advances it further.
+	l.lastInboundAuthor, l.lastInboundAuthorless = lastInboundSpeaker(prior)
 
 	// A fresh/resumed Run has not yielded yet; clear any awaitingUserInputSince
 	// left by a prior pod that crashed mid-await, so the silence watchdog isn't
@@ -603,7 +608,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		// a no-op unless the previous emitted state was paused.
 		l.emitActivity(ctx, false, "")
 
-		if reason := l.Budget.Check(turnCount, inputTokens, outputTokens); reason != "" {
+		if reason := l.Budget.Check(l.withDelegated(ctx, turnCount, inputTokens, outputTokens)); reason != "" {
 			return l.fail(ctx, budgetFailReason(reason), reason)
 		}
 
@@ -1319,7 +1324,7 @@ func (l *Loop) Run(ctx context.Context) error {
 
 		// Post-dispatch budget check: catches budget exhaustion after tool
 		// results have been appended and before the next LLM call.
-		if reason := l.Budget.Check(turnCount, inputTokens, outputTokens); reason != "" {
+		if reason := l.Budget.Check(l.withDelegated(ctx, turnCount, inputTokens, outputTokens)); reason != "" {
 			return l.fail(ctx, budgetFailReason(reason), reason)
 		}
 	}
