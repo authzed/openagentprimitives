@@ -3,6 +3,8 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   CircleDollarSign,
   Clock,
@@ -36,6 +38,9 @@ import { appToolResponseToCallResult, interactRequestFromUIAction, type AppToolC
 interface WidgetProp {
   artifactId: string;
   hostUrl: string;
+  // key is set on a widget its server updates in place (see placeWidget). It
+  // is also what makes the widget a dashboard, shown first on the page.
+  key?: string;
 }
 
 // SessionViewProps mirrors pkg/web/webui/sessionview/page.go's sessionViewProps —
@@ -99,9 +104,11 @@ interface NotificationPayload {
 }
 
 // TurnActivityPayload mirrors channelevents.TurnActivityPayload: the coarse
-// active/paused turn signal that drives the working indicator.
+// active/paused turn signal that drives the working indicator. cause is one of
+// channelevents' PauseCause* values, set when active is false.
 interface TurnActivityPayload {
   active: boolean;
+  cause?: string;
 }
 
 // WidgetOfferClientPayload mirrors sessionview's widgetOfferClientPayload
@@ -173,9 +180,10 @@ interface TimelineEntry {
 }
 
 // LiveFrame mirrors pkg/web/webui/sessionview/live.go's liveMessage: "snapshot"
-// (the initial history replay, History set) or "event" (one live outbound
+// (the initial history replay, History set, plus the PauseCause* of a session
+// that is waiting on a person) or "event" (one live outbound
 // envelope, Event set).
-type LiveFrame = { type: "snapshot"; history?: TimelineEntry[] } | { type: "event"; event?: Envelope };
+type LiveFrame = { type: "snapshot"; history?: TimelineEntry[]; waitingCause?: string } | { type: "event"; event?: Envelope };
 
 // parseLiveFrame safely parses one server frame; returns null on bad JSON or
 // a frame with no type (so the caller can ignore it without throwing).
@@ -713,6 +721,71 @@ function Composer({ disabled, placeholder, onSend }: { disabled: boolean; placeh
   );
 }
 
+// PAUSE_STATUS words the pauses that need a person, or that are a failure, for
+// the conversation bar. The others (idle, complete, stopped) leave nothing to do
+// and say nothing.
+const PAUSE_STATUS: Record<string, { text: string; error?: boolean }> = {
+  awaiting_reply: { text: "Waiting for a reply" },
+  awaiting_approval: { text: "Waiting for an approval" },
+  awaiting_leakage_approval: { text: "Waiting for approval to share data" },
+  awaiting_identity_choice: { text: "Waiting for a choice of identity" },
+  awaiting_retry: { text: "Stopped by a provider error, waiting for a retry", error: true },
+  failed: { text: "The agent hit an error", error: true },
+};
+
+// latestText is the one-line summary of the conversation: its latest message,
+// without the Markdown marks that would be noise in a single line.
+function latestText(lines: Line[]): string {
+  const last = lines.filter((l) => l.text.trim() !== "").at(-1);
+  return last ? last.text.replace(/[*`#]/g, "").replace(/\s+/g, " ").trim() : "No messages yet.";
+}
+
+// ConversationBar is the control that opens and closes the conversation on a
+// page led by a dashboard. It also says what the session is doing, open or
+// closed, so closing the conversation never hides a running turn, a wait or an
+// error.
+function ConversationBar({
+  open,
+  onToggle,
+  status,
+  preview,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  status: { text: string; error?: boolean; busy?: boolean } | null;
+  preview: string;
+}) {
+  const Chevron = open ? ChevronDown : ChevronUp;
+  return (
+    <div className="relative flex shrink-0 items-center gap-2 px-4 py-2.5 text-xs border-t border-border bg-card hover:bg-accent">
+      <MessageCircle className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+      {/* Its ::after covers the row, so the whole row is the click target. The
+          status stays outside it: a live region inside a button isn't read. */}
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls="conversation"
+        onClick={onToggle}
+        className="font-medium after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-1 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+      >
+        Conversation
+      </button>
+      <span
+        role="status"
+        className={cn(
+          "flex min-w-0 flex-1 items-center gap-1.5",
+          status?.error ? "text-destructive" : status ? "text-card-foreground" : "text-muted-foreground",
+        )}
+      >
+        {status?.busy && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />}
+        {status?.error && <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+        <span className="truncate">{status ? status.text : !open && preview}</span>
+      </span>
+      <Chevron className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+    </div>
+  );
+}
+
 // timelineToLines maps the history snapshot to this view's Line model — one
 // plan card per plan name, everything else a role/text bubble. Shared by the
 // initial connect and every reconnect (each opens a fresh socket that gets
@@ -733,8 +806,14 @@ function timelineToLines(entries: TimelineEntry[], newId: () => string): Line[] 
 export function SessionView(props: SessionViewProps) {
   const { ns, name } = props;
 
-  const [lines, setLines] = useState<Line[]>([]);
+  // Starts with the MCP-UI widgets persisted BEFORE this page loaded
+  // (status.activeWidgets, read server-side in page.go's shellBuild) — a widget
+  // offered AFTER load arrives live instead (the "widget_offer" case below). A
+  // fresh snapshot never wipes these (see the snapshot branch).
+  const [lines, setLines] = useState<Line[]>(() => (props.activeWidgets ?? []).reduce(placeWidget, []));
   const [working, setWorking] = useState(false);
+  // The PauseCause* the session is stopped on, "" while it isn't.
+  const [pauseCause, setPauseCause] = useState("");
   const [notice, setNotice] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -792,6 +871,7 @@ export function SessionView(props: SessionViewProps) {
         turnActiveRef.current = false;
         setWorking(false);
         setNotice("");
+        setPauseCause(f.waitingCause ?? "");
         return;
       }
       const env = f.event;
@@ -832,6 +912,7 @@ export function SessionView(props: SessionViewProps) {
         }
         case "turn_activity": {
           const p = env.payload as TurnActivityPayload;
+          setPauseCause(p.active ? "" : (p.cause ?? ""));
           if (p.active) {
             turnActiveRef.current = true;
             setWorking(true);
@@ -856,20 +937,6 @@ export function SessionView(props: SessionViewProps) {
     },
     [appendLine, newId],
   );
-
-  // Bootstrap any MCP-UI widgets persisted BEFORE this page loaded
-  // (status.activeWidgets, read server-side in page.go's shellBuild) — a
-  // widget offered AFTER load arrives live instead (the "widget_offer" case
-  // above). Runs once on mount; a fresh snapshot never wipes these (see the
-  // snapshot branch's `prev.filter(l => l.role === "widget")` above), so
-  // mount order relative to the first snapshot frame doesn't matter.
-  useEffect(() => {
-    const widgets = props.activeWidgets ?? [];
-    if (widgets.length === 0) return;
-    setLines((prev) => widgets.reduce(placeWidget, prev));
-    // Bootstrap props are the initial page load only — deliberately runs once.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // widgetFramesRef maps each currently-mounted widget's Line.id -> its outer
   // iframe element. Unlike ArtifactView.tsx (one artifact, one ref), this
@@ -1126,6 +1193,43 @@ export function SessionView(props: SessionViewProps) {
     return () => window.removeEventListener("message", onMsg);
   }, [props.sandboxOrigin, ns, name, handleAppToolCall, surfaceSendFailure, surfaceSendNotice]);
 
+  // A widget its server keeps up to date is what a viewer opens the page for, so
+  // it leads and the conversation follows, in a panel above the message box that
+  // can be closed. Everything else, other widgets included, stays in the
+  // conversation. Which list a line is in depends only on its own key and never
+  // changes, and the conversation below is the same element in both layouts:
+  // moving an iframe in the document reloads it.
+  const dashboards = lines.filter((l) => l.widgetKey);
+  const conversation = lines.filter((l) => !l.widgetKey);
+  const docked = dashboards.length > 0;
+  // Closed when the page opens on a dashboard; open when one first appears on a
+  // page whose conversation someone is already reading.
+  const [open, setOpen] = useState(!docked);
+  const closed = docked && !open;
+
+  const status =
+    connState === "offline"
+      ? { text: "Connection lost, retrying…", error: true }
+      : working
+        ? { text: notice || "The agent is working…", busy: true }
+        : (PAUSE_STATUS[pauseCause] ?? null);
+  // A question is shown in full while it is unanswered, not as a cut-off line.
+  const question = closed && pauseCause === "awaiting_reply" ? conversation.filter((l) => l.role === "agent").at(-1) : undefined;
+
+  const renderLine = (l: Line) => (
+    <div key={l.id} data-testid="session-view-line" data-role={l.role}>
+      <TimelineLine
+        line={l}
+        ns={ns}
+        name={name}
+        live={working}
+        widgetHeight={widgetHeights[l.id]}
+        heldWidgetHeight={l.replaces ? widgetHeights[l.replaces] : undefined}
+        registerWidgetFrame={registerWidgetFrame}
+      />
+    </div>
+  );
+
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -1133,8 +1237,16 @@ export function SessionView(props: SessionViewProps) {
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     if (!nearBottom) return;
-    endRef.current?.scrollIntoView?.({ block: "end" });
-  }, [lines.length, working, notice]);
+    // scrollIntoView moves every scrollable ancestor, so on a dashboard page
+    // only the panel itself is scrolled.
+    if (docked) el.scrollTop = el.scrollHeight;
+    else endRef.current?.scrollIntoView?.({ block: "end" });
+  }, [conversation.length, working, notice]);
+  // Opening the panel goes to the latest message.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (docked && open && el) el.scrollTop = el.scrollHeight;
+  }, [docked, open]);
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -1149,29 +1261,45 @@ export function SessionView(props: SessionViewProps) {
           </div>
         </div>
 
-        <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 py-4">
+        {docked && (
+          <div role="region" aria-label="Dashboard" className="flex-1 min-h-0 overflow-y-auto px-4 py-4">
+            <div className="flex flex-col gap-2.5 max-w-3xl mx-auto">{dashboards.map(renderLine)}</div>
+          </div>
+        )}
+
+        {docked && <ConversationBar open={open} onToggle={() => setOpen(!open)} status={status} preview={latestText(conversation)} />}
+
+        {question && (
+          <div data-testid="waiting-question" tabIndex={0} className="shrink-0 max-h-40 overflow-y-auto px-4 py-3 border-t border-border">
+            <div className="max-w-3xl mx-auto">
+              <TimelineLine line={question} ns={ns} name={name} live={false} registerWidgetFrame={registerWidgetFrame} />
+            </div>
+          </div>
+        )}
+
+        {/* Closed, the panel keeps its width and only loses its height, so a
+            widget inside it is not laid out again on every open and close. */}
+        <div
+          ref={scrollRef}
+          id="conversation"
+          {...(docked && { role: "region", "aria-label": "Conversation", tabIndex: 0 })}
+          className={cn(
+            "overflow-y-auto px-4",
+            !docked && "flex-1 min-h-0 py-4",
+            docked && open && "max-h-[50%] min-h-0 py-4 border-t border-border",
+            closed && "h-0 shrink-0 invisible",
+          )}
+        >
           <div className="flex flex-col gap-2.5 max-w-3xl mx-auto">
-            {lines.length === 0 && (
+            {conversation.length === 0 && (
               <div className="flex flex-1 flex-col items-center justify-center gap-2 py-16 text-muted-foreground">
                 <MessageCircle className="h-8 w-8" aria-hidden="true" />
                 <span className="text-sm">No messages yet.</span>
               </div>
             )}
-            {lines.map((l) => (
-              <div key={l.id} data-testid="session-view-line" data-role={l.role}>
-                <TimelineLine
-                  line={l}
-                  ns={ns}
-                  name={name}
-                  live={working}
-                  widgetHeight={widgetHeights[l.id]}
-                  heldWidgetHeight={l.replaces ? widgetHeights[l.replaces] : undefined}
-                  registerWidgetFrame={registerWidgetFrame}
-                />
-              </div>
-            ))}
-            {working && !notice && <WorkingIndicator />}
-            {working && notice && <CaptionLine text={notice} />}
+            {conversation.map(renderLine)}
+            {!docked && working && !notice && <WorkingIndicator />}
+            {!docked && working && notice && <CaptionLine text={notice} />}
             <div ref={endRef} />
           </div>
         </div>

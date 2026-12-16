@@ -81,6 +81,23 @@ The frame then grows to fit, between 480px and 20000px, and widens up to 1200px.
 The number is untrusted: the host relays it only from its own inner frame, and
 the shell clamps it and applies it to the sending widget alone.
 
+## A dashboard comes before the conversation
+
+A widget that is updated in place is what people open the page for, so it leads.
+Such a widget carries a `key` both in the page's bootstrap and in the live
+offer. The conversation then sits in a panel between the dashboard and the
+message box, closed when the page loads. Widgets without a key stay in the
+conversation, and a session with no dashboard has the plain layout.
+
+The bar that opens the panel always says what the session is doing: a running
+turn, a lost connection, an error, or a wait for a person. An unanswered
+question is shown in full above the message box. The wait comes from
+`turn_activity` while the page is open, and from `Deps.WaitingCause` in each
+snapshot, because live events are not replayed.
+
+Keep both layouts on the same elements: an iframe reloads if it moves in the
+document.
+
 ## Content tokens are minted server-side
 
 The browser holds no signing key, so widget host URLs are minted at relay time.

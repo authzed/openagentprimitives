@@ -40,6 +40,9 @@ func (f *widgetFakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
 func (f *widgetFakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error) {
 	return nil, nil
 }
+func (f *widgetFakeDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	return "", nil
+}
 func (f *widgetFakeDeps) SignWidgetToken(ns, sess, artifactID string) (string, error) {
 	return "tok-" + artifactID, nil
 }

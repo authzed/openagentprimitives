@@ -48,6 +48,8 @@ type liveMessage struct {
 	// History is the initial replay; empty is a legitimate empty transcript,
 	// and also what a failed replay degrades to (runLiveMirror logs it).
 	History []livemirror.TimelineEntry `json:"history,omitempty"`
+	// WaitingCause is Deps.WaitingCause at the time of a snapshot.
+	WaitingCause string `json:"waitingCause,omitempty"`
 	// Event is one live outbound envelope.
 	Event *channelevents.Envelope `json:"event,omitempty"`
 }
@@ -117,7 +119,14 @@ func runLiveMirror(ctx context.Context, conn *websocket.Conn, d Deps, ns, name s
 		d.Logger().Error(err, "sessionview live: ReadHistory failed; sending empty snapshot", "ns", ns, "name", name)
 		history = livemirror.History{}
 	}
-	if werr := writeLiveMessage(conn, liveMessage{Type: "snapshot", History: history.Timeline}); werr != nil {
+	waiting, err := d.WaitingCause(ctx, ns, name)
+	if err != nil {
+		// Best-effort like the history above: the next live turn_activity
+		// event carries the cause again.
+		d.Logger().Error(err, "sessionview live: WaitingCause failed; sending the snapshot without it", "ns", ns, "name", name)
+		waiting = ""
+	}
+	if werr := writeLiveMessage(conn, liveMessage{Type: "snapshot", History: history.Timeline, WaitingCause: waiting}); werr != nil {
 		return
 	}
 
