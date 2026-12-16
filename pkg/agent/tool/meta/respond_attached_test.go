@@ -38,7 +38,7 @@ func TestRespond_AttachedHandle(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "ar-handle-1", Namespace: "default",
 					OwnerReferences: []metav1.OwnerReference{{
-						Kind: "AgentSession", Name: "sess1", UID: sessUID,
+						APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess1", UID: sessUID,
 					}},
 				},
 				Status: spiceboxv1alpha1.ArtifactRenderStatus{
@@ -58,7 +58,7 @@ func TestRespond_AttachedHandle(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "ar-pending", Namespace: "default",
 					OwnerReferences: []metav1.OwnerReference{{
-						Kind: "AgentSession", Name: "sess1", UID: sessUID,
+						APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess1", UID: sessUID,
 					}},
 				},
 				Status: spiceboxv1alpha1.ArtifactRenderStatus{Phase: spiceboxv1alpha1.ArtifactRenderPhasePending},
@@ -74,7 +74,7 @@ func TestRespond_AttachedHandle(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "ar-other", Namespace: "default",
 					OwnerReferences: []metav1.OwnerReference{{
-						Kind: "AgentSession", Name: "OTHER-SESS", UID: types.UID("u-other"),
+						APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "OTHER-SESS", UID: types.UID("u-other"),
 					}},
 				},
 				Status: spiceboxv1alpha1.ArtifactRenderStatus{

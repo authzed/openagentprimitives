@@ -258,10 +258,12 @@ func TestArtifactPrepare_PerKindPayloadCap(t *testing.T) {
 
 // TestArtifactPrepare_InlineSourceNeverSetsPayloadRef guards against
 // PayloadRef regaining a runner-writable path: artifact_prepare must always
-// build the CR with inline Payload bytes, leaving PayloadRef (operator-only,
-// in v1 always empty) untouched. A model-supplied store_ref source was
-// removed rather than kept, since there is no session-ownership check on a
-// model-supplied ref.
+// build the CR with inline Payload bytes, leaving PayloadRef untouched. The
+// ArtifactRender admission webhook refuses PayloadRef from any runner
+// ServiceAccount, so setting it here would break every render, and the
+// artifactrender controller only reads or deletes a PayloadRef under the
+// owning session's key prefix. A model-supplied store_ref source was removed
+// rather than kept for the same reason.
 func TestArtifactPrepare_InlineSourceNeverSetsPayloadRef(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(newPrepareArtifactScheme(t)).
 		WithInterceptorFuncs(readyOnCreate("uid-source")).Build()
