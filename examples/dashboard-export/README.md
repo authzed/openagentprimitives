@@ -20,7 +20,9 @@ schedule, with a service account, for an audience that SpiceDB checks.
 ```
 
 The page's own code still computes every figure, in the viewer's browser. The
-agent starts the refresh and reports sources that failed.
+agent starts the refresh and reports sources that failed. A Refresh button on
+the page asks the agent for new data, and the result replaces the page for
+everyone.
 
 ## Use it
 

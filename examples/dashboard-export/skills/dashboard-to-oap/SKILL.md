@@ -39,7 +39,7 @@ Read the page and each query too. The inventory can't judge whether a query expo
 Put every entry of `questions` to them in one message, each with what the dashboard does today, your recommendation, and what it costs. Always cover:
 
 - **Account.** Claude ran queries as each viewer, or as the one person who shared the connector. Neither exists at 7 a.m. Recommend a service account that can read only the tables these queries name. Never reuse a person's login.
-- **Audience.** Everyone who opens it sees what the account can read. If viewers used to run queries with their own access, say plainly that this can show them more than before. OAP has no built-in "everyone" group: ask which SpiceDB group to use, and don't invent one.
+- **Audience.** Everyone who opens it sees what the account can read. They can also refresh it, and every refresh runs its queries at the owner's cost. If viewers used to run queries with their own access, say plainly that this can show them more than before. OAP has no built-in "everyone" group: ask which SpiceDB group to use, and don't invent one.
 - **Private columns.** Viewers can read every column sent to the page, drawn or not. Name any that identify people or that the page never shows, and offer to drop them from the query.
 - **Schedule** and time zone.
 - **Uploaded files and typed-in rows**: live query, fixed copy, or leave out.
@@ -59,7 +59,7 @@ node scripts/scaffold.mjs <export-dir> decisions.json <new-bundle-dir>
 
 It stops on anything undecided. Fix the decision, not the script's output.
 
-Work through every line of the `todo` it prints. Then edit `server/page/` where the move made the page wrong: text about how it refreshes, controls that no longer do anything, and anything listed as unsupported. Keep its formulas as they are, because a changed formula is a changed number. Putting a filter in front of one is fine, and mapping.md shows how.
+Work through every line of the `todo` it prints. Then edit `server/page/` where the move made the page wrong: text about how it refreshes, a refresh control of its own (every export adds a Refresh button), controls that no longer do anything, and anything listed as unsupported. Keep its formulas as they are, because a changed formula is a changed number. Putting a filter in front of one is fine, and mapping.md shows how.
 
 ## 5. Check it
 

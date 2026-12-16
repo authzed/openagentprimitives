@@ -70,7 +70,7 @@ export function inventory(x) {
   const audience = { owner: 'only its owner', users: 'specific people or groups', org: 'everyone in the organization', public: 'anyone with the link' }[x.artifact.read] || 'an audience this export could not read';
   questions.push({ id: 'audience', ask: `In Claude, the dashboard is open to ${audience}. Who should see it on OAP? Every viewer will see everything the account above can query through this dashboard, even rows they could not see themselves.`,
     recommend: 'A SpiceDB group that already exists on the cluster.' });
-  questions.push({ id: 'schedule', ask: `In Claude, queries ran when someone opened the page${x.settings?.updates ? ` (setting: ${JSON.stringify(x.settings.updates)})` : ''}. On OAP they run on a schedule, and when someone asks the agent to refresh. How often, and in which time zone? Anyone in the audience can also ask for a refresh, and each one runs every query.`,
+  questions.push({ id: 'schedule', ask: `In Claude, queries ran when someone opened the page${x.settings?.updates ? ` (setting: ${JSON.stringify(x.settings.updates)})` : ''}. On OAP they run on a schedule, and when someone presses Refresh or asks the agent. How often, and in which time zone? Anyone in the audience can refresh, and each refresh runs every query.`,
     recommend: 'Once a day, after the source tables update.' });
   if (files.length) questions.push({ id: 'files', ask: `${files.length} source(s) are uploaded files: ${files.map((f) => f.dataset).join(', ')}. Which can be replaced by a live query, and against which existing tables? The rest can ship as fixed copies, readable by every viewer.`,
     recommend: 'A live query for anything that changes.' });

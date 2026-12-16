@@ -122,6 +122,36 @@
     params = next; memo = new Map(); schedule();
   }
 
+  // requestRefresh asks the agent for new data. The page can't load any itself: the
+  // agent runs the queries and its new page takes this one's place for everyone.
+  // Going through the agent, not straight to the sidecar, is what wakes a session
+  // whose pods are asleep, which a daily dashboard's nearly always are.
+  const framed = window.parent !== window;
+  const button = document.getElementById('oap-refresh'), status = document.getElementById('oap-refresh-status');
+  const ACK_MS = 5_000, GIVE_UP_MS = 5 * 60_000;
+  let waiting = null;
+  function settle(text) {
+    clearTimeout(waiting?.timer);
+    waiting = null; button.disabled = false; status.textContent = text;
+  }
+  function requestRefresh() {
+    // Only a person's click counts. A page that refreshes itself as it loads would
+    // otherwise replace itself, load, and ask again without end.
+    if (!framed || waiting || !navigator.userActivation?.isActive) return;
+    const id = `refresh-${Date.now()}`;
+    button.disabled = true; status.textContent = 'Asking for new data…';
+    waiting = { id, timer: setTimeout(() => settle("This view can't ask for a refresh."), ACK_MS) };
+    window.parent.postMessage({ type: 'intent', messageId: id, payload: { intent: 'refresh_dashboard', params: {} } }, '*');
+  }
+  window.addEventListener('message', (e) => {
+    if (e.source !== window.parent || !waiting || e.data?.type !== 'ui-message-received' || e.data.messageId !== waiting.id) return;
+    clearTimeout(waiting.timer);
+    status.textContent = 'Refreshing. This page updates when the new data is ready.';
+    waiting.timer = setTimeout(() => settle('No new data yet. The conversation may say why.'), GIVE_UP_MS);
+  });
+  button.hidden = !framed;
+  button.addEventListener('click', requestRefresh);
+
   window.dash = {
     data, errors,
     colors: ['1', '2', '3', '4', '5', '6', '7', '8'].map((n) => `var(--dash-series-${n})`),
@@ -132,7 +162,7 @@
     params: () => ({ ...params }),
     setParams: (p) => setAll({ ...params, ...p }),
     resetParams: () => setAll(copy(boot.params)),
-    setLink() {}, refresh() {},
+    setLink() {}, refresh: requestRefresh,
     async start() {
       started = true;
       render();

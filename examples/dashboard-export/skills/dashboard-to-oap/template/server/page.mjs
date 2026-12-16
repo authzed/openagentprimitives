@@ -48,9 +48,9 @@ export function buildPage({ config, sources, asOf, pageDir = path.join(here, 'pa
   const d3 = fs.readFileSync(path.join(path.dirname(require.resolve('d3')), '../dist/d3.min.js'), 'utf8');
   const read = (f) => fs.readFileSync(path.join(here, f), 'utf8');
   return `<!doctype html><html lang="${escapeHTML(config.lang || 'en')}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escapeHTML(config.title)}</title><style>${read('theme.css')}</style></head><body>
+<div id="oap-bar"><span id="oap-asof">Data loaded ${escapeHTML(asOf)}</span> <span id="oap-refresh-status" role="status"></span> <button id="oap-refresh" type="button" hidden>Refresh</button></div>
 <div id="oap-notice" role="alert" hidden></div>
 <div id="dash-root">${html}</div>
-<footer id="oap-asof">Data loaded ${escapeHTML(asOf)}</footer>
 <script>${safeJS(d3)}</script>
 <script type="application/json" id="oap-boot">${safeJSON(boot)}</script>
 <script>${safeJS(read('dash-runtime.js'))}</script>

@@ -11,7 +11,11 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--color-bg)}
 #dash-root{padding:var(--dash-gutter,16px);color:var(--color-fg);font:var(--cds-font-size-body)/1.5 var(--font-anthropic-sans)}
-#oap-asof{padding:0 16px 16px;color:var(--color-fg-muted);font:var(--cds-font-size-caption)/1.5 var(--font-anthropic-sans)}
+#oap-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 16px 0;color:var(--color-fg-muted);font:var(--cds-font-size-caption)/1.5 var(--font-anthropic-sans)}
+#oap-refresh{margin-left:auto;font:inherit;color:var(--color-fg);background:var(--color-panel);border:1px solid var(--color-border-line);border-radius:var(--cds-radius);padding:4px 12px;cursor:pointer}
+#oap-refresh:hover{border-color:var(--color-fg-muted)}
+#oap-refresh:focus-visible{outline:2px solid var(--dash-series-2);outline-offset:2px}
+#oap-refresh:disabled{cursor:default;opacity:.6}
 #oap-notice{margin:16px 16px 0;padding:10px 14px;border:1px solid var(--color-bad);border-radius:var(--cds-radius);color:var(--color-fg);background:var(--color-panel);font:var(--cds-font-size-body)/1.5 var(--font-anthropic-sans)}
 [hidden]{display:none!important}
 .dash-select{font:inherit;color:var(--color-fg);background-color:var(--color-panel);border:1px solid var(--color-border-line);border-radius:var(--cds-radius);padding:6px 8px}

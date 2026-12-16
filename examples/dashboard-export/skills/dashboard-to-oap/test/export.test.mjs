@@ -156,3 +156,26 @@ test('rows from a module are final, so the page must not run its old loader on t
   assert.equal(got.a.finished, true);
   assert.deepEqual(got.a.data, [{ id: 1, key: 'string' }]);
 });
+
+test('a complete page is reused for a minute, one with a failure is not', async (t) => {
+  const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
+  const dir = path.join(out, 'server');
+  const { Client } = await import('../template/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js');
+  const { StreamableHTTPClientTransport } = await import('../template/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js');
+  for (const [mcpError, want] of [[false, [1, 1, 2]], [true, [1, 2, 3]]]) {
+    let now = 0; const ctx = fakeCtx(dir, { mcpError });
+    const srv = createServer({ dir, ctx, clock: () => now }); await new Promise((r) => srv.listen(0, '127.0.0.1', r)); t.after(() => srv.close());
+    const c = new Client({ name: 't', version: '1' }); await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${srv.address().port}/mcp`))); t.after(() => c.close());
+    const runs = [];
+    for (const at of [0, 59_000, 120_000]) { now = at; await c.callTool({ name: 'show_dashboard' }); runs.push(ctx.asked.filter((x) => x.query && !x.dryRun).length); }
+    assert.deepEqual(runs, want, `mcpError ${mcpError}`);
+  }
+});
+
+test('the button, the agent class and the agent instructions agree on one signal', (t) => {
+  const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
+  const read = (f) => fs.readFileSync(path.join(out, f), 'utf8');
+  assert.match(read('server/dash-runtime.js'), /type: 'intent'.*intent: 'refresh_dashboard'/);
+  assert.match(read('manifests/agentclass.yaml'), /intent is "refresh_dashboard"/);
+  assert.match(read('manifests/agentclass.yaml'), /interactions: \[user_message, mcp_ui_action\]/);
+});

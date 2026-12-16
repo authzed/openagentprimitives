@@ -36,10 +36,21 @@ export async function showDashboard({ dir, ctx = context(dir), config = JSON.par
   ] };
 }
 
-export function createServer({ dir, ctx }) {
-  let running = null;
+// How long a finished page is handed out again instead of running the queries anew.
+// Anyone viewing can press Refresh, and each run costs what the queries cost.
+const REUSE_MS = 60_000;
+
+export function createServer({ dir, ctx, clock = Date.now }) {
+  let running = null, last = null;
   // Calls that overlap share one run, so an impatient refresh costs one set of queries.
-  const call = () => (running ||= showDashboard({ dir, ctx }).finally(() => { running = null; }));
+  const call = () => {
+    if (last && clock() - last.at < REUSE_MS) return last.result;
+    return (running ||= showDashboard({ dir, ctx }).then((result) => {
+      // A page with a source missing isn't kept, so a retry really retries.
+      last = !result.isError && !JSON.parse(result.content[0].text).failed.length ? { at: clock(), result } : null;
+      return result;
+    }).finally(() => { running = null; }));
+  };
   return http.createServer(async (req, res) => {
     const { pathname } = new URL(req.url, 'http://localhost');
     if (pathname === '/healthz') { res.writeHead(200).end('ok'); return; }

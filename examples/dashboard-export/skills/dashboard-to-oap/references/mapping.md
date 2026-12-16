@@ -1,15 +1,15 @@
 # How a Claude dashboard maps to OAP
 
-| In Claude                            | On OAP                                                           |
-| ------------------------------------ | ---------------------------------------------------------------- |
-| Page files, `dash.calc`, `dash.draw` | `server/page/`, run in the viewer's browser by `dash-runtime.js` |
-| A dataset's stored call              | One entry in `server/dashboard.json`, run by the sidecar         |
-| Connector sign-in                    | An `AgentIdentity` credential, given to the sidecar only         |
-| Who the artifact is shared with      | `authz.session.interactPermission` on the `AgentClass`           |
-| Queries run when the page opens      | A `bento` channel on a schedule, or asking the agent             |
-| `{{name}}` filters in a query        | Fixed at their default when scaffolded                           |
-| `dash.params` the page filters by    | Work as before                                                   |
-| Rows saved from the page             | Nothing. Leave out, or ship a fixed copy                         |
+| In Claude                            | On OAP                                                                          |
+| ------------------------------------ | ------------------------------------------------------------------------------- |
+| Page files, `dash.calc`, `dash.draw` | `server/page/`, run in the viewer's browser by `dash-runtime.js`                |
+| A dataset's stored call              | One entry in `server/dashboard.json`, run by the sidecar                        |
+| Connector sign-in                    | An `AgentIdentity` credential, given to the sidecar only                        |
+| Who the artifact is shared with      | `authz.session.interactPermission` on the `AgentClass`                          |
+| Queries run when the page opens      | A `bento` channel on a schedule, the page's Refresh button, or asking the agent |
+| `{{name}}` filters in a query        | Fixed at their default when scaffolded                                          |
+| `dash.params` the page filters by    | Work as before                                                                  |
+| Rows saved from the page             | Nothing. Leave out, or ship a fixed copy                                        |
 
 ## decisions.json
 
@@ -130,15 +130,31 @@ Available: `d3`, `dash.data`, `calc`, `draw`, `onData`, `loader`, `params`,
 
 Not available: `claude.use(...)`, a loader's `call()`, `read.governed`,
 `read.sheet`, images at `/_blob/`, and any request from the page itself.
-`dash.refresh` and `dash.setLink` do nothing. Setting a filter that was part of
-a query is refused, with a notice on the page: remove that control, or keep it
-as shown above.
+`dash.setLink` does nothing. `dash.refresh` works only from a click, like the
+Refresh button. Setting a filter that was part of a query is refused, with a
+notice on the page: remove that control, or keep it as shown above.
 
 The page shows a notice at the top when a source failed or was cut short,
 because a chart with no rows can look like a real zero.
 
 Viewers can read every row and column sent to the page, drawn or not. Drop what
 they shouldn't see in the query, not in the page.
+
+## The Refresh button
+
+Every exported page has one at the top, beside the time its data loaded. A click
+asks the agent, which runs the queries and replaces the page for everyone. It
+takes one short agent turn, and longer when the session has been idle and its
+pods must start. Filters return to their defaults on the new page.
+
+Anyone who can open the dashboard can press it. Runs that overlap share one set
+of queries, and a complete page under a minute old is reused. To refuse clicks,
+remove `mcp_ui_action` from `capabilities.session_views.interactions` and the
+button from `server/page.mjs`.
+
+If the original page has a refresh control of its own, keep one of the two. The
+button needs no `AgentUI` and no `mcpUiAppTools`. Those let a page call a
+sidecar directly, which fails while the session is asleep.
 
 ## When a run goes wrong
 
@@ -149,5 +165,7 @@ they shouldn't see in the query, not in the page.
 | "over this cluster's … byte limit"      | Too many rows. Aggregate in SQL, or select fewer columns                             |
 | "must be a single SELECT"               | The stored SQL is a script. Rewrite it as one query                                  |
 | "bytes billed" error                    | The query scans more than `maxBytesBilled`. Check why before raising it              |
+| Refresh says it can't ask               | The page was opened outside the session view                                         |
+| A click or a typed message is refused   | `session_views.interactions` lacks `mcp_ui_action` or `user_message`                 |
 | Link stops working or changes           | The schedule's mapping lacks the fixed `routing_key`, or the class archives sessions |
 | Budget exhausted after months           | Budgets add up over the session's life. Raise `spec.budget`                          |
