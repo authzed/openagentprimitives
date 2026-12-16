@@ -602,6 +602,17 @@ describe("SessionView – a widget updated in place starts at the old one's heig
     expect(isWide(frame)).toBe(false);
   });
 
+  // A height kept after its widget is gone has no other visible effect: the
+  // page only ever looks one up again when the same widget comes back.
+  it("forgets a replaced widget's height: shown again, it starts from the default", () => {
+    const { container } = replaced();
+    offer("newer", "k"); // "new" never reported, so there is no height to hold
+    offer("old", "k");
+    const frame = mountedIframe(container);
+    expect(frame.src).toContain("ct=old");
+    expect(box(frame).style.height).toBe("480px");
+  });
+
   it("does not give the old height to an unrelated widget", () => {
     const { container } = replaced();
     offer("chart");

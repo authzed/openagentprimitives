@@ -307,8 +307,12 @@ export interface Line {
   // widgetKey is set only on a widget its server updates in place: a later
   // widget with the same key takes this line's position (placeWidget).
   widgetKey?: string;
-  // replaces is the Line.id of the widget this one took the place of.
-  replaces?: string;
+  // height is the clamped content height this widget has reported, if any. It
+  // lives on the line so it goes when the widget is replaced: a dashboard
+  // refreshed every minute in an open tab must not leave one behind each time.
+  height?: number;
+  // heldHeight is the height of the widget this one took the place of.
+  heldHeight?: number;
 }
 
 // placeWidget adds a widget to the timeline. One sharing a key with a widget
@@ -323,7 +327,7 @@ export function placeWidget(lines: Line[], w: { artifactId: string; hostUrl: str
   const at = w.key ? lines.findIndex((l) => l.widgetKey === w.key) : -1;
   return at < 0
     ? [...lines, line]
-    : lines.map((l, i) => (i === at ? { ...line, replaces: l.id } : l));
+    : lines.map((l, i) => (i === at ? { ...line, heldHeight: l.height } : l));
 }
 
 // widgetLineID is the stable Line.id for one widget's timeline entry, keyed
@@ -535,23 +539,19 @@ function TimelineLine({
   ns,
   name,
   live,
-  widgetHeight,
-  heldWidgetHeight,
   registerWidgetFrame,
 }: {
   line: Line;
   ns: string;
   name: string;
   live: boolean;
-  widgetHeight?: number;
-  heldWidgetHeight?: number;
   registerWidgetFrame: RegisterWidgetFrame;
 }) {
   if (line.role === "widget") {
     // hostUrl is absent when a live widget_offer's server-side token mint
     // failed (logged server-side, see live.go) — render nothing rather than
     // an iframe with no src.
-    return line.hostUrl ? <WidgetFrame id={line.id} hostUrl={line.hostUrl} height={widgetHeight} heldHeight={heldWidgetHeight} registerFrame={registerWidgetFrame} /> : null;
+    return line.hostUrl ? <WidgetFrame id={line.id} hostUrl={line.hostUrl} height={line.height} heldHeight={line.heldHeight} registerFrame={registerWidgetFrame} /> : null;
   }
   if (line.role === "plan" && line.plan) {
     return <PlanBlock plan={line.plan} live={live} />;
@@ -961,9 +961,6 @@ export function SessionView(props: SessionViewProps) {
     }
   }, []);
 
-  // Clamped content height per widget, keyed by Line.id like widgetFramesRef.
-  const [widgetHeights, setWidgetHeights] = useState<Record<string, number>>({});
-
   const { state: connState } = useLiveSocket(ns, name, handleFrame);
 
   // A sustained outage means no further frames will arrive — say so once,
@@ -1157,7 +1154,9 @@ export function SessionView(props: SessionViewProps) {
         const height = clampWidgetHeight(d.height);
         if (height === null) return;
         const id = sender[0];
-        setWidgetHeights((prev) => (prev[id] === height ? prev : { ...prev, [id]: height }));
+        setLines((prev) =>
+          prev.some((l) => l.id === id && l.height !== height) ? prev.map((l) => (l.id === id ? { ...l, height } : l)) : prev,
+        );
         return;
       }
 
@@ -1228,8 +1227,6 @@ export function SessionView(props: SessionViewProps) {
         ns={ns}
         name={name}
         live={working}
-        widgetHeight={widgetHeights[l.id]}
-        heldWidgetHeight={l.replaces ? widgetHeights[l.replaces] : undefined}
         registerWidgetFrame={registerWidgetFrame}
       />
     </div>
