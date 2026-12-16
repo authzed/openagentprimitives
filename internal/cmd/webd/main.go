@@ -569,41 +569,7 @@ func run(ctx context.Context, cfg *config) error {
 		fmt.Fprintln(os.Stderr, "webd: SpiceDB is not configured; the conversation routes cannot mount (see the SpiceDB warning above)")
 	}
 
-	// beginLogin redirects a cookie-less browser GET on an AuthLoginIfNecessary
-	// route to identityd's generic /oidc/login with the signed deep-link (d+sig)
-	// and a `next` that returns to the originally-requested page. A signed
-	// artifact-view link (d+sig present) is used verbatim. When neither d nor sig
-	// is present, a session-less login link is minted on the fly for the three
-	// flows that need one — the /admin console, the platform-admin artifact
-	// viewer opened with unsigned artifactId params, and the /sessions dashboard
-	// — so the browser still gets an interactive login instead of a dead-end
-	// 401. See needsSessionlessLogin's own doc comment for exactly which paths
-	// qualify.
-	beginLogin := func(r *http.Request) (string, bool) {
-		q := r.URL.Query()
-		d, sig := q.Get("d"), q.Get("sig")
-		if d == "" || sig == "" {
-			if needsSessionlessLogin(r.URL.Path, q.Get("artifactId")) {
-				// Mint a session-less login link so the browser gets a login flow
-				// even without a pre-signed link. The link only establishes an IdP
-				// identity; CheckView / view_audit still gate what the subject sees.
-				var err error
-				d, sig, err = adminui.LoginLink(base.linkSigner)
-				if err != nil {
-					logger.Error(err, "webd: minting session-less login link failed")
-					return "", false
-				}
-			} else {
-				return "", false
-			}
-		}
-		b := strings.TrimRight(trustedURL.Get(), "/")
-		// next is a same-origin RELATIVE path: identityd is hosted on this
-		// same listener, and its redirectNextOrLink only honors relative
-		// next values (open-redirect defense). RequestURI is "/path?query".
-		next := r.URL.RequestURI()
-		return b + "/oidc/login?d=" + url.QueryEscape(d) + "&sig=" + url.QueryEscape(sig) + "&next=" + url.QueryEscape(next), true
-	}
+	beginLogin := newBeginLogin(cookieSigner, trustedURL.Get, logger)
 
 	// channelwebhook is NOT self-registering (unlike every other built-in
 	// WebUI in the registry.All() list below): its two dependencies — the k8s
@@ -654,14 +620,54 @@ func run(ctx context.Context, cfg *config) error {
 	return srv.Run(ctrllog.IntoContext(ctx, logger), cfg.addr)
 }
 
+// newBeginLogin builds the framework's beginLogin: it redirects a cookie-less
+// browser GET on an AuthLoginIfNecessary route to identityd's generic
+// /oidc/login with the signed deep-link (d+sig) and a `next` that returns to
+// the originally-requested page. A signed artifact-view link (d+sig present) is
+// used verbatim. When neither d nor sig is present, a session-less login link is
+// minted on the fly for the flows needsSessionlessLogin names, so the browser
+// still gets an interactive login instead of a dead-end 401.
+func newBeginLogin(signer *passthroughlink.Signer, trustedURL func() string, logger logr.Logger) func(*http.Request) (string, bool) {
+	return func(r *http.Request) (string, bool) {
+		q := r.URL.Query()
+		d, sig := q.Get("d"), q.Get("sig")
+		if d == "" || sig == "" {
+			if needsSessionlessLogin(r.URL.Path, q.Get("artifactId")) {
+				// Mint a session-less login link so the browser gets a login flow
+				// even without a pre-signed link. The link only establishes an IdP
+				// identity; each page's own check still gates what the subject sees.
+				var err error
+				d, sig, err = adminui.LoginLink(signer)
+				if err != nil {
+					logger.Error(err, "webd: minting session-less login link failed")
+					return "", false
+				}
+			} else {
+				return "", false
+			}
+		}
+		b := strings.TrimRight(trustedURL(), "/")
+		// next is a same-origin RELATIVE path: identityd is hosted on this
+		// same listener, and its redirectNextOrLink only honors relative
+		// next values (open-redirect defense). RequestURI is "/path?query".
+		next := r.URL.RequestURI()
+		return b + "/oidc/login?d=" + url.QueryEscape(d) + "&sig=" + url.QueryEscape(sig) + "&next=" + url.QueryEscape(next), true
+	}
+}
+
 // needsSessionlessLogin reports whether a cookie-less GET on an
 // AuthLoginIfNecessary route (with no pre-signed d+sig link) should get a
-// session-less login link minted on the fly rather than a hard 401. Three
-// flows qualify today: the /admin console, the platform-admin artifact viewer
-// opened with unsigned artifactId params, and the /sessions dashboard. Each
-// needs only an authenticated IdP identity; the link grants no authorization
-// — CheckView / view_audit / LookupInteractableSessions still gate what the
-// subject sees.
+// session-less login link minted on the fly rather than a hard 401. These
+// flows qualify today: the /admin console, the artifact viewer and download
+// opened with unsigned artifactId params, the /sessions dashboard, a shared
+// /session-view/{ns}/{name} link, and identityd's /oauth/authorize page, which
+// an MCP client opens in whatever browser the user has. Each needs only an
+// authenticated IdP identity; the link grants no authorization — CheckView /
+// view_audit / LookupInteractableSessions / CheckInteract / the consent form
+// still gate what the subject sees or grants.
+//
+// Declaring a route AuthLoginIfNecessary is only half of it: a page missing
+// here still dead-ends on the 401.
 //
 // Without /sessions here, a cookie-less first visit to the session dashboard
 // hard-errors: it is an AuthLoginIfNecessary Page but would have no way to
@@ -680,10 +686,14 @@ func needsSessionlessLogin(path, artifactID string) bool {
 	if path == "/admin" || strings.HasPrefix(path, "/admin/") {
 		return true
 	}
-	if path == "/sessions" {
+	if path == "/sessions" || path == "/oauth/authorize" {
 		return true
 	}
-	return path == "/artifact-view" && artifactID != ""
+	// Exactly {ns}/{name}: the page, not the /live socket under it.
+	if session, ok := strings.CutPrefix(path, "/session-view/"); ok {
+		return strings.Count(session, "/") == 1
+	}
+	return (path == "/artifact-view" || path == "/artifact-download") && artifactID != ""
 }
 
 // webdDeps is the identity-only umbrella: it satisfies identityd.WebDeps (the

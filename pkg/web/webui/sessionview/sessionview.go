@@ -39,8 +39,13 @@ func (ui) Routes(deps webui.Deps) []webui.Route {
 		// by the session shell's ap:session_view component — CheckInteract still
 		// runs on every open, so an embed carries no wider access than a direct
 		// visit would.
+		//
+		// AuthLoginIfNecessary: this link is shared with people who may not be
+		// signed in yet, so a cookie-less visit goes to sign-in and comes back
+		// (webd's needsSessionlessLogin names this path). The socket below stays
+		// AuthAuthenticated, since a websocket cannot follow a login redirect.
 		{Origin: webui.OriginTrusted, Pattern: "/session-view/{ns}/{name}", Methods: []string{http.MethodGet},
-			Auth: webui.AuthAuthenticated,
+			Auth: webui.AuthLoginIfNecessary,
 			Page: &webui.Page{App: "session-view", FramesSandbox: true, EmbeddableSameOrigin: true, Build: shellBuild(d)}},
 		{Origin: webui.OriginTrusted, Pattern: "/session-view/{ns}/{name}/live", Methods: []string{http.MethodGet},
 			Auth: webui.AuthAuthenticated, Handler: liveHandler(d)},
