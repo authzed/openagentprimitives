@@ -1,0 +1,158 @@
+// node --test test/   (needs `npm ci` in template/server first)
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { inventory, readExport } from '../scripts/inventory.mjs';
+import { scaffold, fill, checkDefault } from '../scripts/scaffold.mjs';
+import { loadAll, context, requireSelect } from '../template/server/sources.mjs';
+import { buildPage } from '../template/server/page.mjs';
+import { createServer, showDashboard } from '../template/server/server.mjs';
+
+const fixture = path.join(import.meta.dirname, 'fixture');
+const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'dash-')); t.after(() => fs.rmSync(d, { recursive: true })); return d; };
+const decisions = () => ({
+  name: 'signups', audience: 'group:growth#member', schedule: '0 14 * * *',
+  connectors: {
+    BigQuery: { adapter: 'bigquery', project: 'demo-project', location: 'US', maxBytesBilled: 1e9, credential: { provider: 'google-service-account', env: 'GOOGLE_KEY' } },
+    Tracker: { adapter: 'mcp', url: 'https://tracker.example/mcp' },
+  },
+  sources: { targets: { adapter: 'snapshot', file: 'targets.csv' } },
+});
+
+// fakeCtx stands in for BigQuery and the MCP server, recording what they're asked.
+function fakeCtx(dir, { statementType = 'SELECT', rows = [{ day: '2026-01-01', n: 4 }, { day: '2026-01-02', n: 6 }], annotations = {}, mcpError = false } = {}) {
+  const asked = [];
+  return { asked, ...context(dir, {
+    bigquery: async () => ({ createQueryJob: async (o) => {
+      asked.push(o);
+      if (o.dryRun) return [{ metadata: { statistics: { query: { statementType, referencedTables: [{ projectId: 'p', datasetId: 'd', tableId: 't' }] } } } }];
+      return [{ getQueryResults: async ({ maxResults }) => [rows.slice(0, maxResults)] }];
+    } }),
+    mcpClient: async () => ({ listTools: async () => ({ tools: [{ name: 'list_issues', annotations }] }), close: async () => {},
+      callTool: async (c) => { asked.push(c); return mcpError ? { isError: true, content: [{ type: 'text', text: 'secret detail' }] } : { content: [{ type: 'text', text: '{"nodes":[{"id":1},{"id":2}]}' }] }; } }),
+  }) };
+}
+
+test('inventory reports whose access ran each connector and what the page cannot do', () => {
+  const inv = inventory(readExport(fixture));
+  assert.match(inv.connectors.BigQuery.ranAs, /each viewer/);
+  assert.match(inv.connectors.Tracker.ranAs, /Alex/);
+  assert.deepEqual(inv.page.calcs, ['total']);
+  assert.deepEqual(inv.page.loaders, ['issues']);
+  assert.deepEqual(inv.questions.map((q) => q.id), ['identity:Tracker', 'identity:BigQuery', 'twoAccounts', 'audience', 'schedule', 'files', 'filters']);
+});
+
+test('scaffold writes the fixed queries and the credential name OAP looks up', (t) => {
+  const out = path.join(tmp(t), 'bundle');
+  assert.deepEqual(scaffold(fixture, decisions(), out).fixedFilters, ['region']);
+  const read = (f) => fs.readFileSync(path.join(out, f), 'utf8');
+  assert.match(read('server/queries/signups.sql'), /region = 'EMEA'/);
+  const cfg = JSON.parse(read('server/dashboard.json'));
+  assert.deepEqual(cfg.datasets.find((d) => d.id === 'issues').source.args, { limit: 50 });
+  assert.match(read('manifests/agentidentity.yaml'), /- name: signups-dash-creds/);
+  assert.match(read('manifests/sidecartoolbox.yaml'), /name: signups-dash\n/);
+  assert.equal(fs.existsSync(path.join(out, 'server/node_modules')), false);
+});
+
+test('scaffold refuses to guess', async (t) => {
+  for (const [name, change, want] of [
+    ['a source with no decision', (d) => { delete d.sources; }, /no decision for source targets/],
+    ['no audience', (d) => { delete d.audience; }, /audience/],
+    ['no spending limit', (d) => { delete d.connectors.BigQuery.maxBytesBilled; }, /maxBytesBilled/],
+    ['two different credentials', (d) => { d.connectors.Tracker.credential = { provider: 'github-pat', env: 'T' }; }, /can hold one/],
+  ]) await t.test(name, (t2) => { const d = decisions(); change(d); assert.throws(() => scaffold(fixture, d, path.join(tmp(t2), 'b')), want); });
+});
+
+test('a filter default goes into a query only when its rule allows it', () => {
+  assert.equal(fill({ q: "r='{{r}}'" }, { r: { enum: ['a'] } }, { r: 'a' }).q, "r='a'");
+  assert.deepEqual(fill({ n: '{{n}}' }, { n: { type: 'number', minimum: 1 } }, { n: 3 }), { n: 3 });
+  assert.throws(() => checkDefault('r', "a' OR 1=1", { pattern: '[a-z]+' }), /breaks its own rule/);
+  assert.throws(() => checkDefault('r', 'a', undefined), /no rule/);
+  assert.throws(() => checkDefault('r', 'a', { type: 'string' }), /breaks its own rule/);
+});
+
+test('only a SELECT runs, and only after a dry run', async (t) => {
+  const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
+  const cfg = JSON.parse(fs.readFileSync(path.join(out, 'server/dashboard.json')));
+  const ctx = fakeCtx(path.join(out, 'server'), { statementType: 'DELETE' });
+  const got = await loadAll(cfg, ctx);
+  assert.match(got.signups.error, /single SELECT/);
+  assert.equal(ctx.asked.filter((a) => a.query && !a.dryRun).length, 0);
+  assert.throws(() => requireSelect(undefined), /unknown/);
+});
+
+test('a destructive MCP tool is refused, and empty CSV cells are null', async (t) => {
+  const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
+  const cfg = JSON.parse(fs.readFileSync(path.join(out, 'server/dashboard.json')));
+  const got = await loadAll(cfg, fakeCtx(path.join(out, 'server'), { annotations: { destructiveHint: true } }));
+  assert.match(got.issues.error, /destructive/);
+  assert.deepEqual([...got.targets.data], [{ month: '2026-01', target: '10' }, { month: '2026-02', target: null }]);
+});
+
+test('a result over the row cap is marked truncated', async (t) => {
+  const out = path.join(tmp(t), 'b'), d = decisions(); d.connectors.BigQuery.maxRows = 1; scaffold(fixture, d, out);
+  const cfg = JSON.parse(fs.readFileSync(path.join(out, 'server/dashboard.json')));
+  const got = await loadAll(cfg, fakeCtx(path.join(out, 'server')));
+  assert.equal(got.signups.truncated, true);
+  assert.equal(got.signups.data.length, 1);
+});
+
+test('one failed source: the agent gets the reason, viewers do not', async (t) => {
+  const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
+  const dir = path.join(out, 'server');
+  fs.symlinkSync(path.join(import.meta.dirname, '../template/server/node_modules'), path.join(dir, 'node_modules'));
+  const res = await showDashboard({ dir, ctx: fakeCtx(dir, { mcpError: true }) });
+  assert.match(res.content[0].text, /secret detail/);
+  assert.doesNotMatch(res.content[1].resource.text, /secret detail/);
+  assert.deepEqual(res.content[1].resource._meta, { ui: { csp: {} } });
+  const small = JSON.parse(fs.readFileSync(path.join(dir, 'dashboard.json'))); small.maxPageBytes = 1000;
+  const over = await showDashboard({ dir, ctx: fakeCtx(dir), config: small });
+  assert.equal(over.isError, true);
+  assert.equal(over.content.length, 1);
+});
+
+test('data and scripts cannot break out of the page', () => {
+  const html = buildPage({ config: { title: '<b>', params: {} }, asOf: 'now', pageDir: path.join(fixture, 'page'),
+    sources: { signups: { kind: 'rows', data: [{ x: '</script><img src=x>' }] } } });
+  assert.doesNotMatch(html, /<img src=x>/);
+  assert.match(html, /<title>&lt;b&gt;<\/title>/);
+  assert.match(html, /#total\{font-weight:600\}/);
+});
+
+test('the server answers health checks and MCP, and overlapping calls share one run', async (t) => {
+  const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
+  const dir = path.join(out, 'server'), ctx = fakeCtx(dir);
+  const srv = createServer({ dir, ctx }); await new Promise((r) => srv.listen(0, '127.0.0.1', r)); t.after(() => srv.close());
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  assert.equal((await fetch(`${base}/healthz`)).status, 200);
+  const { Client } = await import('../template/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js');
+  const { StreamableHTTPClientTransport } = await import('../template/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js');
+  const c = new Client({ name: 't', version: '1' }); await c.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`))); t.after(() => c.close());
+  assert.deepEqual((await c.listTools()).tools.map((x) => x.name), ['show_dashboard']);
+  const [a, b] = await Promise.all([c.callTool({ name: 'show_dashboard' }), c.callTool({ name: 'show_dashboard' })]);
+  assert.equal(a.content[1].resource.uri, 'ui://signups/dashboard');
+  assert.equal(b.content.length, 2);
+  assert.equal(ctx.asked.filter((x) => x.query && !x.dryRun).length, 1);
+});
+
+test('scaffold says what the page still needs', (t) => {
+  const d = decisions(), dir = tmp(t);
+  fs.writeFileSync(path.join(dir, 'all.sql'), 'SELECT day, region, n FROM t');
+  d.connectors.BigQuery.sqlFile = path.join(dir, 'all.sql');
+  d.sources.issues = { adapter: 'drop' };
+  const { todo } = scaffold(fixture, d, path.join(dir, 'b'));
+  assert.match(todo.join('\n'), /still refers to issues/);
+  assert.match(todo.join('\n'), /region no longer filters the query/);
+  fs.writeFileSync(path.join(dir, 'all.sql'), "SELECT '{{region}}'");
+  assert.throws(() => scaffold(fixture, d, path.join(dir, 'c')), /still has a \{\{filter\}\}/);
+});
+
+test('rows from a module are final, so the page must not run its old loader on them', async (t) => {
+  const dir = tmp(t);
+  fs.writeFileSync(path.join(dir, 'm.mjs'), 'export const load = async ({ env }) => [{ id: 1, key: typeof env.PATH }];');
+  const got = await loadAll({ datasets: [{ id: 'a', source: { adapter: 'module', module: 'm.mjs' } }] }, context(dir));
+  assert.equal(got.a.finished, true);
+  assert.deepEqual(got.a.data, [{ id: 1, key: 'string' }]);
+});

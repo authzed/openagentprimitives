@@ -1,0 +1,294 @@
+#!/usr/bin/env node
+// node scaffold.mjs <export-dir> <decisions.json> <output-dir>
+// Writes an installable OAP bundle. It fails rather than guess: every source must
+// have a decision, and nothing is dropped in silence.
+import fs from 'node:fs';
+import path from 'node:path';
+import { readExport, blanksIn, sqlOf, CLIENT_ONLY } from './inventory.mjs';
+
+const TEMPLATE = path.join(import.meta.dirname, '../template');
+const need = (ok, msg) => { if (!ok) throw new Error(msg); };
+const q = JSON.stringify; // A JSON string is a valid YAML string.
+
+// checkDefault holds a filter's default to the rule that guarded it in Claude. The
+// value becomes query text, so one with no rule, or that breaks it, is refused.
+export function checkDefault(name, value, rule) {
+  need(rule, `filter ${name} has no rule, so its value can't be put in a query safely; write the query without it`);
+  need(value !== undefined && value !== null, `filter ${name} has no default in params.json`);
+  const ok = (v) => (rule.enum ? rule.enum.includes(v)
+    : rule.pattern ? typeof v === 'string' && new RegExp(`^(?:${rule.pattern})$`, 'u').test(v)
+      : /^(number|integer)$/.test(rule.type) ? typeof v === 'number' && Number.isFinite(v) && v >= (rule.minimum ?? -Infinity) && v <= (rule.maximum ?? Infinity)
+        : rule.type === 'boolean' && typeof v === 'boolean');
+  const good = Array.isArray(value) && rule.items ? value.every((v) => checkDefault(name, v, rule.items)) : [].concat(value).every(ok);
+  need(good, `filter ${name}: its default ${q(value)} breaks its own rule`);
+  return true;
+}
+
+export function fill(args, rules, params) {
+  for (const b of blanksIn(args)) checkDefault(b, params[b], rules?.[b]);
+  const walk = (v) => {
+    if (typeof v === 'string') {
+      const whole = v.match(/^\{\{\s*(\w+)\s*\}\}$/);
+      if (whole) return params[whole[1]];
+      return v.replace(/\{\{\s*(\w+)\s*\}\}/g, (_, n) => [].concat(params[n]).join(','));
+    }
+    if (Array.isArray(v)) return v.map(walk);
+    return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)])) : v;
+  };
+  return walk(args);
+}
+
+export function scaffold(exportDir, dec, out) {
+  const x = readExport(exportDir);
+  need(/^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/.test(dec.name || ''), 'decisions.name must be a short Kubernetes name, such as usage-dashboard');
+  need(/^[a-z0-9_/-]+:[^#\s]+#[a-z0-9_]+$/.test(dec.audience || ''), 'decisions.audience must be a SpiceDB subject set, such as group:data-team#member');
+  need(typeof dec.schedule === 'string' && dec.schedule.trim(), 'decisions.schedule is required, such as "TZ=America/New_York 0 7 * * *"');
+  need(x.page.some((f) => f.name === 'index.html'), `${exportDir}/page/index.html is missing`);
+  need(x.datasets.length, `${exportDir}/datasets is empty`);
+  need(!fs.existsSync(out) || !fs.readdirSync(out).length, `${out} already has files in it`);
+
+  const files = {}, datasets = [], creds = new Map(), hosts = new Set(), queryParams = new Set(), pageFilters = new Set(), dropped = [];
+  for (const d of x.datasets) {
+    const s = d.source || {}, choice = dec.sources?.[d.id] ?? (s.connector ? dec.connectors?.[s.connector] : undefined);
+    need(choice, `no decision for source ${d.id} (${s.connector ? `connector ${s.connector}` : s.kind || 'query'})`);
+    if (choice.adapter === 'drop') { dropped.push(d.id); continue; }
+    const src = { adapter: choice.adapter };
+    if (choice.credential) {
+      need(choice.credential.provider && choice.credential.env, `${d.id}: credential needs provider and env`);
+      creds.set(`${choice.credential.provider} ${choice.credential.env}`, choice.credential);
+      src.credentialEnv = choice.credential.env;
+    }
+    if (choice.adapter === 'bigquery') {
+      need(choice.project, `${d.id}: bigquery needs project, the one that pays for queries`);
+      need(choice.maxBytesBilled, `${d.id}: bigquery needs maxBytesBilled, the most one run may scan`);
+      let text;
+      if (choice.sqlFile) {
+        text = fs.readFileSync(path.resolve(exportDir, choice.sqlFile), 'utf8');
+        need(!blanksIn(text).length, `${d.id}: ${choice.sqlFile} still has a {{filter}} in it`);
+        blanksIn(s.args).forEach((b) => pageFilters.add(b));
+      }
+      else {
+        const found = sqlOf({ ...s, langs: d.langs });
+        need(found, `${d.id}: no SQL found in its stored call; write the query to a file and set sqlFile`);
+        blanksIn(found.text).forEach((b) => queryParams.add(b));
+        text = fill(found.text, s.rules, x.params);
+      }
+      files[`server/queries/${d.id}.sql`] = `${text.trim()}\n`;
+      Object.assign(src, { project: choice.project, location: choice.location, maxBytesBilled: String(choice.maxBytesBilled), maxRows: choice.maxRows, sql: `queries/${d.id}.sql` });
+      ['bigquery.googleapis.com', 'oauth2.googleapis.com', 'www.googleapis.com'].forEach((h) => hosts.add(h));
+    } else if (choice.adapter === 'mcp') {
+      need(/^https:\/\//.test(choice.url || ''), `${d.id}: mcp needs an https url`);
+      const args = Object.fromEntries(Object.entries(s.args || {}).filter(([k]) => !CLIENT_ONLY.has(k)));
+      blanksIn(args).forEach((b) => queryParams.add(b));
+      Object.assign(src, { url: choice.url, tool: choice.tool || s.tool, args: fill(args, s.rules, x.params) });
+      hosts.add(new URL(choice.url).hostname);
+    } else if (choice.adapter === 'snapshot') {
+      const from = path.resolve(exportDir, choice.file || '');
+      need(choice.file && fs.existsSync(from), `${d.id}: snapshot needs file, a copy saved in the export folder`);
+      const format = choice.format || s.format || path.extname(from).slice(1);
+      files[`server/data/${d.id}.${format}`] = fs.readFileSync(from, 'utf8');
+      Object.assign(src, { file: `data/${d.id}.${format}`, format });
+    } else if (choice.adapter === 'module') {
+      need(choice.file, `${d.id}: module needs file`);
+      blanksIn(s.args).forEach((b) => pageFilters.add(b));
+      files[`server/sources/${d.id}.mjs`] = fs.readFileSync(path.resolve(exportDir, choice.file), 'utf8');
+      src.module = `sources/${d.id}.mjs`;
+      (choice.hosts || []).forEach((h) => hosts.add(h));
+    } else need(false, `${d.id}: unknown adapter ${choice.adapter}`);
+    datasets.push({ id: d.id, title: d.title, source: src });
+  }
+  need(datasets.length, 'every source was dropped');
+  // A SidecarToolbox carries one credential.
+  need(creds.size <= 1, `sources need ${creds.size} different credentials, and a sidecar can hold one: ${[...creds.keys()].join('; ')}`);
+  const cred = [...creds.values()][0];
+
+  const title = dec.title || x.artifact.title || dec.name, image = dec.image || `${dec.name}-sidecar:dev`;
+  files['server/dashboard.json'] = `${JSON.stringify({ name: dec.name, title, lang: x.artifact.lang || 'en', maxPageBytes: dec.maxPageBytes || 1_000_000, params: x.params, queryParams: [...queryParams].sort(), pageFilters: [...pageFilters].sort(), datasets }, null, 2)}\n`;
+  for (const f of x.page) files[`server/page/${f.name}`] = f.text;
+
+  files['oap.yaml'] = `# ${title.replace(/\s+/g, ' ')}, exported from a Claude dashboard.
+oapFormatVersion: "1"
+agent:
+  version: "0.1.0"
+compat:
+  minApVersion: "0.9.0"
+  crdApiVersion: agentprimitives.authzed.com/v1alpha1
+requires:
+  images:
+    - ref: ${q(image)}
+      build:
+        dockerfile: server/Dockerfile
+        context: server
+  channels:
+    - kind: bento
+      role: input
+      name: ${dec.name}-schedule
+      purpose: "Refreshes the dashboard on a schedule. SETUP.md has the answers to paste."
+    - kind: browser
+      role: output
+      name: ${dec.name}-page
+      purpose: "Where people open the dashboard."
+`;
+  files['manifests/agentclass.yaml'] = `apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata:
+  name: ${dec.name}
+spec:
+  displayName: ${q(title)}
+  description: ${q(`Shows the dashboard "${title}" and refreshes it on a schedule or on request.`)}
+${cred ? `  agentIdentity: ${dec.name}-creds\n` : ''}  # Runs as its own account: a scheduled refresh has no person behind it.
+  identityMode: agent
+  authz:
+    toolCalls:
+      mode: enforcing
+    session:
+      # Who can open the dashboard. They see all it shows, whatever their own access.
+      interactPermission: ${q(dec.audience)}
+  sidecarToolboxes:
+    - name: dash
+      ref: ${dec.name}-dash
+  channels:
+    # Never archive: a new session would mean a new link.
+    archiveAfter: "0s"
+  # One session serves every run, so these are lifetime totals, not per-run limits.
+  budget:
+    maxTurns: 5000
+    maxTokens: 50000000
+    maxDuration: 200h
+  systemPrompt:
+    inline: |
+      You keep one dashboard current. When asked to refresh it, by the schedule
+      or by a person, call dash_show_dashboard exactly once.
+
+      Then reply in one line with the as_of time it returned. If it lists failed
+      or truncated sources, or returns an error, name them in that line and say
+      the numbers they feed are missing or incomplete. Never state a figure that
+      a tool did not return, and never work one out yourself.
+
+      You have no other tools. For questions about the numbers, point to the
+      dashboard, which carries its own definitions.
+`;
+  files['manifests/sidecartoolbox.yaml'] = `apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: SidecarToolbox
+metadata:
+  name: ${dec.name}-dash
+spec:
+  name: dash
+  version: "1"
+  intent: ${q(`Runs the fixed queries behind "${title}" and builds its page.`)}
+  source:
+    image: ${q(image)}
+  sandbox:
+    class: ${dec.name}-sandbox
+  transport:
+    port: 8080
+    path: /mcp
+    healthcheck:
+      path: /healthz
+      timeoutSeconds: 30
+  upstreamAuth:
+    provider: ${cred ? `${cred.provider}\n    envVar: ${cred.env}` : 'none'}
+  tools:
+    - name: show_dashboard
+      intent: "Refresh the dashboard and show it."
+      args:
+        allowedFields: []
+      permission:
+        stateImpact: readonly
+`;
+  files['manifests/spiceboxclass.yaml'] = `# Only resources, network and pidsLimit apply to a sidecar. The image and the tool
+# are required by the kind and unused. allowedHosts is recorded, not enforced, unless
+# the cluster runs a DNS-aware network policy controller.
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: SpiceboxClass
+metadata:
+  name: ${dec.name}-sandbox
+spec:
+  image: spicebox-sandbox:dev
+  tools:
+    - name: noop
+      command: ["/bin/sh", "-c", "true"]
+      expectedDuration: short
+  resources: {cpu: "500m", memory: "512Mi", ephemeralStorage: "64Mi"}
+  network: ${hosts.size ? `{mode: allowlist, allowedHosts: ${q([...hosts].sort())}}` : '{mode: none}'}
+`;
+  if (cred) files['manifests/agentidentity.yaml'] = `# The account every query runs as. The Secret is not in this bundle:
+#   oap identity put-token ${dec.name}-creds --credential ${dec.name}-dash-creds --from-file <key file>
+# OAP finds a sidecar's credential by name: the SidecarToolbox's name plus "-creds".
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentIdentity
+metadata:
+  name: ${dec.name}-creds
+spec:
+  description: ${q(`Read-only account for the dashboard "${title}".`)}
+  credentials:
+    - name: ${dec.name}-dash-creds
+      type: static
+      static:
+        secretRef:
+          name: ${dec.name}-dash-credential
+          key: token
+`;
+
+  files['SETUP.md'] = `# Setting up ${title.replace(/\s+/g, ' ')}
+
+1. Install from this folder. A packed \`.oap\` file leaves out \`server/\`, so it
+   can't build the image. Don't pass \`--name\`: it renames the toolbox, and OAP
+   finds the credential by the toolbox's name.
+
+   \`\`\`bash
+   oap agent install . --build-missing
+   \`\`\`
+
+2. For the schedule channel, \`${dec.name}-schedule\`, answer:
+
+   Subject:
+
+   \`\`\`text
+   service:${dec.name}-bot
+   \`\`\`
+
+   Interval:
+
+   \`\`\`text
+   ${dec.schedule}
+   \`\`\`
+
+   Mapping, both lines. The fixed key keeps every run in one session, so the
+   link stays the same:
+
+   \`\`\`text
+   root = "Refresh the dashboard."
+   meta routing_key = "${dec.name}"
+   \`\`\`
+${cred ? `
+3. Store the credential. A session already running keeps the old one.
+
+   \`\`\`bash
+   oap identity put-token ${dec.name}-creds --credential ${dec.name}-dash-creds --from-file <key file>
+   \`\`\`
+` : ''}
+${cred ? 4 : 3}. Open the session as someone in \`${dec.audience}\`, then as someone outside it, who
+   must be refused.
+`;
+
+  fs.cpSync(path.join(TEMPLATE, 'server'), path.join(out, 'server'), { recursive: true, filter: (p) => !/[\\/](node_modules|test)$/.test(p) });
+  for (const [f, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(out, f)), { recursive: true });
+    fs.writeFileSync(path.join(out, f), text);
+  }
+  const code = x.page.map((f) => f.text).join('\n');
+  const mentions = (id) => new RegExp(`['"\`\\s]${id}['"\`\\s]`).test(code);
+  const todo = [
+    ...dropped.filter(mentions).map((id) => `the page still refers to ${id}, which was left out: remove what draws it and any control for it`),
+    ...[...queryParams].map((p) => `${p} is fixed at ${q(x.params[p])}: remove its control from the page`),
+    ...[...pageFilters].map((p) => `${p} no longer filters the query: make the page filter by it, or every choice shows the same figures`),
+  ];
+  return { out, todo, sources: datasets.map((d) => `${d.id} (${d.source.adapter})`), dropped, fixedFilters: [...queryParams].sort() };
+}
+
+if (process.argv[1] === import.meta.filename) {
+  const [exportDir, decisions, out] = process.argv.slice(2);
+  if (!out) { console.error('usage: node scaffold.mjs <export-dir> <decisions.json> <output-dir>'); process.exit(2); }
+  try { console.log(JSON.stringify(scaffold(exportDir, JSON.parse(fs.readFileSync(decisions, 'utf8')), out), null, 2)); } catch (err) { console.error(`scaffold: ${err.message}`); process.exit(1); }
+}

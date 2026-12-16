@@ -1,0 +1,153 @@
+# How a Claude dashboard maps to OAP
+
+| In Claude                            | On OAP                                                           |
+| ------------------------------------ | ---------------------------------------------------------------- |
+| Page files, `dash.calc`, `dash.draw` | `server/page/`, run in the viewer's browser by `dash-runtime.js` |
+| A dataset's stored call              | One entry in `server/dashboard.json`, run by the sidecar         |
+| Connector sign-in                    | An `AgentIdentity` credential, given to the sidecar only         |
+| Who the artifact is shared with      | `authz.session.interactPermission` on the `AgentClass`           |
+| Queries run when the page opens      | A `bento` channel on a schedule, or asking the agent             |
+| `{{name}}` filters in a query        | Fixed at their default when scaffolded                           |
+| `dash.params` the page filters by    | Work as before                                                   |
+| Rows saved from the page             | Nothing. Leave out, or ship a fixed copy                         |
+
+## decisions.json
+
+```json
+{
+  "name": "signups",
+  "title": "Widget signups",
+  "audience": "group:growth#member",
+  "schedule": "TZ=America/New_York 0 7 * * *",
+  "connectors": {
+    "BigQuery": {
+      "adapter": "bigquery",
+      "project": "demo-project",
+      "location": "US",
+      "maxBytesBilled": 5000000000,
+      "credential": {
+        "provider": "google-service-account",
+        "env": "GOOGLE_SERVICE_ACCOUNT_KEY"
+      }
+    }
+  },
+  "sources": {
+    "targets": { "adapter": "snapshot", "file": "targets.csv" },
+    "notes": { "adapter": "drop" }
+  }
+}
+```
+
+`connectors` decides for every dataset of that connector; `sources` decides for
+one dataset and wins. `title`, `image` (default `<name>-sidecar:dev`) and
+`maxPageBytes` (default 1,000,000, just under OAP's 1 MiB widget limit) are
+optional. Paths are relative to the export folder.
+
+## Adapters
+
+| Adapter    | Needs                                                                                                         | Does                                                                          |
+| ---------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `bigquery` | `project` (pays), `maxBytesBilled` (most one run may scan), usually `location`; optional `maxRows`, `sqlFile` | Dry-runs the stored SQL, refuses anything but one `SELECT`, then runs it      |
+| `mcp`      | `url`; optional `tool`                                                                                        | Makes the stored call on an MCP server, with the credential as a bearer token |
+| `snapshot` | `file`; optional `format`: `csv`, `tsv`, `json`, `text`                                                       | Ships a fixed copy. It never updates                                          |
+| `module`   | `file` exporting `async load({ fetch, env })`; `hosts` it calls                                               | Returns rows you fetch in code: paging, public APIs                           |
+| `drop`     |                                                                                                               | Leaves the source out. Remove what drew it from the page too                  |
+
+`bigquery`, `mcp` and `module` also take `credential: {provider, env}`.
+`provider` is a file name in OAP's `providers/` folder; use `api-key` for a
+service that has none. A module reads its key from `env[<env>]`.
+
+`schedule` is a cron line. Start it with `TZ=<zone>` so that daylight saving
+doesn't move it.
+
+**One credential per dashboard.** With two sources that need one, ask which can
+be public, a fixed copy or left out. Putting both keys in one secret works with
+a `module`, but ties them together: whoever replaces one must store both again.
+That is the owner's choice.
+
+**Connectors such as HubSpot** sign people in with OAuth. Their MCP servers may
+not accept a fixed token, and OAP does not renew a sidecar's token while a
+session runs. Ask whether the product offers a key for its REST API, and use a
+`module`. Return only the fields the page uses, under the names it uses.
+
+A module, for a list that a public API returns in pages:
+
+```js
+export async function load({ fetch }) {
+  const rows = [];
+  for (let page = 1; page <= 20; page++) {
+    const res = await fetch(
+      `https://api.github.com/repos/authzed/spicedb/releases?per_page=100&page=${page}`,
+      { headers: { "user-agent": "dashboard-sidecar" } },
+    );
+    if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
+    const batch = await res.json();
+    rows.push(
+      ...batch.map((r) => ({
+        version: r.tag_name,
+        date: r.published_at?.slice(0, 10),
+      })),
+    );
+    if (batch.length < 100) return rows;
+  }
+  return { data: rows, truncated: true };
+}
+```
+
+A module's rows are final: the page skips any `dash.loader` for that dataset, so
+the module must do that loader's work. Throw when a list is cut short, or return
+`truncated: true`. A partial count is a wrong count.
+
+## Keeping a control that used to change the query
+
+Write the query without the filter, returning the column it filtered by, and set
+it as `sqlFile`. Then filter in the page, in front of the existing calculation:
+
+```sql
+SELECT day, team, opened FROM `demo-project.support.tickets_daily` ORDER BY day
+```
+
+```js
+// New: does what WHERE team = '{{team}}' did.
+dash.calc("tickets_shown", {
+  inputs: ["tickets"],
+  fn: (rows) => rows.filter((r) => r.team === dash.params().team),
+});
+// Was inputs: ["tickets"]. The formula is unchanged.
+dash.calc("opened", {
+  inputs: ["tickets_shown"],
+  fn: (rows) => d3.sum(rows, (r) => r.opened),
+});
+```
+
+Point every calculation and chart that used the old dataset at the new one.
+Without this, each choice shows the same total and nothing reports an error.
+
+## What the page gets
+
+Available: `d3`, `dash.data`, `calc`, `draw`, `onData`, `loader`, `params`,
+`setParams`, `resetParams`, `colors`, and the theme's CSS variables.
+
+Not available: `claude.use(...)`, a loader's `call()`, `read.governed`,
+`read.sheet`, images at `/_blob/`, and any request from the page itself.
+`dash.refresh` and `dash.setLink` do nothing. Setting a filter that was part of
+a query is refused, with a notice on the page: remove that control, or keep it
+as shown above.
+
+The page shows a notice at the top when a source failed or was cut short,
+because a chart with no rows can look like a real zero.
+
+Viewers can read every row and column sent to the page, drawn or not. Drop what
+they shouldn't see in the query, not in the page.
+
+## When a run goes wrong
+
+| Seen                                    | Cause                                                                                |
+| --------------------------------------- | ------------------------------------------------------------------------------------ |
+| Session won't start, missing credential | The credential must be named `<SidecarToolbox name>-creds`                           |
+| `MissingStarterSubject`                 | `identityMode` was changed to `userPassthrough`. A schedule has no user              |
+| "over this cluster's … byte limit"      | Too many rows. Aggregate in SQL, or select fewer columns                             |
+| "must be a single SELECT"               | The stored SQL is a script. Rewrite it as one query                                  |
+| "bytes billed" error                    | The query scans more than `maxBytesBilled`. Check why before raising it              |
+| Link stops working or changes           | The schedule's mapping lacks the fixed `routing_key`, or the class archives sessions |
+| Budget exhausted after months           | Budgets add up over the session's life. Raise `spec.budget`                          |
