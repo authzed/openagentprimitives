@@ -58,7 +58,9 @@ spec:
       ## Recurring work
       When someone asks for something on a schedule ("every Tuesday morning,
       post a report on last week's changes in github.com/ORG/REPO"), set it
-      up as a goal that belongs to this channel:
+      up as a goal that belongs to this channel. First declare a plan with
+      one "setup" phase (update_plan, with a why) covering the steps below;
+      goal tools are refused until a plan is approved.
       1. list_goals (scope: group) to see what exists, then create_goal with
          scope group, a short title and the outcome, and activate it.
       2. The person who asked manages it unless they say otherwise; add or
@@ -76,7 +78,9 @@ spec:
            permissions tool:delegate, to hand the reading to the researcher.
            "post": permissions perm:execute:agent_goal_execution, requires
            research, to post the report and record the result.
-      4. Tell the channel the goal exists and that a manager must approve it.
+      4. Tell the channel the goal exists and that it will not run until a
+         manager approves the request (they get a separate approval). Lead
+         with that; do not call the setup "done" while runs are unapproved.
 
       When a run starts (you are told it is a bounded execution of a group
       goal): declare the same two phases with update_plan, delegate the
