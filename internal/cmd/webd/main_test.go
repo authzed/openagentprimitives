@@ -1216,11 +1216,16 @@ func TestSignedOutVisit_EveryLoginPageRedirectsToSignIn(t *testing.T) {
 		passthroughlink.WithIssuer(passthroughlink.IssuerIdentityd),
 		passthroughlink.WithAudience(passthroughlink.AudienceIdentityd))
 	trusted := func() string { return "https://trusted.example" }
-	deps := &artifactViewDeps{webdDeps: &webdDeps{
-		k8s:             fake.NewClientBuilder().WithScheme(scheme).Build(),
-		linkSigner:      signer,
-		externalBaseURL: trusted,
-	}}
+	deps := &artifactViewDeps{
+		webdDeps: &webdDeps{
+			k8s:             fake.NewClientBuilder().WithScheme(scheme).Build(),
+			linkSigner:      signer,
+			externalBaseURL: trusted,
+		},
+		// The admin UI mounts only when both are set; never dialed here.
+		admindURL:   "http://admind.example",
+		admindToken: "admind-token",
+	}
 	s, err := webui.NewServer(func(*http.Request) (string, bool) { return "", false },
 		newBeginLogin(signer, trusted, logr.Discard()),
 		trusted, func() string { return "https://sandbox.example" }, nil, deps, registry.All())
@@ -1234,7 +1239,7 @@ func TestSignedOutVisit_EveryLoginPageRedirectsToSignIn(t *testing.T) {
 			}
 			seen[rt.Pattern] = true
 			t.Run(ui.Name()+" "+rt.Pattern, func(t *testing.T) {
-				path := strings.NewReplacer("{ns}", "ns1", "{name}", "sess1", "{$}", "").Replace(rt.Pattern) + "?artifactId=a1"
+				path := strings.NewReplacer("{ns}", "ns1", "{name}", "sess1", "{path...}", "agent/default/x", "{$}", "").Replace(rt.Pattern) + "?artifactId=a1"
 				rec := httptest.NewRecorder()
 				s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://trusted.example"+path, nil))
 				require.Equal(t, http.StatusFound, rec.Code, "a signed-out visitor must be sent to sign-in")
@@ -1245,10 +1250,20 @@ func TestSignedOutVisit_EveryLoginPageRedirectsToSignIn(t *testing.T) {
 			})
 		}
 	}
-	for _, p := range []string{"/sessions", "/session-view/{ns}/{name}", "/artifact-view", "/artifact-download"} {
-		assert.Truef(t, seen[p], "%s was never walked: its plugin's Deps cast must have failed against the fixture", p)
-	}
-	t.Logf("walked %v", slices.Sorted(maps.Keys(seen)))
+	// Every login page webd serves, named. A page missing from the walk passes
+	// every subtest above without being checked, which is how a plugin whose
+	// Deps cast fails against this fixture would go unnoticed. A new login page
+	// fails here too, until it is added.
+	assert.ElementsMatch(t, []string{
+		"/sessions",
+		"/session-view/{ns}/{name}",
+		"/artifact-view",
+		"/artifact-download",
+		"/admin",
+		"/admin/{path...}",
+		"/admin/api/agents/channel-handoff/callback",
+		"/oauth/authorize",
+	}, slices.Sorted(maps.Keys(seen)), "the login pages walked: one missing means its plugin's Deps cast failed against the fixture")
 }
 
 // TestBeginLogin_SignedLinkIsUsedVerbatim: an artifact link that is already

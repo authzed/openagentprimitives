@@ -1285,6 +1285,7 @@ func (h *Harness) startManager(t *testing.T, env *testenv.Env, spdbCli *spicedb.
 		// AuditKeyMemory: the same operator signing facade, mirroring
 		// internal/cmd/operator — the durable witness of each session's audit key.
 		AuditKeyMemory:             opSigned,
+		Transcripts:                opSigned,
 		RunnerFactory:              h.runnerFactory,
 		GoalValidator:              goalValidator,
 		DefaultChannelArchiveAfter: 4 * time.Hour,
@@ -1550,6 +1551,7 @@ func (h *Harness) RestartOperator(t *testing.T) {
 		TokenChecker:               tokenChecker,
 		LifecycleMemory:            h.opSigned,
 		AuditKeyMemory:             h.opSigned,
+		Transcripts:                h.opSigned,
 		RunnerFactory:              h.runnerFactory,
 		DefaultChannelArchiveAfter: 4 * time.Hour,
 		SpiceDBDeleter:             h.SpiceDB,

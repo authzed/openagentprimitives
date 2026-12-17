@@ -748,6 +748,11 @@ type Reconciler struct {
 	// verifiability of a re-created session's inherited chain and nothing else.
 	AuditKeyMemory memory.Memory
 
+	// Transcripts reads a session name's recorded turns, so a new session under
+	// a name whose deleted predecessor had a conversation is refused rather than
+	// resuming it (reusedNameRefusal). Nil skips the check.
+	Transcripts memory.Memory
+
 	// AuthzGranter handles per-session SpiceDB writes for the child
 	// session during a restart fork. Nil disables restart.
 	AuthzGranter authz.Granter
@@ -1319,6 +1324,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// spec.forkedFrom once did, but it is CR-creator controlled and nothing
 	// verifies the parent it names, so a forkedFrom session created without a
 	// pre-stamped finalizer is swept like any other.
+	//
+	// Before the sweep, and on the same once-per-creation condition: a session
+	// under a name whose deleted predecessor had a conversation is refused (see
+	// reusedNameRefusal). Failed is terminal, so the next reconcile does not
+	// ask again and goes on to add the finalizer like any other session.
+	if !controllerutil.ContainsFinalizer(&sess, spiceboxv1alpha1.FinalizerAgentSession) &&
+		!isTerminalPhase(sess.Status.Phase) {
+		refusal, err := r.reusedNameRefusal(ctx, &sess)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if refusal != "" {
+			log.FromContext(ctx).Info("refused a session under a name whose deleted predecessor had a conversation",
+				"session", sess.Namespace+"/"+sess.Name)
+			return r.markBootFailed(ctx, &sess, spiceboxv1alpha1.ReasonAgentSessionNameReused, refusal)
+		}
+	}
 	if !controllerutil.ContainsFinalizer(&sess, spiceboxv1alpha1.FinalizerAgentSession) &&
 		r.SpiceDBDeleter != nil {
 		if err := r.sweepStaleSlotTuples(ctx, sess.Namespace, sess.Name); err != nil {

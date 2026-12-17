@@ -173,13 +173,17 @@ type refreshSession struct {
 	start time.Time
 	mu    sync.Mutex
 	saved []savedPage
+	// pages maps each saved render's artifact ID to its page, and failStatus
+	// names pages whose status write fails.
+	pages      map[string]string
+	failStatus map[string]bool
 }
 
 // newRefreshSession builds one. takes and renders are how long each page needs to
 // be returned and to be rendered.
 func newRefreshSession(ctx context.Context, t *testing.T, takes, renders map[string]time.Duration) *refreshSession {
 	t.Helper()
-	s := &refreshSession{t: t, start: time.Now(), ctx: memory.WithSystemApproval(ctx, "test")}
+	s := &refreshSession{t: t, start: time.Now(), ctx: memory.WithSystemApproval(ctx, "test"), pages: map[string]string{}}
 	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "disp", UID: "uid-1"}}
 	sess.Status.ActiveWidgets = []spiceboxv1alpha1.WidgetRef{
 		{ArtifactID: "old", Origin: "sidecartoolbox/dash-box", Key: widgetKey(s.ctx, regionPage(""))},
@@ -191,10 +195,26 @@ func newRefreshSession(ctx context.Context, t *testing.T, takes, renders map[str
 				if ar, ok := obj.(*spiceboxv1alpha1.ArtifactRender); ok {
 					s.mu.Lock()
 					s.saved = append(s.saved, savedPage{at: time.Since(s.start), page: string(ar.Spec.Payload)})
+					s.pages[ar.Labels[artifacts.LabelArtifactID]] = string(ar.Spec.Payload)
 					s.mu.Unlock()
 					time.Sleep(renders[string(ar.Spec.Payload)])
 				}
 				return ready.Create(ctx, c, obj, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, c k8sclient.Client, sub string, obj k8sclient.Object, patch k8sclient.Patch, opts ...k8sclient.SubResourcePatchOption) error {
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				s.mu.Lock()
+				for id, page := range s.pages {
+					if s.failStatus[page] && strings.Contains(string(data), id) {
+						s.mu.Unlock()
+						return fmt.Errorf("status write for %q refused by the test", page)
+					}
+				}
+				s.mu.Unlock()
+				return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 			},
 		}).Build()
 	rt := regionTool{takes: takes, fakeAppTool: &fakeAppTool{
@@ -248,12 +268,13 @@ func TestWidgetRefresh_WhichPagesAreSaved(t *testing.T) {
 		everySecond = append(everySecond, step{at: time.Duration(i) * sec, region: fmt.Sprint("p", i)})
 	}
 	cases := []struct {
-		name    string
-		steps   []step
-		takes   map[string]time.Duration
-		renders map[string]time.Duration
-		saved   []savedPage
-		shown   string
+		name       string
+		steps      []step
+		takes      map[string]time.Duration
+		renders    map[string]time.Duration
+		failStatus map[string]bool
+		saved      []savedPage
+		shown      string
 	}{
 		{name: "one click: saved at once",
 			steps: []step{{region: "us"}},
@@ -277,11 +298,16 @@ func TestWidgetRefresh_WhichPagesAreSaved(t *testing.T) {
 		{name: "the agent shows a page while a click is being saved: the click does not undo it",
 			steps: []step{{region: "us"}, {at: sec, region: "jp", agent: true}}, renders: map[string]time.Duration{"us": 10 * sec},
 			saved: []savedPage{{0, "us"}, {sec, "jp"}}, shown: "jp"},
+		{name: "a later click whose save fails: an earlier click answered after it is still saved",
+			steps: []step{{region: "us"}, {at: sec, region: "eu"}},
+			takes: map[string]time.Duration{"us": 3 * sec, "eu": sec}, failStatus: map[string]bool{"eu": true},
+			saved: []savedPage{{2 * sec, "eu"}, {7 * sec, "us"}}, shown: "us"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := newRefreshSession(t.Context(), t, tc.takes, tc.renders)
+				s.failStatus = tc.failStatus
 				for _, st := range tc.steps {
 					go func() {
 						// A millisecond late, so a click never ties with a save.
