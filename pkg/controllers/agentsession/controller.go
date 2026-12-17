@@ -1149,6 +1149,38 @@ func (r *Reconciler) watchedObjectRequests(ctx context.Context, o client.Object)
 		}
 		return sessionsForAgentClassChange(list.Items, obj.Namespace, obj.Name)
 
+	// A BrowserToolbox edit must reach every session whose class references
+	// it: Reconcile rebuilds the gate's per-session policy ConfigMap and the
+	// browser NetworkPolicy from spec.access, so without this an operator's
+	// mid-session block would not apply until some unrelated event.
+	case *spiceboxv1alpha1.BrowserToolbox:
+		var classes spiceboxv1alpha1.AgentClassList
+		if err := r.Client.List(ctx, &classes, client.InNamespace(obj.Namespace)); err != nil {
+			log.FromContext(ctx).Info("list AgentClasses for BrowserToolbox watch failed; dropping re-enqueue (sessions keep the previous site policy until the next resync)",
+				"browsertoolbox", obj.Name, "namespace", obj.Namespace, "err", err.Error())
+			return nil
+		}
+		var referencing []string
+		for i := range classes.Items {
+			if classReferencesBrowserToolbox(&classes.Items[i], obj.Name) {
+				referencing = append(referencing, classes.Items[i].Name)
+			}
+		}
+		if len(referencing) == 0 {
+			return nil
+		}
+		var list spiceboxv1alpha1.AgentSessionList
+		if err := r.Client.List(ctx, &list, client.InNamespace(obj.Namespace)); err != nil {
+			log.FromContext(ctx).Info("list AgentSessions for BrowserToolbox watch failed; dropping re-enqueue (sessions keep the previous site policy until the next resync)",
+				"browsertoolbox", obj.Name, "namespace", obj.Namespace, "err", err.Error())
+			return nil
+		}
+		var out []reconcile.Request
+		for _, class := range referencing {
+			out = append(out, sessionsForAgentClassChange(list.Items, obj.Namespace, class)...)
+		}
+		return out
+
 	case *spiceboxv1alpha1.CredentialUpdateRequest:
 		return mapCredentialUpdateRequestToSession(ctx, obj)
 	}
@@ -1191,6 +1223,17 @@ func sessionsForAgentClassChange(items []spiceboxv1alpha1.AgentSession, acNs, ac
 	return out
 }
 
+// classReferencesBrowserToolbox reports whether ac names the BrowserToolbox
+// called name in any of its browserToolboxes entries.
+func classReferencesBrowserToolbox(ac *spiceboxv1alpha1.AgentClass, name string) bool {
+	for _, ref := range ac.Spec.BrowserToolboxes {
+		if ref.Ref == name {
+			return true
+		}
+	}
+	return false
+}
+
 // SetupWithManager registers the reconciler with the controller manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	enqueue := handler.EnqueueRequestsFromMapFunc(r.watchedObjectRequests)
@@ -1210,6 +1253,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&spiceboxv1alpha1.AgentSettings{}, enqueue).
 		Watches(&spiceboxv1alpha1.AgentIdentity{}, enqueue).
 		Watches(&spiceboxv1alpha1.AgentClass{}, enqueue).
+		Watches(&spiceboxv1alpha1.BrowserToolbox{}, enqueue).
 		Watches(&spiceboxv1alpha1.CredentialUpdateRequest{}, enqueue).
 		Watches(&spiceboxv1alpha1.SessionHold{}, handler.EnqueueRequestsFromMapFunc(mapSessionHoldToSession)).
 		Complete(r)
