@@ -500,18 +500,20 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agent
 		}); ae != nil {
 			return ae
 		}
-		if ae := runAction(c, func(ac context.Context) error {
-			return input.InsertText(code).Do(ac)
-		}); ae != nil {
-			return ae
-		}
 		// The code is a secret: blank the field so read/find/screenshot redact
 		// it until a real navigation clears the blanking (spec §3.6), exactly
 		// as a filled credential field is treated. Marked INSIDE this critical
 		// section, so a concurrent CaptureRedacted, which reads the blanked set
 		// under the same semaphore, can never capture the code between the
-		// keystroke landing and the field being marked.
+		// keystroke landing and the field being marked; and marked BEFORE the
+		// insert, because an InsertText that returns an error may still have
+		// reached the page.
 		t.sess.markBlanked(backendNodeID)
+		if ae := runAction(c, func(ac context.Context) error {
+			return input.InsertText(code).Do(ac)
+		}); ae != nil {
+			return ae
+		}
 		return nil
 	}); runErr != nil {
 		// runErr carries only the CDP transport error, never the code value.
@@ -1021,18 +1023,23 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 		}); ae != nil {
 			return ae
 		}
+		// Record a credential field for C5's blanking pass BEFORE inserting,
+		// INSIDE this critical section (see typeHumanCode). An InsertText that
+		// returns an error may still have reached the page (the call can fail
+		// on our side after Chrome applied it), so marking only on success
+		// could leave the credential readable; marking first at worst redacts
+		// a field that stayed empty.
+		if kinds.any() {
+			t.sess.markBlanked(backendNodeID)
+		}
 		if ae := runAction(c, func(ac context.Context) error {
 			return input.InsertText(filled).Do(ac)
 		}); ae != nil {
 			return ae
 		}
-		// Record the field for C5's blanking pass IFF a credential actually
-		// landed in it, INSIDE this critical section (see typeHumanCode). A
-		// plain-text type leaves nothing to blank, and is the agent's own entry,
-		// which a snapshot may show back to it.
-		if kinds.any() {
-			t.sess.markBlanked(backendNodeID)
-		} else {
+		// A plain-text type leaves nothing to blank, and is the agent's own
+		// entry, which a snapshot may show back to it.
+		if !kinds.any() {
 			t.sess.markAgentTyped(backendNodeID)
 		}
 		return nil
