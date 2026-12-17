@@ -56,7 +56,8 @@ and install.
 It also depends on the OAP version you run. The session view must be able to
 show MCP widgets. Older versions show the dashboard in a short box below the
 agent's messages, add a copy with each refresh, and need `"output": "slack"` to
-run on a schedule.
+run on a schedule. They may also refuse `mcpUiWidgets` in the generated
+`SidecarToolbox`: remove it there.
 
 ## Layout
 
@@ -73,3 +74,7 @@ cd examples/dashboard-export/skills/dashboard-to-oap
 (cd template/server && npm ci --ignore-scripts)
 node --test test/*.test.mjs
 ```
+
+CI runs these when a pull request changes this folder. They cover the plugin and
+the sidecar it generates, with BigQuery and MCP servers faked. They don't
+install a bundle on OAP.

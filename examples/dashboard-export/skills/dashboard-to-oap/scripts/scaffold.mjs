@@ -242,6 +242,9 @@ spec:
       timeoutSeconds: 30
   upstreamAuth:
     provider: ${cred ? `${cred.provider}\n    envVar: ${cred.env}` : 'none'}
+  # Puts the dashboard at the top of the session view, above the conversation.
+  mcpUiWidgets:
+    leadPage: true
   tools:
     - name: show_dashboard
       intent: "Refresh the dashboard and show it."

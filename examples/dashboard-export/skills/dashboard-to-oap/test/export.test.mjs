@@ -443,6 +443,7 @@ test('the bundle asks for what a running cluster insists on', (t) => {
   const out = path.join(tmp(t), 'b'); scaffold(fixture, decisions(), out);
   const read = (f) => fs.readFileSync(path.join(out, f), 'utf8');
   assert.match(read('manifests/sidecartoolbox.yaml'), /stateImpact: stateless/);
+  assert.match(read('manifests/sidecartoolbox.yaml'), /\n  mcpUiWidgets:\n    leadPage: true\n/);
   assert.match(read('oap.yaml'), /kind: browser\n\s+role: output/);
   assert.doesNotMatch(read('oap.yaml'), /kind: bento/);
   scaffold(fixture, { ...decisions(), output: 'slack' }, path.join(out, '../s'));
