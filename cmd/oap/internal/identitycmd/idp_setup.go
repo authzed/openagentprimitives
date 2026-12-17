@@ -274,18 +274,34 @@ func runIdpWizard(
 }
 
 // ApplySecret creates or updates the Secret in-place.
+//
+// Like ApplyClusterIdentityProvider below, the update is a read-modify-write
+// on an object this command is not the only writer of: the provider's
+// controller adopts the Secret its spec references, a metadata write that
+// bumps the Secret's resourceVersion. A conflict re-reads the Secret and
+// re-applies the caller's type and data onto it, keeping whatever metadata the
+// other writer added.
 func ApplySecret(ctx context.Context, c client.Client, secret *corev1.Secret) error {
-	existing := &corev1.Secret{}
-	err := c.Get(ctx, types.NamespacedName{Name: secret.Name, Namespace: secret.Namespace}, existing)
-	if apierrors.IsNotFound(err) {
-		return c.Create(ctx, secret)
-	}
-	if err != nil {
-		return err
-	}
-	existing.Type = secret.Type
-	existing.Data = secret.Data
-	return c.Update(ctx, existing)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing := &corev1.Secret{}
+		err := c.Get(ctx, types.NamespacedName{Name: secret.Name, Namespace: secret.Namespace}, existing)
+		if apierrors.IsNotFound(err) {
+			cerr := c.Create(ctx, secret)
+			if apierrors.IsAlreadyExists(cerr) {
+				// Created between the read and this create: the same lost
+				// race as a conflicting update, so report it as one and let
+				// the retry re-read and take the update path.
+				return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, secret.Name, cerr)
+			}
+			return cerr
+		}
+		if err != nil {
+			return err
+		}
+		existing.Type = secret.Type
+		existing.Data = secret.Data
+		return c.Update(ctx, existing)
+	})
 }
 
 // ApplyClusterIdentityProvider creates or replaces-spec on ClusterIdentityProvider "default".

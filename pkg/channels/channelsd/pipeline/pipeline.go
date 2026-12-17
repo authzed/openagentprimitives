@@ -115,6 +115,15 @@ type Memory interface {
 	// cannot tell an empty session from a non-existent one — both read as none.
 	ReadAll(ctx context.Context, ns, name string) ([]MemTurn, error)
 
+	// ScopeHasEntries reports whether the (ns, name) session scope holds any
+	// entry at all, of ANY kind — turns, trigger_delivery, channel_msg_ref and
+	// the rest. freshSessionName's occupancy probe: a scope can hold a deleted
+	// session's records without ever having held a turn (a webhook session
+	// deleted before turn 0 leaves its trigger_delivery), and ReadAll sees
+	// turns only. One entry is enough to answer, so implementations read at
+	// most one.
+	ScopeHasEntries(ctx context.Context, ns, name string) (bool, error)
+
 	// RecordChannelMsgRef maps (kind, ref) → turnIndex at the (ns, name) scope,
 	// so the channel kind's restart UI can resolve a message the user clicked
 	// back to the turn to cut at.
@@ -510,6 +519,10 @@ func (p *Pipeline) clearPendingPrompt(ctx context.Context, ns, name, requestID s
 //     session through the labels.
 //   - otherwise — the (LabelChannelName, LabelChannelKey) lookup a Listener
 //     depends on, which turns a channel-side key into the session that owns it.
+//     A session that is being deleted is left out of it (dropDeleting): it
+//     still carries its labels while its finalizer runs, and an inbound
+//     routed into it is gone with it. Left out, the inbound takes the fresh
+//     path, where freshSessionName counts that session as a predecessor.
 func (p *Pipeline) correlateSessions(
 	ctx context.Context, ev channelkinds.InboundEvent, keyHash string,
 ) (spiceboxv1alpha1.AgentSessionList, error) {
@@ -540,6 +553,7 @@ func (p *Pipeline) correlateSessions(
 	); err != nil {
 		return sessions, fmt.Errorf("list sessions: %w", err)
 	}
+	dropDeleting(ctx, &sessions, ev.Channel)
 	if len(sessions.Items) > 0 {
 		return sessions, nil
 	}
@@ -561,6 +575,7 @@ func (p *Pipeline) correlateSessions(
 	); err != nil {
 		return sessions, fmt.Errorf("list sessions by output key: %w", err)
 	}
+	dropDeleting(ctx, &sessions, ev.Channel)
 	// That namespace-wide match ignores which agent owns the thread. A Slack
 	// conversation can hold several agents' apps, each listener delivering
 	// its own copy of every event, so without this filter all of them
@@ -571,6 +586,22 @@ func (p *Pipeline) correlateSessions(
 			return s.Spec.Class != ev.Channel.Spec.AgentClass
 		})
 	return sessions, nil
+}
+
+// dropDeleting removes the sessions that are being deleted from a correlation
+// lookup's result. A deletion cannot be undone, so such a session will never
+// serve another turn: routing an inbound into it loses the message with no
+// reply. Each one dropped is logged, so a message that starts a fresh session
+// while its old one is still finalizing can be traced to that.
+func dropDeleting(ctx context.Context, sessions *spiceboxv1alpha1.AgentSessionList, ch *spiceboxv1alpha1.Channel) {
+	sessions.Items = slices.DeleteFunc(sessions.Items, func(s spiceboxv1alpha1.AgentSession) bool {
+		if s.DeletionTimestamp == nil {
+			return false
+		}
+		log.FromContext(ctx).Info("inbound correlates to a session that is being deleted; not routing into it",
+			"session", s.Namespace+"/"+s.Name, "channel", channelRefForLog(ch))
+		return true
+	})
 }
 
 // classifyCorrelated splits the sessions correlated to an inbound by their
@@ -1454,8 +1485,6 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 
 	// Fresh-session path (no terminal predecessor: archived == nil below).
 	caps := bindingCaps(p.Capabilities(ev.Channel.Spec.Kind))
-	sessName := makeSessionName(ev.Channel, ev.ChannelKey)
-	prefix := channelevents.SubjectPrefix(ev.Channel.Namespace, sessName)
 
 	// No InheritFrom on this path: a terminal predecessor is either forked
 	// (NewInheriting) or refused above, so nothing reaching here has one.
@@ -1491,6 +1520,21 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 			return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeThreadOwnedByAnotherAgent}, nil
 		}
 	}
+
+	// The name to mint under — never makeSessionName directly: its answer can
+	// name a scope a DELETED predecessor's transcript still occupies (see
+	// freshSessionName). AFTER the thread-ownership guard, so a message another
+	// agent's session owns keeps its silent refusal even while memory is
+	// unreadable. Fail CLOSED, like sweepBeforeMint below: the scope's contents
+	// could not be established, and minting anyway is exactly how a
+	// predecessor's transcript becomes this session's working context.
+	sessName, err := p.freshSessionName(ctx, ev.Channel, ev.ChannelKey)
+	if err != nil {
+		log.FromContext(ctx).Info("fresh session: could not establish an unoccupied name; refusing to mint",
+			"channel", channelRefForLog(ev.Channel), "channelKey", ev.ChannelKey, "err", err.Error())
+		return channelkinds.InboundDecision{Outcome: channelkinds.OutcomeInternalError}, err
+	}
+	prefix := channelevents.SubjectPrefix(ev.Channel.Namespace, sessName)
 
 	// Session-START gate (start_gate.go): on an org-membership-attributing
 	// channel, a non-member needs agentclass#start_session — or a platform
@@ -1578,8 +1622,14 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// it is the only object that can answer whether this session's inbound
 		// carried a human. An empty answer is the common case and means the
 		// session behaves exactly as it does today.
-		if opening, ok := outputbind.SessionOpening(ev.Channel, ev.ChannelKey, ev.DeliveryEvent, ev.RawDelivery); ok {
-			sessionOpening = opening
+		//
+		// Not asked for a destination that IS the session view: it has no thread
+		// to root, the prompt already opens the transcript it shows, and
+		// channelsd has no sender that could ever post the line.
+		if !chregistry.IsBrowserSurface(outCh.Spec.Kind) {
+			if opening, ok := outputbind.SessionOpening(ev.Channel, ev.ChannelKey, ev.DeliveryEvent, ev.RawDelivery); ok {
+				sessionOpening = opening
+			}
 		}
 	}
 
@@ -2819,8 +2869,163 @@ func (p *Pipeline) sweepBeforeMint(ctx context.Context, ns, name string) error {
 	return nil
 }
 
+// maxSessionNameGenerations bounds freshSessionName's walk. Each step past the
+// first is a session for this exact (channel, key) that was deleted after it
+// had written anything to memory. Memory scopes are never deleted, so this
+// counts every such deletion over the key's whole lifetime — but session GC
+// only deletes a session --session-gc-after past its finish (30 days by
+// default), so a key that is archived and collected at the default pace takes
+// decades to get here, and reaching it means something is deleting sessions
+// in a loop rather than a busy conversation — say so instead of walking
+// forever. An install that sets a much shorter GC gets here proportionally
+// sooner. It also caps the name suffix at three digits, which the session-name
+// limit depends on (see sessionNameGeneration).
+const maxSessionNameGenerations = 512
+
+// freshSessionName picks the name a fresh session for (ch, key) is minted
+// under: the first generation (see sessionNameGeneration) that no other
+// session — live or dead — has claimed.
+//
+// Why it cannot simply be makeSessionName. A memory scope is keyed by
+// namespace/name, not by the CR's UID, and its contents outlive the CR on
+// purpose: the turns are append-only, signed audit evidence that session
+// deletion and GC cannot remove. makeSessionName is deterministic, so once the
+// session it names has been deleted — by hand, or by the archive sweep followed
+// by session GC — the next message on the same key would mint a session INTO
+// its predecessor's transcript. The runner then reads that as a resume: turn 0
+// already exists, so the new message (spec.prompt, placed only when no turn 0
+// exists) is never placed. What follows depends on how the old conversation
+// ended — on the agent's reply, it parks without a word; on a tool result
+// (agent_work_complete's, say), it runs the OLD conversation again. Either way
+// the person's message is lost, and the predecessor's tool output — never
+// re-authorized for whoever is asking now — is the new session's working
+// context. sweepBeforeMint already clears what a reused
+// name leaves in SpiceDB; this is the memory half, and since the memory cannot
+// be cleared, the name moves instead.
+//
+// "Claimed" is ANY entry in the scope, not just turns: a webhook session
+// deleted before its runner wrote turn 0 still leaves its trigger_delivery,
+// whose fixed id would then refuse the successor's own and be read back as
+// the successor's opening evidence.
+//
+// Per generation, a name is:
+//   - joined when a session CR holds it and is not being deleted, whatever its
+//     scope holds — a concurrent mint of this conversation (or a session that
+//     has not written yet). The Create below meets AlreadyExists and joins it,
+//     exactly as for the base name;
+//   - free when its scope is empty and no CR holds it;
+//   - skipped otherwise: a CR being deleted (joining one about to vanish would
+//     strand the inbound), or no CR but a non-empty scope (a dead
+//     predecessor's records).
+//
+// Deterministic across replicas, so the AlreadyExists race the base name relies
+// on still collapses two replicas onto one session: every replica reads the
+// same retained scopes and walks the same sequence. Follow-up messages never
+// recompute the name — correlateSessions finds the session by its channel
+// labels, which a successor carries exactly as the first generation did.
+//
+// One input is not stable: a session being deleted that never wrote anything
+// is skipped while its finalizer runs and reads as free once it is gone. A
+// replica walking after that would stop one generation short of a replica
+// that walked before it. So a free name is returned only after looking past
+// it, through every following name that is claimed, for a live session that
+// carries this conversation's channel labels: one found there was minted for
+// it by a walk that saw the earlier name still held, and is joined. (Only a
+// labelled one: a look-ahead must not widen what the walk will join.) RESIDUAL: a replica whose look-ahead
+// runs before the other's Create lands still mints its own; two replicas
+// handling the same inbound across the end of a finalizer, each within that
+// Create's round trip, is the whole window.
+//
+// The order of the two reads per step is what keeps the race safe. The scope
+// is read FIRST and the CR second, so a replica that sees another's entries is
+// guaranteed to see that replica's CR too (it was created before anything was
+// written under its name) and joins it rather than walking past it to mint a
+// duplicate. p.K8s is the uncached client.
+//
+// Any read error is returned, never guessed past: the caller refuses to mint.
+func (p *Pipeline) freshSessionName(ctx context.Context, ch *spiceboxv1alpha1.Channel, key string) (string, error) {
+	base := makeSessionName(ch, key)
+	free := 0
+	for g := 1; g <= maxSessionNameGenerations; g++ {
+		name := sessionNameGeneration(base, g)
+		claim, existing, err := p.nameClaim(ctx, ch.Namespace, name)
+		if err != nil {
+			return "", err
+		}
+		switch {
+		case claim == nameLive && (free == 0 || correlatesTo(existing, ch, key)):
+			p.logSkippedGenerations(ctx, ch, key, base, g)
+			return name, nil
+		case claim == nameFree && free == 0:
+			free = g // keep looking past it for a live successor (see above)
+		case claim == nameFree:
+			p.logSkippedGenerations(ctx, ch, key, base, free)
+			return sessionNameGeneration(base, free), nil
+		}
+	}
+	if free != 0 {
+		p.logSkippedGenerations(ctx, ch, key, base, free)
+		return sessionNameGeneration(base, free), nil
+	}
+	return "", fmt.Errorf("every one of %d candidate names for %s key %q is held by a deleted session",
+		maxSessionNameGenerations, channelRefForLog(ch), key)
+}
+
+// nameClaim is what freshSessionName finds under one candidate name.
+type nameClaim int
+
+const (
+	// nameFree: an empty memory scope and no session.
+	nameFree nameClaim = iota
+	// nameLive: a session that is not being deleted, whatever its scope holds.
+	nameLive
+	// nameHeld: a deleted predecessor's records, or a session being deleted.
+	nameHeld
+)
+
+// nameClaim reads one candidate name: its memory scope FIRST, then its session
+// (see freshSessionName for why that order), which is returned when it is
+// live. Any read error is returned.
+func (p *Pipeline) nameClaim(ctx context.Context, ns, name string) (nameClaim, *spiceboxv1alpha1.AgentSession, error) {
+	occupied, err := p.Memory.ScopeHasEntries(ctx, ns, name)
+	if err != nil {
+		return nameHeld, nil, fmt.Errorf("read memory scope %s/%s before minting a session under it: %w", ns, name, err)
+	}
+	var existing spiceboxv1alpha1.AgentSession
+	switch err := p.K8s.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &existing); {
+	case err == nil && existing.DeletionTimestamp == nil:
+		return nameLive, &existing, nil
+	case err != nil && !apierrors.IsNotFound(err):
+		return nameHeld, nil, fmt.Errorf("check whether %s/%s exists: %w", ns, name, err)
+	case err != nil && !occupied:
+		return nameFree, nil, nil
+	default:
+		return nameHeld, nil, nil
+	}
+}
+
+// correlatesTo reports whether sess carries the channel labels the label route
+// of correlateSessions looks (ch, key) up by.
+func correlatesTo(sess *spiceboxv1alpha1.AgentSession, ch *spiceboxv1alpha1.Channel, key string) bool {
+	return sess.Labels[spiceboxv1alpha1.LabelChannelName] == ch.Name &&
+		sess.Labels[spiceboxv1alpha1.LabelChannelKey] == channelkey.LabelValue(key)
+}
+
+// logSkippedGenerations logs, once per mint, that the name a fresh session
+// gets is not makeSessionName's own because earlier names are still held by
+// deleted sessions. Silent for the first generation, the ordinary case.
+func (p *Pipeline) logSkippedGenerations(ctx context.Context, ch *spiceboxv1alpha1.Channel, key, base string, g int) {
+	if g <= 1 {
+		return
+	}
+	log.FromContext(ctx).Info("fresh session: earlier names for this conversation are held by deleted sessions; using a later one",
+		"base", ch.Namespace+"/"+base, "name", sessionNameGeneration(base, g), "skipped", g-1,
+		"channel", channelRefForLog(ch), "channelKey", key)
+}
+
 // makeSessionName produces a deterministic-ish name based on the channel
-// and key. Truncated + suffixed with a hash so k8s names stay valid.
+// and key. Truncated + suffixed with a hash so k8s names stay valid. A fresh
+// mint goes through freshSessionName, which starts here.
 //
 // A Channel's name may contain dots and a session's may not
 // (AgentSessionNameMaxLength), so they become dashes. The hash is over the
@@ -2834,6 +3039,24 @@ func makeSessionName(ch *spiceboxv1alpha1.Channel, key string) string {
 		base = base[:40]
 	}
 	return base + "-" + suffix
+}
+
+// sessionNameGeneration names the g-th session minted for one (channel, key):
+// base itself (makeSessionName's answer) for the first, base-g<g> after it. A
+// counter rather than a hash so the sequence is the same on every replica and
+// readable in `kubectl get agentsessions`.
+//
+// The result must fit spiceboxv1alpha1.AgentSessionNameMaxLength (54): base is
+// at most 49 bytes (40 of channel name, "-", 8 hex), and
+// maxSessionNameGenerations keeps the suffix to at most "-g512", 5 bytes — so
+// the longest name is exactly 54. A larger bound, or a longer suffix, must
+// shorten base to match. A child of a successor (fork, continuation, takeover)
+// is held to the same limit by RestartChildName.
+func sessionNameGeneration(base string, g int) string {
+	if g <= 1 {
+		return base
+	}
+	return base + "-g" + strconv.Itoa(g)
 }
 
 // renderMention returns the channel kind's clickable mention syntax for

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -368,12 +371,13 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
 
+	recorded := metav1.NewTime(time.Now().Truncate(time.Second))
 	as := &spiceboxv1alpha1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: sess},
 		Status: spiceboxv1alpha1.AgentSessionStatus{
 			ActiveWidgets: []spiceboxv1alpha1.WidgetRef{
 				{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"},
-				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui"},
+				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: &recorded, LeadPage: true},
 			},
 		},
 	}
@@ -384,12 +388,12 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"}, got[0])
-	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui"}, got[1])
+	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: recorded.Time, LeadPage: true}, got[1])
 }
 
 // TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors proves a Get
 // failure (e.g. the session vanished) is returned, never swallowed into an
-// empty list at this layer — page.go's activeWidgetProps is the layer that
+// empty list at this layer — page.go's currentWidgets is the layer that
 // degrades it to "no widgets" for the bootstrap props.
 func TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors(t *testing.T) {
 	scheme := runtime.NewScheme()
@@ -399,6 +403,50 @@ func TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors(t *testing.T) {
 
 	_, err := d.ActiveWidgets(context.Background(), "default", "nope")
 	assert.Error(t, err)
+}
+
+// The session view shows this above a dashboard, so it must name every wait a
+// person can end, and must not call a finished turn an unanswered question.
+func TestArtifactViewDeps_WaitingCause(t *testing.T) {
+	now := metav1.Now()
+	pending := func(category string) []spiceboxv1alpha1.PendingInteraction {
+		return []spiceboxv1alpha1.PendingInteraction{{Category: category}}
+	}
+	cases := []struct {
+		name   string
+		status spiceboxv1alpha1.AgentSessionStatus
+		want   string
+	}{
+		{name: "running: not waiting", status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseRunning}},
+		{name: "running and asked the user: awaiting_reply", want: channelevents.PauseCauseReply,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseRunning, AwaitingUserInputSince: &now}},
+		{name: "idle: finished, not asking", status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseIdle}},
+		{name: "succeeded: not waiting", status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded}},
+		{name: "pending interaction: awaiting_approval", want: channelevents.PauseCauseApproval,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseRunning, PendingInteractions: pending("tool_approval")}},
+		{name: "pending leakage approval: keeps its own cause", want: channelevents.PauseCauseLeakageApproval,
+			status: spiceboxv1alpha1.AgentSessionStatus{PendingInteractions: pending(categories.InfoLeakage)}},
+		{name: "start approval: awaiting_approval", want: channelevents.PauseCauseApproval,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingStartApproval}},
+		{name: "identity choice: awaiting_identity_choice", want: channelevents.PauseCauseIdentityChoice,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingIdentityChoice}},
+		{name: "failed: failed", want: channelevents.PauseCauseFailed,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseFailed}},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			as := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sess1"}, Status: tc.status}
+			d := &artifactViewDeps{webdDeps: &webdDeps{k8s: fake.NewClientBuilder().WithScheme(scheme).WithObjects(as).Build()}, logger: logr.Discard()}
+			got, err := d.WaitingCause(context.Background(), "default", "sess1")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			_, err = d.WaitingCause(context.Background(), "default", "nope")
+			assert.Error(t, err, "a failed read is returned, not reported as not waiting")
+		})
+	}
 }
 
 // TestArtifactViewDeps_WorkshopNamespacesFor_FiltersByOwnerAndReadiness proves
@@ -759,10 +807,11 @@ func TestSessionsRoutes_DegradedWebdDeps_NoCheckInteract_FailsClosedAndLogsLoudl
 // registry.All() (populated by every blank-imported WebUI, including
 // sessionview once main.go blank-imports it) mounted behind the umbrella deps
 // — and proves GET /session-view/{ns}/{name} is (a) actually registered
-// (never a bare 404) and (b) gated behind AuthAuthenticated: a cookie-less
-// request must get 401, never reach the page handler's own CheckInteract
-// logic (that logic is sessionview's own package tests' job — see
-// pkg/web/webui/sessionview/sessionview_test.go).
+// (never a bare 404) and (b) gated: a cookie-less request must get 401, never
+// reach the page handler's own CheckInteract logic (that logic is sessionview's
+// own package tests' job — see pkg/web/webui/sessionview/sessionview_test.go).
+// beginLogin is nil here, so this is also the "no login provider" arm: the 401
+// page stays. The redirect to sign-in is TestSignedOutVisit_*'s job.
 func TestSessionViewRoute_MountedAndRequiresAuthCookie(t *testing.T) {
 	// identityd is ALSO blank-imported by main.go (and so is present in
 	// registry.All() here) and its Routes() panics at server-build time
@@ -868,8 +917,8 @@ func TestAgentUIAddress_MountedAndRedirectsIntoTheShell(t *testing.T) {
 // same 401 system page an AuthAuthenticated route's failed authenticate does
 // (see server.go's wrap: `s.beginLogin != nil` guards the redirect). A
 // cookie-less request therefore still 401s here, not 302s — this test does
-// NOT exercise the session-less-login-link redirect path; that is
-// needsSessionlessLogin's own table-driven coverage (TestNeedsSessionlessLogin).
+// NOT exercise the redirect to sign-in; that is
+// TestSignedOutVisit_EveryLoginPageRedirectsToSignIn.
 func TestSessionsRoute_MountedAndRequiresAuthCookie(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
@@ -1156,41 +1205,64 @@ func TestDerivePause(t *testing.T) {
 	})
 }
 
-// TestNeedsSessionlessLogin covers which cookie-less AuthLoginIfNecessary routes
-// get a session-less login link minted on the fly (vs. a hard 401): the /admin
-// console, the platform-admin artifact viewer opened with unsigned artifactId
-// params, and the /sessions dashboard. A signed artifact link (d+sig) never
-// reaches this decision, and a bare /artifact-view with no artifactId must NOT
-// mint one. /chat and /chat/ws are asserted as ordinary no-mint paths:
-// pkg/web/webui/chat's own Page route is gone, so nothing routes there anymore —
-// this guards against silently reviving the dead special-case without a real
-// AuthLoginIfNecessary Page behind it. /sessions/api/sessions is asserted as a
-// no-mint path too: pkg/web/webui/sessions' API routes are AuthAuthenticated, not
-// AuthLoginIfNecessary, so a cookie-less request there must hard-401, never
-// silently redirect through a minted login link meant for the page.
-func TestNeedsSessionlessLogin(t *testing.T) {
-	cases := []struct {
-		name       string
-		path       string
-		artifactID string
-		want       bool
-	}{
-		{"/admin console → mint", "/admin", "", true},
-		{"/admin subpath → mint", "/admin/sessions", "", true},
-		{"/sessions dashboard → mint", "/sessions", "", true},
-		{"/sessions/api/sessions (AuthAuthenticated, not this page) → no mint", "/sessions/api/sessions", "", false},
-		{"/chat (no route serves it anymore) → no mint", "/chat", "", false},
-		{"/chat/ws (no route serves it anymore) → no mint", "/chat/ws", "", false},
-		{"unsigned artifact viewer (artifactId set) → mint", "/artifact-view", "art-1", true},
-		{"bare /artifact-view (no artifactId) → no mint", "/artifact-view", "", false},
-		{"unrelated route → no mint", "/oidc/login", "", false},
-		{"artifactId on a non-viewer path → no mint", "/something", "art-1", false},
+// TestSignedOutVisit_EveryLoginPageRedirectsToSignIn walks the routes webd really
+// mounts: a page that declares AuthLoginIfNecessary must send a signed-out
+// visitor to sign-in and back, whatever package it lives in. Adding one that
+// dead-ends on a 401 fails here.
+func TestSignedOutVisit_EveryLoginPageRedirectsToSignIn(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+	signer := passthroughlink.New(make([]byte, 32),
+		passthroughlink.WithIssuer(passthroughlink.IssuerIdentityd),
+		passthroughlink.WithAudience(passthroughlink.AudienceIdentityd))
+	trusted := func() string { return "https://trusted.example" }
+	deps := &artifactViewDeps{webdDeps: &webdDeps{
+		k8s:             fake.NewClientBuilder().WithScheme(scheme).Build(),
+		linkSigner:      signer,
+		externalBaseURL: trusted,
+	}}
+	s, err := webui.NewServer(func(*http.Request) (string, bool) { return "", false },
+		newBeginLogin(signer, trusted, logr.Discard()),
+		trusted, func() string { return "https://sandbox.example" }, nil, deps, registry.All())
+	require.NoError(t, err)
+
+	seen := map[string]bool{}
+	for _, ui := range registry.All() {
+		for _, rt := range ui.Routes(deps) {
+			if rt.Auth != webui.AuthLoginIfNecessary {
+				continue
+			}
+			seen[rt.Pattern] = true
+			t.Run(ui.Name()+" "+rt.Pattern, func(t *testing.T) {
+				path := strings.NewReplacer("{ns}", "ns1", "{name}", "sess1", "{$}", "").Replace(rt.Pattern) + "?artifactId=a1"
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://trusted.example"+path, nil))
+				require.Equal(t, http.StatusFound, rec.Code, "a signed-out visitor must be sent to sign-in")
+				loc, err := url.Parse(rec.Header().Get("Location"))
+				require.NoError(t, err)
+				assert.Equal(t, "/oidc/login", loc.Path)
+				assert.Equal(t, path, loc.Query().Get("next"), "and come back to the page they asked for")
+			})
+		}
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, needsSessionlessLogin(tc.path, tc.artifactID))
-		})
+	for _, p := range []string{"/sessions", "/session-view/{ns}/{name}", "/artifact-view", "/artifact-download"} {
+		assert.Truef(t, seen[p], "%s was never walked: its plugin's Deps cast must have failed against the fixture", p)
 	}
+	t.Logf("walked %v", slices.Sorted(maps.Keys(seen)))
+}
+
+// TestBeginLogin_SignedLinkIsUsedVerbatim: an artifact link that is already
+// signed names its own session, which picks the sign-in method, so it must not
+// be swapped for a minted one.
+func TestBeginLogin_SignedLinkIsUsedVerbatim(t *testing.T) {
+	begin := newBeginLogin(passthroughlink.New(make([]byte, 32)), func() string { return "https://trusted.example/" }, logr.Discard())
+	loc, ok := begin(httptest.NewRequest(http.MethodGet, "https://trusted.example/artifact-view?d=DATA&sig=SIG", nil))
+	require.True(t, ok)
+	u, err := url.Parse(loc)
+	require.NoError(t, err)
+	assert.Equal(t, "DATA", u.Query().Get("d"))
+	assert.Equal(t, "SIG", u.Query().Get("sig"))
+	assert.Equal(t, "/artifact-view?d=DATA&sig=SIG", u.Query().Get("next"))
 }
 
 // TestWatchSessionStatus_TurnActivityClearsWorking is the regression test for the
@@ -1199,7 +1271,7 @@ func TestNeedsSessionlessLogin(t *testing.T) {
 // in_progress), so WatchSessionStatus MUST subscribe to it and flip Paused — else
 // a viewer connected through completion never clears the "working" animation.
 func TestWatchSessionStatus_TurnActivityClearsWorking(t *testing.T) {
-	srv := natstest.RunServer(&natsserver.Options{Port: -1})
+	srv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer srv.Shutdown()
 	subConn, err := natsgo.Connect(srv.ClientURL())
 	require.NoError(t, err)
@@ -1293,7 +1365,7 @@ func TestWatchMessages_NilNATS_DegradesToNoChatStream(t *testing.T) {
 // channel WatchMessages returns, with Role/Text/Author/Via populated from the
 // envelope payload and At stamped at receive time.
 func TestWatchMessages_UserMessageAndUserEcho(t *testing.T) {
-	srv := natstest.RunServer(&natsserver.Options{Port: -1})
+	srv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	defer srv.Shutdown()
 	subConn, err := natsgo.Connect(srv.ClientURL())
 	require.NoError(t, err)

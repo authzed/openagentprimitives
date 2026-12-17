@@ -159,6 +159,11 @@ type preparedChannelPass struct {
 // created by the command; constructing a fresh driver here would strand input
 // already buffered by an earlier node.
 func installChannelWiring(kb *kube.Bundle, in io.Reader, out io.Writer, driver tui.Driver, theme *tui.Theme) channelWiring {
+	if theme == nil {
+		// An unattended install has no presentation, but it still announces and
+		// summarizes the channels that needed no answers.
+		theme = tui.NewTheme(tui.Caps{})
+	}
 	return channelWiring{kube: kb, in: in, out: out, driver: driver, theme: theme}
 }
 
@@ -530,12 +535,19 @@ func (w channelWiring) prepareDeclaredChannels(
 	prepared := make(map[string]*preparedChannelRun, len(plans))
 	var credentialPreflights []install.ChannelCredentialPreflight
 	for _, p := range plans {
-		if p.Conflict != nil || p.AlreadyWired || !p.WiringKnown || w.driver == nil {
+		if p.Conflict != nil || p.AlreadyWired || !p.WiringKnown {
 			continue
 		}
 		kind, ok := registry.Get(p.Required.Kind)
 		if !ok {
 			continue
+		}
+		if w.driver == nil {
+			// A kind that refused is left to wireOne, which reports every
+			// channel this pass did not prepare.
+			if ready, err := w.needsNobody(ctx, kind, p); err != nil || !ready {
+				continue
+			}
 		}
 		w.announce(p)
 		var credentialPreflight *install.ChannelCredentialPreflight
@@ -547,9 +559,7 @@ func (w channelWiring) prepareDeclaredChannels(
 			credentialPreflight = &preflight
 			credentialPreflights = append(credentialPreflights, preflight)
 		}
-		run, _, err := channelwizard.PrepareRun(ctx, kind.Wizard(), channelkinds.WizardInput{
-			Namespace: w.kube.Namespace, Seeded: p.Seeded, WorkingDir: ".", OperatorShell: true,
-		}, p.Required.Kind, tui.NewState(), p.Required.Role, channelWizardSeeds(p), map[string]bool{
+		run, _, err := channelwizard.PrepareRun(ctx, kind.Wizard(), w.wizardInput(p), p.Required.Kind, tui.NewState(), p.Required.Role, channelWizardSeeds(p), map[string]bool{
 			wizardkeys.KeyExternalBaseURL: endpoint.NeedsReadyURL(),
 		}, w.runOptions(p))
 		if err != nil {
@@ -953,7 +963,9 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 		return o
 	}
 
-	// NOBODY IS AT STDIN: skip, say so, and exit 0 (spec §2.2). A scripted
+	// NOBODY IS AT STDIN AND THE KIND STILL HAS SOMETHING TO ASK: skip, say
+	// so, and exit 0 (spec §2.2). A channel the bundle itself answers in full
+	// has nothing to ask, so needsNobody lets it through. A scripted
 	// install cannot host a browser handoff or answer a bot token, so failing
 	// would fail every unattended install of every channel-declaring bundle —
 	// a red CI job whose only remedy is to stop declaring channels. The
@@ -990,14 +1002,21 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 	// hint to the KIND, and the kinds that do not read it behave as above.
 	// Deciding before the flow starts is what makes both unreachable, and
 	// leaves this command's own sentence as the only thing the operator reads.
-	// See drive and runOptions.
+	// See needsNobody, drive and runOptions.
 	//
 	// LAST OF THE GUARDS, deliberately. Everything above is a verdict a prompt
 	// could not have changed: a name held by somebody else's Channel, a wiring
 	// question the planner could not answer, a kind this build does not link.
 	// Ordering this first would relabel all three as "skipped" and exit 0 on
 	// them, which is the failure mode this whole distinction exists to avoid.
-	if w.driver == nil {
+	ready := w.driver != nil || w.prepared[p.Required.Name] != nil
+	if !ready {
+		var err error
+		if ready, err = w.needsNobody(ctx, kind, p); err != nil {
+			o.warnings = append(o.warnings, fmt.Sprintf("the %s setup flow could not be inspected: %v", p.Required.Kind, err))
+		}
+	}
+	if !ready {
 		o.status = channelSkipped
 		o.reason = errors.New("this install cannot prompt — nobody is at this terminal to answer this channel's setup questions — so it was not created")
 		o.remedy = "run it where you can answer: " + w.finishCommand(p)
@@ -1015,6 +1034,62 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 	}
 	o.status = channelWired
 	return o
+}
+
+// needsNobody reports whether a channel's setup flow asks nothing this install
+// has not already answered: every question is seeded from the bundle or the
+// cluster, and there is no browser step. Such a channel is wired on an
+// unattended install exactly as on an attended one.
+//
+// It is asked of the kind rather than listed here, so a kind whose flow grows a
+// question goes back to being skipped without this command changing. SEEDED is
+// the test, never Question.Default: a default is an answer nobody gave, and
+// accepting one is how an unattended install would wire a schedule no one chose.
+func (w channelWiring) needsNobody(ctx context.Context, kind channelkinds.Kind, p channelplan.ChannelPlan) (bool, error) {
+	wiz := kind.Wizard()
+	in := w.wizardInput(p)
+	in.Role = p.Required.Role
+	questions, err := wiz.Inputs(ctx, in)
+	if err != nil {
+		return false, err
+	}
+	for _, q := range questions {
+		if _, seeded := p.Seeded[q.Name]; !seeded {
+			return false, nil
+		}
+	}
+	handoff, err := wiz.Handoff(ctx, in)
+	if err != nil {
+		return false, err
+	}
+	return handoff == nil, nil
+}
+
+// wizardInput is what a plan's wizard is told, whether this pass is asking if
+// the flow needs anybody (needsNobody) or running it (prepare, drive).
+//
+// One builder, because a kind shapes its question set around these fields. A
+// check that described a different run than the one it approves would let that
+// run ask a question nobody is there to answer.
+//
+// The cluster client is not here: drive alone passes one, so the other two stay
+// offline. The role is set by whoever runs the flow.
+func (w channelWiring) wizardInput(p channelplan.ChannelPlan) channelkinds.WizardInput {
+	return channelkinds.WizardInput{
+		Namespace: w.kube.Namespace,
+		// The SAME map the driver consults to decide which questions to drop,
+		// so a kind that shapes its question set around what is already
+		// answered sees exactly what the run will see.
+		Seeded: p.Seeded,
+		// No driver is the one fact that makes a run unattended here.
+		NonInteractive: w.driver == nil,
+		// "." and not os.Getwd(): a kind that writes beside the run wants the
+		// operator's current directory, whatever it is.
+		WorkingDir: ".",
+		// This command IS the operator's shell — the process they typed it
+		// into, on their machine, with their PATH and their terminal.
+		OperatorShell: true,
+	}
 }
 
 // drive runs one kind's flow and lands what it produced.
@@ -1041,25 +1116,8 @@ func (w channelWiring) drive(ctx context.Context, kind channelkinds.Kind, o *cha
 		wizardrun.NormalizeOutputIdentity(&wizOut, w.kube.Namespace, prepared.channelName, prepared.credentialName, prepared.agentClass)
 	} else {
 		w.announce(p)
-		wizIn := channelkinds.WizardInput{
-			K8s:       w.kube.Controller,
-			Namespace: w.kube.Namespace,
-			// The SAME map the driver consults to decide which questions to drop,
-			// so a kind that shapes its question set around what is already
-			// answered sees exactly what the run will see.
-			Seeded: p.Seeded,
-			// NonInteractive is deliberately left false, and it stays false even
-			// though this command HAS an unattended mode: wireOne skips before it
-			// gets here, so a run that reaches this line always has a driver
-			// somebody is at.
-			//
-			// "." and not os.Getwd(): a kind that writes beside the run wants the
-			// operator's current directory, whatever it is.
-			WorkingDir: ".",
-			// This command IS the operator's shell — the process they typed it
-			// into, on their machine, with their PATH and their terminal.
-			OperatorShell: true,
-		}
+		wizIn := w.wizardInput(p)
+		wizIn.K8s = w.kube.Controller
 
 		// The declared role travels with the run rather than being stamped onto
 		// its output here: wizardrun.Finish is where both this client and admind
@@ -1144,14 +1202,14 @@ func channelWizardSeeds(p channelplan.ChannelPlan) channelwizard.Seeded {
 // `--name` and `--non-interactive`. Two of those this command does not
 // register; the third, `--name`, it does — meaning something else entirely,
 // and refused outright for a channel-declaring bundle. An unattended install
-// does not reach here at all:
-// wireOne records the channel as skipped and returns, so the mode is
-// unreachable rather than merely unused, and the operator reads this command's
-// own sentence instead of advice for a command they are not running.
+// reaches here only for a channel with nothing left to ask (needsNobody), which
+// presents no screen for the mode to refuse; every other channel is recorded as
+// skipped, and the operator reads this command's own sentence instead of advice
+// for a command they are not running.
 //
 // TITLE AND INLINE ARE STILL NOT SET, and setting them would change nothing:
-// tui.Options reads both only when Driver is nil, and it never is here. That
-// is precisely why this pass looked like a different program — a run presented
+// tui.Options reads both only when Driver is nil, and then no screen is drawn.
+// That is precisely why this pass looked like a different program — a run presented
 // over somebody else's driver inherits somebody else's chrome, and the chrome
 // this one inherited was the bundle questions' (title `oap · agent install`,
 // no rail at all), redrawn from scratch around every screen batch.

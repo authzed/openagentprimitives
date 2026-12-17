@@ -23,32 +23,30 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/platform/workspacekinds/git"
 )
 
-// TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded — a
-// succeeded refresh Job is the only record of that refresh until
-// status.lastRefreshedAt is persisted. The reconcile that observes it can lose
-// its status write to a resourceVersion conflict (it may have read the source
-// from a cache that trailed its own previous write), and it used to delete the
-// Job before attempting that write: the retry then found a stale
-// lastRefreshedAt and no Job, and started the refresh over. The Job must
-// survive the failed write, and the retry must record the refresh it already
-// ran rather than run another.
-func TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded(t *testing.T) {
+// refreshFixture builds what every refresh test starts from: a scheme with the
+// kinds the reconciler reads, a WorkspaceSource with a 1m base.refresh that
+// last refreshed at lastRefreshedAt and is Ready=True with readyReason, its
+// base PVC, and a succeeded materialize Job for the current generation — so
+// the reconcile goes straight to the refresh phase. The returned objects are
+// the WorkspaceSource, the PVC and the materialize Job, ready to seed a fake
+// client; anything a test varies (a refresh Job, interceptors) stays in the
+// test.
+func refreshFixture(t *testing.T, lastRefreshedAt metav1.Time, readyReason string) (*runtime.Scheme, *spiceboxv1alpha1.WorkspaceSource, []client.Object) {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
 	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
 
-	aged := metav1.NewTime(time.Now().Add(-2 * time.Minute).Truncate(time.Second))
 	ws := &spiceboxv1alpha1.WorkspaceSource{
 		ObjectMeta: metav1.ObjectMeta{Name: "demo-source", Namespace: "default", Generation: 1},
 		Spec: spiceboxv1alpha1.WorkspaceSourceSpec{
 			Source: spiceboxv1alpha1.WorkspaceSourceRef{Kind: "git", Locator: "https://example.com/o/r.git", Ref: "main"},
 			Base:   spiceboxv1alpha1.WorkspaceBase{Refresh: "1m"},
 		},
-		Status: spiceboxv1alpha1.WorkspaceSourceStatus{LastRefreshedAt: &aged},
+		Status: spiceboxv1alpha1.WorkspaceSourceStatus{LastRefreshedAt: &lastRefreshedAt},
 	}
-	conditions.SetTrue(ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady,
-		spiceboxv1alpha1.ReasonWorkspaceSourceRefreshing)
+	conditions.SetTrue(ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady, readyReason)
 	basePVC := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: BaseClaimName(ws), Namespace: "default"},
 	}
@@ -60,6 +58,21 @@ func TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded(t *testin
 		},
 		Status: batchv1.JobStatus{Succeeded: 1},
 	}
+	return scheme, ws, []client.Object{ws, basePVC, matJob}
+}
+
+// TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded — a
+// succeeded refresh Job is the only record of that refresh until
+// status.lastRefreshedAt is persisted. The reconcile that observes it can lose
+// its status write to a resourceVersion conflict (it may have read the source
+// from a cache that trailed its own previous write), and it used to delete the
+// Job before attempting that write: the retry then found a stale
+// lastRefreshedAt and no Job, and started the refresh over. The Job must
+// survive the failed write, and the retry must record the refresh it already
+// ran rather than run another.
+func TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded(t *testing.T) {
+	aged := metav1.NewTime(time.Now().Add(-2 * time.Minute).Truncate(time.Second))
+	scheme, ws, objs := refreshFixture(t, aged, spiceboxv1alpha1.ReasonWorkspaceSourceRefreshing)
 	refreshJob := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: RefreshJobName(ws), Namespace: "default"},
 		Status:     batchv1.JobStatus{Succeeded: 1},
@@ -67,7 +80,7 @@ func TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded(t *testin
 
 	failNextStatusWrite := true
 	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(ws, basePVC, matJob, refreshJob).
+		WithObjects(append(objs, refreshJob)...).
 		WithStatusSubresource(&spiceboxv1alpha1.WorkspaceSource{}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
@@ -126,33 +139,8 @@ func TestRefreshSucceeded_StatusWriteConflict_KeepsTheJobUntilRecorded(t *testin
 // whole interval stale with status saying otherwise. The leftover must be
 // cleared and a real refresh Job started in its place.
 func TestRefreshSucceeded_CleanupDeleteFails_LeftoverJobIsNotCountedAgain(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, batchv1.AddToScheme(scheme))
-	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
-
 	firstDue := metav1.NewTime(time.Now().Add(-10 * time.Minute).Truncate(time.Second))
-	ws := &spiceboxv1alpha1.WorkspaceSource{
-		ObjectMeta: metav1.ObjectMeta{Name: "demo-source", Namespace: "default", Generation: 1},
-		Spec: spiceboxv1alpha1.WorkspaceSourceSpec{
-			Source: spiceboxv1alpha1.WorkspaceSourceRef{Kind: "git", Locator: "https://example.com/o/r.git", Ref: "main"},
-			Base:   spiceboxv1alpha1.WorkspaceBase{Refresh: "1m"},
-		},
-		Status: spiceboxv1alpha1.WorkspaceSourceStatus{LastRefreshedAt: &firstDue},
-	}
-	conditions.SetTrue(ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady,
-		spiceboxv1alpha1.ReasonWorkspaceSourceRefreshing)
-	basePVC := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: BaseClaimName(ws), Namespace: "default"},
-	}
-	matJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      MaterializeJobName(ws),
-			Namespace: "default",
-			Labels:    map[string]string{BaseGenerationLabel: generationString(ws.Generation)},
-		},
-		Status: batchv1.JobStatus{Succeeded: 1},
-	}
+	scheme, ws, objs := refreshFixture(t, firstDue, spiceboxv1alpha1.ReasonWorkspaceSourceRefreshing)
 	// The refresh Job the controller itself would have created for the first
 	// due refresh, already finished.
 	refreshJob := BuildRefreshJob(ws, BaseClaimName(ws), "", "busybox:1.36", nil)
@@ -160,7 +148,7 @@ func TestRefreshSucceeded_CleanupDeleteFails_LeftoverJobIsNotCountedAgain(t *tes
 
 	deleteFails := true
 	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(ws, basePVC, matJob, refreshJob).
+		WithObjects(append(objs, refreshJob)...).
 		WithStatusSubresource(&spiceboxv1alpha1.WorkspaceSource{}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -225,36 +213,11 @@ func TestRefreshSucceeded_CleanupDeleteFails_LeftoverJobIsNotCountedAgain(t *tes
 // has yet to start. Starting one would pull a second time for a refresh
 // already done. The live copy says otherwise, and it is the one that counts.
 func TestRefreshDue_StaleCachedSource_DoesNotStartASecondRefresh(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, batchv1.AddToScheme(scheme))
-	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
-
 	// What the apiserver holds: the refresh was just recorded.
 	recorded := metav1.NewTime(time.Now().Truncate(time.Second))
-	ws := &spiceboxv1alpha1.WorkspaceSource{
-		ObjectMeta: metav1.ObjectMeta{Name: "demo-source", Namespace: "default", Generation: 1},
-		Spec: spiceboxv1alpha1.WorkspaceSourceSpec{
-			Source: spiceboxv1alpha1.WorkspaceSourceRef{Kind: "git", Locator: "https://example.com/o/r.git", Ref: "main"},
-			Base:   spiceboxv1alpha1.WorkspaceBase{Refresh: "1m"},
-		},
-		Status: spiceboxv1alpha1.WorkspaceSourceStatus{LastRefreshedAt: &recorded},
-	}
-	conditions.SetTrue(ws, &ws.Status.Conditions, spiceboxv1alpha1.WorkspaceSourceConditionReady,
-		spiceboxv1alpha1.ReasonWorkspaceSourceMaterialized)
-	basePVC := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: BaseClaimName(ws), Namespace: "default"},
-	}
-	matJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      MaterializeJobName(ws),
-			Namespace: "default",
-			Labels:    map[string]string{BaseGenerationLabel: generationString(ws.Generation)},
-		},
-		Status: batchv1.JobStatus{Succeeded: 1},
-	}
+	scheme, ws, objs := refreshFixture(t, recorded, spiceboxv1alpha1.ReasonWorkspaceSourceMaterialized)
 	live := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(ws, basePVC, matJob). // no refresh Job: it was already deleted
+		WithObjects(objs...). // no refresh Job: it was already deleted
 		WithStatusSubresource(&spiceboxv1alpha1.WorkspaceSource{}).
 		Build()
 

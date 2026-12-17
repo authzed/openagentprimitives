@@ -414,9 +414,11 @@ func operatorComponent() component {
 		// The PublicEndpoint reconciler owns the CR's status and finalizer; the
 		// channel reconciler watches it, because the public address moving is
 		// what makes a registered webhook URL stale.
-		"publicendpoints":     {"get", "list", "watch", "update", "patch"},
-		"toolcalls":           {"get", "list", "watch", "create", "update", "patch", "delete"},
-		"artifactrenders":     {"get", "list", "watch", "create", "update", "patch"},
+		"publicendpoints": {"get", "list", "watch", "update", "patch"},
+		"toolcalls":       {"get", "list", "watch", "create", "update", "patch", "delete"},
+		// delete: the ArtifactRender reconciler removes the render of a widget
+		// its session has since replaced.
+		"artifactrenders":     {"get", "list", "watch", "create", "update", "patch", "delete"},
 		"agentsessiongrants":  {"get", "list", "watch", "create", "update"},          // minimized: patch;delete dropped
 		"skills":              {"get", "list", "watch", "create", "update", "patch"}, // delete → allow (documented)
 		"clusterskills":       {"get", "list", "watch", "create", "update", "patch"}, // delete → allow (documented)

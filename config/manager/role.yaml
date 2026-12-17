@@ -157,6 +157,7 @@ rules:
   - agentidentities
   - agentsessions
   - agentuis
+  - artifactrenders
   - channels
   - clusterskills
   - mcpservers
@@ -200,17 +201,6 @@ rules:
   verbs:
   - get
   - list
-  - watch
-- apiGroups:
-  - agentprimitives.authzed.com
-  resources:
-  - artifactrenders
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - agentprimitives.authzed.com
