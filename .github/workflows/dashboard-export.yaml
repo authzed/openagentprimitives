@@ -1,0 +1,38 @@
+name: Dashboard export plugin
+
+# Runs apart from ci.yaml so it starts only when the plugin changes. The tests
+# need Node alone: BigQuery and the MCP servers are faked.
+on:
+  push:
+    branches: [main]
+    paths:
+      - examples/dashboard-export/**
+      - .github/workflows/dashboard-export.yaml
+  pull_request:
+    paths:
+      - examples/dashboard-export/**
+      - .github/workflows/dashboard-export.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: examples/dashboard-export/skills/dashboard-to-oap
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          # The version in template/server/Dockerfile.
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+        working-directory: examples/dashboard-export/skills/dashboard-to-oap/template/server
+      - run: node --test test/*.test.mjs

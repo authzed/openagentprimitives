@@ -52,17 +52,20 @@ re-prompt the user to re-link it via the "Connect your accounts" flow.
 // The spec edit is a typed get-modify-update: the client's Update carries the
 // read resourceVersion, so a concurrent change conflicts rather than being
 // silently overwritten. A conflict is retried from a fresh read, with the
-// credential looked up by name again — so the edit is always made against the
-// list as it now stands, never replayed from the stale one. Without the retry
-// the command failed whenever a status write landed between its read and its
-// update, and status on a UserIdentity is written routinely by its controller
-// (each scheduled token refresh records its outcome there). If
-// the credential is gone by the time of the re-read, that is reported the same
-// way as if it had never been there. The spec is
-// updated before the Secret is deleted so a mid-operation failure leaves an
-// orphan Secret (harmless, GC-able) rather than a credential pointing at a
-// now-missing Secret. It refuses with a non-zero exit when the credential is
-// not present, rather than silently no-oping.
+// credential looked up by name again, so the edit is always made against the
+// list as it now stands and never replayed from the stale one.
+//
+// The retry is needed because status on a UserIdentity is written routinely by
+// its controller (each scheduled token refresh records its outcome there), and
+// any such write between this command's read and its update bumps the
+// resourceVersion. Without the retry the command failed whenever one landed.
+//
+// A credential that is gone by the time of the re-read is reported the same
+// way as one that was never there: a non-zero exit, never a silent no-op.
+//
+// The spec is updated before the Secret is deleted, so a failure between the
+// two leaves an orphan Secret (harmless, GC-able) rather than a credential
+// pointing at a Secret that no longer exists.
 func runUserIdentityDeleteToken(ctx context.Context, out io.Writer, c client.Client,
 	uiName, credName string) error {
 

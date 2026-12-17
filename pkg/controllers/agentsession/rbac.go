@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
 )
 
 // agentSessionSecretMemoryToken is the per-session Secret key holding the
@@ -78,15 +79,16 @@ const agentSessionSecretLLMAPIKey = "llm-api-key"
 // ensures the key on the live Secret directly).
 // mcpAgentIdentityName and mcpSecretNames pin the MCP-session credential
 // access. When the AgentClass references MCPServers, the runner resolves
-// MCP auth from the class's single AgentIdentity (mcpAgentIdentityName)
+// MCP auth from the session-level AgentIdentity (mcpAgentIdentityName)
 // whose credentials each carry a Secret name (mcpSecretNames, already
 // deduplicated + sorted by the controller). The MCP branch pins the
 // agentidentities `get` rule to that one identity name and the secrets
 // `get` rule to that name slice. Empty mcpAgentIdentityName → no
 // agentidentities MCP rule; empty mcpSecretNames → no secrets MCP rule.
-// A ToolBundle that names its own AgentIdentity adds that name to the same
+// The identity each ToolBundle resolves from adds its name to the same
 // agentidentities rule (see runnerAgentIdentityNames); it is derived from ac
-// here, like the mcpservers and sidecartoolboxes pins, and adds no Secret.
+// and s here, like the mcpservers and sidecartoolboxes pins, and adds no
+// Secret.
 func BuildRunnerRBAC(
 	s *spiceboxv1alpha1.AgentSession,
 	ac *spiceboxv1alpha1.AgentClass,
@@ -327,7 +329,8 @@ func BuildRunnerRBAC(
 	// for gh). BOTH are resolved runner-side: the runner reads the named
 	// AgentIdentity and its credential-backed Secrets, so the runner SA needs
 	// `get` on exactly those. Pinned by name: the controller resolves the
-	// class's AgentIdentity (mcpAgentIdentityName) and walks its credentials to
+	// session-level AgentIdentity (mcpAgentIdentityName, from
+	// AgentClassSpec.RunnerAgentIdentity) and walks its credentials to
 	// collect the deduplicated, sorted Secret names (mcpSecretNames) at
 	// RBAC-build time — and only populates them when the class actually
 	// references a tool that needs them (see controller.go). An empty identity
@@ -335,9 +338,9 @@ func BuildRunnerRBAC(
 	// secrets rule (an AgentIdentity with only non-secret-backed credentials,
 	// or no AgentIdentity at all).
 	//
-	// A ToolBundle may name its OWN AgentIdentity, overriding the class's for
-	// that bundle, and the runner reads whichever one applies. Those names join
-	// the same rule. They add nothing to the secrets rule: a sandbox tool's
+	// A ToolBundle may name its OWN AgentIdentity, overriding the session's
+	// and the class's for that bundle, and the runner reads whichever one
+	// applies. Those names join the same rule. They add nothing to the secrets rule: a sandbox tool's
 	// credential value is resolved by the operator when the ToolCall is
 	// dispatched, so the runner reads the bundle identity's object and never
 	// its Secrets.
@@ -366,9 +369,13 @@ func BuildRunnerRBAC(
 		// webhook closes this gap for runner-created Jobs by matching the
 		// operator-derived session template; it must remain fail-closed.
 		//
-		// The two names are computed the same way the runner computes them
-		// (pkg/agent/tool/meta/workspace_tools.go: "ws-"+op+"-"+session), so
-		// pinning costs nothing.
+		// The two names come from the same functions the runner names its Jobs
+		// with (workspace.SyncJobName / ApplyJobName), so pinning costs nothing.
+		//
+		// A session named before the name limit was lowered has no reconcile
+		// Job name (the functions refuse it, and the runner's tools fail with
+		// that reason). It then gets NO get/delete rule: a rule with an empty
+		// resourceNames would match every Job in the namespace.
 		//
 		// SPLIT, because resourceNames cannot authorize every verb and a single
 		// pinned rule silently REFUSED the ones it cannot.
@@ -388,13 +395,21 @@ func BuildRunnerRBAC(
 		// CREATE remains unpinned because Kubernetes cannot authorize it with
 		// resourceNames. The workspacejob webhook validates the name, owner,
 		// image, ServiceAccount, volumes and commands at admission instead.
-		role.Rules = append(role.Rules,
-			rbacv1.PolicyRule{
+		var jobNames []string
+		for _, name := range []func(string) (string, error){workspace.SyncJobName, workspace.ApplyJobName} {
+			if job, err := name(s.Name); err == nil {
+				jobNames = append(jobNames, job)
+			}
+		}
+		if len(jobNames) > 0 {
+			role.Rules = append(role.Rules, rbacv1.PolicyRule{
 				APIGroups:     []string{"batch"},
 				Resources:     []string{"jobs"},
-				ResourceNames: []string{"ws-sync-" + s.Name, "ws-apply-" + s.Name},
+				ResourceNames: jobNames,
 				Verbs:         []string{"get", "delete"},
-			},
+			})
+		}
+		role.Rules = append(role.Rules,
 			rbacv1.PolicyRule{
 				APIGroups: []string{"batch"},
 				Resources: []string{"jobs"},
@@ -544,27 +559,33 @@ func dedupeNonEmpty(in []string) []string {
 }
 
 // runnerAgentIdentityNames returns the AgentIdentity names the per-session Role
-// lets this session's runner `get`: classIdentityName (the class-level
-// identity, already resolved by the controller and empty when the runner does
-// not read it) plus every identity a ToolBundle names for itself. Each name
-// once, sorted, so the applied Role is byte-identical across reconciles.
+// lets this session's runner `get`, each once, sorted, so the applied Role is
+// byte-identical across reconciles:
 //
-// The bundle names are a pure function of the class spec and the session's
+//   - classIdentityName, the session-level identity the controller resolved
+//     through AgentClassSpec.RunnerAgentIdentity: the session's own
+//     spec.agentIdentity, else the class's, and EMPTY when the runner does
+//     not read one — no tool resolves credentials runner-side, or the session
+//     runs under userPassthrough, where the runner reads its
+//     SessionUserIdentity instead.
+//   - every identity a ToolBundle resolves from
+//     (AgentClassSpec.RunnerBundleAgentIdentities: the bundle's own, else the
+//     session's, else the class's), likewise none under userPassthrough,
+//     where runner.BundleRuntimeIdentity never consults an AgentIdentity.
+//
+// Both halves come from the same rule the runner's reads do, so the grant
+// cannot name a different identity than the read. The bundle names are a
+// pure function of the class spec, the session spec and the session's
 // resolved identity mode — no lookup, so the grant can never lag an identity
-// that is created late, and a re-apply after the class or the mode changes
-// both adds and withdraws names.
-//
-// They are granted only while the session runs as the agent. Under
-// userPassthrough every bundle draws on the session's SessionUserIdentity and
-// runner.BundleRuntimeIdentity never consults a bundle's AgentIdentity, so
-// there is no read to authorize.
+// that is created late, and a re-apply after the class, the session or the
+// mode changes both adds and withdraws names.
 func runnerAgentIdentityNames(s *spiceboxv1alpha1.AgentSession, ac *spiceboxv1alpha1.AgentClass, classIdentityName string) []string {
 	var names []string
 	if classIdentityName != "" {
 		names = append(names, classIdentityName)
 	}
-	if ac != nil && ResolveEffectiveIdentityMode(s, ac) != spiceboxv1alpha1.IdentityModeUserPassthrough {
-		names = append(names, ac.Spec.BundleAgentIdentityOverrides()...)
+	if ac != nil {
+		names = append(names, ac.Spec.RunnerBundleAgentIdentities(s, ResolveEffectiveIdentityMode(s, ac))...)
 	}
 	slices.Sort(names)
 	return slices.Compact(names)

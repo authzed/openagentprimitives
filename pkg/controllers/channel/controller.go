@@ -399,10 +399,20 @@ func (r *Reconciler) validate(ctx context.Context, ch *spiceboxv1alpha1.Channel)
 			if !hasExplicit && !hasOwnerless {
 				derived := r.derivedOwnerGroupRef(ctx, ch, &class)
 				if derived == "" {
+					if msg := r.outputNamesNoOwner(ctx, ch, &class); msg != "" {
+						return spiceboxv1alpha1.ReasonChannelSpecInvalid, msg, false, class.UID
+					}
 					return spiceboxv1alpha1.ReasonChannelSpecInvalid,
 						"ownerless input requires spec.owner.explicit or spec.owner.ownerless (permission / fromOutputChannel)", false, class.UID
 				}
 				ch.Status.DerivedSessionOwner = derived
+			}
+			// Declared, but unanswerable: the operator would find no owner for
+			// any session this Channel starts.
+			if !hasExplicit && hasOwnerless && pol.Ownerless.Permission == "" {
+				if msg := r.outputNamesNoOwner(ctx, ch, &class); msg != "" {
+					return spiceboxv1alpha1.ReasonChannelSpecInvalid, msg, false, class.UID
+				}
 			}
 		}
 		if ceil := class.Spec.GetOwnerCeiling(); ceil != nil && pol != nil {
@@ -487,6 +497,29 @@ func (r *Reconciler) derivedOwnerGroupRef(ctx context.Context, ch *spiceboxv1alp
 	return registry.OwnerGroupRefForChannel(outCh)
 }
 
+// outputNamesNoOwner explains why a role=input Channel's sessions cannot be owned
+// by the membership of its output Channel, or returns "" when that is not the
+// obstacle. It fires only for an output kind that has no membership at all (the
+// browser session view): there, the generic refusal would send the author to
+// fromOutputChannel, which can never resolve. An output that does not resolve is
+// left to the refusals that already name it.
+func (r *Reconciler) outputNamesNoOwner(ctx context.Context, ch *spiceboxv1alpha1.Channel, class *spiceboxv1alpha1.AgentClass) string {
+	if ch.Spec.Role != spiceboxv1alpha1.ChannelRoleInput || !spiceboxv1alpha1.OwnerMayComeFromOutputChannel(class.Spec.GetOwnerCeiling()) {
+		return ""
+	}
+	outCh, err := outputbind.Resolve(ctx, r.Client, ch.Namespace, ch.Spec.AgentClass)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("output Channel does not resolve; leaving the refusal to the output-binding check",
+			"channel", ch.Namespace+"/"+ch.Name, "agentClass", ch.Spec.AgentClass, "err", err.Error())
+		return ""
+	}
+	if registry.NamesOwnerGroup(outCh.Spec.Kind) {
+		return ""
+	}
+	return fmt.Sprintf("output Channel %q is kind %q, which has no membership to own this Channel's sessions: set spec.owner.explicit (or spec.owner.ownerless.permission)",
+		outCh.Name, outCh.Spec.Kind)
+}
+
 // reconcileInfoLeakageCondition sets ChannelConditionInformationLeakageReady
 // on the Channel based on whether this Channel's kind satisfies the capability
 // level required by the bound AgentClass's informationLeakage policy.
@@ -533,6 +566,9 @@ func (r *Reconciler) reconcileInfoLeakageCondition(ctx context.Context, ch *spic
 
 		var blockReason, blockMsg string
 		switch {
+		case cap == channelkinds.CapabilitySingleUser && ch.Spec.Role == spiceboxv1alpha1.ChannelRoleOutput && class.Status.UserlessInput:
+			blockReason = spiceboxv1alpha1.ReasonUserlessAudienceUnresolvable
+			blockMsg = fmt.Sprintf("channel %q is single-user, so its audience is whoever started the session, but AgentClass %q has an input no human starts: informationLeakage.mode=enforcing would deny every reply of such a session", ch.Name, class.Name)
 		case cap == channelkinds.CapabilityUnsupported && onUnsup == "blockBinding":
 			blockReason = spiceboxv1alpha1.ReasonChannelKindLacksAudienceResolver
 			blockMsg = fmt.Sprintf("channel %q kind %q has no AudienceResolver; required by informationLeakage.mode=enforcing", ch.Name, ch.Spec.Kind)

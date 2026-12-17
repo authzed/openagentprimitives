@@ -368,6 +368,7 @@ func NewHandler(mem memory.Memory, reg *tokens.Registry, opts ...HandlerOption) 
 		// lookup, so no k8sClient dependency) — the write counterpart to the
 		// read-only /artifact/... routes above.
 		mux.HandleFunc("/inbound-asset/", h.serveInboundAsset)
+		mux.HandleFunc("/render-input/", h.serveRenderInput)
 	}
 	return mux
 }
@@ -379,6 +380,8 @@ type handler struct {
 	// Optional, set by WithArtifact: enables /artifact/{ns}/{sess}/{render}/output.
 	k8sClient     client.Client
 	artifactStore artifactstore.Store
+	// renderUploads counts each session's /render-input uploads in progress.
+	renderUploads uploadCounter
 
 	deleter     EntryDeleter
 	reindexer   EntryReindexer

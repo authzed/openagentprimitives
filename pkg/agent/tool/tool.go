@@ -261,6 +261,9 @@ type UIResourceSpec struct {
 	Origin string
 	// Tool is the LLM-facing name of the tool that returned the resource.
 	Tool string
+	// LeadPage is mcpUiWidgets.leadPage from the server's CR. Unlike Meta, it is
+	// the operator's choice and not the server's.
+	LeadPage bool
 }
 
 // AgentResult mirrors v1alpha1.AgentResult but is import-cycle-safe.

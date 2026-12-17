@@ -39,12 +39,12 @@ type artifactRow struct {
 
 // ownerSession returns "ns/name" of the ArtifactRender's owning AgentSession,
 // resolved from the controller owner reference the runner stamps at create
-// time (artifact_prepare / artifact_offer_view). "" when no such owner exists.
+// time (artifact_prepare / artifact_offer_view). "" when the render does not
+// carry exactly one AgentSession owner (v1alpha1.SoleAgentSessionOwner): a
+// render naming two sessions is shown as belonging to neither.
 func ownerSession(ar *spiceboxv1alpha1.ArtifactRender) string {
-	for _, o := range ar.OwnerReferences {
-		if o.Kind == "AgentSession" {
-			return ar.Namespace + "/" + o.Name
-		}
+	if o, ok := spiceboxv1alpha1.SoleAgentSessionOwner(ar.OwnerReferences); ok {
+		return ar.Namespace + "/" + o.Name
 	}
 	return ""
 }

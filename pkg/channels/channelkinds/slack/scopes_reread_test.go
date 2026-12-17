@@ -92,8 +92,9 @@ func newRereadListener(t *testing.T, ch *spiceboxv1alpha1.Channel, header string
 // hand it to RefreshScopes. Any re-read a tick schedules is over before the
 // next tick runs, as it is in production where 5s separate them; without
 // that, how many ticks found a re-read still in flight — and so how many
-// attempts a span of ticks makes — would be up to the scheduler. Only call it
-// inside inRereadBubble.
+// attempts a span of ticks makes — would be up to the scheduler. It therefore
+// returns settled, and a caller needs no settleReread of its own after it. Only
+// call it inside inRereadBubble.
 func tickFor(t *testing.T, l *slackListener, clock *testClock, span time.Duration) {
 	t.Helper()
 	for elapsed := time.Duration(0); elapsed < span; elapsed += 5 * time.Second {
@@ -150,7 +151,6 @@ func TestScopesValidClearsAfterTheScopeIsGrantedOnTheSlackSide(t *testing.T) {
 
 		// Ticks pass. No restart of channelsd, no edit to anything in-cluster.
 		tickFor(t, l, clock, scopeHeaderRecheckMissing)
-		settleReread(t)
 		header, _ := l.grantedScopes()
 		require.Contains(t, header, "files:write", "the re-read must have cached what Slack now grants")
 		l.RefreshScopes(context.Background(), refreshedChannel(t, l))
@@ -176,7 +176,6 @@ func TestGrantedScopeRereadOnAHealthyChannelIsThrottledButStillHappens(t *testin
 		require.Equal(t, metav1.ConditionTrue, scopesValidStatus(t, l), "precondition: every required scope is granted")
 
 		tickFor(t, l, clock, scopeHeaderRecheckMissing)
-		settleReread(t)
 		assert.Equal(t, 0, api.callCount(),
 			"a Channel whose scopes are fine must not re-read auth.test on the fast interval, let alone every tick")
 
@@ -245,10 +244,8 @@ func TestGrantedScopeRereadBacksOffWhileSlackIsFailing(t *testing.T) {
 		// second falls due is the last one, and it would be skipped, correctly,
 		// if the first were still in flight.
 		tickFor(t, l, clock, scopeHeaderRecheckMissing)
-		settleReread(t)
 		require.Equal(t, 1, api.callCount(), "one attempt is due in the first interval")
 		tickFor(t, l, clock, scopeHeaderRecheckMissing)
-		settleReread(t)
 
 		assert.Equal(t, 2, api.callCount(),
 			"a failed re-read must count as a check, or a rate-limited Slack is retried on every 5s tick")

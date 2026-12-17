@@ -490,8 +490,24 @@ var memoryHTTPBackoff = []time.Duration{
 	5 * time.Second,
 }
 
-// do performs one request — marshal body, set auth, decode out, map non-2xx to
-// an error — retrying transient failures per memoryHTTPMaxAttempts.
+// UploadRenderInput stores data as the input of the ArtifactRender the caller
+// is about to create, and returns the ref to put in its spec.payloadRef. The
+// operator picks where the bytes go (httpsrv's serveRenderInput).
+func (c *Client) UploadRenderInput(ctx context.Context, namespace, session, render string, data []byte) (string, error) {
+	var out struct {
+		Ref string `json:"ref"`
+	}
+	path := fmt.Sprintf("/render-input/%s/%s/%s", namespace, session, render)
+	if err := c.doBytes(ctx, http.MethodPost, path, "application/octet-stream", data, &out); err != nil {
+		return "", err
+	}
+	if out.Ref == "" {
+		return "", errors.New("httpclient: render input upload returned no ref")
+	}
+	return out.Ref, nil
+}
+
+// do performs one JSON request: marshal body, then doBytes.
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
 	var bodyBytes []byte
 	if body != nil {
@@ -501,6 +517,13 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		}
 		bodyBytes = b
 	}
+	return c.doBytes(ctx, method, path, "application/json", bodyBytes, out)
+}
+
+// doBytes performs one request — set auth, decode out, map non-2xx to an error
+// — retrying transient failures per memoryHTTPMaxAttempts. contentType applies
+// only when bodyBytes is non-nil.
+func (c *Client) doBytes(ctx context.Context, method, path, contentType string, bodyBytes []byte, out any) error {
 	fullURL := c.baseURL + path
 	if c.backend != "" {
 		sep := "?"
@@ -533,7 +556,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		if bodyBytes != nil {
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Type", contentType)
 		}
 
 		resp, err := c.http.Do(req)
