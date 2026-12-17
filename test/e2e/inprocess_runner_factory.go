@@ -295,6 +295,16 @@ type InProcessRunnerFactory struct {
 	// from the per-session Secret agentsession.BrowserTokenSecretName names.
 	BrowserConnect func(rt spiceboxv1alpha1.ResolvedBrowserToolbox) (gateURL, token string)
 
+	// stampedBrowsers holds the browser toolboxes Harness.MarkBrowserReady
+	// declared ready, per session. A bundle's class deliberately does not
+	// reference its BrowserToolbox (envtest has no kubelet to make a browser
+	// pod Ready), and the AgentSession reconciler clears
+	// status.resolvedBrowserToolboxes for a class with no browser refs, so a
+	// status stamp alone would be wiped by the next reconcile. The browser
+	// refresher reads these alongside status.
+	stampedMu       sync.Mutex
+	stampedBrowsers map[types.NamespacedName][]spiceboxv1alpha1.ResolvedBrowserToolbox
+
 	// ExtraTools, when non-empty, are appended to every spawned runner.Loop's
 	// tool set. Test seam for scenarios that need a tool the CRD-driven
 	// synthesis paths can't produce in-process (e.g. a producer tool that
@@ -3396,7 +3406,7 @@ func (f *InProcessRunnerFactory) newBrowserToolRefresher(sessKey types.Namespace
 			return runner.ToolRefreshResult{}, fmt.Errorf("inprocess browser refresh: get AgentSession: %w", err)
 		}
 		var added []tool.Tool
-		for _, rt := range sess.Status.ResolvedBrowserToolboxes {
+		for _, rt := range f.browsersFor(sessKey, sess.Status.ResolvedBrowserToolboxes) {
 			if rt.BrowserPodIP == "" {
 				continue // not Ready yet (operator/MarkBrowserReady hasn't stamped the IP).
 			}
@@ -3412,6 +3422,47 @@ func (f *InProcessRunnerFactory) newBrowserToolRefresher(sessKey types.Namespace
 		}
 		return runner.ToolRefreshResult{Added: added}, nil
 	}
+}
+
+// stampBrowser records rt as ready for the session at key, replacing any
+// earlier entry with the same Ref. See stampedBrowsers.
+func (f *InProcessRunnerFactory) stampBrowser(key types.NamespacedName, rt spiceboxv1alpha1.ResolvedBrowserToolbox) {
+	f.stampedMu.Lock()
+	defer f.stampedMu.Unlock()
+	if f.stampedBrowsers == nil {
+		f.stampedBrowsers = map[types.NamespacedName][]spiceboxv1alpha1.ResolvedBrowserToolbox{}
+	}
+	list := f.stampedBrowsers[key]
+	for i := range list {
+		if list[i].Ref == rt.Ref {
+			list[i] = rt
+			return
+		}
+	}
+	f.stampedBrowsers[key] = append(list, rt)
+}
+
+// browsersFor merges the session's resolved browser toolboxes with the ones
+// stamped for it, a stamped entry winning over a status entry of the same
+// Name.
+func (f *InProcessRunnerFactory) browsersFor(key types.NamespacedName, fromStatus []spiceboxv1alpha1.ResolvedBrowserToolbox) []spiceboxv1alpha1.ResolvedBrowserToolbox {
+	f.stampedMu.Lock()
+	stamped := append([]spiceboxv1alpha1.ResolvedBrowserToolbox(nil), f.stampedBrowsers[key]...)
+	f.stampedMu.Unlock()
+	if len(stamped) == 0 {
+		return fromStatus
+	}
+	out := append([]spiceboxv1alpha1.ResolvedBrowserToolbox(nil), stamped...)
+	seen := map[string]bool{}
+	for _, rt := range stamped {
+		seen[rt.Name] = true
+	}
+	for _, rt := range fromStatus {
+		if !seen[rt.Name] {
+			out = append(out, rt)
+		}
+	}
+	return out
 }
 
 // newSidecarToolRefresher builds the in-process equivalent of

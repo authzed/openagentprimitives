@@ -834,6 +834,9 @@ func (h *Harness) MarkBrowserReady(ns, name, llmName, ref, gateURL, token string
 	}
 	require.NoError(h.t, h.K8s.Status().Patch(ctx, &sess, client.MergeFrom(base)),
 		"MarkBrowserReady: patch status.resolvedBrowserToolboxes for %s/%s", ns, name)
+	// The class does not reference the toolbox, so the reconciler clears the
+	// status entry on its next pass; the runner factory keeps its own record.
+	h.runnerFactory.stampBrowser(client.ObjectKey{Namespace: ns, Name: name}, entry)
 }
 
 // splitHostPort parses a http://host:port URL into its host + numeric port.
