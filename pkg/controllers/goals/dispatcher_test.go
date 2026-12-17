@@ -1,6 +1,7 @@
 package goals
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func groupGoalForDetails() (domain.Goal, domain.Occurrence) {
 	due := time.Date(2026, 12, 17, 20, 1, 0, 0, time.UTC)
 	g := domain.Goal{
 		ID: "goal-1", Title: "Weekly digest", Outcome: "Post a digest of last week's changes.",
-		Execution: &domain.ExecutionConsent{Terms: domain.ExecutionTerms{
+		Execution: &domain.ExecutionConsent{Decision: &domain.ExecutionDecision{Approved: true, Owner: "user:" + base64.RawURLEncoding.EncodeToString([]byte("alice@example.com"))}, Terms: domain.ExecutionTerms{
 			ActionApproval:    "standing_plan",
 			Schedule:          &sessionschedule.Spec{Kind: "weekly", Timezone: "UTC", Weekdays: []int{4}, MaxRuns: 12, RunWindowSeconds: 3600},
 			Bounds:            domain.ExecutionBounds{DurationSeconds: 900, Turns: 40, Tokens: 400000},
@@ -75,7 +76,7 @@ func TestOpeningDetails_DescribeWhyAndUnderWhatTermsARunStarted(t *testing.T) {
 	why := section(t, d, "Why it ran")
 	assert.Equal(t, "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC", why["When"])
 	assert.Contains(t, why["Schedule"], "up to 12 runs")
-	assert.Equal(t, "Approved once by this goal's managers for every run", why["Approval"])
+	assert.Equal(t, "Approved once by alice@example.com for every run", why["Approval"], "the person who approved is named")
 
 	may := section(t, d, "What it may do")
 	assert.Equal(t, "Hand the reading to the researcher (tool:delegate)", may["Research"])
@@ -96,10 +97,10 @@ func TestOpeningDetails_ApprovalWording(t *testing.T) {
 		wantWhen       string
 		wantApproval   string
 	}{
-		{name: "private schedule: you approved every run", approval: "standing_private",
-			wantWhen: "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC", wantApproval: "Approved once by you for every run"},
+		{name: "private schedule: the approver is named", approval: "standing_private",
+			wantWhen: "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC", wantApproval: "Approved once by alice@example.com for every run"},
 		{name: "private watch: started by the watched event", approval: "standing_private", event: true,
-			wantWhen: "An event this goal watches for, Thu 17 Dec 2026, 20:01 UTC", wantApproval: "Approved once by you for every run"},
+			wantWhen: "An event this goal watches for, Thu 17 Dec 2026, 20:01 UTC", wantApproval: "Approved once by alice@example.com for every run"},
 		{name: "no standing approval: each action asks", approval: "",
 			wantWhen: "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC", wantApproval: "Each action asks for approval"},
 	}
@@ -135,4 +136,13 @@ func TestOpeningDetails_StayWithinTheCRDBounds(t *testing.T) {
 			assert.LessOrEqual(t, len([]rune(it.Text)), 1000)
 		}
 	}
+}
+
+// Without a recorded decision there is nobody to name; the line says who the
+// approval belongs to instead of claiming someone approved.
+func TestOpeningDetails_StandingApprovalWithoutADecisionNamesNoOne(t *testing.T) {
+	g, o := groupGoalForDetails()
+	g.Execution.Decision = nil
+	why := section(t, openingDetails(g, o, "team/goal-abc"), "Why it ran")
+	assert.Equal(t, "Approved once by this goal's managers for every run", why["Approval"])
 }

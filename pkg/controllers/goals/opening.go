@@ -11,6 +11,7 @@ import (
 	domain "github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/agent/sessionschedule"
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 )
 
 // The CRD's bounds on spec.openingDetails (agentsession_types.go).
@@ -60,13 +61,19 @@ func openingDetails(g domain.Goal, o domain.Occurrence, session string) *v1.Sess
 			why = append(why, item("Schedule", fmt.Sprintf("%s, up to %d runs", desc, terms.Schedule.MaxRuns)))
 		}
 	}
-	switch terms.ActionApproval {
-	case "standing_plan":
-		why = append(why, item("Approval", "Approved once by this goal's managers for every run"))
-	case "standing_private":
-		why = append(why, item("Approval", "Approved once by you for every run"))
-	default:
+	var approver string
+	if g.Execution != nil && g.Execution.Decision != nil && g.Execution.Decision.Approved {
+		approver = identity.DecodeForDisplay(g.Execution.Decision.Owner)
+	}
+	switch {
+	case terms.ActionApproval != "standing_plan" && terms.ActionApproval != "standing_private":
 		why = append(why, item("Approval", "Each action asks for approval"))
+	case approver != "":
+		why = append(why, item("Approval", "Approved once by "+approver+" for every run"))
+	case terms.ActionApproval == "standing_plan":
+		why = append(why, item("Approval", "Approved once by this goal's managers for every run"))
+	default:
+		why = append(why, item("Approval", "Approved once by you for every run"))
 	}
 
 	var may []v1.SessionOpeningDetailItem

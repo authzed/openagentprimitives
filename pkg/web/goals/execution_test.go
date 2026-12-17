@@ -413,6 +413,7 @@ func productionConsentLaunchAndRevocation(t *testing.T, inPlan, recurring, unatt
 	assert.Nil(t, scheduled.Spec.Parent)
 	require.Equal(t, scheduled.Spec.OutputChannel, scheduled.Spec.InputChannel, "the reviewed private route must enable the runner's conversation tools")
 	require.Equal(t, scheduled.Spec.InputChannel.Kind, scheduled.Labels[v1.LabelChannelKind], "the chat surface must recognize the dispatched conversation")
+	assert.Equal(t, scheduled.Spec.OutputChannel.Name, scheduled.Labels[v1.LabelChannelName], "channelsd's session sweeps (the opening's status edits, failure notices) select on it")
 	require.Equal(t, "Private reminder", scheduled.Spec.OpeningSummary, "the opening is the goal's name; the terms are in the details")
 	require.NotNil(t, scheduled.Spec.OpeningDetails)
 	assert.Contains(t, scheduled.Spec.OpeningDetails.References, v1.SessionOpeningDetailItem{Label: "Run", Text: occurrence.ID})

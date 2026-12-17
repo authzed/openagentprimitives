@@ -390,7 +390,7 @@ func (d *Dispatcher) activate(ctx context.Context, o domain.Occurrence) error {
 	if g.Domain.GroupOwned() {
 		prompt = fmt.Sprintf("This is one bounded execution of group goal %q, run as the agent for the members of this conversation; everything you post here is read by the whole group. This session handles only occurrence %s, due %s: deliver at most one message to the group. Other scheduled occurrences run in separate sessions; do not deliver them here. Required outcome: %q. Required evidence: %s. Only the following approved operations may perform actions: %s. %s Report a concise result with evidence. Before agent_work_complete, call report_goal_result with a stable requestID, status reported_success, blocked, failed or unknown, a summary, and evidence references. This records your account, not verified delivery. Do not claim the durable goal is completed; session success alone is insufficient.", g.Title, o.ID, o.DueAt.UTC().Format(time.RFC3339), g.Outcome, evidence, strings.Join(g.Execution.Terms.AllowedOperations, ", "), approvalInstructions)
 	}
-	sess = v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: o.Domain.Namespace, Name: o.SessionName, Labels: map[string]string{v1.LabelChannelKind: output.Kind}, Annotations: annotations}, Spec: v1.AgentSessionSpec{Class: g.Domain.Class, GoalExecution: ref(o), InputChannel: output.DeepCopy(), OutputChannel: &output,
+	sess = v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: o.Domain.Namespace, Name: o.SessionName, Labels: runLabels(output), Annotations: annotations}, Spec: v1.AgentSessionSpec{Class: g.Domain.Class, GoalExecution: ref(o), InputChannel: output.DeepCopy(), OutputChannel: &output,
 		OpeningSummary: openingSummary(g),
 		OpeningDetails: openingDetails(g, o, o.Domain.Namespace+"/"+o.SessionName),
 		Budget:         &v1.BudgetConfig{MaxDuration: duration, SessionExpiration: duration, MaxTurns: int32(b.Turns), MaxTokens: b.Tokens},
@@ -471,6 +471,20 @@ func (d *Dispatcher) renewIfDue(ctx context.Context, g domain.Goal, o domain.Occ
 	if _, err := d.Service.RequestRenewal(ctx, g.Domain, g.ID, domain.RenewalHost{Session: sess.Namespace + "/" + sess.Name, SessionUID: string(sess.UID)}, now); err != nil {
 		logger.Info("group goal renewal could not be requested; a later run in the window asks again", "error", err)
 	}
+}
+
+// runLabels are a run's channel labels. The kind is what the chat surface
+// recognizes a dispatched conversation by; the Channel's name is what
+// channelsd's session sweeps select on, and without it nothing edits the run's
+// opening as it progresses, clears its status when it ends, or posts its
+// failure. No channel key is stamped: inbound routing correlates on name and
+// key together, and a reply in a run's thread is not routed to the run.
+func runLabels(output v1.ChannelBinding) map[string]string {
+	labels := map[string]string{v1.LabelChannelKind: output.Kind}
+	if output.Name != "" {
+		labels[v1.LabelChannelName] = output.Name
+	}
+	return labels
 }
 
 func (d *Dispatcher) stop(ctx context.Context, o domain.Occurrence, sess *v1.AgentSession, exists bool) error {
