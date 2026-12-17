@@ -43,6 +43,12 @@ func (h *runnerHost) buildBrowserActionPending(ctx context.Context, reqID string
 		return nil, fmt.Errorf("browser_action approval has no resolvable approvers for %s", approveSet)
 	}
 
+	// The card expires when the call stops waiting: the ask's own timeout,
+	// which the runner sets to the class's approval timeout.
+	ttl := ask.Timeout
+	if ttl <= 0 {
+		ttl = h.loginHumanStepTTL()
+	}
 	pl := channelevents.InteractionRequestPayload{
 		AgentSessionRef: channelevents.SessionRef{Namespace: sessNS, Name: sessName},
 		Category:        categories.BrowserAction,
@@ -55,7 +61,7 @@ func (h *runnerHost) buildBrowserActionPending(ctx context.Context, reqID string
 		Excerpt:       browserActionExcerpt(facts, reason),
 		Actions:       approveDenyActions(),
 		Audience:      channelevents.InteractionAudience{Scope: channelevents.AudienceApprovers, Approvers: approvers},
-		ExpiresAt:     expiresAtPtr(hostNow().Add(h.loginHumanStepTTL())),
+		ExpiresAt:     expiresAtPtr(hostNow().Add(ttl)),
 		Interruptible: true,
 	}
 	if h.captureScreenshot != nil {

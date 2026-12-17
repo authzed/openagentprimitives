@@ -55,6 +55,10 @@ type Hook struct {
 	Lookup func(toolName string) (Target, bool)
 	// JudgeTimeout bounds one model review; 0 means 20s.
 	JudgeTimeout time.Duration
+	// Timeout bounds how long an ask waits for a person; it is stamped on
+	// every ask so the call stops waiting when the card expires. The runner
+	// sets it to the class's approval timeout. 0 leaves the executor default.
+	Timeout time.Duration
 	// OnTimeout is stamped on every ask.
 	OnTimeout pipeline.TimeoutPolicy
 	Logger    *slog.Logger
@@ -112,6 +116,7 @@ func (h *Hook) Eval(ctx context.Context, in pipeline.Input) pipeline.Decision {
 		Approval: &pipeline.ApprovalAsk{
 			Kind:      AskKind,
 			Summary:   "Approve a browser action on " + facts.Host,
+			Timeout:   h.Timeout,
 			OnTimeout: h.OnTimeout,
 			Payload: map[string]any{
 				"tool":   in.Tool.Name,

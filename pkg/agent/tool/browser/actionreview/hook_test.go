@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -53,9 +54,14 @@ var (
 		Host: "shop.example", PageURL: "https://shop.example/"}
 )
 
+// askTimeout is the approval wait the hook is configured with; every ask
+// must carry it so the call stops waiting when the card expires.
+const askTimeout = 3 * time.Minute
+
 func eval(t *testing.T, tool *fakeTool, j actionreview.Judge, name, useID string) pipeline.Decision {
 	t.Helper()
 	h := &actionreview.Hook{
+		Timeout: askTimeout,
 		Lookup: func(n string) (actionreview.Target, bool) {
 			if n == "web_click" {
 				return actionreview.Target{Tool: tool, Judge: j}, true
@@ -127,6 +133,7 @@ func TestHook(t *testing.T) {
 				assert.Empty(t, d.Approval.CoalesceKey, "one ask per call, never merged with another")
 				assert.Equal(t, tc.wantBy, d.Approval.Payload["by"])
 				assert.Equal(t, placeOrder, d.Approval.Payload["facts"])
+				assert.Equal(t, askTimeout, d.Approval.Timeout, "the ask waits as long as the card stays live")
 			} else {
 				assert.Nil(t, d.Approval)
 			}
