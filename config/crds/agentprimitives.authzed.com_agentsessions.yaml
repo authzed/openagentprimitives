@@ -420,6 +420,12 @@ spec:
                         can never replace another's widget. Empty (the default) means the widget
                         did not ask for that, and it is kept alongside every other.
                       type: string
+                    leadPage:
+                      description: |-
+                        LeadPage puts this widget above the conversation in the session view. The
+                        runner sets it only together with Key, and only when the server's CR sets
+                        mcpUiWidgets.leadPage.
+                      type: boolean
                     origin:
                       description: |-
                         Origin is the MCPServer CR name whose ui:// resource produced this
@@ -3289,6 +3295,21 @@ spec:
                               type: integer
                           required:
                           - enabled
+                          type: object
+                        mcpUiWidgets:
+                          description: |-
+                            MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                            toolbox's tools return. Absent: they appear in the conversation.
+                          properties:
+                            leadPage:
+                              description: |-
+                                LeadPage puts a widget this server updates in place at the top of the
+                                session view, with the conversation closed below it. Meant for a dashboard.
+                                A widget counts as updated in place when the server sets
+                                "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                                other widgets stay in the conversation. A change applies to widgets shown
+                                by runs that start after it.
+                              type: boolean
                           type: object
                         name:
                           description: Name is the toolbox's toolspec-level name.

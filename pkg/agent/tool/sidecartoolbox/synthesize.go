@@ -105,6 +105,8 @@ func synthCR(rt spiceboxv1alpha1.ResolvedSidecarToolbox, url string) *spiceboxv1
 			Name:   rt.Spec.Name,
 			Server: spiceboxv1alpha1.MCPServerServer{URL: url, Transport: "streamable-http"},
 			Tools:  rt.Spec.Tools,
+
+			MCPUIWidgets: rt.Spec.MCPUIWidgets,
 		},
 	}
 }

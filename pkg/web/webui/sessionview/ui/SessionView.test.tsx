@@ -626,7 +626,12 @@ describe("SessionView – a dashboard comes first, the conversation after it", (
   let socket: { onmessage?: (ev: { data: string }) => void };
   const frame = (f: unknown) => act(() => socket.onmessage!({ data: JSON.stringify(f) }));
   const event = (kind: string, payload: unknown) => frame({ type: "event", event: { kind, payload } });
-  const widget = (artifactId: string, key?: string) => ({ artifactId, hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`, key });
+  const widget = (artifactId: string, key?: string, leadPage = key !== undefined) => ({
+    artifactId,
+    hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`,
+    key,
+    leadPage,
+  });
   const says = (text: string, role = "agent") => ({ kind: "message", role, text });
 
   function open(activeWidgets: ReturnType<typeof widget>[], snapshot: Record<string, unknown> = {}) {
@@ -674,6 +679,16 @@ describe("SessionView – a dashboard comes first, the conversation after it", (
     expect(v.dashboard()).toBeNull();
     expect(v.queryByRole("button", { name: "Conversation" })).toBeNull();
     expect(v.panel().contains(v.iframe("chart"))).toBe(true);
+    expect(v.panel().className).toContain("flex-1");
+  });
+
+  it("a widget updated in place that may not lead stays in the conversation, live replacements too", () => {
+    const v = open([widget("w1", "k", false)]);
+    expect(v.dashboard()).toBeNull();
+    event("widget_offer", widget("w2", "k", false));
+    expect(v.dashboard()).toBeNull();
+    expect(v.iframe("w1")).toBeNull();
+    expect(v.panel().contains(v.iframe("w2"))).toBe(true);
     expect(v.panel().className).toContain("flex-1");
   });
 

@@ -88,11 +88,23 @@ the shell clamps it and applies it to the sending widget alone.
 
 ## A dashboard comes before the conversation
 
-A widget that is updated in place is what people open the page for, so it leads.
-Such a widget carries a `key` both in the page's bootstrap and in the live
+A widget that is updated in place can lead the page, if the operator allows it
+on the server's `MCPServer` or `SidecarToolbox`:
+
+```yaml
+spec:
+  mcpUiWidgets:
+    leadPage: true
+```
+
+Both halves are needed. The replace flag above comes from the server, which may
+belong to a third party, so on its own it only lets the server update its own
+widget in the conversation. It cannot push the conversation out of sight.
+
+Such a widget carries `leadPage` both in the page's bootstrap and in the live
 offer. The conversation then sits in a panel between the dashboard and the
-message box, closed when the page loads. Widgets without a key stay in the
-conversation, and a session with no dashboard has the plain layout.
+message box, closed when the page loads. Other widgets stay in the conversation,
+and a session with no dashboard has the plain layout.
 
 The bar that opens the panel always says what the session is doing: a running
 turn, a lost connection, an error, or a wait for a person. An unanswered

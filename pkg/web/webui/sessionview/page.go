@@ -18,6 +18,8 @@ type widgetProp struct {
 	// Key lets a live widget_offer find the widget it replaces; empty for a
 	// widget that is never updated in place.
 	Key string `json:"key,omitempty"`
+	// LeadPage puts the widget above the conversation.
+	LeadPage bool `json:"leadPage,omitempty"`
 }
 
 // sessionViewProps is the bootstrap shape the session-view React app consumes.
@@ -119,7 +121,7 @@ func widgetProps(d Deps, ns, name string, widgets []WidgetRef) []widgetProp {
 				"ns", ns, "name", name, "artifactID", w.ArtifactID)
 			continue
 		}
-		out = append(out, widgetProp{ArtifactID: w.ArtifactID, HostURL: base + "/mcpui-host?ct=" + ct, Key: w.Key})
+		out = append(out, widgetProp{ArtifactID: w.ArtifactID, HostURL: base + "/mcpui-host?ct=" + ct, Key: w.Key, LeadPage: w.LeadPage})
 	}
 	return out
 }

@@ -229,6 +229,8 @@ type widgetOfferClientPayload struct {
 	RendererKind string `json:"rendererKind,omitempty"`
 	// Key is channelevents.WidgetOfferPayload.Key, forwarded as is.
 	Key string `json:"key,omitempty"`
+	// LeadPage is channelevents.WidgetOfferPayload.LeadPage, forwarded as is.
+	LeadPage bool `json:"leadPage,omitempty"`
 	// HostURL is the framable /mcpui-host address; empty means the mint failed
 	// and the client skips this widget.
 	HostURL string `json:"hostUrl"`
@@ -269,6 +271,7 @@ func mintWidgetOfferHostURL(d Deps, ns, name string, env channelevents.Envelope)
 		Tool:         p.Tool,
 		RendererKind: p.RendererKind,
 		Key:          p.Key,
+		LeadPage:     p.LeadPage,
 		HostURL:      base + "/mcpui-host?ct=" + ct,
 	})
 	if err != nil {

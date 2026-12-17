@@ -1465,6 +1465,11 @@ type WidgetRef struct {
 	// that was opening it still can. Set only together with Key.
 	// +optional
 	RecordedAt *metav1.Time `json:"recordedAt,omitempty"`
+	// LeadPage puts this widget above the conversation in the session view. The
+	// runner sets it only together with Key, and only when the server's CR sets
+	// mcpUiWidgets.leadPage.
+	// +optional
+	LeadPage bool `json:"leadPage,omitempty"`
 }
 
 // SecretOutputCompletion maps a secret-output handle to the per-session

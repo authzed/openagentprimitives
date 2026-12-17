@@ -292,10 +292,10 @@ func TestLive_SnapshotCarriesCurrentWidgets(t *testing.T) {
 	}{
 		{
 			name:    "widgets recorded: in the snapshot with a frame URL",
-			widgets: []WidgetRef{{ArtifactID: "n2", Key: "k"}, {ArtifactID: "chart"}},
+			widgets: []WidgetRef{{ArtifactID: "n2", Key: "k", LeadPage: true}, {ArtifactID: "chart"}},
 			sandbox: "https://sandbox.example",
 			want: []widgetProp{
-				{ArtifactID: "n2", Key: "k", HostURL: "https://sandbox.example/mcpui-host?ct=tok-n2"},
+				{ArtifactID: "n2", Key: "k", LeadPage: true, HostURL: "https://sandbox.example/mcpui-host?ct=tok-n2"},
 				{ArtifactID: "chart", HostURL: "https://sandbox.example/mcpui-host?ct=tok-chart"},
 			},
 		},

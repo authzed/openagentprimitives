@@ -377,7 +377,7 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 		Status: spiceboxv1alpha1.AgentSessionStatus{
 			ActiveWidgets: []spiceboxv1alpha1.WidgetRef{
 				{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"},
-				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: &recorded},
+				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: &recorded, LeadPage: true},
 			},
 		},
 	}
@@ -388,7 +388,7 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"}, got[0])
-	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: recorded.Time}, got[1])
+	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: recorded.Time, LeadPage: true}, got[1])
 }
 
 // TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors proves a Get

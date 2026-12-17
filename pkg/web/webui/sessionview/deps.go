@@ -87,6 +87,8 @@ type WidgetRef struct {
 	RendererKind string
 	// Key is set on a widget its server updates in place; see v1alpha1.WidgetRef.
 	Key string
+	// LeadPage puts the widget above the conversation.
+	LeadPage bool
 	// RecordedAt is when the runner recorded a widget that has a Key; zero for
 	// one that does not. The live handler uses it to recognise an offer older
 	// than the widget already on the page.

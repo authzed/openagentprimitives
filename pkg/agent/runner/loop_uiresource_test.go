@@ -417,6 +417,26 @@ func TestApplyUIResource_ReplaceFlag_KeysRenderStatusAndOffer(t *testing.T) {
 	}
 }
 
+// A widget leads the page only when the operator allows its server to AND the
+// server updates it in place. The server's own flag must never be enough: it
+// would let any third-party server close the conversation over itself.
+func TestApplyUIResource_LeadPageNeedsTheOperatorAndAKey(t *testing.T) {
+	replace := json.RawMessage(`{"agentprimitives.authzed.com/replace":true,"agentprimitives.authzed.com/leadPage":true,"leadPage":true}`)
+	for _, tc := range []struct {
+		name     string
+		meta     json.RawMessage
+		operator bool
+	}{
+		{name: "operator allows, updated in place: leads", meta: replace, operator: true},
+		{name: "server asks, operator does not allow: stays in the conversation", meta: replace},
+		{name: "operator allows, not updated in place: stays in the conversation", operator: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runWidget(t, tool.UIResourceSpec{URI: "ui://dash/main", Origin: "mcpserver/dash", Meta: tc.meta, LeadPage: tc.operator})
+		})
+	}
+}
+
 // runWidget passes w through applyUIResource and returns the key it was given,
 // having checked that the render, the status ref and the offer agree on it.
 func runWidget(t *testing.T, w tool.UIResourceSpec) string {
@@ -443,5 +463,8 @@ func runWidget(t *testing.T, w tool.UIResourceSpec) string {
 	assert.Equal(t, key, renders.Items[0].Labels[artifacts.LabelWidgetKey], "render label")
 	assert.Equal(t, key, offer.Key, "live offer")
 	assert.Equal(t, key != "", sw.ref.RecordedAt != nil, "recordedAt is set exactly when there is a key")
+	wantLead := key != "" && w.LeadPage
+	assert.Equal(t, wantLead, sw.ref.LeadPage, "status leadPage")
+	assert.Equal(t, wantLead, offer.LeadPage, "live offer leadPage")
 	return key
 }

@@ -162,6 +162,24 @@ type MCPServerSpec struct {
 	// synthesized into NEITHER registry.
 	// +optional
 	MCPUIAppTools *MCPUIAppToolsSpec `json:"mcpUiAppTools,omitempty"`
+
+	// MCPUIWidgets says how the session view shows the MCP-UI widgets this
+	// server's tools return. Absent: they appear in the conversation.
+	// +optional
+	MCPUIWidgets *MCPUIWidgetsSpec `json:"mcpUiWidgets,omitempty"`
+}
+
+// MCPUIWidgetsSpec says how the session view shows one server's widgets. It is
+// read from this spec alone: nothing the server sends can turn it on.
+type MCPUIWidgetsSpec struct {
+	// LeadPage puts a widget this server updates in place at the top of the
+	// session view, with the conversation closed below it. Meant for a dashboard.
+	// A widget counts as updated in place when the server sets
+	// "agentprimitives.authzed.com/replace": true in its _meta; the server's
+	// other widgets stay in the conversation. A change applies to widgets shown
+	// by runs that start after it.
+	// +optional
+	LeadPage bool `json:"leadPage,omitempty"`
 }
 
 // MCPUIAppToolsSpec configures MCP-UI app-visible tool calls for this MCPServer.

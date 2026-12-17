@@ -122,7 +122,7 @@ func applyUIResource(
 				}
 				if key != "" {
 					now := metav1.Now()
-					ref.Key, ref.RecordedAt = key, &now
+					ref.Key, ref.RecordedAt, ref.LeadPage = key, &now, widget.LeadPage
 				}
 				if serr := deps.Status.AppendActiveWidget(ctx, ref); serr != nil {
 					logger.Info("widget_offer: recording status.activeWidgets failed",
@@ -131,7 +131,7 @@ func applyUIResource(
 			}
 			if publish != nil {
 				if perr := signer.PublishOut(publish, ns, name, channelevents.KindWidgetOffer,
-					channelevents.WidgetOfferPayload{ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind, Key: key}); perr != nil {
+					channelevents.WidgetOfferPayload{ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind, Key: key, LeadPage: key != "" && widget.LeadPage}); perr != nil {
 					logger.Info("widget_offer: publish failed", "session", sessionRef, "err", perr.Error())
 				}
 			}

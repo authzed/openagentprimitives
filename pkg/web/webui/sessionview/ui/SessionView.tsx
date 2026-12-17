@@ -38,9 +38,11 @@ import { appToolResponseToCallResult, interactRequestFromUIAction, type AppToolC
 interface WidgetProp {
   artifactId: string;
   hostUrl: string;
-  // key is set on a widget its server updates in place (see placeWidget). It
-  // is also what makes the widget a dashboard, shown first on the page.
+  // key is set on a widget its server updates in place (see placeWidget).
   key?: string;
+  // leadPage makes the widget a dashboard, shown above the conversation. It
+  // comes from the operator's configuration, never from the widget's server.
+  leadPage?: boolean;
 }
 
 // SessionViewProps mirrors pkg/web/webui/sessionview/page.go's sessionViewProps —
@@ -122,6 +124,7 @@ interface WidgetOfferClientPayload {
   tool?: string;
   rendererKind?: string;
   key?: string;
+  leadPage?: boolean;
   hostUrl: string;
 }
 
@@ -307,6 +310,8 @@ export interface Line {
   // widgetKey is set only on a widget its server updates in place: a later
   // widget with the same key takes this line's position (placeWidget).
   widgetKey?: string;
+  // leadPage puts a widget above the conversation instead of in it.
+  leadPage?: boolean;
   // height is the clamped content height this widget has reported, if any. It
   // lives on the line so it goes when the widget is replaced: a dashboard
   // refreshed every minute in an open tab must not leave one behind each time.
@@ -320,10 +325,10 @@ export interface Line {
 // viewer is looking instead of appearing again further down. The line's id
 // changes with the artifact: it names which widget an app-tool call comes from,
 // and it remounts the frame.
-export function placeWidget(lines: Line[], w: { artifactId: string; hostUrl: string; key?: string }): Line[] {
+export function placeWidget(lines: Line[], w: Pick<WidgetProp, "artifactId" | "hostUrl" | "key" | "leadPage">): Line[] {
   const id = widgetLineID(w.artifactId);
   if (lines.some((l) => l.id === id)) return lines;
-  const line: Line = { id, role: "widget", text: "", hostUrl: w.hostUrl, widgetKey: w.key };
+  const line: Line = { id, role: "widget", text: "", hostUrl: w.hostUrl, widgetKey: w.key, leadPage: w.leadPage };
   const at = w.key ? lines.findIndex((l) => l.widgetKey === w.key) : -1;
   return at < 0
     ? [...lines, line]
@@ -1197,14 +1202,13 @@ export function SessionView(props: SessionViewProps) {
     return () => window.removeEventListener("message", onMsg);
   }, [props.sandboxOrigin, ns, name, handleAppToolCall, surfaceSendFailure, surfaceSendNotice]);
 
-  // A widget its server keeps up to date is what a viewer opens the page for, so
-  // it leads and the conversation follows, in a panel above the message box that
-  // can be closed. Everything else, other widgets included, stays in the
-  // conversation. Which list a line is in depends only on its own key and never
-  // changes, and the conversation below is the same element in both layouts:
-  // moving an iframe in the document reloads it.
-  const dashboards = lines.filter((l) => l.widgetKey);
-  const conversation = lines.filter((l) => !l.widgetKey);
+  // A widget the operator lets lead the page is what a viewer opens it for, so
+  // the conversation follows, in a panel above the message box that can be
+  // closed. Everything else, other widgets included, stays in the conversation.
+  // Which list a line is in never changes, and the conversation below is the same
+  // element in both layouts: moving an iframe in the document reloads it.
+  const dashboards = lines.filter((l) => l.leadPage);
+  const conversation = lines.filter((l) => !l.leadPage);
   const docked = dashboards.length > 0;
   // Closed when the page opens on a dashboard; open when one first appears on a
   // page whose conversation someone is already reading.

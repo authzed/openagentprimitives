@@ -190,6 +190,8 @@ type WidgetOfferPayload struct {
 	// Key is v1alpha1.WidgetRef.Key: an open page shows this widget in the
 	// place of one it already holds under the same key. Empty means add it.
 	Key string `json:"key,omitempty"`
+	// LeadPage is v1alpha1.WidgetRef.LeadPage.
+	LeadPage bool `json:"leadPage,omitempty"`
 }
 
 // AgentUIOfferPayload is the payload for
