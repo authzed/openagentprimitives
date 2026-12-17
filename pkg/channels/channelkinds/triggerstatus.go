@@ -180,7 +180,8 @@ type TriggerSurface interface {
 	// Conclude writes the final answer. Find-or-create: it targets an existing
 	// claim when there is one and opens an already-concluded status when there
 	// is not, so forgetting to Claim cannot strand anything and cannot lose the
-	// conclusion either.
+	// conclusion either. A non-empty c.Target addresses the claim that reported
+	// it instead of re-locating the trigger.
 	//
 	// One refusal is part of the contract rather than a failure: an
 	// implementation may decline to let TriggerOutcomeCouldNotFinish replace an
@@ -243,6 +244,13 @@ type TriggerClaim struct {
 	// Outcome is the conclusion already on the surface. Meaningful only when
 	// Concluded.
 	Outcome TriggerOutcome
+
+	// Target is the provider's identity for exactly WHAT was claimed — for a
+	// pull request's check run, the head commit Claim found. Opaque to the
+	// framework; it is handed back in TriggerConclusion.Target so the answer
+	// lands on the thing that was claimed and worked on, not on whatever the
+	// trigger points at by the time the work finishes.
+	Target string
 }
 
 // TriggerOutcome is the FRAMEWORK's vocabulary for how a round of work turned
@@ -317,4 +325,15 @@ type TriggerConclusion struct {
 	// other than http/https: this is a link published under the operator's own
 	// app, to readers who did not choose to trust the agent.
 	DetailsURL string
+
+	// Target is a TriggerClaim.Target from this same surface: the answer is
+	// written for that claim's target. Optional — empty means "whatever the
+	// trigger points at now", which is what a caller that never claimed (an
+	// operator closing out a session that died) can honestly answer for.
+	//
+	// It exists because the two can differ. A pull request that gains a push
+	// while it is being reviewed has a new head by the time the review
+	// concludes, and re-locating then would put a verdict on a commit nobody
+	// reviewed.
+	Target string
 }
