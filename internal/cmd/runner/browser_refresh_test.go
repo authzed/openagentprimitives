@@ -56,11 +56,16 @@ type browserSynthRecorder struct {
 	ips       []string
 	cancelled int
 	err       error
+	// failFor fails only the named browsers, leaving the rest to succeed.
+	failFor map[string]error
 }
 
 func (r *browserSynthRecorder) synth(_ context.Context, rt spiceboxv1alpha1.ResolvedBrowserToolbox) ([]tool.Tool, error) {
 	if r.err != nil {
 		return nil, r.err
+	}
+	if err := r.failFor[rt.Name]; err != nil {
+		return nil, err
 	}
 	r.ips = append(r.ips, rt.BrowserPodIP)
 	return []tool.Tool{refreshFakeTool{name: rt.Name + "_navigate", cancelled: &r.cancelled}}, nil
@@ -226,6 +231,32 @@ func TestBrowserToolRefresher_SynthFailureIsReturnedAndRetried(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, res.Added, 1, "the next pass retries a browser that failed to synthesize")
 	assert.Zero(t, rec.cancelled, "nothing was replaced, so nothing is closed")
+}
+
+// Two browser pods move at once (a node drain) and only the second fails to
+// synthesize. The first one's new tools must still reach the loop, and only
+// the failed one is retried on the next pass.
+func TestBrowserToolRefresher_PartialSynthFailureStillAppliesTheSuccessfulBrowser(t *testing.T) {
+	sess := browserSession(nil, readyBrowser("a", "10.0.0.5"), readyBrowser("b", "10.0.0.6"))
+	c := browserRefreshClient(t, sess)
+	key := client.ObjectKeyFromObject(sess)
+	rec := &browserSynthRecorder{}
+
+	refresh := newBrowserToolRefresher(c, key, rec.synth, map[string]string{"a": "10.0.0.5", "b": "10.0.0.6"}, nil)
+
+	setResolvedBrowsers(t, c, key, readyBrowser("a", "10.0.1.5"), readyBrowser("b", "10.0.1.6"))
+	rec.failFor = map[string]error{"b": errors.New("get token secret: transient")}
+	res, err := refresh(context.Background())
+	require.NoError(t, err, "a sibling's failure must not discard the tools that did synthesize")
+	require.Len(t, res.Added, 1)
+	assert.Equal(t, "a_navigate", res.Added[0].Name())
+
+	rec.failFor = nil
+	res, err = refresh(context.Background())
+	require.NoError(t, err)
+	require.Len(t, res.Added, 1, "only the browser that failed is retried")
+	assert.Equal(t, "b_navigate", res.Added[0].Name())
+	assert.Equal(t, []string{"10.0.1.5", "10.0.1.6"}, rec.ips)
 }
 
 // A browser pod the operator recorded as failed never gets an address, so this
