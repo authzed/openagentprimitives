@@ -213,11 +213,14 @@ const GoBuilderPrebuildMin = 2
 // toolchain images from a registry on demand. A local-development build
 // (dev=true, `mage desktop:devapp`) additionally bakes every Toolchains overlay:
 // their `:dev` tags exist on no registry, so a codebot session that mounts one
-// would otherwise ErrImagePull on an offline desktop.
+// would otherwise ErrImagePull on an offline desktop. The web search sidecar
+// is baked into a dev build for the same reason: an agent that searches the
+// web names it, and its :dev tag is on no registry either.
 func DesktopBakeImages(dev bool) []Image {
 	out := AlwaysOnImages()
 	if dev {
 		out = append(out, Toolchains...)
+		out = append(out, Websearchd)
 	}
 	return out
 }
