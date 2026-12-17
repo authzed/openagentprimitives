@@ -187,16 +187,23 @@ type MCPUIAppToolsSpec struct {
 	// Enabled turns the capability on; no app-visible tool is callable without it.
 	Enabled bool `json:"enabled"`
 
-	// MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+	// MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+	// viewing a session. Unset means 120; there is no unlimited value, so set a
+	// high number for a page that needs more.
 	// Enforced by a DEDICATED per-origin limiter on the app-tool call path
 	// (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
 	// deliberately NOT a toolguard rule, which would also gate this
-	// MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-	// unlimited.
+	// MCPServer's LLM-visible tools and strip its circuit breaker.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	MaxCallsPerMin *int32 `json:"maxCallsPerMin,omitempty"`
 }
+
+// DefaultAppToolCallsPerMin applies when MaxCallsPerMin is unset. A viewer's
+// clicks reach the server's upstream with no model in between, so leaving it out
+// must not mean no limit. It leaves room for several people using a page that
+// reads from many tools at once: a full minute's calls may arrive together.
+const DefaultAppToolCallsPerMin int32 = 120
 
 // SpiceDBSchemaFragment is a SpiceDB schema fragment contributed by an MCPServer or a channel kind.
 type SpiceDBSchemaFragment struct {

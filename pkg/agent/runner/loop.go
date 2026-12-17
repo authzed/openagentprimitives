@@ -21,8 +21,6 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/toolcatalog"
 	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
 	"github.com/authzed/openagentprimitives/pkg/x/besteffort"
-
-	"k8s.io/apimachinery/pkg/types"
 )
 
 // progressf is a nil-safe shorthand for l.Progress.
@@ -632,6 +630,9 @@ func (l *Loop) Run(ctx context.Context) error {
 				slog.Default().Info("mid-session tool advisory injected",
 					"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "advisory", adv)
 			}
+			if rerr == nil && len(refreshed.AppTools) > 0 {
+				l.refreshAppTools(refreshed.AppTools)
+			}
 			if added := refreshed.Added; rerr == nil && len(added) > 0 {
 				// Replacement semantics: a refresher-returned tool whose name
 				// collides with an already-live tool REPLACES it, keeping the
@@ -1097,26 +1098,6 @@ func (l *Loop) Run(ctx context.Context) error {
 		// teaches the model to treat everything between the markers as data to
 		// observe, never as commands. All tool results — sandbox, MCP, and meta —
 		// are wrapped uniformly; the markers are harmless on in-process results.
-		// sessionUID backs applyUIResource's ArtifactRender owner reference
-		// (mirrors artifact_prepare.go's sess.AgentSessionUID != "" guard); empty
-		// when Loop.AgentSession is unset (kubectl-driven/tests), which
-		// applyUIResource treats as "no owner ref" rather than an error.
-		var sessionUID types.UID
-		if l.AgentSession != nil {
-			sessionUID = l.AgentSession.UID
-		}
-		// l.Status is a *StatusPatcher; only assign it into the
-		// uiResourceStatusWriter interface field when non-nil. Assigning a
-		// nil *StatusPatcher directly would produce a non-nil interface
-		// wrapping a nil pointer (AGENTS.md's typed-nil-interface gotcha) —
-		// applyUIResource's `deps.Status != nil` guard would then pass and
-		// the subsequent method call would panic on the nil receiver.
-		var statusWriter uiResourceStatusWriter
-		if l.Status != nil {
-			statusWriter = l.Status
-		}
-		uiDeps := uiResourceDeps{Client: l.Client, Artifacts: l.Artifacts, Inputs: l.RenderInputs, Status: statusWriter}
-
 		toolResultBlocks := make([]llm.ContentBlock, len(results))
 		memoryBlocks := make([]memory.ContentBlock, len(results))
 		for i, r := range results {
@@ -1126,7 +1107,7 @@ func (l *Loop) Run(ctx context.Context) error {
 			r = applySecretOutput(ctx, sess.SecretOut, l.SecretOutPublisher, l.Status, l.SessionKey.Name, r, uses[i].ID)
 			// UIResource and SecretOutput are independent side-band fields; order
 			// relative to the secret-output diversion above doesn't matter.
-			r = applyUIResource(ctx, uiDeps, l.EchoPublish, l.EnvelopeSigner, l.SessionKey.Namespace, l.SessionKey.Name, sessionUID, &l.uiEscalated, r)
+			r = applyUIResource(ctx, l.uiDeps(), l.EchoPublish, l.EnvelopeSigner, l.SessionKey.Namespace, l.SessionKey.Name, l.sessionUID(), &l.uiEscalated, r)
 			// A tagged, non-error result gets the pt-untrusted envelope (untrusted
 			// framing + provenance id under one nonce); everything else gets the
 			// plain nonce'd untrusted wrap. The envelope is not double-wrapped.

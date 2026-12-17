@@ -87,7 +87,7 @@ type Loop struct {
 	// for agents with no opted-in app-tools. See
 	// pkg/agent/tool/mcp.SynthesizeResult.AppTools.
 	AppTools map[string]tool.Tool
-	// AppToolRateLimiter caps autonomous app-tool calls per MCPServer origin
+	// AppToolRateLimiter caps autonomous app-tool calls per origin
 	// (mcpUiAppTools.maxCallsPerMin); app-tool path only, not toolguard. Nil
 	// means unlimited (no configured origin, or a caller/test that doesn't
 	// wire one).
@@ -188,8 +188,15 @@ type Loop struct {
 	// — racing ToolRefresher's mid-turn reassignment (l.Tools =
 	// applyToolRefresh(...)) on the Run goroutine. Every other l.Tools reader runs
 	// on the loop goroutine, sequential with ToolRefresher, so only lookupTool
-	// RLocks. l.AppTools is unguarded: read-only after setup.
+	// RLocks. It guards the l.AppTools field the same way: a refresh replaces the
+	// map, never edits it, and readers go through appToolRegistry.
 	toolsMu sync.RWMutex
+
+	// widgetsMu serializes recording a widget in status.activeWidgets between
+	// the loop goroutine and saveWidgetRefresh. widgetSaves holds the
+	// refreshed pages being saved or waiting to be.
+	widgetsMu   sync.Mutex
+	widgetSaves widgetSaves
 
 	// PublishTurnActivity, when non-nil, publishes a planless KindTurnActivity
 	// envelope at active⇄paused transitions so channelsd's silence watchdog can

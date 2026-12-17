@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -47,6 +48,13 @@ type uiResourceDeps struct {
 	Inputs       renderinput.Uploader
 	Status       uiResourceStatusWriter
 	PollInterval time.Duration
+	// Mu, when set, is held while a widget is recorded and offered. A widget's
+	// own refresh does that off the loop goroutine, and AppendActiveWidget reads
+	// the list before writing it.
+	Mu sync.Locker
+	// Claim, when set, is asked under Mu whether a saved widget with this key
+	// may still be shown. It may not when a later one already is.
+	Claim func(key string) bool
 }
 
 // uiResourcePollInterval / uiResourceRenderTimeout mirror artifact_prepare's
@@ -125,6 +133,16 @@ func applyUIResource(
 			}
 			r.Content = withWidgetNote(r.Content, note)
 		} else {
+			if deps.Mu != nil {
+				deps.Mu.Lock()
+				defer deps.Mu.Unlock()
+			}
+			if key != "" && deps.Claim != nil && !deps.Claim(key) {
+				// Its render is deleted like any other replaced one.
+				logger.Info("widget_offer: a later page is already shown; this one is dropped",
+					"session", sessionRef, "artifactID", artifactID)
+				return r
+			}
 			if deps.Status != nil {
 				// Origin travels with the ref because the browser has to be
 				// told which server authored this widget, and only the runner
@@ -187,6 +205,27 @@ func withWidgetNote(content, note string) string {
 		return note
 	}
 	return content + "\n\n" + note
+}
+
+// uiDeps returns the loop's widget backend. l.Status is a *StatusPatcher, so it
+// is assigned only when non-nil: a nil one in the interface field would pass
+// applyUIResource's nil check and then panic.
+func (l *Loop) uiDeps() uiResourceDeps {
+	deps := uiResourceDeps{Client: l.Client, Artifacts: l.Artifacts, Inputs: l.RenderInputs, Mu: &l.widgetsMu}
+	// The agent showing a widget counts as the latest request for it, so a
+	// viewer's earlier refresh still waiting or saving does not undo it.
+	deps.Claim = func(key string) bool { return l.widgetSaves.claim(key, l.widgetSaves.ticket()) }
+	if l.Status != nil {
+		deps.Status = l.Status
+	}
+	return deps
+}
+
+func (l *Loop) sessionUID() types.UID {
+	if l.AgentSession == nil {
+		return ""
+	}
+	return l.AgentSession.UID
 }
 
 // persistWidget creates an ArtifactRender{Kind:"mcpui"} CR for widget, polls
