@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/accessibility"
 )
@@ -43,66 +44,75 @@ func snapshot(ctx context.Context, startBackendID int64) ([]snapNode, map[string
 // the rendered-node list and ref map. Refs are assigned in document pre-order
 // over interesting, non-ignored nodes. It never panics on a nil node, a missing
 // child id, or a detached subtree.
+//
+// The walk always starts at the document roots, so ref numbering is the same
+// whether or not the read is scoped: startBackendID (0 = whole document) only
+// limits which lines are rendered to that node's subtree, while the returned
+// ref map always covers the whole page. A scoped read therefore never remaps a
+// ref an earlier full read handed out to a different element. An unknown
+// startBackendID renders the whole document.
 func buildSnapshot(nodes []*accessibility.Node, startBackendID int64) ([]snapNode, map[string]refEntry) {
 	byID := make(map[accessibility.NodeID]*accessibility.Node, len(nodes))
-	for _, n := range nodes {
-		if n != nil {
-			byID[n.NodeID] = n
-		}
-	}
-
 	var roots []*accessibility.Node
-	if startBackendID != 0 {
-		for _, n := range nodes {
-			if n != nil && int64(n.BackendDOMNodeID) == startBackendID {
-				roots = []*accessibility.Node{n}
-				break
-			}
+	scopeFound := false
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		byID[n.NodeID] = n
+		if n.ParentID == "" {
+			roots = append(roots, n)
+		}
+		if startBackendID != 0 && int64(n.BackendDOMNodeID) == startBackendID {
+			scopeFound = true
 		}
 	}
-	if len(roots) == 0 {
-		for _, n := range nodes {
-			if n != nil && n.ParentID == "" {
-				roots = append(roots, n)
-			}
-		}
-	}
+	scoped := startBackendID != 0 && scopeFound
 
 	refs := make(map[string]refEntry)
 	lines := make([]snapNode, 0, len(nodes))
 	seen := make(map[accessibility.NodeID]bool, len(nodes))
 	counter := 0
+	// scopeDepth is the depth the scope root was found at, so a scoped read
+	// renders its subtree from indentation zero.
+	scopeDepth := 0
 
-	var walk func(n *accessibility.Node, depth int)
-	walk = func(n *accessibility.Node, depth int) {
+	var walk func(n *accessibility.Node, depth int, inScope bool)
+	walk = func(n *accessibility.Node, depth int, inScope bool) {
 		if n == nil || seen[n.NodeID] {
 			return // nil child id or a cycle: never panic, never loop forever
 		}
 		seen[n.NodeID] = true
+
+		if scoped && !inScope && int64(n.BackendDOMNodeID) == startBackendID {
+			inScope = true
+			scopeDepth = depth
+		}
 
 		childDepth := depth
 		if !n.Ignored {
 			if disp, ok := interestingRole(axRole(n)); ok {
 				counter++
 				ref := "e" + strconv.Itoa(counter)
-				name := axName(n)
-				lines = append(lines, snapNode{
-					ref:           ref,
-					role:          disp,
-					name:          name,
-					depth:         depth,
-					backendNodeID: int64(n.BackendDOMNodeID),
-				})
 				refs[ref] = refEntry{backendNodeID: int64(n.BackendDOMNodeID), role: disp}
+				if !scoped || inScope {
+					lines = append(lines, snapNode{
+						ref:           ref,
+						role:          disp,
+						name:          axName(n),
+						depth:         depth - scopeDepth,
+						backendNodeID: int64(n.BackendDOMNodeID),
+					})
+				}
 				childDepth = depth + 1
 			}
 		}
 		for _, cid := range n.ChildIDs {
-			walk(byID[cid], childDepth)
+			walk(byID[cid], childDepth, inScope)
 		}
 	}
 	for _, r := range roots {
-		walk(r, 0)
+		walk(r, 0, false)
 	}
 	return lines, refs
 }
@@ -114,9 +124,21 @@ func renderOutline(lines []snapNode) string {
 	var b strings.Builder
 	for _, ln := range lines {
 		b.WriteString(strings.Repeat("  ", ln.depth))
-		fmt.Fprintf(&b, "[%s] %s %q\n", ln.ref, ln.role, ln.name)
+		fmt.Fprintf(&b, "[%s] %s %q\n", ln.ref, ln.role, capName(ln.name))
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// capName bounds one node's accessible name to maxNameRunes, so a single huge
+// text node cannot dominate a tool result. A truncated name ends in an
+// ellipsis and says how long the original was.
+func capName(name string) string {
+	n := utf8.RuneCountInString(name)
+	if n <= maxNameRunes {
+		return name
+	}
+	runes := []rune(name)
+	return fmt.Sprintf("%s… (%d chars)", string(runes[:maxNameRunes]), n)
 }
 
 // interestingRole maps an AX role to its display form, reporting whether the
