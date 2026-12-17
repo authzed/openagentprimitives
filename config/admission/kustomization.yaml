@@ -7,3 +7,4 @@ kind: Kustomization
 # cluster-scoped endpoint.
 resources:
   - agentsession-finalizer-policy.yaml
+  - agentsession-start-hold-policy.yaml

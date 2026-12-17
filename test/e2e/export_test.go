@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"github.com/authzed/openagentprimitives/pkg/agent/runner"
 	"github.com/authzed/openagentprimitives/pkg/agent/userprofile"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
@@ -147,6 +148,16 @@ func (f *InProcessRunnerFactory) BuildLoopEngineWiredForTest(sess *spiceboxv1alp
 		return false, err
 	}
 	return loop.Engine != nil, nil
+}
+
+// BuildLoopAppToolRateLimiterForTest builds the per-session runner.Loop the
+// factory would run and returns its app-tool limiter.
+func (f *InProcessRunnerFactory) BuildLoopAppToolRateLimiterForTest(sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass) (*runner.AppToolRateLimiter, error) {
+	loop, err := f.buildLoop(sess, class, nil)
+	if err != nil {
+		return nil, err
+	}
+	return loop.AppToolRateLimiter, nil
 }
 
 // SessionRefForTest returns the (namespace, name) of the one AgentSession in

@@ -18,12 +18,11 @@ var childNamers = map[string]func(parent string) string{
 	"takeover (-tk)":     func(p string) string { return deterministicTakeoverName(p, "user:fixture", "follow-up text") },
 }
 
-// A session's name is stamped as a label value on everything it owns, so it
-// may not pass 63 bytes. Each restart, continuation or takeover names the
-// child after its parent plus nine bytes: without a bound a channel-minted
-// name (up to 49) is past the limit by its second generation, and the child is
-// created and then never runs. A parent that leaves room is carried in full,
-// so every child name that was ever usable is unchanged.
+// A new session's name may not pass AgentSessionNameMaxLength (54). Each
+// restart, continuation or takeover names the child after its parent plus nine
+// bytes: without a bound a channel-minted name (up to 49) is past the limit by
+// its first generation, and the child is refused. A parent that leaves room is
+// carried in full.
 func TestChildSessionNames_FitASessionName(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -31,10 +30,12 @@ func TestChildSessionNames_FitASessionName(t *testing.T) {
 		wantFull bool
 	}{
 		{name: "short parent: carried in full", parent: "sess", wantFull: true},
-		{name: "53 bytes: carried in full", parent: strings.Repeat("a", 53), wantFull: true},
-		{name: "54 bytes, exactly the room there is: carried in full", parent: strings.Repeat("a", 54), wantFull: true},
-		{name: "55 bytes: prefix plus hash", parent: strings.Repeat("a", 55)},
-		{name: "63 bytes, the longest session name: prefix plus hash", parent: strings.Repeat("a", 63)},
+		{name: "44 bytes: carried in full", parent: strings.Repeat("a", 44), wantFull: true},
+		{name: "45 bytes, exactly the room there is: carried in full", parent: strings.Repeat("a", 45), wantFull: true},
+		{name: "46 bytes: prefix plus hash", parent: strings.Repeat("a", 46)},
+		{name: "49 bytes, the longest channel-minted name: prefix plus hash", parent: strings.Repeat("a", 40) + "-0123abcd"},
+		{name: "54 bytes, the longest new session name: prefix plus hash", parent: strings.Repeat("a", 54)},
+		{name: "63 bytes, a session named under the old limit: prefix plus hash", parent: strings.Repeat("a", 63)},
 	}
 	for kind, namer := range childNamers {
 		for _, tc := range cases {
@@ -46,14 +47,14 @@ func TestChildSessionNames_FitASessionName(t *testing.T) {
 				assert.Equal(t, got, namer(tc.parent), "a duplicate trigger must compute the same name")
 				if tc.wantFull {
 					assert.True(t, strings.HasPrefix(got, tc.parent+"-"), "%q must carry its parent %q in full", got, tc.parent)
-					assert.Len(t, got, len(tc.parent)+forkSuffixLen)
+					assert.Len(t, got, len(tc.parent)+spiceboxv1alpha1.RestartChildSuffixLen)
 				}
 			})
 		}
 	}
 }
 
-// A plain cut is not injective: two parents sharing their first 54 bytes,
+// A plain cut is not injective: two parents sharing their first 45 bytes,
 // given the same text, would be handed the same child.
 func TestChildSessionNames_ParentsSharingAPrefixStayDistinct(t *testing.T) {
 	prefix := strings.Repeat("a", 56)

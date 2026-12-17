@@ -35,10 +35,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/cliout"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/wait"
 	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 )
@@ -710,7 +710,7 @@ func ensureWebdOnDemandReadyTracked(ctx context.Context, out io.Writer, c client
 	// A caller that gets an endpoint back from here undoes it when this fails
 	// (AppliedWebdOnDemand.Rollback), so the refusal must not send the operator
 	// to inspect an object that is about to be gone.
-	return created, awaitWebdReady(ctx, out, c, timeout, created != nil)
+	return created, awaitWebdReady(ctx, out, c, publicEndpointPollInterval, timeout, created != nil)
 }
 
 // publicEndpointPollInterval is how often the wait re-reads the endpoint.
@@ -718,7 +718,12 @@ func ensureWebdOnDemandReadyTracked(ctx context.Context, out io.Writer, c client
 // re-reads the same object.
 const publicEndpointPollInterval = 2 * time.Second
 
-// awaitWebdReady polls until the endpoint publishes a URL, or until timeout.
+// awaitWebdReady polls every interval until the endpoint publishes a URL, or
+// until timeout.
+//
+// Running out of time always ends in the refusal that quotes the last state
+// read, including when the bound cuts a read short. A read that fails for a
+// reason of its own, and a caller that cancels ctx, are each reported as that.
 //
 // A non-positive timeout is refused rather than treated as "forever" or as "do
 // not wait": both are silent, and one of them is the hang this bound exists to
@@ -727,7 +732,7 @@ const publicEndpointPollInterval = 2 * time.Second
 // undoneOnFailure says the endpoint was created by this run and is removed when
 // the run fails, which changes what the refusal can usefully tell the operator
 // to do next — see notReadyAdvice.
-func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout time.Duration, undoneOnFailure bool) error {
+func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, interval, timeout time.Duration, undoneOnFailure bool) error {
 	if timeout <= 0 {
 		return fmt.Errorf("cannot wait for the public endpoint %q: the wait was given no bound (%s)", WebdName, timeout)
 	}
@@ -738,11 +743,7 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	// than only that it did not happen in time, and so its advice follows the
 	// reason the controller gave rather than a guess at the usual one.
 	lastSeen, lastReason := "the endpoint was never read", ""
-	// boundaryReadErr is a read that failed because the bound had already run
-	// out; see pastDeadline. It is reported with the refusal rather than in
-	// place of it.
-	var boundaryReadErr error
-	pollErr := wait.PollUntilContextTimeout(ctx, publicEndpointPollInterval, timeout, true,
+	pollErr := wait.Until(ctx, interval, timeout,
 		func(ctx context.Context) (bool, error) {
 			var pe v1alpha1.PublicEndpoint
 			if err := c.Get(ctx, types.NamespacedName{Name: WebdName}, &pe); err != nil {
@@ -752,12 +753,6 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 					// writing this cluster, and a hard failure here would name
 					// the wrong cause.
 					lastSeen, lastReason = "the endpoint is no longer on the cluster", ""
-					return false, nil
-				}
-				if pastDeadline(ctx) {
-					// Keep what the previous poll saw and let the loop end on
-					// the context, so the refusal carries it.
-					boundaryReadErr = err
 					return false, nil
 				}
 				return false, fmt.Errorf("get PublicEndpoint %s: %w", WebdName, err)
@@ -772,36 +767,17 @@ func awaitWebdReady(ctx context.Context, out io.Writer, c client.Client, timeout
 	if pollErr == nil {
 		return nil
 	}
-	if !wait.Interrupted(pollErr) {
+	if !errors.Is(pollErr, wait.ErrTimeout) {
+		if errors.Is(pollErr, ctx.Err()) {
+			// The caller stopped the wait (Ctrl-C). The bound never ran out, so
+			// the refusal below would claim a wait that did not happen.
+			return fmt.Errorf("stopped waiting for PublicEndpoint %s to publish a public URL: %w", WebdName, pollErr)
+		}
 		return pollErr
 	}
-	refusal := fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
+	return fmt.Errorf("the public endpoint %q did not publish a URL within %s (%s); "+
 		"without one this cluster has no address a webhook provider can deliver to. %s",
 		WebdName, timeout.Round(time.Second), lastSeen, notReadyAdvice(lastReason, undoneOnFailure))
-	if boundaryReadErr != nil {
-		return fmt.Errorf("%w (the read made as the wait ran out also failed: %v)", refusal, boundaryReadErr)
-	}
-	return refusal
-}
-
-// pastDeadline reports whether ctx's deadline has passed by the clock, whether
-// or not ctx has noticed yet.
-//
-// It exists for the poll that lands ON the bound. The wait's timer and the
-// context's deadline fire at the same instant, and when the timer wins, the
-// poll's read runs against a context that is expired but not yet Done.
-// client-go's rate limiter refuses that read with "rate: Wait(n=1) would exceed
-// context deadline", which does not wrap context.DeadlineExceeded, so the read
-// fails with an error nothing identifies as the deadline. Without this check
-// that error replaced the whole refusal: the endpoint's state, the reason and
-// the advice went, and the operator was handed a sentence about a rate limiter.
-// The clock is the one thing that says what actually happened.
-func pastDeadline(ctx context.Context) bool {
-	if ctx.Err() != nil {
-		return true
-	}
-	dl, ok := ctx.Deadline()
-	return ok && !time.Now().Before(dl)
 }
 
 // notReadyReason is the reason the controller recorded for the endpoint not

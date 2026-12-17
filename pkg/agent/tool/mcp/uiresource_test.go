@@ -2,9 +2,11 @@ package mcp_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	mcptest "github.com/authzed/openagentprimitives/pkg/tools/mcp/testing"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -111,3 +113,22 @@ func TestExecute_UIResource_ErrorResult_NotAttached(t *testing.T) {
 }
 
 var _ = agenttool.UIResourceSpec{} // compile guard: the side-band type exists
+
+// Nothing between the MCP server and the runner may cap a page below the widget
+// limit, or a large dashboard would be lost before its size is ever checked.
+func TestExecute_UIResourceAtTheWidgetLimit_ArrivesWhole(t *testing.T) {
+	page := strings.Repeat("x", int(channelassets.MaxWidgetBytes))
+	srv := mcptest.NewCallServer(mcptest.CallServerOpts{
+		Tools: map[string]mcptest.ToolHandler{"search_issues": mcptest.StaticTool(&sdkmcp.CallToolResult{Content: []sdkmcp.Content{
+			&sdkmcp.EmbeddedResource{Resource: &sdkmcp.ResourceContents{URI: "ui://demo/big", MIMEType: "text/html", Text: page}},
+		}})},
+	})
+	t.Cleanup(srv.Close)
+
+	tools := mustSynthesize(t, srv.URL)
+	_, opID, sess := newOpAndSess(t)
+	res, err := tools[0].Execute(context.Background(), execEnvelope(t, opID, nil), sess)
+	require.NoError(t, err)
+	require.NotNil(t, res.UIResource)
+	assert.True(t, string(res.UIResource.HTML) == page, "got %d bytes, want %d", len(res.UIResource.HTML), len(page))
+}

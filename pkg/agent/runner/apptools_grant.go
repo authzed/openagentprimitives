@@ -7,6 +7,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
+	"github.com/authzed/openagentprimitives/pkg/agent/tool/originfmt"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/synthesize"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/web/uigrant"
@@ -48,7 +49,8 @@ func ResolveAgentUITools(ctx context.Context, c client.Client, namespace string,
 
 // AppToolOrigin builds one origin's uigrant.Origin — condition (2) of the
 // three-way browser-tool grant MaterializeAppTools enforces. name is the
-// origin CR's bare metadata.name (NOT an LLM-prefix override); enabled mirrors
+// origin CR's own name, NOT an LLM-prefix override (bare for an MCPServer,
+// "sidecartoolbox/<name>" for a toolbox, so a denial says which); enabled mirrors
 // mcpUiAppTools.enabled. appTools MUST be the already-synthesized,
 // LLM-prefixed tool.Tools this origin produced
 // (mcpdispatch.SynthesizeResult.AppTools): AppVisibleTools is built from each
@@ -120,13 +122,75 @@ func MaterializeAppTools(logger *slog.Logger, logCtx AppToolsLogContext, request
 	for _, n := range allowed {
 		allowedSet[n] = struct{}{}
 	}
+	// The registry is keyed by name, so two origins sharing a prefix (an
+	// MCPServer and a SidecarToolbox can) would leave whichever came last. The
+	// grant names a tool, not an origin, so nothing says which one was meant:
+	// register neither.
+	claims := make(map[string]int, len(mcpAppTools))
+	for _, t := range mcpAppTools {
+		claims[t.Name()]++
+	}
 	var out []tool.Tool
 	for _, t := range mcpAppTools {
-		if _, ok := allowedSet[t.Name()]; ok {
-			out = append(out, t)
+		if _, ok := allowedSet[t.Name()]; !ok {
+			continue
 		}
+		if claims[t.Name()] > 1 {
+			logger.Info("browser-tool grant denied an app tool that more than one origin provides; give their references on the AgentClass different names",
+				"session", logCtx.Session, "agentClass", logCtx.AgentClass, "tool", t.Name(), "origin", appToolOriginOf(t))
+			continue
+		}
+		out = append(out, t)
 	}
 	return out
+}
+
+// appToolOriginOf returns t's origin, or "" for a tool that has none.
+func appToolOriginOf(t tool.Tool) string {
+	if ot, ok := t.(tool.OriginTool); ok {
+		return ot.Origin()
+	}
+	return ""
+}
+
+// AppToolSources accumulates what MaterializeAppTools and the per-origin rate
+// limiter need from each origin. Shared by internal/cmd/runner and test/e2e's
+// in-process harness, so an origin is wired the same way in both.
+type AppToolSources struct {
+	Tools       []tool.Tool
+	Origins     []uigrant.Origin
+	CallsPerMin map[string]int32 // keyed by tool.OriginTool.Origin()
+}
+
+// AddMCPServer records one MCPServer's app tools. cr is the server as fetched,
+// not the copy renamed to the AgentClass's prefix: an origin is keyed by the
+// server's own name.
+func (s *AppToolSources) AddMCPServer(cr *spiceboxv1alpha1.MCPServer, appTools []tool.Tool) {
+	s.add(cr.Name, originfmt.ForMCPServer(cr.Name), cr.Spec.MCPUIAppTools, appTools)
+}
+
+// AddSidecar records one synthesized toolbox's app tools.
+func (s *AppToolSources) AddSidecar(rt spiceboxv1alpha1.ResolvedSidecarToolbox, appTools []tool.Tool) {
+	origin := originfmt.ForSidecar(rt)
+	s.add(origin, origin, rt.Spec.MCPUIAppTools, appTools)
+}
+
+// add records one origin. name is what a grant denial calls it (see
+// AppToolOrigin); origin is the limiter's key.
+func (s *AppToolSources) add(name, origin string, ui *spiceboxv1alpha1.MCPUIAppToolsSpec, appTools []tool.Tool) {
+	enabled := ui != nil && ui.Enabled
+	s.Tools = append(s.Tools, appTools...)
+	s.Origins = append(s.Origins, AppToolOrigin(name, enabled, appTools))
+	if !enabled {
+		return
+	}
+	if s.CallsPerMin == nil {
+		s.CallsPerMin = map[string]int32{}
+	}
+	s.CallsPerMin[origin] = spiceboxv1alpha1.DefaultAppToolCallsPerMin
+	if n := ui.MaxCallsPerMin; n != nil && *n > 0 {
+		s.CallsPerMin[origin] = *n
+	}
 }
 
 // normalizeToolNames applies synthesize.NormalizeName to every entry and

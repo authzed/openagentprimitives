@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -255,6 +256,30 @@ func TestOpenRejectsBadURLs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := blobstore.Open(context.Background(), tc.url)
 			assert.Error(t, err)
+		})
+	}
+}
+
+// Closing a blob writer commits what it has, so a reader that fails part way
+// must not leave the part it delivered stored as if it were the object.
+func TestPut_ReaderFailsPartWay_StoresNothing(t *testing.T) {
+	stores := map[string]func(t *testing.T) *blobstore.Store{
+		"mem": func(*testing.T) *blobstore.Store { return blobstore.NewMem() },
+		"file": func(t *testing.T) *blobstore.Store {
+			s, err := blobstore.Open(context.Background(), "file://"+t.TempDir()+"?create_dir=true")
+			require.NoError(t, err)
+			return s
+		},
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			s := open(t)
+			_, err := s.Put(ctx, "k", io.MultiReader(strings.NewReader("half"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			items, _, err := s.List(ctx, artifactstore.ListOpts{})
+			require.NoError(t, err)
+			assert.Empty(t, items)
 		})
 	}
 }

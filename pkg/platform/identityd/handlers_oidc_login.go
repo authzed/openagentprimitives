@@ -12,6 +12,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -222,11 +223,14 @@ func safeNext(next string) bool {
 	if next == "" {
 		return false
 	}
-	// Must start with "/" but NOT "//" (protocol-relative) or "/\" (backslash escape).
-	if len(next) < 1 || next[0] != '/' {
+	// Must start with "/" but NOT "//" (protocol-relative).
+	if next[0] != '/' || strings.HasPrefix(next, "//") {
 		return false
 	}
-	if len(next) >= 2 && (next[1] == '/' || next[1] == '\\') {
+	// No backslash anywhere before the query. Browsers read "/\host" as "//host",
+	// and checking only the second byte is not enough: http.Redirect path.Cleans
+	// the value after this check, turning "/./\host" into exactly that.
+	if target, _, _ := strings.Cut(next, "?"); strings.Contains(target, `\`) {
 		return false
 	}
 	// A non-empty Scheme or Host means an absolute URL masquerading as a path.
