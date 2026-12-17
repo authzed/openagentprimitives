@@ -1,6 +1,7 @@
 package secretsource
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -56,7 +57,17 @@ func parseTOTPConfig(raw string) (string, totp.ValidateOpts, error) {
 			// parameter -- verbatim. Name only that parsing failed.
 			return "", totp.ValidateOpts{}, fmt.Errorf("secretsource: malformed otpauth URI")
 		}
-		return normalizeSeed(key.Secret()), totp.ValidateOpts{
+		// An hotp URI is counter-based: computing a TOTP from its seed yields
+		// a well-formed code that is simply wrong, and repeated wrong codes
+		// can lock the account. Refuse it rather than guess.
+		if key.Type() != "totp" {
+			return "", totp.ValidateOpts{}, fmt.Errorf("secretsource: otpauth URI is not a totp key")
+		}
+		seed := normalizeSeed(key.Secret())
+		if seed == "" {
+			return "", totp.ValidateOpts{}, errEmptySeed
+		}
+		return seed, totp.ValidateOpts{
 			Period:    uint(key.Period()),
 			Digits:    key.Digits(),
 			Algorithm: key.Algorithm(),
@@ -65,12 +76,22 @@ func parseTOTPConfig(raw string) (string, totp.ValidateOpts, error) {
 
 	// Not an otpauth:// URI: treat raw as a bare base32 seed with the
 	// defaults every common authenticator app assumes.
-	return normalizeSeed(trimmed), totp.ValidateOpts{
+	seed := normalizeSeed(trimmed)
+	if seed == "" {
+		return "", totp.ValidateOpts{}, errEmptySeed
+	}
+	return seed, totp.ValidateOpts{
 		Period:    30,
 		Digits:    otp.DigitsSix,
 		Algorithm: otp.AlgorithmSHA1,
 	}, nil
 }
+
+// errEmptySeed is returned for a .totp value with no seed in it. The
+// library base32-decodes an empty seed to an empty HMAC key and returns a
+// plausible-looking code rather than an error, so the check has to happen
+// here, before generation.
+var errEmptySeed = errors.New("secretsource: empty one-time-code seed")
 
 // normalizeSeed uppercases a base32 seed and strips ALL whitespace.
 // Operators commonly copy a seed grouped with spaces (an enrollment QR's
