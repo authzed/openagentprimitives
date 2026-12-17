@@ -390,6 +390,7 @@ func TestSessionMessagesHandler_TerminalSessionAuthorizationHolds(t *testing.T) 
 	slackSess := chatSessionCR(newChatSessionNamespace, name, starter, "demo-agent", "from slack",
 		spiceboxv1alpha1.AgentSessionPhaseSucceeded, time.Now())
 	slackSess.Labels[spiceboxv1alpha1.LabelChannelKind] = "slack"
+	slackSess.Spec.InputChannel.Kind = "slack"
 
 	cases := []struct {
 		name          string

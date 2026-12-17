@@ -160,7 +160,8 @@ func TestUnsanctionedBuilderClass_GetsNoWorkshopTools(t *testing.T) {
 	// anything itself; it just looks up each allowlisted name in `live`
 	// (pkg/agent/tool/mcp/synthesize.go's byName lookup) and errors the
 	// instant one is missing. ---
-	got, serr := sidecartoolbox.Synthesize(rt, nil, nil)
+	gotRes, serr := sidecartoolbox.Synthesize(rt, nil, nil)
+	got := gotRes.LLMTools
 	require.Error(t, serr, "an empty probed tool list must fail synthesis, not silently return fewer tools")
 	assert.Empty(t, got, "zero workshop_* tools ever reach the model")
 
@@ -172,7 +173,8 @@ func TestUnsanctionedBuilderClass_GetsNoWorkshopTools(t *testing.T) {
 	erroringProber := func(context.Context, string) ([]mcpprobe.Tool, error) {
 		return nil, errors.New("dial tcp: connection refused")
 	}
-	builtTools, perr := runner.ProbeSynthSidecar(context.Background(), "http://unreachable.invalid:18080", rt, erroringProber, nil, nil, nil, nil)
+	builtToolsRes, perr := runner.ProbeSynthSidecar(context.Background(), "http://unreachable.invalid:18080", rt, erroringProber, nil, nil, nil, nil)
+	builtTools := builtToolsRes.LLMTools
 	require.Error(t, perr, "a sidecar that never answers must fail the probe/synth pass, not return an empty-but-successful result")
 	assert.Nil(t, builtTools, "a failed probe must return no tools, not a partial set")
 }

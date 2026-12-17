@@ -112,6 +112,7 @@ func TestNewHandlerWithMemAuth_ForwardsEveryHTTPSrvRoute(t *testing.T) {
 		"/artifact/ns/sess/render/output",
 		"/artifact-bundle/ns/sess/render/bundle",
 		"/inbound-asset/ns/sess",
+		"/render-input/ns/sess/render",
 	}
 	for _, p := range paths {
 		t.Run(p, func(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 )
@@ -105,7 +106,16 @@ var operatorOwnedStatusFields = map[string]bool{
 	// sibling operator-owned resolvedSidecarToolboxes array.
 	"sidecarReachability": true,
 	"progress":            true,
-	"runDuration":         true,
+	// delegatedUsage is written by the SubagentRequest CONTROLLER, the one
+	// party that charges a goal run for its finished children (once per
+	// request, keyed by it). The runner only reads it back for its budget
+	// check; channelsd's approval surface never touches it.
+	"delegatedUsage": true,
+	// outstandingAllotments is written by the SubagentRequest CONTROLLER
+	// beside delegatedUsage: added at a child's admission, removed in the
+	// write that charges it. The runner only reads it.
+	"outstandingAllotments": true,
+	"runDuration":           true,
 	// enforcedMaxDuration is written by the runner's StatusPatcher in the same
 	// patch as runDuration and read by the operator's maxDuration backstop.
 	"enforcedMaxDuration": true,
@@ -276,6 +286,35 @@ func StartedBySubject(sess *AgentSession) identity.Subject {
 // The operator withholds the runner and owner resolution while this is true.
 func StartApprovalPending(sess *AgentSession) bool {
 	return StartApprovalRequestRef(sess) != ""
+}
+
+// OperatorStartHold returns the creator named by sess's operator start hold
+// (AnnotationOperatorStartHold), and whether it is held at all.
+func OperatorStartHold(sess *AgentSession) (holder string, held bool) {
+	holder, held = sess.Annotations[AnnotationOperatorStartHold]
+	return holder, held
+}
+
+// OperatorStartHoldFor is the AnnotationOperatorStartHold value a creator
+// stamps on a child it builds from owner: owner's kind and UID. A UID, not a
+// name, so a later object reusing the name is never taken for the creator.
+func OperatorStartHoldFor(ownerKind string, ownerUID types.UID) string {
+	return ownerKind + "/" + string(ownerUID)
+}
+
+// HeldBy reports whether sess carries the operator start hold of exactly the
+// creator named by holder (an OperatorStartHoldFor value).
+func HeldBy(sess *AgentSession, holder string) bool {
+	got, held := OperatorStartHold(sess)
+	return held && got == holder
+}
+
+// CreatedBy reports whether the operator created sess for exactly the creator
+// named by creator (an OperatorStartHoldFor value), per its durable
+// AnnotationOperatorCreatedBy mark.
+func CreatedBy(sess *AgentSession, creator string) bool {
+	got, ok := sess.Annotations[AnnotationOperatorCreatedBy]
+	return ok && got == creator
 }
 
 // StartApprovalRequestRef returns the RequestRef of the pending start_approval

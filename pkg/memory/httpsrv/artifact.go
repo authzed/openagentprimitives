@@ -204,8 +204,9 @@ func (h *handler) checkSystemBearer(w http.ResponseWriter, r *http.Request, a ac
 // {sess}, and refuses one with no AgentSession owner at all, so the reachable
 // set is exactly the renders of the session the token authorizes.
 //
-// This is a READ-side widening only. /inbound-asset, the one write route this
-// server mounts, stays on checkSystemBearer.
+// This is a READ-side widening only. Of the two routes that store bytes,
+// /inbound-asset stays on checkSystemBearer, and /render-input admits only a
+// token whose primary session is the one it writes for.
 //
 // sessionToken is the admitted per-session token, or "" when a system component
 // was admitted — the distinction a route needs to scope any memory capability
@@ -284,10 +285,10 @@ const (
 )
 
 // fetchOwnedReadyCR fetches the {ns}/{render} ArtifactRender CR and validates it
-// identically for every caller: owned by {sess} — an ownerReference with
-// Kind=AgentSession must have Name=sess, and a CR with NO AgentSession owner is
-// also refused, since these routes serve session-owned renders only — and
-// Phase=Ready. It never writes to the response; callers decide what a non-OK
+// identically for every caller: owned by {sess} — the CR must carry exactly
+// one AgentSession ownerReference (v1alpha1.SoleAgentSessionOwner) and it must
+// have Name=sess; a CR with none, or with two, is refused, since these routes
+// serve renders owned by one session only — and Phase=Ready. It never writes to the response; callers decide what a non-OK
 // outcome means for them.
 func (h *handler) fetchOwnedReadyCR(ctx context.Context, ns, sess, render string) (spiceboxv1alpha1.ArtifactRender, crOutcome) {
 	var cr spiceboxv1alpha1.ArtifactRender
@@ -298,16 +299,7 @@ func (h *handler) fetchOwnedReadyCR(ctx context.Context, ns, sess, render string
 		return cr, crOutcomeLookupFailed
 	}
 
-	sawAgentSession := false
-	for _, or := range cr.OwnerReferences {
-		if or.Kind == "AgentSession" {
-			sawAgentSession = true
-			if or.Name != sess {
-				return cr, crOutcomeForbidden
-			}
-		}
-	}
-	if !sawAgentSession {
+	if owner, ok := spiceboxv1alpha1.SoleAgentSessionOwner(cr.OwnerReferences); !ok || owner.Name != sess {
 		return cr, crOutcomeForbidden
 	}
 

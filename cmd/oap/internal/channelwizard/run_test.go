@@ -739,8 +739,9 @@ func TestRunChannelWizard_AKindThatAsksNothingStillRuns(t *testing.T) {
 }
 
 // TestRunChannelWizard_UnavailableKindStillRefusesWithItsReason: the kinds
-// whose Channels are built by another process (local, browser) construct
-// channelkinds.UnavailableWizard, whose every method refuses. The refusal an
+// whose Channels are built by another process refuse every run: local through
+// channelkinds.UnavailableWizard, browser for every role but output (its
+// conversation Channels are minted by their host process). The refusal an
 // operator sees must be the kind's own reason — not a nil dereference, and
 // not a run that asks nothing and applies empty manifests.
 func TestRunChannelWizard_UnavailableKindStillRefusesWithItsReason(t *testing.T) {

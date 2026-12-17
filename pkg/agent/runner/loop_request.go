@@ -16,6 +16,11 @@ type ToolRefreshResult struct {
 	// replaced pod) since the last pass, merged with replace-by-name semantics.
 	Added []tool.Tool
 
+	// AppTools are the widget-callable tools of the same sidecars. They replace
+	// registered ones of the same name and origin and are otherwise ignored; see
+	// refreshAppTools.
+	AppTools []tool.Tool
+
 	// Advisories are transient, one-per-occurrence `[system]` lines to inject
 	// into THIS turn's context — e.g. a sidecar whose pod is wedged in a crash
 	// loop, so the agent can tell the user its toolset is degraded and why

@@ -78,7 +78,8 @@ func TestSynthesizedToolsCarrySidecarOrigin(t *testing.T) {
 		{Name: "ping", InputSchema: []byte(`{"type":"object"}`)},
 	}
 
-	tools, err := Synthesize(rt, live, nil)
+	toolsRes, err := Synthesize(rt, live, nil)
+	tools := toolsRes.LLMTools
 	require.NoError(t, err, "Synthesize must succeed")
 	require.Len(t, tools, 2, "one tool per allowlisted entry")
 
@@ -113,7 +114,8 @@ func TestSynthesizedToolsAreCancellable(t *testing.T) {
 		{Name: "echo", InputSchema: []byte(`{"type":"object"}`)},
 	}
 
-	tools, err := Synthesize(rt, live, nil)
+	toolsRes, err := Synthesize(rt, live, nil)
+	tools := toolsRes.LLMTools
 	require.NoError(t, err, "Synthesize must succeed")
 	require.Len(t, tools, 1)
 

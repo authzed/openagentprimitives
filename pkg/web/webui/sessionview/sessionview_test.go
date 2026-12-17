@@ -53,6 +53,9 @@ func (f *fakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]sessio
 	}
 	return f.activeWidgets(ctx, ns, sess)
 }
+func (f *fakeDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	return "", nil
+}
 func (f *fakeDeps) SignWidgetToken(ns, sess, artifactID string) (string, error) {
 	if f.signWidgetToken == nil {
 		return "tok-" + artifactID, nil
@@ -106,6 +109,48 @@ func TestShell_CheckInteractFalse_Forbidden(t *testing.T) {
 
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), `data-app="system"`, "a denial renders the styled system page")
+}
+
+// TestRoutes_SignedOut pins which session-view routes send a signed-out browser
+// to sign in. Only the page may: a redirect is meaningless to a websocket, and a
+// page with no login provider must fail closed to the 401 page. A signed-in
+// viewer without access is refused, never sent around the login again.
+func TestRoutes_SignedOut(t *testing.T) {
+	const loginURL = "https://trusted.example/oidc/login"
+	signIn := func(*http.Request) (string, bool) { return loginURL, true }
+	cases := []struct {
+		name       string
+		path       string
+		subject    string // "" ⇒ signed out
+		beginLogin func(*http.Request) (string, bool)
+		wantStatus int
+	}{
+		{name: "page, signed out: redirected to sign-in", path: "/session-view/ns1/sess1", beginLogin: signIn, wantStatus: http.StatusFound},
+		{name: "page, signed out, no login provider: 401", path: "/session-view/ns1/sess1", wantStatus: http.StatusUnauthorized},
+		{name: "page, signed in without access: 403, no login loop", path: "/session-view/ns1/sess1", subject: "user:abc", beginLogin: signIn, wantStatus: http.StatusForbidden},
+		{name: "live socket, signed out: 401, never a redirect", path: "/session-view/ns1/sess1/live", beginLogin: signIn, wantStatus: http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := fakeSV()
+			d.checkInteract = func(context.Context, string, string, string) (bool, error) { return false, nil }
+			s, err := webui.NewServer(
+				func(*http.Request) (string, bool) { return tc.subject, tc.subject != "" }, tc.beginLogin,
+				func() string { return trustedHost }, func() string { return sandboxHost },
+				nil, d, []webui.WebUI{sessionview.New()})
+			require.NoError(t, err)
+
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req(trustedHost, tc.path))
+
+			assert.Equal(t, tc.wantStatus, rec.Code)
+			wantLocation := ""
+			if tc.wantStatus == http.StatusFound {
+				wantLocation = loginURL
+			}
+			assert.Equal(t, wantLocation, rec.Header().Get("Location"))
+		})
+	}
 }
 
 func TestShell_CheckInteractError_InternalServerError(t *testing.T) {
@@ -211,7 +256,7 @@ func TestShell_ActiveWidgets_IncludedInBootstrapProps(t *testing.T) {
 	var gotNs, gotName string
 	d.activeWidgets = func(ctx context.Context, ns, sess string) ([]sessionview.WidgetRef, error) {
 		gotNs, gotName = ns, sess
-		return []sessionview.WidgetRef{{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"}}, nil
+		return []sessionview.WidgetRef{{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui", Key: "k1"}}, nil
 	}
 	d.signWidgetToken = func(ns, sess, artifactID string) (string, error) {
 		return "signed-" + artifactID, nil
@@ -224,6 +269,7 @@ func TestShell_ActiveWidgets_IncludedInBootstrapProps(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := rec.Body.String()
 	assert.Contains(t, body, `"artifactId":"artifact-w1"`, "bootstrap props must carry the widget's artifact id")
+	assert.Contains(t, body, `"key":"k1"`, "a widget on the page at load must be findable by a later offer that replaces it")
 	assert.Contains(t, body, `"hostUrl":"https://sandbox.example/mcpui-host?ct=signed-artifact-w1"`,
 		"bootstrap props must carry a ready-to-frame /mcpui-host URL, not a bare artifact id")
 	assert.Equal(t, "ns1", gotNs, "ActiveWidgets must run with the path namespace")
