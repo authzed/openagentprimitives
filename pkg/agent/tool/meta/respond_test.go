@@ -271,7 +271,7 @@ func TestRespond_ResolvesLogicalAttachmentToRender(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ar-1", Namespace: "default", UID: "cr-uid",
 			Labels:          map[string]string{artifacts.LabelArtifactID: "artifact-x"},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "AgentSession", Name: "sess1", UID: uid}},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess1", UID: uid}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputMIME: "text/html", OutputFilename: "o.html"},
 	}
@@ -314,7 +314,7 @@ func TestRespond_RejectsForeignOwnedLogicalAttachment(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ar-foreign", Namespace: "default", UID: "foreign-cr-uid",
 			Labels:          map[string]string{artifacts.LabelArtifactID: "artifact-y"},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "AgentSession", Name: "other", UID: types.UID("other-uid")}},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "other", UID: types.UID("other-uid")}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputMIME: "text/html", OutputFilename: "o.html"},
 	}
@@ -354,7 +354,7 @@ func TestRespond_ResolvesRevisionIDAttachment(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ar-1", Namespace: "default", UID: "cr-uid",
 			Labels:          map[string]string{artifacts.LabelArtifactID: "artifact-x"},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "AgentSession", Name: "sess1", UID: uid}},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess1", UID: uid}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputMIME: "text/html", OutputFilename: "o.html"},
 	}
@@ -395,7 +395,7 @@ func TestRespond_ResolvesTaggedAttachment(t *testing.T) {
 			Name: "ar-1", Namespace: "default", UID: "cr-uid",
 			Labels:          map[string]string{artifacts.LabelArtifactID: "artifact-x"},
 			Annotations:     map[string]string{artifacts.AnnoAppliedTags: "published"},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "AgentSession", Name: "sess1", UID: uid}},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess1", UID: uid}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputMIME: "text/html", OutputFilename: "o.html"},
 	}

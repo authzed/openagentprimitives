@@ -1,6 +1,7 @@
 package agentclass
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -314,7 +315,7 @@ func TestResolveSubagents(t *testing.T) {
 	assert.Equal(t, []string{"demo-writer", "demo-asker", "demo-coder"}, roster,
 		"named members first, then selector matches sorted; never the class itself or an unlabelled class")
 
-	got, err := resolveSubagents(&front, roster, classes, false)
+	got, err := resolveSubagents(&front, roster, classes, false, mustPinVerdicts(t, &front, classes, false))
 	require.NoError(t, err)
 	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
 		{Name: "demo-coder", DisplayName: "Coder", Description: "Fixes   code.\nRuns tests.",
@@ -323,12 +324,13 @@ func TestResolveSubagents(t *testing.T) {
 			Modes: []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask}},
 	}, got, "sorted by name; an ask-mode member is omitted because delegation to it is always refused")
 
-	pinned, err := resolveSubagents(&front, roster, classes, true)
+	pinned, err := resolveSubagents(&front, roster, classes, true, mustPinVerdicts(t, &front, classes, true))
 	require.NoError(t, err)
 	assert.Equal(t, []spiceboxv1alpha1.ResolvedSubagent{
 		{Name: "demo-writer", DisplayName: "Writer", Description: "Drafts prose.",
-			Modes: []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask}},
-	}, pinned, "pins required: a member reached only through the selector is omitted because it can never be pinned; a named member is still listed")
+			Modes:   []string{spiceboxv1alpha1.SubagentModeSingleTurn, spiceboxv1alpha1.SubagentModeTask},
+			Refusal: spiceboxv1alpha1.SubagentPinRefusalRequired},
+	}, pinned, "pins required: a member reached only through the selector is omitted because it can never be pinned; an unpinned named member is still listed, carrying the refusal")
 }
 
 func TestSubagentSelectorProblem(t *testing.T) {
@@ -419,48 +421,152 @@ func TestValidateRoster_SelectorEdges(t *testing.T) {
 	assert.NoError(t, ValidateRoster("a", rosters, 3))
 }
 
+// mustPinVerdicts is namedSubagentPinVerdicts over a namespace's class list, for
+// tests whose lookup cannot fail.
+func mustPinVerdicts(t *testing.T, ac *spiceboxv1alpha1.AgentClass, classes []spiceboxv1alpha1.AgentClass, requirePins bool) map[string]spiceboxv1alpha1.SubagentPinVerdict {
+	t.Helper()
+	verdicts, err := namedSubagentPinVerdicts(ac, classesByName(classes), requirePins)
+	require.NoError(t, err)
+	return verdicts
+}
+
+// A failed class lookup is returned, never read as "not refused": a zero
+// verdict would silently clear the SubagentsPinned warning and every mark.
+func TestNamedSubagentPinVerdicts_LookupErrorIsReturned(t *testing.T) {
+	boom := errors.New("read failed")
+	ac := &spiceboxv1alpha1.AgentClass{Spec: spiceboxv1alpha1.AgentClassSpec{
+		Subagents: []string{"demo-coder@sha256:" + strings.Repeat("ab", 32)},
+	}}
+	verdicts, err := namedSubagentPinVerdicts(ac, func(string) (*spiceboxv1alpha1.AgentClass, error) { return nil, boom }, true)
+	require.ErrorIs(t, err, boom)
+	assert.Contains(t, err.Error(), "demo-coder", "the error names the member whose pin could not be checked")
+	assert.Nil(t, verdicts)
+}
+
+// The remedy each group of the SubagentsPinned message ends with, worded as the
+// SubagentRequest controller's denial for the same refusal.
+const (
+	remRequired   = "(pin each as name@sha256:<digest>)"
+	remConflict   = "(keep a single pin for each)"
+	remUnrecorded = "(install each from a bundle with oap agent install, or drop the pin)"
+	remMismatch   = "(reinstall each from the pinned bundle, or change the pin to the installed digest)"
+)
+
 func TestSubagentsPinnedProblem(t *testing.T) {
-	pin := "@sha256:" + strings.Repeat("ab", 32)
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	otherDigest := "sha256:" + strings.Repeat("cd", 32)
+	pin, otherPin := "@"+digest, "@"+otherDigest
 	cases := []struct {
 		name        string
 		subagents   []string
+		installed   map[string]string // class name -> recorded install digest; every named class exists
 		requirePins bool
 		wantReason  string
 		wantMsg     string // a substring; empty means no message at all
 		wantNotMsg  string
+		wantNames   []string // every refused member, sorted: what the log line carries
 	}{
 		{name: "pins not required, unpinned members: nothing to warn about",
 			subagents: []string{"demo-coder", "demo-writer"}},
 		{name: "pins required, no roster: nothing to warn about", requirePins: true},
-		{name: "pins required, every member pinned: nothing to warn about",
-			subagents: []string{"demo-coder" + pin, "demo-writer" + pin}, requirePins: true},
+		{name: "pins required, every member pinned to its installed digest: nothing to warn about",
+			subagents: []string{"demo-coder" + pin, "demo-writer" + pin}, requirePins: true,
+			installed: map[string]string{"demo-coder": digest, "demo-writer": digest}},
 		{name: "pins required, one unpinned beside a pinned one: SubagentsUnpinned naming only it",
 			subagents: []string{"demo-writer" + pin, "demo-coder"}, requirePins: true,
+			installed:  map[string]string{"demo-writer": digest},
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "names 1 without a pin: demo-coder — ", wantNotMsg: "demo-writer"},
+			wantMsg:    "to 1 of the classes spec.subagents names — no pin, which settings require: demo-coder " + remRequired, wantNotMsg: "demo-writer"},
 		{name: "pins required, several unpinned: SubagentsUnpinned naming them sorted",
 			subagents: []string{"demo-writer", "demo-coder", "demo-analyst"}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "names 3 without a pin: demo-analyst, demo-coder, demo-writer — "},
-		{name: "pins required, more unpinned than the message names: SubagentsUnpinned with the rest counted",
+			wantMsg:    "to 3 of the classes spec.subagents names — no pin, which settings require: demo-analyst, demo-coder, demo-writer " + remRequired},
+		{name: "pins required, more unpinned than the message names: SubagentsUnpinned with the rest counted, all returned for the log",
 			subagents: []string{"demo-g", "demo-f", "demo-e", "demo-d", "demo-c", "demo-b", "demo-a"}, requirePins: true,
 			wantReason: spiceboxv1alpha1.ReasonSubagentsUnpinned,
-			wantMsg:    "names 7 without a pin: demo-a, demo-b, demo-c, demo-d, demo-e and 2 more — ", wantNotMsg: "demo-f"},
+			wantMsg:    "to 7 of the classes spec.subagents names — no pin, which settings require: demo-a, demo-b, demo-c, demo-d, demo-e and 2 more " + remRequired, wantNotMsg: "demo-f",
+			wantNames: []string{"demo-a", "demo-b", "demo-c", "demo-d", "demo-e", "demo-f", "demo-g"}},
+		{name: "pins required, one class named with two different pins: SubagentPinsConflicting naming it",
+			subagents: []string{"demo-coder" + pin, "demo-coder" + otherPin, "demo-writer" + pin}, requirePins: true,
+			installed:  map[string]string{"demo-coder": digest, "demo-writer": digest},
+			wantReason: spiceboxv1alpha1.ReasonSubagentPinsConflicting,
+			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder " + remConflict, wantNotMsg: "demo-writer"},
+		{name: "pins not required, one class named with two different pins: SubagentPinsConflicting all the same",
+			subagents:  []string{"demo-coder" + pin, "demo-coder" + otherPin, "demo-writer"},
+			installed:  map[string]string{"demo-coder": digest},
+			wantReason: spiceboxv1alpha1.ReasonSubagentPinsConflicting,
+			wantMsg:    "to 1 of the classes spec.subagents names — conflicting pins: demo-coder " + remConflict, wantNotMsg: "demo-writer"},
+		{name: "pins required, one class named twice with the same pin: nothing to warn about",
+			subagents: []string{"demo-coder" + pin, "demo-coder" + pin}, requirePins: true,
+			installed: map[string]string{"demo-coder": digest}},
+		{name: "pins not required, pinned class with no install digest recorded: SubagentDigestsUnrecorded naming it",
+			subagents:  []string{"demo-coder" + pin, "demo-writer"},
+			wantReason: spiceboxv1alpha1.ReasonSubagentDigestsUnrecorded,
+			wantMsg:    "to 1 of the classes spec.subagents names — pinned, but no install digest is recorded to check it against: demo-coder " + remUnrecorded, wantNotMsg: "demo-writer"},
+		{name: "pins required, pinned class installed at another digest: SubagentDigestsMismatched naming it",
+			subagents: []string{"demo-coder" + pin, "demo-writer" + pin}, requirePins: true,
+			installed:  map[string]string{"demo-coder": otherDigest, "demo-writer": digest},
+			wantReason: spiceboxv1alpha1.ReasonSubagentDigestsMismatched,
+			wantMsg:    "to 1 of the classes spec.subagents names — installed digest does not match the pin: demo-coder " + remMismatch, wantNotMsg: "demo-writer"},
+		{name: "pins required, one member of each kind: SubagentPinsRefused grouping them by problem in a fixed order",
+			subagents: []string{
+				"demo-mismatch" + pin, "demo-unrecorded" + pin, "demo-conflict" + pin, "demo-conflict" + otherPin, "demo-unpinned", "demo-fine" + pin,
+			},
+			requirePins: true,
+			installed:   map[string]string{"demo-mismatch": otherDigest, "demo-conflict": digest, "demo-fine": digest},
+			wantReason:  spiceboxv1alpha1.ReasonSubagentPinsRefused,
+			wantMsg: "to 4 of the classes spec.subagents names — no pin, which settings require: demo-unpinned " + remRequired +
+				"; conflicting pins: demo-conflict " + remConflict +
+				"; pinned, but no install digest is recorded to check it against: demo-unrecorded " + remUnrecorded +
+				"; installed digest does not match the pin: demo-mismatch " + remMismatch,
+			wantNotMsg: "demo-fine",
+			wantNames:  []string{"demo-conflict", "demo-mismatch", "demo-unpinned", "demo-unrecorded"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ac := &spiceboxv1alpha1.AgentClass{Spec: spiceboxv1alpha1.AgentClassSpec{Subagents: tc.subagents}}
-			reason, msg := subagentsPinnedProblem(ac, tc.requirePins)
+			ac := &spiceboxv1alpha1.AgentClass{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "demo-lead"},
+				Spec:       spiceboxv1alpha1.AgentClassSpec{Subagents: tc.subagents},
+			}
+			var classes []spiceboxv1alpha1.AgentClass
+			for _, name := range ac.Spec.RosterNames() {
+				member := spiceboxv1alpha1.AgentClass{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name}}
+				if d := tc.installed[name]; d != "" {
+					member.Status.OapInstall = &spiceboxv1alpha1.OapInstallStatus{Digest: d}
+				}
+				classes = append(classes, member)
+			}
+			reason, msg, names := subagentsPinnedProblem(mustPinVerdicts(t, ac, classes, tc.requirePins))
 			assert.Equal(t, tc.wantReason, reason)
+			if tc.wantNames != nil {
+				assert.Equal(t, tc.wantNames, names, "only the refused members, sorted")
+			}
 			if tc.wantMsg == "" {
 				assert.Empty(t, msg)
+				assert.Empty(t, names)
 				return
 			}
 			assert.Contains(t, msg, tc.wantMsg)
-			assert.Contains(t, msg, "name@sha256:<digest>", "the message must say how to fix the entry")
+			assert.True(t, strings.HasSuffix(msg, ")"), "each group ends with its own remedy, and nothing generic follows: %q", msg)
+			assert.NotContains(t, msg, "installed with", "no group is told to copy an install digest, which an unrecorded class does not have")
 			if tc.wantNotMsg != "" {
 				assert.NotContains(t, msg, tc.wantNotMsg)
 			}
+		})
+	}
+}
+
+// The condition explains every way the shared pin check refuses, so a refusal
+// added to that check cannot be left out of the warning.
+func TestSubagentPinProblems_CoverEveryRefusal(t *testing.T) {
+	for _, refusal := range spiceboxv1alpha1.SubagentPinRefusals() {
+		t.Run(string(refusal)+": has a reason and a label", func(t *testing.T) {
+			reason, msg, names := subagentsPinnedProblem(map[string]spiceboxv1alpha1.SubagentPinVerdict{
+				"demo-coder": {Refusal: refusal},
+			})
+			assert.NotEmpty(t, reason)
+			assert.Equal(t, []string{"demo-coder"}, names)
+			assert.Regexp(t, `names — [a-z][^:]*: demo-coder \([a-z][^()]+\)$`, msg, "the member must appear under a labelled group, followed by its remedy")
 		})
 	}
 }

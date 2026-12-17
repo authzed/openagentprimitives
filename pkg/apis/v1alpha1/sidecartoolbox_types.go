@@ -97,20 +97,24 @@ type SidecarToolboxSpec struct {
 	// +optional
 	SpiceDBSchema *SpiceDBSchemaFragment `json:"spicedbSchema,omitempty"`
 
-	// MCPUIAppTools is ACCEPTED BUT NOT CONSUMED: setting enabled: true changes
-	// nothing, and no error, log, or condition says so. It is typed identically
-	// to MCPServer's stanza so a toolbox can declare the intent to be an MCP-UI
-	// app-tool origin, but nothing reads it, so no sidecar tool is
-	// browser-callable. Recorded, not enforced — the same posture as this CRD's
-	// effectiveAllowedHosts.
+	// MCPUIAppTools opts this toolbox into MCP-UI "app"-visible tool calls,
+	// exactly as MCPServer's stanza of the same name does: a tool whose
+	// visibility is ["app"] is kept from the model and may be called by a widget
+	// this toolbox served, subject to the AgentUI and AgentClass grant. A widget
+	// cannot call another server's tools, nor another server's widget these.
 	//
-	// A toolbox tool named in AgentUI.spec.tools is therefore denied by the
-	// three-way grant's origin condition: the right fail-closed answer for an
-	// unwired origin, just not the one this field's name suggests.
+	// The tools a widget may call are decided when the runner starts. A
+	// separate-pod toolbox that first becomes ready later has none until the
+	// runner next starts.
 	//
 	// Absent ⇒ disabled: the permanent, fail-closed default.
 	// +optional
 	MCPUIAppTools *MCPUIAppToolsSpec `json:"mcpUiAppTools,omitempty"`
+
+	// MCPUIWidgets says how the session view shows the MCP-UI widgets this
+	// toolbox's tools return. Absent: they appear in the conversation.
+	// +optional
+	MCPUIWidgets *MCPUIWidgetsSpec `json:"mcpUiWidgets,omitempty"`
 
 	// SecretInputs binds secret-output handles (produced by an earlier tool
 	// call) to this toolbox. A toolbox with any SecretInput is "secret-gated":

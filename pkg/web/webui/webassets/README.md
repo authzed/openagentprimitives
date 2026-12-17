@@ -54,6 +54,12 @@ other groups, and a change there lands here.
 | [`pkg/platform/identityd/ui/*`](../../../platform/identityd/ui) | `identity-link`, `identity-link-form`, `identity-portal`, `identity-verify-warn`                                                    |
 | _(built in, not globbed)_                                       | `system` — hardcoded in `web/vite.config.ts` to `web/packages/runtime/src/system/index.tsx`, the shared design-system response page |
 
+**Sandbox-origin apps set `"selfContained": true`** in `app.json`
+(`artifact-host`, `mcpui-host`). `webui.BundleHandler` serves exactly one file
+per app on that origin, so these build to a single file with no imports. Without
+the flag, third-party code lands in the shared `vendor` chunk, its import 404s,
+and the page stays blank. `TestHostBundlesImportNothing` guards this.
+
 A `ui/` directory with **no** `app.json` is a component library, not an entry —
 it is imported by an entry rather than bundled on its own. `chat/ui` and
 `agentui/ui` are both in that category.

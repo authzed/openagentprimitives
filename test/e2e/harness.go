@@ -128,6 +128,14 @@ type Options struct {
 	// WithGoalExecution enables the durable goals runtime and bounded roots.
 	WithGoalExecution bool
 
+	// RecordDeliveredReplies wires the delivered marker respond_to_user leaves
+	// in the transcript, as internal/cmd/runner always does.
+	// livemirror.ReadHistory shows a reply only once one exists, so a scenario
+	// that reads the session view needs it. Opt-in because ScriptedLLM reuses
+	// tool_use ids across rounds: replay skips an id already marked delivered,
+	// so a second round's reply would never be sent.
+	RecordDeliveredReplies bool
+
 	// AgentDir is a path to a testdata directory whose *.yaml files
 	// are applied + waited on before tests run. The harness substitutes
 	// the literal `{{MCP_URL}}` with the live MCPStub URL before apply.
@@ -1223,6 +1231,8 @@ func (h *Harness) startManager(t *testing.T, env *testenv.Env, spdbCli *spicedb.
 		Tokens:        tokensReg,
 		AwaitIdleTTL:  h.opts.AwaitIdleTTL,
 		TokenAuthz:    h.opts.WithTokenAuthz,
+
+		RecordDeliveredReplies: h.opts.RecordDeliveredReplies,
 		// The store the ToolCall controller writes stdout/stderr into, so a
 		// sandbox tool can read them back when it composes its result. nil
 		// unless WithToolCallController — the only mode that has a controller
@@ -2162,6 +2172,18 @@ func (a *pipelineMemAdapter) ReadAll(ctx context.Context, ns, name string) ([]pi
 		}
 	}
 	return out, nil
+}
+
+// ScopeHasEntries reports whether the (ns, name) session scope holds any entry
+// of any kind, through the same in-process memory.Local, shape-equivalent with
+// the production memoryClient's single-entry probe.
+func (a *pipelineMemAdapter) ScopeHasEntries(ctx context.Context, ns, name string) (bool, error) {
+	ctx = pkgmemory.WithSystemApproval(ctx, "e2e-channelsd")
+	res, err := a.mem.Query(ctx, pkgmemory.Query{Scope: pkgmemory.Scope{Kind: "session", ID: ns + "/" + name}, Limit: 1})
+	if err != nil {
+		return false, fmt.Errorf("pipelineMemAdapter: ScopeHasEntries: %w", err)
+	}
+	return len(res.Entries) > 0, nil
 }
 
 // RecordChannelMsgRef writes a channel_msg_ref memory entry mapping

@@ -32,7 +32,8 @@ func TestProbeSynthSidecar_ProbeFailure_RecordsUnreachable(t *testing.T) {
 		return nil, fmt.Errorf("connection refused")
 	}
 
-	tools, err := runner.ProbeSynthSidecar(context.Background(), "http://10.0.0.9:8080", rt, failing, nil, nil, sp, nil)
+	toolsRes, err := runner.ProbeSynthSidecar(context.Background(), "http://10.0.0.9:8080", rt, failing, nil, nil, sp, nil)
+	tools := toolsRes.LLMTools
 	require.Error(t, err, "a probe failure must surface as an error to the caller")
 	assert.Nil(t, tools, "no tools are synthesized on probe failure")
 
