@@ -48,11 +48,12 @@ type Session struct {
 	gateURL string
 	token   string
 
-	// pressHosts records, per press call's arguments, the hosts NamedArgs
-	// read when those presses were authorized, most recent last. A press takes
-	// the most recent one when it lands. Guarded by pressMu.
-	pressMu    sync.Mutex
-	pressHosts map[string][]string
+	// authorizedHosts records, per call (op + arguments), the hosts NamedArgs
+	// read when those calls were authorized, most recent last. A call with no
+	// element tying it to a page (press, a human's code) takes the most recent
+	// one when it lands. Guarded by pressMu.
+	pressMu         sync.Mutex
+	authorizedHosts map[string][]string
 
 	// newAllocator creates the chromedp allocator for parent. Overridable only
 	// for tests; production always dials the gate's /json/version with the token.
@@ -549,37 +550,39 @@ func (s *Session) Close() {
 	s.credMu.Unlock()
 }
 
-// maxNotedPresses bounds the hosts remembered per press arguments.
-const maxNotedPresses = 16
+// maxNotedHosts bounds the hosts remembered per call arguments.
+const maxNotedHosts = 16
 
-func (s *Session) notePressHost(key, host string) {
+func (s *Session) noteAuthorizedHost(key, host string) {
 	s.pressMu.Lock()
 	defer s.pressMu.Unlock()
-	if s.pressHosts == nil {
-		s.pressHosts = map[string][]string{}
+	if s.authorizedHosts == nil {
+		s.authorizedHosts = map[string][]string{}
 	}
-	hs := append(s.pressHosts[key], host)
-	if len(hs) > maxNotedPresses {
-		hs = hs[len(hs)-maxNotedPresses:]
+	hs := append(s.authorizedHosts[key], host)
+	if len(hs) > maxNotedHosts {
+		hs = hs[len(hs)-maxNotedHosts:]
 	}
-	s.pressHosts[key] = hs
+	s.authorizedHosts[key] = hs
 }
 
-// takePressHost returns and forgets the most recent host noted for key.
-// noted=false means the call was never authorized through NamedArgs (a direct
-// Execute, as in tests); production dispatch always authorizes through it.
-func (s *Session) takePressHost(key string) (host string, noted bool) {
+// takeAuthorizedHost returns and forgets the most recent host noted for key.
+// noted=false means the call was never authorized through NamedArgs: a direct
+// Execute, as in tests, or a class whose tool authorization is disabled, where
+// no host was ever checked to pin to. With authorization on, dispatch always
+// runs NamedArgs first, on the same envelope-reduced arguments Execute keys by.
+func (s *Session) takeAuthorizedHost(key string) (host string, noted bool) {
 	s.pressMu.Lock()
 	defer s.pressMu.Unlock()
-	hs := s.pressHosts[key]
+	hs := s.authorizedHosts[key]
 	if len(hs) == 0 {
 		return "", false
 	}
 	host = hs[len(hs)-1]
 	if len(hs) == 1 {
-		delete(s.pressHosts, key)
+		delete(s.authorizedHosts, key)
 	} else {
-		s.pressHosts[key] = hs[:len(hs)-1]
+		s.authorizedHosts[key] = hs[:len(hs)-1]
 	}
 	return host, true
 }

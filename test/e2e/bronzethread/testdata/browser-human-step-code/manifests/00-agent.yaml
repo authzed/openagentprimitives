@@ -1,9 +1,15 @@
 # Fixture agent for the browser-human-step-code bronze bundle.
 #
-# Same shape as browser-readonly-catalog's fixture: a bare test-provider
-# AgentClass + fake Channel, no sidecar, no MCPServer, no agentIdentity. The
-# BrowserToolbox CR lives in its own file (01-browser-toolbox.yaml) and is named
-# in extraManifests; see that file's header for why.
+# A bare test-provider AgentClass + fake Channel, no sidecar, no MCPServer, no
+# agentIdentity. The BrowserToolbox CR lives in its own file
+# (01-browser-toolbox.yaml) and is named in extraManifests; see that file's
+# header for why.
+#
+# The class REFERENCES the toolbox and declares the web_host acting slot:
+# request_human_step kind="code" types a person's code into the page the agent
+# chose, so it is authorized like any acting call (web_host#act on the page
+# host). With no plan gate, the first code call is denied, escalates to a
+# tool_approval card naming the host, and runs once that is approved.
 apiVersion: v1
 kind: Secret
 metadata: {name: browser-human-step-code-placeholder, namespace: default}
@@ -34,6 +40,14 @@ spec:
       sign-in on its allowed sites. When a page needs a code only a person can
       read (emailed or texted), use request_human_step with kind "code": a
       person types it and it is entered for you — you never see the code.
+  browserToolboxes:
+    - {name: web, ref: web}
+  authz:
+    slots:
+      - resourceType: web_host
+        occupancy: multi
+        description: "A web host the browser may act on (type a code into)"
+        permission: act
   budget: {maxTurns: 20, maxTokens: 50000, maxDuration: 5m}
 ---
 apiVersion: agentprimitives.authzed.com/v1alpha1

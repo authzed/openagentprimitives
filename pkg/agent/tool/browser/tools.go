@@ -54,6 +54,11 @@ const (
 	// carries StateImpact Stateless, not External on web_host. See
 	// browserTool.Permission.
 	requestHumanStepOp = "request_human_step"
+
+	// humanStepKindCode is request_human_step's kind that types a person's
+	// login code into the page. Unlike the other kinds it writes to the page,
+	// so it is authorized like an acting op (PermissionForCall).
+	humanStepKindCode = "code"
 )
 
 // actingOpNames is the set of ops that reach and mutate external page state
@@ -135,6 +140,8 @@ var (
 	_ agenttool.OriginTool    = (*browserTool)(nil)
 	_ agenttool.Cancellable   = (*browserTool)(nil)
 	_ agenttool.NamedCallArgs = (*browserTool)(nil)
+
+	_ agenttool.PerCallPermission = (*browserTool)(nil)
 )
 
 func (t *browserTool) Name() string                 { return t.name }
@@ -176,14 +183,58 @@ func (t *browserTool) Permission() authz.Permission {
 	// card it publishes (DecideApprovers, re-checked server-side), so it needs no
 	// web_host slot gate — layering one would be a redundant second human gate for
 	// one handoff. Stateless, exactly like set_preference, whose confirm is also its
-	// own gate. (The emitted-code half types into the page via the runner, after
-	// the human approves — never a model-driven acting call through this tool.)
+	// own gate. The one exception is kind="code", which types into the page and
+	// is authorized like type; PermissionForCall answers for that call.
 	if t.op == requestHumanStepOp {
 		return authz.Permission{StateImpact: authz.Stateless}
 	}
 	if !isActingOp(t.op) {
 		return authz.Permission{StateImpact: authz.Passthrough}
 	}
+	return actPermission()
+}
+
+// PermissionForCall answers for the one request_human_step call that DOES write
+// to the page: kind="code", which types a person's login code into the element
+// ref names. That is a page mutation exactly like type, so it is authorized
+// exactly like type — External on web_host#act for the page host NamedArgs
+// surfaces. A code that goes to whatever page is open, with no check on which
+// site that is, would let a model that can steer the browser collect a one-time
+// code for any reachable host. Every other call (and every other op) answers
+// ok=false and falls back to Permission.
+func (t *browserTool) PermissionForCall(args map[string]any) (authz.Permission, bool) {
+	if !isHumanCodeCall(t.op, args) {
+		return authz.Permission{}, false
+	}
+	return actPermission(), true
+}
+
+// isHumanCodeCall reports whether a call is request_human_step with kind="code".
+func isHumanCodeCall(op string, args map[string]any) bool {
+	if op != requestHumanStepOp {
+		return false
+	}
+	kind, _ := args["kind"].(string)
+	return kind == humanStepKindCode
+}
+
+// writesPage reports whether a call mutates the page and so is authorized
+// against the page host: every acting op, and request_human_step kind="code".
+func writesPage(op string, args map[string]any) bool {
+	return isActingOp(op) || isHumanCodeCall(op, args)
+}
+
+// pinsHost reports whether a call has no element tying it to the page it was
+// authorized on, so the host NamedArgs read is noted and re-checked when the
+// call lands: a press, and a human's code, which arrives after the person
+// answers — long enough for the page to have moved.
+func pinsHost(op string, args map[string]any) bool {
+	return op == "press" || isHumanCodeCall(op, args)
+}
+
+// actPermission is the External web_host#act check every page-writing call
+// authorizes against.
+func actPermission() authz.Permission {
 	return authz.Permission{
 		StateImpact: authz.External,
 		Check: &authz.PermissionCheck{
@@ -216,7 +267,7 @@ func (t *browserTool) PermissionVariants() []authz.PermissionVariant { return ni
 // — it is the fail-closed empty instance the External check denies on — so it is
 // reported as a resolved (empty) host, not as ok=false.
 func (t *browserTool) NamedArgs(args map[string]any) (map[string]any, bool) {
-	if !isActingOp(t.op) {
+	if !writesPage(t.op, args) {
 		return args, true
 	}
 	out := make(map[string]any, len(args)+1)
@@ -224,10 +275,10 @@ func (t *browserTool) NamedArgs(args map[string]any) (map[string]any, bool) {
 		out[k] = v
 	}
 	host := t.sess.CurrentHost()
-	if t.op == "press" {
-		// A press has no element tying it to a page, so the host it is
-		// authorized for is noted here and checked when it lands (press).
-		t.sess.notePressHost(pressKey(args), host)
+	if pinsHost(t.op, args) {
+		// The host this call is authorized for is noted here and checked when
+		// it lands (press, typeHumanCode).
+		t.sess.noteAuthorizedHost(callKey(t.op, args), host)
 	}
 	out[hostArgKey] = host
 	return out, true
@@ -263,11 +314,27 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 		Kind           string `json:"kind"`
 		Prompt         string `json:"prompt"`
 	}
+	// Read the call through the same envelope reduction the authorization hook
+	// applies, so what runs is what was authorized. A call wrapped as
+	// {"operation_id":…,"args":{…}} is authorized on the inner map; reading the
+	// outer object here would act on arguments the check never saw (a
+	// kind="code" the check read as no kind, a press keyed differently from the
+	// one NamedArgs noted).
+	var args map[string]any
 	if len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &a); err != nil {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return errResult("invalid arguments: %v", err), nil
+		}
+		args = agenttool.UnwrapArgsEnvelope(args)
+		inner, err := json.Marshal(args)
+		if err != nil {
+			return errResult("invalid arguments: %v", err), nil
+		}
+		if err := json.Unmarshal(inner, &a); err != nil {
 			return errResult("invalid arguments: %v", err), nil
 		}
 	}
+	key := callKey(t.op, args)
 	switch t.op {
 	case "navigate":
 		if a.URL == "" {
@@ -295,13 +362,13 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 	case "click":
 		return t.afterAct(ctx, t.click(ctx, a.Ref)), nil
 	case "press":
-		return t.afterAct(ctx, t.press(ctx, a.Key, pressKeyFromRaw(raw))), nil
+		return t.afterAct(ctx, t.press(ctx, a.Key, key)), nil
 	case "select":
 		return t.afterAct(ctx, t.selectOption(ctx, a.Ref, a.Option)), nil
 	case "submit":
 		return t.afterAct(ctx, t.submit(ctx, a.Ref)), nil
 	case requestHumanStepOp:
-		return t.requestHumanStep(ctx, a.Kind, a.Prompt, a.Ref), nil
+		return t.requestHumanStep(ctx, a.Kind, a.Prompt, a.Ref, key), nil
 	default:
 		return errResult("unknown browser tool %q", t.op), nil
 	}
@@ -359,7 +426,7 @@ func (t *browserTool) afterAct(ctx context.Context, res agenttool.Result) agentt
 // THIS tool (the runner), never by a model-issued type call, and the result is a
 // STATUS only: the code never enters the tool result, the transcript, a log, or the
 // model's context. A timeout is fail-closed.
-func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref string) agenttool.Result {
+func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, callKey string) agenttool.Result {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return errResult("request_human_step requires a prompt describing what the person should do")
@@ -388,8 +455,8 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref st
 		default:
 			return errResult("request_human_step: no decision was recorded")
 		}
-	case "code":
-		return t.requestHumanStepCode(ctx, prompt, ref)
+	case humanStepKindCode:
+		return t.requestHumanStepCode(ctx, prompt, ref, callKey)
 	case "", "captcha":
 		// No actionable kind: a CAPTCHA, or any step the agent cannot do. Surface a
 		// notice and tell the model a person must step in.
@@ -407,7 +474,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref st
 // go somewhere), checked before blocking a human. The result is a STATUS only; the
 // code is never echoed into the result, and the field it was typed into is marked
 // for C5 blanking so a later read/screenshot does not surface it either.
-func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref string) agenttool.Result {
+func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref, callKey string) agenttool.Result {
 	if ref == "" {
 		return errResult("request_human_step: kind=\"code\" requires a ref naming the input to type the code into — read the page first and pass the code field's ref")
 	}
@@ -436,7 +503,7 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref stri
 		}
 		// The runner types the human's code into the page here — NOT a model-issued
 		// type call. The code never enters the tool result below.
-		if res := t.typeHumanCode(ctx, ref, outcome.Code); res.IsError {
+		if res := t.typeHumanCode(ctx, ref, outcome.Code, callKey); res.IsError {
 			return res
 		}
 		return okResult(fmt.Sprintf("the person provided the code; it was entered into ref %s", ref))
@@ -448,14 +515,24 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref stri
 // typeHumanCode focuses the element `ref` names and inserts `code` via the same
 // CDP InsertText path typeInto uses for a vault credential — but the source here is
 // the human's typed code, and there is no {{login...}} placeholder or password-slot
-// gate to apply (the human chose the field by reading the page, and the model never
-// saw the value). The filled field is marked for C5 blanking: the code is a secret,
-// so a subsequent read/screenshot must not reveal it. The returned Result never
+// gate to apply. The model chose the field (ref), so the call was authorized
+// against the page host like any acting op (PermissionForCall), and the code
+// lands only on the host that authorization was for: the person may take minutes
+// to answer, and a page that moved to another site meanwhile does not receive it.
+// The filled field is marked for C5 blanking: the code is a secret, so a
+// subsequent read/screenshot must not reveal it. The returned Result never
 // contains `code`.
-func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agenttool.Result {
+func (t *browserTool) typeHumanCode(ctx context.Context, ref, code, callKey string) agenttool.Result {
 	var backendNodeID int64
 	var handled *agenttool.Result
 	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+		if authorized, noted := t.sess.takeAuthorizedHost(callKey); noted {
+			if here := hostInLock(c); here != authorized {
+				r := errResult("request_human_step: the page moved to another site while waiting for the code, so the code was not entered; nothing was typed. Navigate back and call request_human_step again")
+				handled = &r
+				return nil
+			}
+		}
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			r := errResult("ref %s is stale; call read again", ref)
@@ -1064,7 +1141,7 @@ func (t *browserTool) press(ctx context.Context, key, callKey string) agenttool.
 		// The keystroke lands on whatever page is showing, so it must be the
 		// host the press was authorized for: read the page's host in this same
 		// critical section and refuse if a redirect moved it.
-		if authorized, noted := t.sess.takePressHost(callKey); noted {
+		if authorized, noted := t.sess.takeAuthorizedHost(callKey); noted {
 			if here := hostInLock(c); here != authorized {
 				out = errResult("the page moved to another site after this key press was authorized, so it was not sent; read the page again")
 				return nil
@@ -1442,9 +1519,13 @@ func runAction(ctx context.Context, fn func(context.Context) error) error {
 	return chromedp.Run(ctx, chromedp.ActionFunc(fn))
 }
 
-// pressKey is the identity of one press call's arguments, for matching the
-// host NamedArgs noted at authorization to the call that later lands.
-func pressKey(args map[string]any) string {
+// callKey is the identity of one call's arguments, for matching the host
+// NamedArgs noted at authorization to the call that later lands. Both sides
+// pass the envelope-reduced map (the hook unwraps before NamedArgs, Execute
+// unwraps before computing this), so an enveloped call keys identically on
+// both. The op is part of the key: a press and a code with equal arguments are
+// different calls.
+func callKey(op string, args map[string]any) string {
 	cp := make(map[string]any, len(args))
 	for k, v := range args {
 		if k != hostArgKey {
@@ -1453,19 +1534,9 @@ func pressKey(args map[string]any) string {
 	}
 	b, err := json.Marshal(cp)
 	if err != nil {
-		return ""
+		return op
 	}
-	return string(b)
-}
-
-func pressKeyFromRaw(raw json.RawMessage) string {
-	m := map[string]any{}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return ""
-		}
-	}
-	return pressKey(m)
+	return op + "\x00" + string(b)
 }
 
 // hostInLock reads the page's canonical host for a caller already holding the

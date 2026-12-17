@@ -9,15 +9,14 @@
 # live from the API.
 #
 # act mode is what offers request_human_step (it is part of the login flow,
-# offered only in act mode). The ops this bundle actually uses — navigate, read,
-# request_human_step — are all non-slot-gated (navigate/read are observations;
-# request_human_step is Stateless, its human card IS its gate), so no web_host
-# approval is needed. The code is typed into the page by the RUNNER on the human's
+# offered only in act mode). navigate and read are observations; request_human_step
+# kind="code" writes to the page, so it is authorized on web_host#act for the page
+# host like any acting call. The code is still typed by the RUNNER on the human's
 # behalf, never by a model acting call.
 #
-# access.sites names an unrelated placeholder host, exactly as in
-# browser-readonly-catalog: the real test site's host is appended automatically
-# by setupBrowserFixture for an allowlist-mode toolbox.
+# access.sites names host.docker.internal EXPLICITLY, as in
+# browser-login-secret-source: the AgentClass references this toolbox, so the
+# reconciler resolves it live and the navigate pre-check reads its EffectiveSites.
 apiVersion: agentprimitives.authzed.com/v1alpha1
 kind: BrowserToolbox
 metadata: {name: web, namespace: default}
@@ -25,6 +24,6 @@ spec:
   access:
     mode: allowlist
     sites:
-      - host: example.com
+      - host: host.docker.internal
   interaction: act
   state: ephemeral

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 )
 
@@ -65,14 +66,62 @@ type agentResult struct {
 	isError bool
 }
 
-// TestRequestHumanStepPermissionIsStateless proves request_human_step is NOT
-// web_host-gated: its authorization is the human card it posts, so it carries no
-// External/web_host Check — unlike the mutating acting ops (click/type/...).
+// TestRequestHumanStepPermissionIsStateless proves request_human_step's BASE
+// permission is not web_host-gated: a confirm or a CAPTCHA notice reaches no
+// page state, and its authorization is the human card it posts. The one call
+// that types into the page, kind="code", answers through PermissionForCall
+// (TestRequestHumanStepCodeIsAuthorizedLikeAnActingOp).
 func TestRequestHumanStepPermissionIsStateless(t *testing.T) {
 	p := humanStepTool(nil).Permission()
 	assert.Equal(t, authz.Stateless, p.StateImpact,
-		"request_human_step reaches no page state; the human card IS the gate")
-	assert.Nil(t, p.Check, "no web_host slot check — layering one would be a redundant second human gate")
+		"a confirm or notice reaches no page state; the human card IS the gate")
+	assert.Nil(t, p.Check, "no web_host slot check on the base permission")
+}
+
+// TestRequestHumanStepCodeIsAuthorizedLikeAnActingOp: kind="code" types a
+// person's login code into the page the model chose, so that one call is
+// authorized like type — External on web_host#act for the page host NamedArgs
+// surfaces — while every other kind keeps the Stateless base permission.
+func TestRequestHumanStepCodeIsAuthorizedLikeAnActingOp(t *testing.T) {
+	bt := &browserTool{op: requestHumanStepOp, sess: &Session{currentHost: func() string { return "app.example.com" }}}
+
+	codeArgs := map[string]any{"kind": "code", "prompt": "enter the code", "ref": "e3"}
+	p, ok := bt.PermissionForCall(codeArgs)
+	require.True(t, ok, "a code call must answer for itself")
+	assert.Equal(t, actingTool("type", "app.example.com").Permission(), p,
+		"a code call must be authorized exactly like type")
+
+	named, ok := bt.NamedArgs(codeArgs)
+	require.True(t, ok)
+	id, err := authz.ResolveResourceID(*p.Check, named)
+	require.NoError(t, err)
+	assert.Equal(t, "app=2Eexample=2Ecom", id, "the check resolves to the live page host")
+
+	for _, kind := range []string{"confirm", "captcha", ""} {
+		_, ok := bt.PermissionForCall(map[string]any{"kind": kind, "prompt": "p"})
+		assert.False(t, ok, "kind %q falls back to the Stateless base permission", kind)
+	}
+	_, ok = actingTool("type", "app.example.com").PermissionForCall(codeArgs)
+	assert.False(t, ok, "only request_human_step answers per call")
+}
+
+// TestRequestHumanStepCodeEnvelopedRunsWhatWasAuthorized: the authorization
+// hook reduces {"operation_id":…,"args":{…}} to its inner map before resolving
+// the permission. Execute must read the same map, or an enveloped call whose
+// inner args are empty is authorized as a kind-less (Stateless) call and then
+// executed as kind="code" from the outer object, typing a code with no
+// web_host check at all.
+func TestRequestHumanStepCodeEnvelopedRunsWhatWasAuthorized(t *testing.T) {
+	hs := &fakeHumanStep{codeOutcome: HumanStepCodeOutcome{Approved: true, Code: "123456"}}
+	bt := humanStepTool(hs)
+	outer := map[string]any{"operation_id": "op-1", "args": map[string]any{}, "kind": "code", "prompt": "enter the code", "ref": "e3"}
+
+	_, ok := bt.PermissionForCall(agenttool.UnwrapArgsEnvelope(outer))
+	require.False(t, ok, "precondition: the hook sees no kind, so it applies the Stateless base permission")
+
+	res := runHumanStep(t, bt, outer)
+	assert.True(t, res.isError, "the call executes on the inner (empty) args the hook authorized: %s", res.content)
+	assert.Equal(t, 0, hs.codeCalls, "no person is asked for a code the check never authorized")
 }
 
 // TestRequestHumanStepConfirm maps each confirm outcome to the tool result. The

@@ -114,3 +114,38 @@ func TestRequestHumanStepCode_TimeoutFailsClosedNoType(t *testing.T) {
 	assert.NotContains(t, after.Content, "CODE-ACCEPTED-SIGNED-IN", "a timed-out code must type nothing")
 	assert.Empty(t, sess.blankedNodes(), "a timed-out code must blank no field")
 }
+
+// TestRequestHumanStepCode_LandsOnlyOnTheHostItWasAuthorizedFor: the person may
+// take minutes to answer, so the code is entered only if the page is still on
+// the host the call was authorized for. Simulated by authorizing the call
+// (NamedArgs, which the dispatch hook runs) while the session reports another
+// host, then answering on the real page.
+func TestRequestHumanStepCode_LandsOnlyOnTheHostItWasAuthorizedFor(t *testing.T) {
+	hs := &fakeHumanStep{codeOutcome: HumanStepCodeOutcome{Approved: true, Code: "123456"}}
+	tools, sess, siteBase := browserCodeFixture(t, hs)
+
+	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": siteBase + "/"}).IsError)
+	codeRef := refByName(t, tools, "CodeField")
+	step := toolBy(t, tools, "request_human_step")
+	bt := step.(*browserTool)
+	args := map[string]any{"kind": "code", "prompt": "enter the code", "ref": codeRef}
+
+	live := sess.currentHost
+	sess.currentHost = func() string { return "elsewhere.test" }
+	_, ok := bt.NamedArgs(args)
+	require.True(t, ok)
+	sess.currentHost = live
+
+	refused := run(t, step, args)
+	assert.True(t, refused.IsError, "a code authorized for another host must not be entered: %s", refused.Content)
+	assert.NotContains(t, refused.Content, "123456")
+	after := run(t, toolBy(t, tools, "read"), map[string]any{})
+	require.False(t, after.IsError)
+	assert.Contains(t, after.Content, "AWAITING-CODE", "nothing was typed into the page")
+	assert.Empty(t, sess.blankedNodes())
+
+	_, ok = bt.NamedArgs(args)
+	require.True(t, ok)
+	entered := run(t, step, args)
+	assert.False(t, entered.IsError, "a code authorized for this page is entered: %s", entered.Content)
+}
