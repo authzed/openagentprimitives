@@ -870,7 +870,9 @@ type BrowserLoginRef struct {
 	// Label is the display name shown to a human picking a login.
 	// +optional
 	Label string `json:"label,omitempty"`
-	// Hosts is the set of hostname patterns this login applies to.
+	// Hosts is the set of hostname patterns this login applies to. Capped to
+	// match agentsession.MaxBrowserLoginHosts.
+	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Hosts []BrowserLoginHost `json:"hosts,omitempty"`
 }
@@ -904,7 +906,9 @@ type ResolvedBrowserToolbox struct {
 	// listed once per session start and again on wake and carried forward in
 	// between (CatalogFingerprint gates a re-list on a rotated backing token).
 	// Each entry carries only {id, label, hosts} -- never a username, password,
-	// or OTP. Empty when the toolbox binds no identity.
+	// or OTP. Empty when the toolbox binds no identity. Capped to match
+	// agentsession.MaxBrowserCatalogLogins; a larger listing fails the session.
+	// +kubebuilder:validation:MaxItems=500
 	// +optional
 	Catalog []BrowserLoginRef `json:"catalog,omitempty"`
 

@@ -94,6 +94,7 @@ func TestBrowserCatalogTransientIdentityGetErrorRequeues(t *testing.T) {
 
 	require.NoError(t, env.Client.Create(ctx, browserLoginSecret("btb-trans-logins", "app.example.com", browserPassSentinel)), "create login Secret")
 	require.NoError(t, env.Client.Create(ctx, browserLoginIdentity(identityName, "btb-trans-logins")), "create AgentIdentity")
+	markIdentityVerified(t, env, identityName)
 	require.NoError(t, env.Client.Create(ctx, browserToolboxBoundTo("btb-trans", identityName)), "create BrowserToolbox")
 
 	ac := classWithBrowsers("ac-browser-trans",

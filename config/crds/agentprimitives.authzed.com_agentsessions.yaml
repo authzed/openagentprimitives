@@ -2913,7 +2913,8 @@ spec:
                         listed once per session start and again on wake and carried forward in
                         between (CatalogFingerprint gates a re-list on a rotated backing token).
                         Each entry carries only {id, label, hosts} -- never a username, password,
-                        or OTP. Empty when the toolbox binds no identity.
+                        or OTP. Empty when the toolbox binds no identity. Capped to match
+                        agentsession.MaxBrowserCatalogLogins; a larger listing fails the session.
                       items:
                         description: |-
                           BrowserLoginRef is one login the bound identity's directcred source lists,
@@ -2924,8 +2925,9 @@ spec:
                           what lets the whole status be logged and shown in a UI.
                         properties:
                           hosts:
-                            description: Hosts is the set of hostname patterns this
-                              login applies to.
+                            description: |-
+                              Hosts is the set of hostname patterns this login applies to. Capped to
+                              match agentsession.MaxBrowserLoginHosts.
                             items:
                               description: |-
                                 BrowserLoginHost is one hostname pattern a BrowserLoginRef is scoped to --
@@ -2946,6 +2948,7 @@ spec:
                               required:
                               - host
                               type: object
+                            maxItems: 16
                             type: array
                           id:
                             description: |-
@@ -2959,6 +2962,7 @@ spec:
                         required:
                         - id
                         type: object
+                      maxItems: 500
                       type: array
                     catalogFingerprint:
                       description: |-

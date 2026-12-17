@@ -14,10 +14,12 @@ import (
 	stderrors "errors"
 	"fmt"
 	"sort"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -173,6 +175,78 @@ func DeriveBrowserEffectiveSites(spec spiceboxv1alpha1.BrowserToolboxSpec, ident
 // checkCredentialSecret error is commented "transient (API error) — requeue".
 var errBrowserCatalogTerminal = stderrors.New("browser catalog: permanent misconfiguration")
 
+// errBrowserIdentityUnverified marks a catalog that must not be listed yet:
+// the bound identity's own reconciler has not (re)verified the credential the
+// session is about to list with. Transient -- the identity reconciler settling
+// fixes it -- so it is returned unwrapped by errBrowserCatalogTerminal and the
+// reconcile requeues with backoff.
+var errBrowserIdentityUnverified = stderrors.New("bound AgentIdentity has not verified this credential")
+
+const (
+	// MaxBrowserCatalogLogins caps how many logins one toolbox's catalog may
+	// carry onto AgentSession status. Must equal the MaxItems marker on
+	// ResolvedBrowserToolbox.Catalog. Past it the session fails visibly
+	// rather than retrying a status write the apiserver will keep refusing.
+	// With MaxBrowserLoginHosts it bounds the catalog, its identity-derived
+	// effectiveSites, and the gate policy ConfigMap well under the object
+	// size limits.
+	MaxBrowserCatalogLogins = 500
+	// MaxBrowserLoginHosts caps the hosts one login may carry. Must equal the
+	// MaxItems marker on BrowserLoginRef.Hosts.
+	MaxBrowserLoginHosts = 16
+
+	// browserCatalogListTimeout bounds one directcred Source.List call. The
+	// backend's SDK sets no deadline of its own and the call runs on the
+	// session reconciler's worker; a timeout is transient like any List error.
+	browserCatalogListTimeout = 30 * time.Second
+)
+
+// checkBrowserCatalogSize refuses a listing larger than the status fields can
+// hold, naming the count and the cap.
+func checkBrowserCatalogSize(refs []directcred.Ref) error {
+	if len(refs) > MaxBrowserCatalogLogins {
+		return fmt.Errorf("the identity lists %d logins, more than the %d a session catalog can hold; narrow the vault or login Secret: %w",
+			len(refs), MaxBrowserCatalogLogins, errBrowserCatalogTerminal)
+	}
+	for _, ref := range refs {
+		if len(ref.Hosts) > MaxBrowserLoginHosts {
+			return fmt.Errorf("login %q has %d websites, more than the %d a catalog entry can hold: %w",
+				ref.ID, len(ref.Hosts), MaxBrowserLoginHosts, errBrowserCatalogTerminal)
+		}
+	}
+	return nil
+}
+
+// checkIdentityVerified reports whether id's own reconciler has verified the
+// credential credName as it stands now, which is the precondition for listing
+// with it. Its Valid condition must be True for the current generation (so a
+// spec edit -- a new credential, a changed vault -- has been seen), and any
+// vault it pinned for credName must have been pinned against the token the
+// session just read (so a rotated token has been re-verified). For a source
+// that pins a vault, a verified identity always carries the pin; one that does
+// not (the secret source) has nothing further to match. Without this a session
+// could list before verification ran and, with no pin to pass, resolve the
+// vault by name, skipping the exactly-one-vault check.
+func checkIdentityVerified(id *spiceboxv1alpha1.AgentIdentity, credName, tokenFingerprint string) error {
+	cond := meta.FindStatusCondition(id.Status.Conditions, spiceboxv1alpha1.AgentIdentityConditionValid)
+	switch {
+	case cond == nil:
+		return fmt.Errorf("AgentIdentity %q has no Valid condition yet: %w", id.Name, errBrowserIdentityUnverified)
+	case cond.Status != metav1.ConditionTrue:
+		return fmt.Errorf("AgentIdentity %q is not Valid (%s): %w", id.Name, cond.Reason, errBrowserIdentityUnverified)
+	case id.Status.ObservedGeneration != id.Generation:
+		return fmt.Errorf("AgentIdentity %q status is for generation %d, spec is at %d: %w",
+			id.Name, id.Status.ObservedGeneration, id.Generation, errBrowserIdentityUnverified)
+	}
+	for _, pv := range id.Status.PinnedVaults {
+		if pv.Credential == credName && pv.TokenFingerprint != tokenFingerprint {
+			return fmt.Errorf("AgentIdentity %q credential %q was verified against a different token: %w",
+				id.Name, credName, errBrowserIdentityUnverified)
+		}
+	}
+	return nil
+}
+
 // resolveBrowserCatalog resolves the bound identity's login catalog and the
 // identity-derived hosts for one BrowserToolbox ref, honoring the
 // once-per-start, again-on-wake listing cadence (spec §1.5). It returns empty
@@ -180,8 +254,11 @@ var errBrowserCatalogTerminal = stderrors.New("browser catalog: permanent miscon
 //
 // Listing cadence: the directcred Source.List is called ONLY when there is no
 // prior status entry for this ref, when the session is waking this reconcile,
-// or when the credential's token-Secret fingerprint has changed since the
-// prior list. Otherwise the prior entry's catalog and identity-derived hosts
+// when the toolbox now binds a different identity than the prior list, or when
+// the credential's token-Secret fingerprint has changed since the prior list.
+// A List runs only once the identity's own reconciler has verified the
+// credential as it stands (checkIdentityVerified); until then the reconcile
+// requeues. Otherwise the prior entry's catalog and identity-derived hosts
 // are carried forward verbatim, so a steady-state reconcile makes no List call
 // and rewrites nothing. Values never leave the Source: List returns only
 // {id, label, hosts}.
@@ -289,17 +366,32 @@ func (r *Reconciler) resolveBrowserCatalog(
 	fingerprint = SecretTokenHash(secretData[secRef.Key])
 
 	prior := findResolvedBrowser(sess.Status.ResolvedBrowserToolboxes, ref)
-	if prior != nil && !waking && prior.CatalogFingerprint == fingerprint {
+	if prior != nil && !waking && prior.IdentityName == identityName && prior.CatalogFingerprint == fingerprint {
 		// Carry forward: no List call, no status churn. Identity hosts come from
-		// the carried catalog so the derive stays a pure function of it.
+		// the carried catalog so the derive stays a pure function of it. The
+		// identity must match too: the secret source's fingerprint is constant
+		// across identities, so a toolbox re-pointed at another identity would
+		// otherwise keep the old identity's logins and allowed hosts.
 		return prior.Catalog, prior.CatalogFingerprint, identityName, browserLoginHosts(prior.Catalog), nil
 	}
 
-	refs, lErr := src.List(ctx, cfg)
+	if vErr := checkIdentityVerified(&id, cred.Name, fingerprint); vErr != nil {
+		// Transient: returned unwrapped so the caller requeues until the
+		// identity's reconciler has verified what is about to be listed.
+		return nil, "", identityName, nil, vErr
+	}
+
+	lctx, cancel := context.WithTimeout(ctx, browserCatalogListTimeout)
+	defer cancel()
+	refs, lErr := src.List(lctx, cfg)
 	if lErr != nil {
-		// Transient: a rate-limit/network blip against the directcred backend
-		// (e.g. 1Password). Returned unwrapped so the caller requeues.
+		// Transient: a rate-limit/network blip or timeout against the
+		// directcred backend (e.g. 1Password). Returned unwrapped so the caller
+		// requeues.
 		return nil, "", identityName, nil, fmt.Errorf("list logins: %w", lErr)
+	}
+	if sErr := checkBrowserCatalogSize(refs); sErr != nil {
+		return nil, "", identityName, nil, sErr
 	}
 	catalog = browserLoginRefs(refs)
 	return catalog, fingerprint, identityName, browserLoginHosts(catalog), nil
