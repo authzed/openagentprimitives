@@ -185,6 +185,9 @@ type InProcessRunnerFactory struct {
 	// (see AGENTS.md "Nil interfaces").
 	LLM llm.Provider
 
+	// RecordDeliveredReplies is Options.RecordDeliveredReplies.
+	RecordDeliveredReplies bool
+
 	// K8s is optional. When set, the runner's StatusPatcher patches
 	// AgentSession.status against this client (envtest scenarios see the
 	// updates). When nil, runner.LocalStatusPatcher() is used —
@@ -1401,8 +1404,17 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		}
 	}
 
+	// Filled in once memSigned exists, below; the closure reads the variable at
+	// call time.
+	var appendSystemNote, recordDelivered func(context.Context, map[string]any) error
+	if f.RecordDeliveredReplies {
+		recordDelivered = func(ctx context.Context, content map[string]any) error {
+			return appendSystemNote(ctx, content)
+		}
+	}
 	env := capability.RunnerEnv{
-		NATSPublish: publish,
+		NATSPublish:      publish,
+		AppendSystemNote: recordDelivered,
 		// EnvelopeSigner signs every envelope a meta tool publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field. Set here (not backfilled after Assemble) because
@@ -1846,6 +1858,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// through memSigned; non-append-only Puts pass through unchanged.
 	signer := provenance.NewSigner(pk, provenance.SessionPublisher(sess.Namespace, sess.Name))
 	memSigned := provenance.NewSigningMemory(memStore, signer)
+	appendSystemNote = runner.AppendSystemNoteFunc(turn.NewAppender(memSigned, memory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}))
 
 	// Backfill SetMemory onto every MCP and sandbox tool built above —
 	// buildMCPTools/buildSandboxTools run before memSigned exists (same
@@ -2187,10 +2200,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	if stateOps == nil {
 		stateOps = operations.New(nil, f.NewOperationID)
 	}
-	stateScope := memory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}
 	sctx.State = state.NewRegistry(state.Deps{
 		Operations:       stateOps,
-		AppendSystemNote: runner.AppendSystemNoteFunc(turn.NewAppender(memSigned, stateScope)),
+		AppendSystemNote: appendSystemNote,
 	})
 	loop.SessionContext = sctx
 
