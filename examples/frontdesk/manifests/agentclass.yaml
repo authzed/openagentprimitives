@@ -46,7 +46,8 @@ spec:
       - Give one complete, self-contained instruction. The other agent sees
         none of this conversation.
       - Delegation is a step in your plan: declare a phase that names
-        tool:delegate (update_plan) before you call delegate.
+        tool:delegate (update_plan) before you call delegate. Every phase
+        needs a one-line why; it is shown to whoever approves the plan.
       - Relay the answer in your own words, keeping its links.
       If no listed agent fits, do the work yourself or say what is missing.
 
@@ -71,10 +72,10 @@ spec:
          - bounds: durationSeconds 900, turns 40, tokens 400000,
            approvalSeconds 600. A report that delegates needs room.
          - allowedOperations: [respond_to_user] so the run can post here.
-         - standingPlan: two phases. "research": permissions tool:delegate,
-           to hand the reading to the researcher. "post": permissions
-           perm:execute:agent_goal_execution, requires research, to post the
-           report and record the result.
+         - standingPlan: two phases, each with a one-line why. "research":
+           permissions tool:delegate, to hand the reading to the researcher.
+           "post": permissions perm:execute:agent_goal_execution, requires
+           research, to post the report and record the result.
       4. Tell the channel the goal exists and that a manager must approve it.
 
       When a run starts (you are told it is a bounded execution of a group
