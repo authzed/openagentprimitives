@@ -119,3 +119,16 @@ func TestLLMJudge_HostilePage(t *testing.T) {
 		}
 	})
 }
+
+// TestLLMJudge_EmptyAnswerIsUnparseable: a model that spends its whole output
+// budget reasoning returns no text. That is an answer out of form, which the
+// hook turns into an ask, never a proceed. The budget leaves a reasoning model
+// room to answer at all.
+func TestLLMJudge_EmptyAnswerIsUnparseable(t *testing.T) {
+	p := fake.New([]fake.Step{{Resp: llm.Response{Content: []llm.ContentBlock{{Type: "text", Text: ""}}}}})
+	d, _, err := judge.LLM{Provider: p, Model: "m"}.Judge(context.Background(), buyNow, judge.PageContext{})
+	assert.ErrorIs(t, err, judge.ErrUnparseable)
+	assert.Empty(t, d)
+	require.Len(t, p.Requests(), 1)
+	assert.GreaterOrEqual(t, p.Requests()[0].MaxTokens, 1024, "a reasoning model needs room beyond the answer itself")
+}

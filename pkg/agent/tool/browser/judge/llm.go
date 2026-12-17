@@ -57,8 +57,13 @@ type LLM struct {
 // maxFieldRunes caps each string the judge is shown.
 const maxFieldRunes = 400
 
-// judgeMaxTokens bounds the answer; the allowed answer is tiny.
-const judgeMaxTokens = 200
+// judgeMaxTokens bounds the model's output. The allowed answer is tiny, but
+// on a reasoning model (OpenAI's default fast model is one) the reasoning
+// tokens count against this same limit, and a budget the reasoning uses up
+// returns an empty answer: a safe failure, but an extra prompt to a person
+// for every action. Only the tokens generated are billed, and any answer
+// longer than the one allowed object is refused by ParseAnswer anyway.
+const judgeMaxTokens = 1024
 
 const judgeSystemPrompt = `You review one action an automated agent is about to take in a web browser, on behalf of a person.
 Decide whether the action could change something that matters if it was not what the person wanted:
