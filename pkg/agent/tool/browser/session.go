@@ -87,8 +87,16 @@ func newSession(gateURL, token string) *Session {
 // retry. It must be called with s.mu held. Every failure is returned with
 // context; nothing is swallowed.
 func (s *Session) ensureConnected() error {
-	if s.connected {
+	if s.connected && s.browseCtx != nil && s.browseCtx.Err() == nil {
 		return nil
+	}
+	if s.connected {
+		// The connection was lost underneath us: chromedp cancels the browser
+		// context when the websocket to the gate drops (a Chrome or gate
+		// container restart keeps the pod IP, so nothing re-synthesizes these
+		// tools). Drop the dead handles and reconnect rather than failing every
+		// later call with "context canceled".
+		s.teardownLocked()
 	}
 	if s.rootCtx == nil {
 		// Parent on a session-scoped context, NOT a single call's context: the
@@ -221,6 +229,12 @@ func (s *Session) lookupRef(ref string) (refEntry, bool) {
 func (s *Session) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.teardownLocked()
+}
+
+// teardownLocked cancels every context the connection holds and marks the
+// session disconnected. Must be called with s.mu held.
+func (s *Session) teardownLocked() {
 	if s.browseCl != nil {
 		s.browseCl()
 		s.browseCl = nil
@@ -234,5 +248,6 @@ func (s *Session) Close() {
 		s.rootStop = nil
 	}
 	s.rootCtx = nil
+	s.browseCtx = nil
 	s.connected = false
 }
