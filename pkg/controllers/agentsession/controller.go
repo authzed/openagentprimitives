@@ -3012,25 +3012,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// token the gate pod is injected from — stays byte-stable across
 			// re-reconciles and reap/wake.
 			if err := r.mintBrowserToken(ctx, &sess, &rt); err != nil {
-				return r.markBootFailed(ctx, &sess,
-					spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-					fmt.Sprintf("mint gate token for browser %q: %v", ref.Ref, err))
+				return r.browserReconcileFailed(ctx, &sess, ref.Ref, "mint gate token", err)
 			}
 			rt.BrowserPodName = BrowserPodName(&sess, rt.Ref)
 			// Stamp the NetworkPolicy BEFORE the pod exists (an enforcing CNI must
 			// never see an unconstrained browser pod), then the policy ConfigMap the
 			// gate mounts, then create the pod — same ordering the sidecar path uses.
 			if err := r.ensureBrowserNetworkPolicy(ctx, &sess, rt); err != nil {
+				if stderrors.Is(err, errBrowserObjectOwnedElsewhere) {
+					return r.browserReconcileFailed(ctx, &sess, ref.Ref, "apply NetworkPolicy", err)
+				}
 				return ctrl.Result{}, err
 			}
 			if err := r.ensureBrowserPolicyConfigMap(ctx, &sess, rt); err != nil {
+				if stderrors.Is(err, errBrowserObjectOwnedElsewhere) {
+					return r.browserReconcileFailed(ctx, &sess, ref.Ref, "write policy ConfigMap", err)
+				}
 				return ctrl.Result{}, err
 			}
 			podState, podErr := r.reconcileBrowserPod(ctx, &sess, rt)
 			if podErr != nil {
-				return r.markBootFailed(ctx, &sess,
-					spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-					fmt.Sprintf("reconcile browser pod for %q: %v", ref.Ref, podErr))
+				return r.browserReconcileFailed(ctx, &sess, ref.Ref, "reconcile pod", podErr)
 			}
 			rt.PodFailure = podState.Failure
 			if podState.Failure != nil {
@@ -3064,6 +3066,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			resolvedBrowsers = append(resolvedBrowsers, rt)
 		}
+	}
+	// Assigned outside the block so a class that dropped its last browser ref
+	// clears the stale entries too; otherwise a woken runner would still try to
+	// reach a reaped pod with a token it can no longer read.
+	if len(resolvedBrowsers) == 0 {
+		sess.Status.ResolvedBrowserToolboxes = nil
+	} else {
 		sess.Status.ResolvedBrowserToolboxes = resolvedBrowsers
 	}
 
