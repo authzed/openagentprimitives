@@ -129,56 +129,72 @@ func captureInto(ctx context.Context, out *stateBlob) error {
 	})
 }
 
-// injectFrom writes a saved blob back into a freshly-booted browser. Cookies go in
-// via Storage.setCookies (browser-wide, so they land BEFORE any navigation — this
-// is the login-bearer path that must be in place before the first tool runs).
-// localStorage is restored differently: DOMStorage.setDOMStorageItem only works
-// for an origin whose frame is currently loaded ("Frame not found" otherwise), and
-// at first attach we are on about:blank, so instead a Page new-document script is
-// registered that seeds each origin's localStorage keys the first time that origin
-// loads. It seeds SEED-IF-ABSENT (only a key the live localStorage does not
-// already have), so a login the model performs mid-session is never clobbered by a
-// later navigation re-running the script; capture-after-acting keeps the Secret
-// current regardless.
+// injectCookies writes a saved blob's cookie jar back into a freshly-booted
+// browser via Storage.setCookies. The jar is browser-wide, so it lands BEFORE any
+// navigation (the login-bearer path that must be in place before the first tool
+// runs) and survives a reconnect to a new target: it is injected once per boot.
 //
 // ctx MUST already be bound to the chromedp browser context. Best-effort: a
-// failure to set cookies or register the script is returned with context so the
-// caller can log and continue — a missing restore means the model re-logs-in
-// (spec §5.5), never a crash.
-func injectFrom(ctx context.Context, blob stateBlob) error {
+// failure is returned with context so the caller can log and continue — a missing
+// restore means the model re-logs-in (spec §5.5), never a crash.
+func injectCookies(ctx context.Context, blob stateBlob) error {
+	if len(blob.Cookies) == 0 {
+		return nil
+	}
 	return runAction(ctx, func(ac context.Context) error {
-		var firstErr error
-		if len(blob.Cookies) > 0 {
-			params := make([]*network.CookieParam, 0, len(blob.Cookies))
-			for _, c := range blob.Cookies {
-				p := &network.CookieParam{
-					Name:     c.Name,
-					Value:    c.Value,
-					Domain:   c.Domain,
-					Path:     c.Path,
-					Secure:   c.Secure,
-					HTTPOnly: c.HTTPOnly,
-					SameSite: network.CookieSameSite(c.SameSite),
-				}
-				if c.Expires > 0 {
-					exp := cdp.TimeSinceEpoch(time.Unix(0, int64(c.Expires*float64(time.Second))))
-					p.Expires = &exp
-				}
-				params = append(params, p)
+		params := make([]*network.CookieParam, 0, len(blob.Cookies))
+		for _, c := range blob.Cookies {
+			p := &network.CookieParam{
+				Name:     c.Name,
+				Value:    c.Value,
+				Domain:   c.Domain,
+				Path:     c.Path,
+				Secure:   c.Secure,
+				HTTPOnly: c.HTTPOnly,
+				SameSite: network.CookieSameSite(c.SameSite),
 			}
-			if err := storage.SetCookies(params).Do(ac); err != nil {
-				firstErr = fmt.Errorf("set cookies: %w", err)
+			if c.Expires > 0 {
+				exp := cdp.TimeSinceEpoch(time.Unix(0, int64(c.Expires*float64(time.Second))))
+				p.Expires = &exp
 			}
+			params = append(params, p)
 		}
-		if src := localStorageSeedScript(blob.Origins); src != "" {
-			if err := page.Enable().Do(ac); err != nil && firstErr == nil {
-				firstErr = fmt.Errorf("enable Page: %w", err)
-			}
-			if _, err := page.AddScriptToEvaluateOnNewDocument(src).Do(ac); err != nil && firstErr == nil {
-				firstErr = fmt.Errorf("register localStorage seed script: %w", err)
-			}
+		if err := storage.SetCookies(params).Do(ac); err != nil {
+			return fmt.Errorf("set cookies: %w", err)
 		}
-		return firstErr
+		return nil
+	})
+}
+
+// registerLocalStorageSeed restores a saved blob's localStorage.
+// DOMStorage.setDOMStorageItem only works for an origin whose frame is currently
+// loaded ("Frame not found" otherwise), and at attach we are on about:blank, so
+// instead a Page new-document script is registered that seeds each origin's
+// localStorage keys the first time that origin loads. It seeds SEED-IF-ABSENT
+// (only a key the live localStorage does not already have), so a login the model
+// performs mid-session is never clobbered by a later navigation re-running the
+// script; capture-after-acting keeps the Secret current regardless.
+//
+// The script belongs to the TARGET (the tab), not the browser, so it is gone
+// with the tab Close tears down and must be registered again on every new one.
+// A tab that never had it would load the origin with empty localStorage, and the
+// next capture would save that emptiness over the stored keys.
+//
+// ctx MUST already be bound to the chromedp browser context. Failures are
+// returned with context, as for injectCookies.
+func registerLocalStorageSeed(ctx context.Context, blob stateBlob) error {
+	src := localStorageSeedScript(blob.Origins)
+	if src == "" {
+		return nil
+	}
+	return runAction(ctx, func(ac context.Context) error {
+		if err := page.Enable().Do(ac); err != nil {
+			return fmt.Errorf("enable Page: %w", err)
+		}
+		if _, err := page.AddScriptToEvaluateOnNewDocument(src).Do(ac); err != nil {
+			return fmt.Errorf("register localStorage seed script: %w", err)
+		}
+		return nil
 	})
 }
 
@@ -210,27 +226,51 @@ func localStorageSeedScript(origins []originStorage) string {
 // replaced wholesale (captureInto reads the full live jar, so the capture IS the
 // current truth), while localStorage is merged by origin: a capture only ever
 // carries the CURRENT page's origin, so the other origins' snapshots from prior
-// turns must be preserved rather than clobbered.
+// turns must be preserved rather than clobbered. Origins are kept in order of
+// last capture, least recent first: the captured origin moves to the end, which
+// is the order boundBlob drops them in.
 func mergeBlob(prior, captured stateBlob) stateBlob {
 	merged := stateBlob{Cookies: captured.Cookies}
-	byOrigin := map[string]map[string]string{}
-	order := []string{}
-	add := func(o originStorage) {
-		if _, seen := byOrigin[o.Origin]; !seen {
-			order = append(order, o.Origin)
-		}
-		byOrigin[o.Origin] = o.Local
+	recaptured := map[string]bool{}
+	for _, o := range captured.Origins {
+		recaptured[o.Origin] = true
 	}
 	for _, o := range prior.Origins {
-		add(o)
+		if !recaptured[o.Origin] {
+			merged.Origins = append(merged.Origins, o)
+		}
 	}
-	for _, o := range captured.Origins { // captured wins for its origin
-		add(o)
-	}
-	for _, origin := range order {
-		merged.Origins = append(merged.Origins, originStorage{Origin: origin, Local: byOrigin[origin]})
-	}
+	merged.Origins = append(merged.Origins, captured.Origins...) // captured wins for its origin
 	return merged
+}
+
+// maxStateBlobBytes bounds the persisted blob. The API server refuses a Secret
+// whose data totals more than 1 MiB, and the blob is that Secret's only key, so
+// an unbounded blob would make every later save fail and no later login would
+// ever be persisted. The margin under 1 MiB leaves room for the Secret's other
+// bytes.
+const maxStateBlobBytes = 900 * 1024
+
+// boundBlob marshals b, dropping the least recently captured origins' storage
+// (the front of b.Origins) until it fits within limit. The most recently
+// captured origin — the page just acted on — is never dropped: if the cookie jar
+// and that origin alone exceed limit, nothing fits that is worth saving, and an
+// error says so. dropped names the origins left out, for the caller to log.
+func boundBlob(b stateBlob, limit int) (data []byte, dropped []string, err error) {
+	for {
+		data, err = marshalBlob(b)
+		if err != nil {
+			return nil, dropped, err
+		}
+		if len(data) <= limit {
+			return data, dropped, nil
+		}
+		if len(b.Origins) <= 1 {
+			return nil, dropped, fmt.Errorf("browser state is %d bytes with only the current page's storage, over the %d-byte limit; not saved", len(data), limit)
+		}
+		dropped = append(dropped, b.Origins[0].Origin)
+		b.Origins = b.Origins[1:]
+	}
 }
 
 // marshalBlob / unmarshalBlob isolate the JSON contract the state Secret holds.

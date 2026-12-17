@@ -109,11 +109,15 @@ type Session struct {
 	// logName is the LLM-facing toolbox name, used only as structured log context
 	// for best-effort capture/inject failures.
 	logName string
-	// injectAttempted guards the once-per-boot inject on first attach. Guarded by
-	// mu (set inside do(), which holds mu), so a concurrent first tool call injects
-	// exactly once. An inject is ATTEMPTED once even if it fails, so a persistently
-	// bad blob cannot wedge every subsequent call behind a retry.
+	// injectAttempted guards the once-per-boot cookie inject on first attach.
+	// seedAttempted guards the localStorage seed script, which is per TARGET: it
+	// is cleared whenever the target is torn down (Close), so the next connection
+	// registers it again. Both are guarded by mu (set inside do(), which holds
+	// mu), so a concurrent first tool call injects exactly once. Each is
+	// ATTEMPTED once even if it fails, so a persistently bad blob cannot wedge
+	// every subsequent call behind a retry.
 	injectAttempted bool
+	seedAttempted   bool
 }
 
 // heldCred is one Fetched credential kept briefly in the §5.3 hold so repeated
@@ -251,18 +255,21 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 	return fn(runCtx)
 }
 
-// maybeInject performs the once-per-boot state injection on first attach. It is
-// called with s.mu held (from do, right after ensureConnected) and runs directly
-// on s.browseCtx — NOT through s.do, which would re-lock mu. A nil store disables
-// it; an empty blob (first boot) injects nothing. Failures are LOGGED with origin
-// context and swallowed (repo rule: never crash the turn on a best-effort restore
-// — the login simply isn't present and the model re-logs-in, spec §5.5). The
-// attempt flag is set unconditionally so a bad blob cannot wedge every later call.
+// maybeInject restores persisted state into the connection. It is called with
+// s.mu held (from do, right after ensureConnected) and runs directly on
+// s.browseCtx — NOT through s.do, which would re-lock mu. The cookie jar is
+// browser-wide and injected once per boot; the localStorage seed script belongs
+// to the target and is registered once per connection (Close clears
+// seedAttempted). A nil store disables it; an empty blob (first boot) injects
+// nothing. Failures are LOGGED with context and swallowed (repo rule: never
+// crash the turn on a best-effort restore — the login simply isn't present and
+// the model re-logs-in, spec §5.5).
 func (s *Session) maybeInject(ctx context.Context) {
-	if s.store == nil || s.injectAttempted {
+	if s.store == nil || (s.injectAttempted && s.seedAttempted) {
 		return
 	}
-	s.injectAttempted = true
+	cookies := !s.injectAttempted
+	s.injectAttempted, s.seedAttempted = true, true
 	data, err := s.store.Load(ctx)
 	if err != nil {
 		slog.Warn("browser: load persisted state failed; starting with a clean session",
@@ -280,8 +287,14 @@ func (s *Session) maybeInject(ctx context.Context) {
 	}
 	ictx, cancel := context.WithTimeout(s.browseCtx, shortTimeout)
 	defer cancel()
-	if err := injectFrom(ictx, blob); err != nil {
-		slog.Warn("browser: inject persisted state failed; the model may need to log in again",
+	if cookies {
+		if err := injectCookies(ictx, blob); err != nil {
+			slog.Warn("browser: inject persisted cookies failed; the model may need to log in again",
+				"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+		}
+	}
+	if err := registerLocalStorageSeed(ictx, blob); err != nil {
+		slog.Warn("browser: restore persisted localStorage failed; the model may need to log in again",
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
 	}
 }
@@ -314,9 +327,13 @@ func (s *Session) captureAndPersist(ctx context.Context) error {
 			"toolbox", s.logName, "err", err.Error())
 		priorBlob = stateBlob{}
 	}
-	data, err := marshalBlob(mergeBlob(priorBlob, captured))
+	data, dropped, err := boundBlob(mergeBlob(priorBlob, captured), maxStateBlobBytes)
 	if err != nil {
-		return fmt.Errorf("marshal browser state: %w", err)
+		return fmt.Errorf("bound browser state for toolbox %s: %w", s.logName, err)
+	}
+	if len(dropped) > 0 {
+		slog.Info("browser: persisted state is over its size limit; dropped the least recently captured sites' localStorage",
+			"toolbox", s.logName, "dropped", dropped, "limit", maxStateBlobBytes)
 	}
 	if err := s.store.Save(ctx, data); err != nil {
 		return fmt.Errorf("persist browser state: %w", err)
@@ -540,6 +557,9 @@ func (s *Session) Close() {
 	}
 	s.rootCtx = nil
 	s.connected = false
+	// The localStorage seed script went with the target; the next connection
+	// registers it again. Cookies are browser-wide and stay injected.
+	s.seedAttempted = false
 
 	// Drop every held credential and the blanked set: a closed session must
 	// leave no plaintext secret in memory. credMu is taken after mu here; no
