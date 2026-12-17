@@ -71,7 +71,7 @@ func TestOpeningDetails_DescribeWhyAndUnderWhatTermsARunStarted(t *testing.T) {
 	d := openingDetails(g, o, "team/goal-abc")
 	require.NotNil(t, d)
 
-	assert.Equal(t, map[string]string{"Goal": "Weekly digest", "Outcome": "Post a digest of last week's changes."}, section(t, d, "Goal"))
+	assert.Equal(t, map[string]string{"Name": "Weekly digest", "Outcome": "Post a digest of last week's changes."}, section(t, d, "Goal"))
 
 	why := section(t, d, "Why it ran")
 	assert.Equal(t, "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC", why["When"])

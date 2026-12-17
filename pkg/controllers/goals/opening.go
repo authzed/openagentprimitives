@@ -99,7 +99,7 @@ func openingDetails(g domain.Goal, o domain.Occurrence, session string) *v1.Sess
 	}
 
 	sections := []v1.SessionOpeningDetailSection{
-		{Heading: "Goal", Items: []v1.SessionOpeningDetailItem{item("Goal", g.Title), item("Outcome", g.Outcome)}},
+		{Heading: "Goal", Items: []v1.SessionOpeningDetailItem{item("Name", g.Title), item("Outcome", g.Outcome)}},
 		{Heading: "Why it ran", Items: why},
 	}
 	if len(may) > 0 {
