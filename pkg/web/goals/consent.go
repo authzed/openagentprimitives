@@ -46,6 +46,16 @@ func (p *ConsentPublisher) Notify(ctx context.Context, event domain.Event) error
 		if err != nil {
 			return err
 		}
+		if g.Execution != nil && g.Revision == event.Goal.Revision && g.Execution.Decision != nil && !g.Execution.Decision.Approved {
+			// A decline schedules nothing; it is only announced, and only once
+			// it is verified. One that fails verification is not retried.
+			if err := p.Service.ExecutionAuth.VerifyDecision(ctx, g, *g.Execution.Decision); err != nil {
+				log.FromContext(ctx).Info("declined goal decision did not verify; not announced", "goal", g.ID, "error", err)
+				return nil
+			}
+			p.noticeDecision(ctx, g, nil)
+			return nil
+		}
 		if g.Execution == nil || g.Revision != event.Goal.Revision || g.Execution.Decision == nil || !g.Execution.Decision.Approved || !time.Now().Before(g.Execution.Terms.ExpiresAt) {
 			return nil
 		}
@@ -75,10 +85,18 @@ func (p *ConsentPublisher) Notify(ctx context.Context, event domain.Event) error
 			if p.Service.Events == nil {
 				return domain.ErrDenied
 			}
-			return p.Service.Events.Activate(ctx, g)
+			if err := p.Service.Events.Activate(ctx, g); err != nil {
+				return err
+			}
+			p.noticeDecision(ctx, g, nil)
+			return nil
 		}
-		_, err = store.Schedule(ctx, g)
-		return err
+		first, err := store.Schedule(ctx, g)
+		if err != nil {
+			return err
+		}
+		p.noticeDecision(ctx, g, &first.DueAt)
+		return nil
 	}
 	if event.Action != "request_execution" && event.Action != "request_renewal" {
 		return nil
@@ -234,6 +252,52 @@ func (p *ConsentPublisher) noticeRenewal(ctx context.Context, g domain.Goal, ns,
 	})
 	if err := n.Publish(p.Publish, channelevents.SessionRef{Namespace: ns, Name: name}, "goalrenewal-notice-"+g.Execution.Digest); err != nil {
 		log.FromContext(ctx).Info("group goal renewal notice could not be posted; the renewal card was", "goal", g.ID, "session", ns+"/"+name, "error", err)
+	}
+}
+
+// noticeDecision announces a decided execution request in the conversation it
+// was asked in: who decided and, for an approval, when the first run is (nil
+// for one started by an event). A consent decided on a management surface is
+// shown there in the same click and is not announced. Best-effort, like
+// noticeRenewal: a failure is logged and the decision stands.
+func (p *ConsentPublisher) noticeDecision(ctx context.Context, g domain.Goal, firstRun *time.Time) {
+	c := g.Execution
+	if c == nil || c.Decision == nil || c.ManagementHosted() {
+		return
+	}
+	ns, name, ok := strings.Cut(c.Session, "/")
+	if !ok {
+		log.FromContext(ctx).Info("goal decision not announced: the requesting conversation is not a session", "goal", g.ID, "session", c.Session)
+		return
+	}
+	title := []rune(strings.Join(strings.Fields(g.Title), " "))
+	if len(title) > 200 {
+		title = append(title[:199], '…')
+	}
+	email := identity.DecodeForDisplay(c.Decision.Owner)
+	decider := channelevents.ExternalIdentity{Kind: "email", ExternalID: identity.RawExternalID(email), Email: identity.Email(email)}
+	args := notice.Args{Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceParticipants}}
+	if c.Decision.Approved {
+		args.Lead = "Approved: " + string(title)
+		args.Fields = []channelevents.InteractionField{{Label: "Approved by", Value: email, Mentions: []channelevents.ExternalIdentity{decider}}}
+		if firstRun != nil {
+			args.Fields = append(args.Fields, channelevents.InteractionField{Label: "First run", Value: firstRun.UTC().Format("Mon 2 Jan 2006, 15:04 UTC")})
+		} else {
+			args.Fields = append(args.Fields, channelevents.InteractionField{Label: "Runs", Value: "When the event it watches for happens"})
+		}
+		if s := c.Terms.Schedule; s != nil {
+			if desc, err := sessionschedule.Describe(*s); err == nil {
+				args.Fields = append(args.Fields, channelevents.InteractionField{Label: "Schedule", Value: fmt.Sprintf("%s, up to %d runs", desc, s.MaxRuns)})
+			}
+		}
+	} else {
+		args.Lead = "Declined: " + string(title)
+		args.Fields = []channelevents.InteractionField{{Label: "Declined by", Value: email, Mentions: []channelevents.ExternalIdentity{decider}}}
+		args.NextStep = "It will not run. Ask me to request it again with different terms."
+	}
+	n := notice.New(categories.GoalExecutionDecided, args)
+	if err := n.Publish(p.Publish, channelevents.SessionRef{Namespace: ns, Name: name}, "goaldecision-notice-"+c.Digest); err != nil {
+		log.FromContext(ctx).Info("goal decision could not be announced; the decision stands", "goal", g.ID, "session", c.Session, "approved", c.Decision.Approved, "error", err)
 	}
 }
 
