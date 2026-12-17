@@ -191,7 +191,10 @@ type UnattendedGrantDeps struct {
 // Every site granted gets an authorization-decision record naming the toolbox
 // whose configuration granted it (GrantedBy). A person's approval is recorded
 // with the approver it came from, so the two cannot be mistaken for each
-// other, and an auditor can find every grant nobody was asked about.
+// other, and an auditor can find every grant nobody was asked about. Only a
+// site actually granted is recorded: one the slot's precondition held out is
+// logged instead, since a "granted" record with no grant behind it would mislead
+// the same auditor.
 //
 // The grants are ordinary slot grants: they expire, are revoked and are torn
 // down with the session exactly as an approved one is.
@@ -221,13 +224,27 @@ func GrantUnattendedBrowserSites(ctx context.Context, deps UnattendedGrantDeps, 
 	}
 	scope := memory.Scope{Kind: "session", ID: deps.Session.Namespace + "/" + deps.Session.Name}
 	writeCtx := memory.WithSystemApproval(ctx, "browser_unattended")
-	if err := authz.BindApproved(writeCtx, deps.Mem, scope, deps.Session, deps.Writer, bindings,
+	bound, err := authz.BindApprovedReportingBound(writeCtx, deps.Mem, scope, deps.Session, deps.Writer, bindings,
 		authz.EnforcePreconditions,
-		authz.SlotGrantExpiry(now(), deps.SessionExpiration), deps.Logger, now); err != nil {
+		authz.SlotGrantExpiry(now(), deps.SessionExpiration), deps.Logger, now)
+	if err != nil {
 		return fmt.Errorf("bind unattended browser sites: %w", err)
+	}
+	// A site whose slot precondition held it out was not granted, so it gets
+	// no "granted without a prompt" record: an audit reading that record would
+	// look for a grant that does not exist. It still falls back to an approval
+	// at its first acting call.
+	boundIDs := make(map[string]bool, len(bound))
+	for _, b := range bound {
+		boundIDs[b.ResourceID.String()] = true
 	}
 	var recordErrs []error
 	for _, g := range grants {
+		if !boundIDs[g.Binding.ResourceID.String()] {
+			slog.Info("browser toolbox: unattended site held out by the web_host slot's precondition; not granted, it will ask on its first acting call",
+				"browser", g.Toolbox, "toolboxRef", g.ToolboxRef, "host", g.Host)
+			continue
+		}
 		decision := authzdecision.Decision{
 			Outcome:      authzdecision.OutcomeAllowed,
 			Subject:      "agentsession:" + deps.Session.Namespace + "/" + deps.Session.Name,
