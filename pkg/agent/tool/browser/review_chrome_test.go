@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -146,3 +147,89 @@ func evalJS(c context.Context, js string) error {
 type jsError struct{ msg string }
 
 func (e *jsError) Error() string { return "javascript: " + e.msg }
+
+// factsPage holds the shapes whose facts once let a form-submitting or
+// handler-running click read as benign.
+func factsPage() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<!doctype html><html><body>` +
+			`<form action="/search"><input aria-label="Query"><button type="submit">Search</button>` +
+			`<a href="/account/delete?confirm=1">Yes, I'm sure</a></form>` +
+			`<a href="#" onclick="return false">Archive item</a>` +
+			`<form action="/checkout"><button type="submit"><p>Continue to payment</p></button></form>` +
+			`<form action="/settings"><button role="link">Notifications tab</button></form>` +
+			`<form action="/profile"><label for="dn">Display name</label><input id="dn">` +
+			`<button type="button" onclick="void 0"><p>Preview card</p></button>` +
+			`<button type="submit">Save</button></form>` +
+			`</body></html>`))
+	})
+	return mux
+}
+
+// refByRoleAndName returns the first ref the read outline lists with exactly
+// that role and accessible name.
+func refByRoleAndName(t *testing.T, tools []agenttool.Tool, role, name string) string {
+	t.Helper()
+	res := run(t, toolBy(t, tools, "read"), map[string]any{})
+	require.False(t, res.IsError, "%s", res.Content)
+	want := role + " " + strconv.Quote(name)
+	for _, line := range strings.Split(res.Content, "\n") {
+		line = strings.TrimSpace(line)
+		end := strings.IndexByte(line, ']')
+		if !strings.HasPrefix(line, "[e") || end < 0 {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(line[end+1:]), want) {
+			return line[1:end]
+		}
+	}
+	t.Fatalf("no %s line in:\n%s", want, res.Content)
+	return ""
+}
+
+func TestReviewFacts_ReportWhatAClickActuallyReaches(t *testing.T) {
+	fx := startFixture(t, factsPage())
+	fx.rt.Spec.Interaction = "act"
+	tools := fx.synthTools(t, false)
+	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": fx.siteBase + "/"}).IsError)
+	click := toolBy(t, tools, "click").(ReviewableAction)
+	factsOf := func(t *testing.T, role, name string) ActionFacts {
+		t.Helper()
+		ref := refByRoleAndName(t, tools, role, name)
+		facts, acting, err := click.ReviewFacts(context.Background(), json.RawMessage(`{"ref":"`+ref+`"}`))
+		require.NoError(t, err)
+		require.True(t, acting)
+		return facts
+	}
+
+	t.Run("a link inside a form reports the link's own href, not the form action", func(t *testing.T) {
+		f := factsOf(t, "link", "Yes, I'm sure")
+		assert.Equal(t, "/account/delete", f.FormAction)
+		assert.False(t, f.Submits)
+	})
+	t.Run("a same-page link reports no destination", func(t *testing.T) {
+		f := factsOf(t, "link", "Archive item")
+		assert.Empty(t, f.FormAction)
+	})
+	t.Run("text inside a submit button reports Submits", func(t *testing.T) {
+		f := factsOf(t, "text", "Continue to payment")
+		assert.True(t, f.Submits)
+		assert.True(t, f.InsideControl)
+	})
+	t.Run("a link-role button inside a form reports Submits", func(t *testing.T) {
+		f := factsOf(t, "link", "Notifications tab")
+		assert.True(t, f.Submits)
+	})
+	t.Run("text inside a non-submit button reports InsideControl", func(t *testing.T) {
+		f := factsOf(t, "text", "Preview card")
+		assert.False(t, f.Submits)
+		assert.True(t, f.InsideControl)
+	})
+	t.Run("a field's label text is inert caption text in a submit-bearing form", func(t *testing.T) {
+		f := factsOf(t, "text", "Display name")
+		assert.False(t, f.Submits)
+		assert.False(t, f.InsideControl)
+		assert.True(t, f.FormHasSubmit)
+	})
+}

@@ -28,12 +28,13 @@ type ActionFacts struct {
 	Op            string `json:"op"`            // click | type | press | select | submit
 	Role          string `json:"role"`          // the target's accessibility role
 	Text          string `json:"text"`          // the target's accessible name or visible text, normalized
-	FormAction    string `json:"formAction"`    // URL path of the enclosing form's action, or a link's href
+	FormAction    string `json:"formAction"`    // URL path of the target's link href, else of its enclosing form's action; "" for a same-page link
 	Container     string `json:"container"`     // a stable id for the nearest ancestor container
 	Host          string `json:"host"`          // the page's canonical host
 	PageURL       string `json:"pageURL"`       // the page's URL
 	Submits       bool   `json:"submits"`       // the target is a form submit control
 	FormHasSubmit bool   `json:"formHasSubmit"` // the target's form has a submit control
+	InsideControl bool   `json:"insideControl"` // the target sits inside another clickable control (button, link, handler)
 	Key           string `json:"key,omitempty"` // the key a press sends
 	// Value is what the action will put on the page (the text a type enters,
 	// credential placeholders unexpanded; the option a select picks). It comes
@@ -58,6 +59,7 @@ type actionFactsRaw struct {
 	Text          string `json:"text"`
 	Submits       bool   `json:"submits"`
 	FormHasSubmit bool   `json:"formHasSubmit"`
+	InsideControl bool   `json:"insideControl"`
 	Role          string `json:"role"`
 }
 
@@ -114,20 +116,45 @@ const actionFactsScript = `function() {
     // any other value vector this per-property walk does not cover.)
     return "";
   }
-  var formAction = "";
-  var form = this.closest ? this.closest("form") : null;
-  if (form && form.getAttribute("action")) {
-    formAction = form.action;
-  } else {
-    var link = (this.tagName === "A" && this.href) ? this : (this.closest ? this.closest("a[href]") : null);
-    if (link && link.href) { formAction = link.href; }
+  // isSamePage reports a link whose click stays on this document: a bare
+  // fragment, a javascript: URL, or the current URL again. Such a link only
+  // runs whatever click handler the page attached, so it has no destination
+  // worth reporting and must not read as navigation.
+  function isSamePage(link) {
+    var attr = (link.getAttribute("href") || "").trim().toLowerCase();
+    if (attr === "" || attr.charAt(0) === "#" || attr.indexOf("javascript:") === 0) { return true; }
+    return link.href.split("#")[0] === document.location.href.split("#")[0];
   }
+  // A ref can name a bare text node (the read tools mint one for StaticText),
+  // which has no closest(); structure is read from its parent element then.
+  var el = this.nodeType === 1 ? this : this.parentElement;
+  // A click on (or inside) a link follows the link, not the enclosing form,
+  // so the link's own href is read first. The form's action is reported only
+  // when there is no link.
+  var formAction = "";
+  var form = el ? el.closest("form") : null;
+  var link = el ? el.closest("a[href]") : null;
+  if (link && link.href) {
+    if (!isSamePage(link)) { formAction = link.href; }
+  } else if (form && form.getAttribute("action")) {
+    formAction = form.action;
+  }
+  // A click on an element nested inside a submit button reaches that button
+  // and submits the form, so it counts as a submit too.
+  var outer = this.parentElement;
+  var nearestControl = outer ? outer.closest("button, input") : null;
+  // insideControl reports that the target sits inside another interactive
+  // element a click on it would also activate: a button, a link, or an
+  // element with an inline click handler or a button/link role. A label is
+  // deliberately not on the list: clicking its text only focuses its field.
+  var insideControl = !!(outer && outer.closest("button, a[href], input, select, summary, [onclick], [role=button], [role=link], [role=menuitem], [role=tab], [role=option]"));
   var container = containerOf(this.parentElement);
   return {
     formAction: formAction,
     container: container,
     text: text(this),
-    submits: isSubmitControl(this),
+    submits: isSubmitControl(this) || isSubmitControl(nearestControl),
+    insideControl: insideControl,
     formHasSubmit: formContainsSubmit(form),
     role: (this.getAttribute && this.getAttribute("role")) || (this.tagName ? this.tagName.toLowerCase() : "")
   };
@@ -235,6 +262,7 @@ func (s *Session) actionFactsLocked(c context.Context, op, ref, key string) (Act
 	facts.FormAction = urlPath(raw.FormAction)
 	facts.Submits = raw.Submits
 	facts.FormHasSubmit = raw.FormHasSubmit
+	facts.InsideControl = raw.InsideControl
 	return facts, nil
 }
 

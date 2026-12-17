@@ -153,15 +153,19 @@ func (deterministicJudge) Classify(_ context.Context, a Action, _ PageContext) (
 //     text reads innocuous ("Yes, I'm sure") but whose href targets a
 //     destructive endpoint (/account/delete) is a destructive action wearing
 //     a navigational disguise, and must still classify mutate.
-//
-// Note there used to be a dead "href == \"#\"" guard here: actionfacts.go
-// always resolves FormAction to a URL PATH (urlPath(raw.FormAction)), and a
-// DOM `.href="#"` resolves to the current page's absolute URL — so FormAction
-// is never literally "#" for a real click target. That branch never fired and
-// has been removed; a same-page anchor is simply a link whose path/text are
-// both free of mutating signals, which already classifies navigate.
+//   - A same-page link (href="#", a javascript: URL, or the current URL
+//     again) is not navigation: all a click on it does is run whatever
+//     handler the page attached, which can POST anything. actionfacts.go
+//     reports an empty FormAction for one, so it fails the empty-href check
+//     below and falls through to the model.
+//   - A submit control (Submits) is never a link-follow, whatever role it
+//     carries: a <button role="link"> inside a <form> is type=submit by
+//     default and posts the form.
 func isNavigationalLink(a Action) bool {
 	if a.Op != "click" || a.Role != "link" {
+		return false
+	}
+	if a.Submits {
 		return false
 	}
 	href := strings.TrimSpace(a.FormAction)
@@ -293,15 +297,17 @@ func isSelectionToggle(a Action) bool {
 //     reads "Delete my account" or "Confirm purchase" is not cleared even
 //     though its role folded to "text".
 //
-// Submits is checked too (defensive/belt-and-suspenders): a StaticText can
-// never be isSubmitControl's true branch (it only matches BUTTON/INPUT
-// tags), but the guard keeps this recognizer symmetric with every other one
-// here and robust to a future change in what folds to "text".
+// Text is only inert when nothing around it reacts to the click. The read
+// tools mint a "text" ref for the children of a button too, and a click on
+// that text bubbles to the button: inside a submit button it submits the form
+// (actionfacts.go reports Submits for a target nested in a submit control),
+// and inside any other button, link or handler-bearing element it runs that
+// element's action (InsideControl). Either one falls through to the model.
 func isLabelClick(a Action) bool {
 	if a.Op != "click" || a.Role != "text" {
 		return false
 	}
-	if a.Submits || !a.FormHasSubmit {
+	if a.Submits || a.InsideControl || !a.FormHasSubmit {
 		return false
 	}
 	return !containsAny(a.Text, mutatingVerbs)
@@ -317,9 +323,14 @@ func isLabelClick(a Action) bool {
 // `<a role="tab" href="/account/delete">`). FormAction and Text are both
 // checked against mutatingVerbs so that disguise does not slip through —
 // mirroring isNavigationalLink's href-path-and-text check rather than
-// trusting the role alone.
+// trusting the role alone. A submit control is never a tab switch either: a
+// <button role="tab"> inside a <form> is type=submit by default, so the click
+// posts the form whatever its role says.
 func isTabSwitch(a Action) bool {
 	if a.Op != "click" || a.Role != "tab" {
+		return false
+	}
+	if a.Submits {
 		return false
 	}
 	if containsAny(a.FormAction, mutatingVerbs) {

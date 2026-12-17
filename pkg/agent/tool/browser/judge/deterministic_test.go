@@ -316,6 +316,65 @@ func TestDeterministicClassify(t *testing.T) {
 			},
 			want: judge.TierMutate,
 		},
+		{
+			// A <button role="tab"> inside a <form> is type=submit by default;
+			// the click posts the form whatever its role says.
+			name: "a tab-role submit control inside a form fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "tab", Text: "notifications", Submits: true, FormHasSubmit: true,
+				FormAction: "/settings", Host: "example.com", PageURL: "https://example.com/settings",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			name: "a link-role submit control inside a form fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "link", Text: "notifications", Submits: true, FormHasSubmit: true,
+				FormAction: "/settings", Host: "example.com", PageURL: "https://example.com/settings",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			// A link inside a form reports the link's own href (actionfacts.go
+			// reads the link first), so a destructive href is seen even when the
+			// enclosing form's action is benign.
+			name: "a link inside a form whose own href is destructive fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "link", Text: "yes, i'm sure", FormHasSubmit: true,
+				FormAction: "/account/delete", Host: "example.com", PageURL: "https://example.com/search",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			// A same-page link (href="#" plus a click handler) has no
+			// destination; actionfacts.go reports an empty FormAction for it.
+			name: "a same-page link with only a click handler fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "link", Text: "archive", FormAction: "",
+				Host: "example.com", PageURL: "https://example.com/items/42",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			// Text nested inside a submit button: the click bubbles to the
+			// button and submits; actionfacts.go reports Submits for it.
+			name: "text nested inside a submit button fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "text", Text: "continue", Submits: true, FormHasSubmit: true,
+				FormAction: "/checkout", Host: "example.com", PageURL: "https://example.com/cart",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			// Text nested inside a non-submit button or a handler-bearing element
+			// runs that element's action when clicked.
+			name: "text nested inside another clickable control fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "text", Text: "continue", InsideControl: true, FormHasSubmit: true,
+				FormAction: "/checkout", Host: "example.com", PageURL: "https://example.com/cart",
+			},
+			want: judge.TierMutate,
+		},
 	}
 
 	d := judge.NewDeterministic()

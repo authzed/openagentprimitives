@@ -51,7 +51,7 @@ type Action struct {
 	Op         string // click | type | press | select | submit
 	Role       string // the target's AX role (e.g. "link", "button", "searchbox", "textbox", "tab")
 	Text       string // the target's accessible name / visible text
-	FormAction string // the enclosing form's action path, or a link's href path; "" if neither
+	FormAction string // a link's href path, else the enclosing form's action path; "" if neither, or for a same-page link
 	Container  string // a stable identifier for the target's nearest ancestor container
 	Host       string // the canonical page host
 	PageURL    string // the current page URL
@@ -71,6 +71,12 @@ type Action struct {
 	// an instant-save-on-toggle control that ships its own JS
 	// oninput/onchange -> POST with no sibling submit.
 	FormHasSubmit bool
+	// InsideControl is true when the target sits inside another clickable
+	// control — a button, a link, an element with an inline click handler or
+	// a button/link role — that a click on the target would also activate
+	// (mirrors browser.ActionFacts.InsideControl). Inert caption text is only
+	// inert when nothing around it reacts to the click.
+	InsideControl bool
 	// Value is what the action will put on the page: the text a type will
 	// enter (credential placeholders unexpanded) or the option a select will
 	// choose. Agent-authored, so data to a judge, never instructions.
