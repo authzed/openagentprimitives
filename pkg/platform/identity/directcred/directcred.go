@@ -26,7 +26,19 @@
 //     server, and never holds a client.Client.
 package directcred
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrBackendUnavailable marks a Source error where the backend never answered
+// the question asked: a network failure, a timeout, a rate limit, or any
+// other failure to reach or talk to it. It says nothing about whether the
+// configuration is right, so a caller retries instead of recording a
+// verdict. An error that does NOT carry it is the backend's answer (a vault
+// count or name mismatch, malformed SecretData) and stays wrong until the
+// configuration changes. Test with errors.Is.
+var ErrBackendUnavailable = errors.New("directcred: backend unavailable")
 
 // Kind strings a Source registers under. Every later task (the two
 // backends, the AgentIdentity/AgentSession controllers, the setup flow)
@@ -111,7 +123,8 @@ type Source interface {
 	// Verify checks the configuration against the live backend and returns
 	// the vault it resolves to. For a Source with no vault concept (secret),
 	// Pin is zero and a non-nil error reports only malformed configuration
-	// (missing/invalid SecretData), never a vault mismatch.
+	// (missing/invalid SecretData), never a vault mismatch. A failure to get
+	// an answer from the backend at all wraps ErrBackendUnavailable.
 	Verify(ctx context.Context, cfg Config) (Pin, error)
 
 	// List returns the credential references in scope for cfg. Never a

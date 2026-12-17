@@ -154,11 +154,17 @@ func (*Source) Kind() string { return directcred.SourceOnePassword }
 func (s *Source) Verify(ctx context.Context, cfg directcred.Config) (directcred.Pin, error) {
 	c, token, err := s.clientFor(ctx, cfg)
 	if err != nil {
+		if token != "" {
+			// The token was present, so the failure was building the client,
+			// which authenticates against the backend: the SDK error cannot be
+			// told apart from a network failure, so it is not a verdict.
+			err = unavailable(err)
+		}
 		return directcred.Pin{}, err
 	}
 	vaults, err := c.ListVaults(ctx)
 	if err != nil {
-		return directcred.Pin{}, scrubToken(wrapErr("listing vaults", err), token)
+		return directcred.Pin{}, unavailable(scrubToken(wrapErr("listing vaults", err), token))
 	}
 	if len(vaults) != 1 {
 		// Coupling note: pkg/platform/identity/setup/builtins/onepassword_service_account/flow.go's
@@ -385,6 +391,17 @@ func vaultTitles(vaults []vault) []string {
 	}
 	return titles
 }
+
+// unavailableErr marks err as directcred.ErrBackendUnavailable while keeping
+// its text byte-identical: the setup flow classifies Verify failures by that
+// text (see the coupling notes in Verify and clientFor), so the mark must not
+// change it.
+type unavailableErr struct{ err error }
+
+func (e unavailableErr) Error() string   { return e.err.Error() }
+func (e unavailableErr) Unwrap() []error { return []error{directcred.ErrBackendUnavailable, e.err} }
+
+func unavailable(err error) error { return unavailableErr{err: err} }
 
 // wrapErr adds operation context to an error without introducing the token.
 func wrapErr(op string, err error) error {

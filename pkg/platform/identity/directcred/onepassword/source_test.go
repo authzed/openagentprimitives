@@ -281,6 +281,34 @@ func TestVerifyListVaultsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "boom")
 }
 
+// TestVerifyBackendUnavailableIsMarked pins which Verify failures carry
+// directcred.ErrBackendUnavailable: the two where the backend never answered
+// (building the client, listing vaults) do; the backend's own verdicts (a
+// vault count or name mismatch) and a missing token key do not, since
+// retrying cannot change them. The controller requeues on the mark instead of
+// marking the identity invalid.
+func TestVerifyBackendUnavailableIsMarked(t *testing.T) {
+	cases := []struct {
+		name            string
+		src             *Source
+		data            map[string][]byte
+		wantUnavailable bool
+	}{
+		{name: "client construction fails: marked unavailable", src: sourceWithClientErr(errors.New("dial tcp: i/o timeout")), data: tokenData(), wantUnavailable: true},
+		{name: "listing vaults fails: marked unavailable", src: sourceWith(&fakeClient{listVaultsErr: errors.New("rate limited")}), data: tokenData(), wantUnavailable: true},
+		{name: "two vaults visible: a verdict, not marked", src: sourceWith(&fakeClient{vaults: []vault{{ID: "a", Title: "A"}, {ID: "b", Title: "B"}}}), data: tokenData()},
+		{name: "vault name mismatch: a verdict, not marked", src: sourceWith(&fakeClient{vaults: []vault{{ID: "a", Title: "A"}}}), data: tokenData()},
+		{name: "missing token key: malformed config, not marked", src: sourceWith(&fakeClient{}), data: map[string][]byte{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.src.Verify(context.Background(), directcred.Config{SecretData: tc.data, Vault: "Prod"})
+			require.Error(t, err)
+			assert.Equal(t, tc.wantUnavailable, errors.Is(err, directcred.ErrBackendUnavailable))
+		})
+	}
+}
+
 func TestVerifyAuthErrorNeverLeaksToken(t *testing.T) {
 	const token = "SUPER-SECRET-SA-TOKEN"
 	// The client constructor fails with an error that embeds the token, the
