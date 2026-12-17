@@ -34,11 +34,27 @@ type ReviewableAction interface {
 
 var _ ReviewableAction = (*browserTool)(nil)
 
+// maxPendingReviews caps how many recorded reviews a browser session keeps.
+// A review is consumed when its call runs; one whose call never runs (denied
+// by a person, timed out, or refused by a later hook) is never consumed, so
+// without a cap the record would grow for as long as the session lives. The
+// cap is far above the number of calls that can be awaiting approval at
+// once; evicting the oldest only ever costs a refusal ("not reviewed"),
+// never an unreviewed action.
+const maxPendingReviews = 256
+
 // reviewState is a browser session's record of reviewed calls.
 type reviewState struct {
 	mu       sync.Mutex
 	required bool
-	expected map[string]ActionFacts
+	expected map[string]pendingReview
+	seq      uint64
+}
+
+// pendingReview is one recorded review and the order it was recorded in.
+type pendingReview struct {
+	facts ActionFacts
+	seq   uint64
 }
 
 func (r *reviewState) require() {
@@ -51,9 +67,19 @@ func (r *reviewState) expect(callID string, f ActionFacts) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.expected == nil {
-		r.expected = map[string]ActionFacts{}
+		r.expected = map[string]pendingReview{}
 	}
-	r.expected[callID] = f
+	r.seq++
+	r.expected[callID] = pendingReview{facts: f, seq: r.seq}
+	for len(r.expected) > maxPendingReviews {
+		oldestID, oldest := "", uint64(0)
+		for id, p := range r.expected {
+			if oldestID == "" || p.seq < oldest {
+				oldestID, oldest = id, p.seq
+			}
+		}
+		delete(r.expected, oldestID)
+	}
 }
 
 // take returns and forgets the review recorded for callID. required reports
@@ -61,9 +87,9 @@ func (r *reviewState) expect(callID string, f ActionFacts) {
 func (r *reviewState) take(callID string) (f ActionFacts, ok, required bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	f, ok = r.expected[callID]
+	p, ok := r.expected[callID]
 	delete(r.expected, callID)
-	return f, ok, r.required
+	return p.facts, ok, r.required
 }
 
 // reviewArgs are the arguments of an acting call a review reads.

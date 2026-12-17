@@ -1025,6 +1025,65 @@ func TestReapIdle_ReclaimsAReservationNothingPublishedInto(t *testing.T) {
 		"reclaiming a viewer's slot must be visible to an operator, not silent")
 }
 
+// TestReapIdle_NeverReclaimsAReservationBeingWired pins the reaper against a
+// reused, aged reservation: a retry that takes over a slot just short of
+// reservationTTL must keep it until its wiring ends, or a second claim creates
+// a fresh slot the first wiring's publish then writes into, orphaning one of
+// the two wirings.
+func TestReapIdle_NeverReclaimsAReservationBeingWired(t *testing.T) {
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: newFakeK8sClient(t)}, newFakeBuilder().build)
+	now := time.Now()
+	reg.clock = func() time.Time { return now }
+
+	key := sessionKey{Namespace: "demo-ns", Name: "aged-3333"}
+	_, err := reg.Reserve(key.Namespace, key.Name, "user:owner")
+	require.NoError(t, err)
+	reg.mu.Lock()
+	reg.sessions[key].reservedAt = now.Add(-reservationTTL + time.Second)
+	reg.mu.Unlock()
+
+	claim, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	require.False(t, claim.live || claim.busy || claim.created, "an idle reservation is taken over")
+
+	now = now.Add(2 * reservationTTL)
+	reg.reapIdle()
+	reg.mu.Lock()
+	_, stillThere := reg.sessions[key]
+	reg.mu.Unlock()
+	assert.True(t, stillThere, "a slot a wiring holds is never reclaimed, whatever its age")
+
+	reg.endWiring(key)
+	now = now.Add(2 * reservationTTL)
+	reg.reapIdle()
+	reg.mu.Lock()
+	_, stillThere = reg.sessions[key]
+	reg.mu.Unlock()
+	assert.False(t, stillThere, "once nothing is wiring it, an aged reservation is reclaimed")
+}
+
+// TestClaimForWiring_TakingOverAReservationRefreshesItsWindow: a retry gets a
+// full reservationTTL of its own, not what an earlier attempt left.
+func TestClaimForWiring_TakingOverAReservationRefreshesItsWindow(t *testing.T) {
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: newFakeK8sClient(t)}, newFakeBuilder().build)
+	now := time.Now()
+	reg.clock = func() time.Time { return now }
+
+	key := sessionKey{Namespace: "demo-ns", Name: "aged-4444"}
+	_, err := reg.Reserve(key.Namespace, key.Name, "user:owner")
+	require.NoError(t, err)
+	reg.mu.Lock()
+	reg.sessions[key].reservedAt = now.Add(-reservationTTL + time.Second)
+	reg.mu.Unlock()
+
+	_, err = reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	reg.mu.Lock()
+	got := reg.sessions[key].reservedAt
+	reg.mu.Unlock()
+	assert.Equal(t, now, got)
+}
+
 // --- sessionEntry: attach-vs-teardown atomicity ---------------------------
 
 func TestSessionEntry_AttachFailsAfterMarkTorndown(t *testing.T) {

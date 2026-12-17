@@ -93,7 +93,10 @@ const reapInterval = time.Minute
 //     publish into.
 //
 // Longer than any adopt path (adoptRealSession waits up to 60s for the
-// operator) so it can never reclaim a reservation still in flight.
+// operator). The reaper also skips a slot while a wiring holds it (inFlight),
+// whatever its age, and every wiring clears that marker on the way out
+// (deferred endWiring, so a panic clears it too); a reservation is reclaimed
+// only once nothing is wiring it.
 const reservationTTL = 10 * time.Minute
 
 // Sentinel errors the HTTP handlers map to specific status codes.
@@ -169,8 +172,10 @@ type sessionBuilderFunc func(
 // re-attached someone else's conversation counts against that participant.
 //
 // reservedAt exists only so the reaper can reclaim a slot that never received
-// an entry (see reservationTTL). Never updated: once an entry is published the
-// entry's own idle clock takes over.
+// an entry (see reservationTTL). It is set when the slot is reserved and reset
+// when a wiring takes over an idle reservation (claimForWiring), so a retry
+// gets a full window of its own; once an entry is published the entry's own
+// idle clock takes over. The reaper never reclaims a slot while inFlight.
 //
 // inFlight is set true for exactly the duration ONE goroutine owns wiring this
 // slot (Adopt's build call, or rehydrate's wireExistingSession call) and
@@ -385,8 +390,11 @@ func (r *Registry) reapIdle() {
 			// A reservation nothing ever published into: dropped directly, not
 			// through teardown (which expects an entry to stop). Nothing exists
 			// to tear down — only a slot charging a viewer for a session it
-			// never wired. See reservationTTL for how one gets this old.
-			if !slot.reservedAt.IsZero() && now.Sub(slot.reservedAt) > reservationTTL {
+			// never wired. See reservationTTL for how one gets this old. A slot
+			// a wiring holds right now is never reclaimed: dropping it would let
+			// a second claim create a new slot that the first wiring's publish
+			// then writes into, orphaning one of the two wirings.
+			if !slot.inFlight && !slot.reservedAt.IsZero() && now.Sub(slot.reservedAt) > reservationTTL {
 				abandoned = append(abandoned, key)
 			}
 			continue
@@ -496,6 +504,9 @@ func (r *Registry) claimForWiring(key sessionKey, subject string) (wireClaim, er
 			return wireClaim{busy: true}, nil
 		}
 		slot.inFlight = true
+		// A retry takes over an idle reservation that may be nearly
+		// reservationTTL old; give it a fresh window.
+		slot.reservedAt = r.now()
 		return wireClaim{}, nil
 	}
 	mine := 0
@@ -601,19 +612,20 @@ func (r *Registry) Adopt(ctx context.Context, ns, name, subject string) error {
 	if claim.busy {
 		return ErrSessionUnavailable
 	}
+	// Deferred so a panic in build clears the marker too: the reaper never
+	// reclaims a slot while it is set. It runs after publish, which is the
+	// order that matters (see rehydrate).
+	defer r.endWiring(key)
 	entry, err := r.build(ctx, r.deps, key, subject, func(tn terminalNotice) {
 		r.teardown(key, tn)
 	})
 	if err != nil {
-		r.endWiring(key)
 		if claim.created {
 			r.releaseSlot(key)
 		}
 		return err
 	}
-	err = r.publish(key, entry)
-	r.endWiring(key)
-	return err
+	return r.publish(key, entry)
 }
 
 // publish inserts a freshly-wired entry into its reserved slot.
@@ -822,11 +834,13 @@ func (r *Registry) rehydrate(ctx context.Context, key sessionKey, subject string
 		// "no answer yet", not "no such conversation": retryable, never 404.
 		return nil, ErrSessionUnavailable
 	}
+	// Deferred so a panic while wiring clears the marker too (the reaper never
+	// reclaims a slot while it is set), and so it runs after publish below.
+	defer r.endWiring(key)
 
 	entry, err := wireExistingSession(r.deps, key, sess, subject,
 		func(tn terminalNotice) { r.teardown(key, tn) })
 	if err != nil {
-		r.endWiring(key)
 		// Release ONLY a reservation this call itself created. A reused
 		// reservation (claim.created == false — left by Reserve, or by an
 		// earlier failed Adopt/rehydrate) deliberately survives: the
@@ -853,7 +867,6 @@ func (r *Registry) rehydrate(ctx context.Context, key sessionKey, subject string
 	// health-watcher goroutine publish's slot.entry overwrite then orphans
 	// forever (nothing ever calls its stop()).
 	perr := r.publish(key, entry)
-	r.endWiring(key)
 	if perr != nil {
 		return nil, perr
 	}
