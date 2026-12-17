@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -540,14 +541,7 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code, callKey stri
 			return nil
 		}
 		backendNodeID = e.backendNodeID
-		if ae := runAction(c, func(ac context.Context) error {
-			return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
-		}); ae != nil {
-			return ae
-		}
-		return runAction(c, func(ac context.Context) error {
-			return input.InsertText(code).Do(ac)
-		})
+		return replaceFieldText(c, backendNodeID, code)
 	}); runErr != nil {
 		// runErr carries only the CDP transport error, never the code value.
 		return errResult("entering the code failed: %v", runErr)
@@ -778,7 +772,7 @@ func (t *browserTool) follow(ctx context.Context, ref string) agenttool.Result {
 func (t *browserTool) back(ctx context.Context) agenttool.Result {
 	var out agenttool.Result
 	runErr := t.sess.do(ctx, navigateTimeout, func(c context.Context) error {
-		if e := runAction(c, func(ac context.Context) error { return chromedp.NavigateBack().Do(ac) }); e != nil {
+		if e := navigateBack(c); e != nil {
 			return e
 		}
 		finalURL, title := t.locationTitle(c)
@@ -1049,17 +1043,10 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 		return errResult("type failed: %v", ferr)
 	}
 
-	// Focus the element and insert the (possibly substituted) text. InsertText
-	// fires the page's input events, so onchange/oninput handlers run.
+	// Replace the field's contents with the (possibly substituted) text.
+	// InsertText fires the page's input events, so onchange/oninput handlers run.
 	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
-		if ae := runAction(c, func(ac context.Context) error {
-			return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
-		}); ae != nil {
-			return ae
-		}
-		return runAction(c, func(ac context.Context) error {
-			return input.InsertText(filled).Do(ac)
-		})
+		return replaceFieldText(c, backendNodeID, filled)
 	}); runErr != nil {
 		return errResult("type failed: %v", runErr)
 	}
@@ -1263,6 +1250,44 @@ func (t *browserTool) submit(ctx context.Context, ref string) agenttool.Result {
 		return errResult("submit failed: %v", runErr)
 	}
 	return out
+}
+
+// selectFieldContentsJS selects everything an input, textarea or editable
+// element already holds, so the InsertText that follows replaces it.
+const selectFieldContentsJS = `function(){
+  if (typeof this.select === "function") { this.select(); return; }
+  if (this.isContentEditable) {
+    var r = document.createRange();
+    r.selectNodeContents(this);
+    var s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  }
+}`
+
+// replaceFieldText focuses the element and REPLACES its contents with text.
+// InsertText alone inserts at the caret, so a field holding a value the page
+// restored (from cookies, localStorage, a remembered login) would end up
+// holding that value plus the new text. That is wrong for a fill, and it leaks:
+// a field the agent typed into is shown back to it (markAgentTyped), so the
+// restored value it never typed would reach the model in the next read. Must be
+// called from within Session.do.
+func replaceFieldText(c context.Context, backendNodeID int64, text string) error {
+	if err := runAction(c, func(ac context.Context) error {
+		return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
+	}); err != nil {
+		return err
+	}
+	threw, err := callOnNode(c, backendNodeID, selectFieldContentsJS)
+	if err != nil {
+		return err
+	}
+	if threw {
+		return fmt.Errorf("could not select the field's existing contents to replace them")
+	}
+	return runAction(c, func(ac context.Context) error {
+		return input.InsertText(text).Do(ac)
+	})
 }
 
 // callOnNode resolves a prior snapshot's backend node to a live JS handle and
@@ -1512,6 +1537,32 @@ func errResult(format string, a ...any) agenttool.Result {
 
 func okResult(content string) agenttool.Result {
 	return agenttool.Result{Content: content}
+}
+
+// navigateBack goes one entry back in the tab's history and waits until the
+// page has landed. chromedp.NavigateBack waits for a fresh document's load
+// event, and a page restored from the back-forward cache never fires one: the
+// browser keeps the old document alive and shows it again. Chrome may cache
+// even a no-store page, so without this a back to such a page would wait out
+// the whole navigate timeout and report a failure for a navigation that
+// succeeded. A restore is recognized by its frameNavigated event on the main
+// frame, which ends the wait as a success.
+func navigateBack(c context.Context) error {
+	nctx, cancel := context.WithCancel(c)
+	defer cancel()
+	var restored atomic.Bool
+	chromedp.ListenTarget(nctx, func(ev any) {
+		e, ok := ev.(*page.EventFrameNavigated)
+		if ok && e.Frame != nil && e.Frame.ParentID == "" && e.Type == page.NavigationTypeBackForwardCacheRestore {
+			restored.Store(true)
+			cancel()
+		}
+	})
+	err := runAction(nctx, func(ac context.Context) error { return chromedp.NavigateBack().Do(ac) })
+	if err != nil && restored.Load() && c.Err() == nil {
+		return nil
+	}
+	return err
 }
 
 // runAction runs a single cdproto action against the chromedp-bound context.

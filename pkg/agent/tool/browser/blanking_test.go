@@ -22,9 +22,9 @@ import (
 // not to exercise C5.)
 func blankingLoginPage() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// no-store disables the back-forward cache, so chromedp.NavigateBack does
-		// a real reload that fires a load event (a bfcache restore does not, and
-		// NavigateBack's internal load-wait would hang on it).
+		// no-store keeps most back navigations a real reload. Chrome may still
+		// restore a no-store page from the back-forward cache, which fires no
+		// load event; back() treats that restore as landed (navigateBack).
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.Path == "/landed" {
 			_, _ = w.Write([]byte(`<!doctype html><html><body><h1>Welcome</h1></body></html>`))
