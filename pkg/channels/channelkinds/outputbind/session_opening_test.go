@@ -153,6 +153,10 @@ func TestHasSessionOpening(t *testing.T) {
 		{name: "no annotations at all: none", sess: &spiceboxv1alpha1.AgentSession{}},
 		{name: "blank line: none, matching SessionOpening which never returns one", sess: withOpening("  ")},
 		{name: "nil session: none", sess: nil},
+		{name: "a goal run's opening summary: has an opening", sess: &spiceboxv1alpha1.AgentSession{
+			Spec: spiceboxv1alpha1.AgentSessionSpec{OpeningSummary: "Weekly digest"}}, want: true},
+		{name: "blank opening summary: none", sess: &spiceboxv1alpha1.AgentSession{
+			Spec: spiceboxv1alpha1.AgentSessionSpec{OpeningSummary: "  "}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -413,15 +413,10 @@ func productionConsentLaunchAndRevocation(t *testing.T, inPlan, recurring, unatt
 	assert.Nil(t, scheduled.Spec.Parent)
 	require.Equal(t, scheduled.Spec.OutputChannel, scheduled.Spec.InputChannel, "the reviewed private route must enable the runner's conversation tools")
 	require.Equal(t, scheduled.Spec.InputChannel.Kind, scheduled.Labels[v1.LabelChannelKind], "the chat surface must recognize the dispatched conversation")
-	expectedSummary := "Session created to meet goal Private reminder: Remind me to stretch"
-	if unattended {
-		if watch {
-			expectedSummary += " Private delivery is authorized under your approved watch."
-		} else {
-			expectedSummary += " Private delivery is authorized under your approved schedule."
-		}
-	}
-	require.Equal(t, expectedSummary, scheduled.Spec.OpeningSummary)
+	require.Equal(t, "Private reminder", scheduled.Spec.OpeningSummary, "the opening is the goal's name; the terms are in the details")
+	require.NotNil(t, scheduled.Spec.OpeningDetails)
+	assert.Contains(t, scheduled.Spec.OpeningDetails.References, v1.SessionOpeningDetailItem{Label: "Run", Text: occurrence.ID})
+	assert.Contains(t, scheduled.Spec.Prompt.Inline, "call update_opening_summary")
 	require.Contains(t, scheduled.Spec.Prompt.Inline, "only occurrence "+occurrence.ID)
 	require.Contains(t, scheduled.Spec.Prompt.Inline, "deliver at most one private message")
 	if unattended {

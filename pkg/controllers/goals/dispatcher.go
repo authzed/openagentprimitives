@@ -389,8 +389,9 @@ func (d *Dispatcher) activate(ctx context.Context, o domain.Occurrence) error {
 	}
 	sess = v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: o.Domain.Namespace, Name: o.SessionName, Labels: map[string]string{v1.LabelChannelKind: output.Kind}, Annotations: annotations}, Spec: v1.AgentSessionSpec{Class: g.Domain.Class, GoalExecution: ref(o), InputChannel: output.DeepCopy(), OutputChannel: &output,
 		OpeningSummary: openingSummary(g),
+		OpeningDetails: openingDetails(g, o, o.Domain.Namespace+"/"+o.SessionName),
 		Budget:         &v1.BudgetConfig{MaxDuration: duration, SessionExpiration: duration, MaxTurns: int32(b.Turns), MaxTokens: b.Tokens},
-		Prompt:         v1.PromptSource{Inline: prompt + reportInstructions(g) + eventContext}}}
+		Prompt:         v1.PromptSource{Inline: prompt + openingInstruction + reportInstructions(g) + eventContext}}}
 	latest, err := d.Store.Occurrence(ctx, o.ID)
 	if err != nil {
 		return err
@@ -467,25 +468,6 @@ func (d *Dispatcher) renewIfDue(ctx context.Context, g domain.Goal, o domain.Occ
 	if _, err := d.Service.RequestRenewal(ctx, g.Domain, g.ID, domain.RenewalHost{Session: sess.Namespace + "/" + sess.Name, SessionUID: string(sess.UID)}, now); err != nil {
 		logger.Info("group goal renewal could not be requested; a later run in the window asks again", "error", err)
 	}
-}
-
-func openingSummary(g domain.Goal) string {
-	summary := fmt.Sprintf("Session created to meet goal %s: %s", strings.Join(strings.Fields(g.Title), " "), strings.Join(strings.Fields(g.Outcome), " "))
-	if g.Execution != nil && g.Execution.Terms.ActionApproval == "standing_plan" {
-		summary += " Delivery to this group is authorized under its managers' approved standing plan."
-	}
-	if g.Execution != nil && g.Execution.Terms.ActionApproval == "standing_private" {
-		if g.Execution.Terms.Event != nil {
-			summary += " Private delivery is authorized under your approved watch."
-		} else {
-			summary += " Private delivery is authorized under your approved schedule."
-		}
-	}
-	text := []rune(summary)
-	if len(text) > 2000 {
-		return string(text[:1999]) + "…"
-	}
-	return string(text)
 }
 
 func (d *Dispatcher) stop(ctx context.Context, o domain.Occurrence, sess *v1.AgentSession, exists bool) error {
