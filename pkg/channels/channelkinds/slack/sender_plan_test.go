@@ -8,6 +8,7 @@ import (
 	"time"
 
 	slackapi "github.com/slack-go/slack"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -513,4 +514,10 @@ func TestRenderPlanBlocksLegacy_PausedBannerAndNeutralise(t *testing.T) {
 	}
 	require.NotContains(t, body, ":hourglass_flowing_sand:", "in_progress neutralised in legacy too")
 	require.Contains(t, body, ":white_circle:")
+}
+
+// A finished run's card says it is finished; the generic "Paused" would read
+// as something left waiting.
+func TestPausedBannerText_CompleteSaysFinished(t *testing.T) {
+	assert.Equal(t, "✅ Finished", pausedBannerText(channelevents.PauseCauseComplete))
 }
