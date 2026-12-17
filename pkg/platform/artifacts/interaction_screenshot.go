@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"path"
+	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 	"github.com/google/uuid"
@@ -151,18 +152,31 @@ func StoreInteractionScreenshot(ctx context.Context, c client.Client, store arti
 	}
 	cr := NewInteractionScreenshotRender(ns, session, as.UID, requestRef, uuid.NewString(), string(ref))
 	if err := c.Create(ctx, cr); err != nil {
-		if derr := store.Delete(ctx, ref); derr != nil {
-			return fmt.Errorf("create render: %w (and deleting the unowned bytes at %s failed: %v)", err, ref, derr)
+		// The cleanup must not share ctx: a request cancelled between the
+		// upload and the create fails the create with that cancellation, and
+		// a delete on the same ctx would fail with it too, leaving the bytes
+		// with no render and no owner to remove them.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unownedBytesCleanupTimeout)
+		derr := store.Delete(dctx, ref)
+		cancel()
+		var cleanupErr error
+		if derr != nil {
+			cleanupErr = fmt.Errorf("deleting the unowned bytes at %s failed: %w", ref, derr)
 		}
 		// The render's name is fixed per request, so a concurrent store of the
 		// same request that got there first shows up here.
 		if apierrors.IsAlreadyExists(err) {
-			return ErrInteractionScreenshotExists
+			return errors.Join(ErrInteractionScreenshotExists, cleanupErr)
 		}
-		return fmt.Errorf("create render: %w", err)
+		return errors.Join(fmt.Errorf("create render: %w", err), cleanupErr)
 	}
 	return nil
 }
+
+// unownedBytesCleanupTimeout bounds the delete of bytes whose render could not
+// be recorded. It runs detached from the request's cancellation, so it needs
+// its own bound.
+const unownedBytesCleanupTimeout = 10 * time.Second
 
 // InteractionScreenshotRenderName is the one render name a request's
 // screenshot can have: fixed per (session, request), so two stores of the same

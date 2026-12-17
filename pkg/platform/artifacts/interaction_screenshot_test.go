@@ -11,8 +11,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -135,4 +137,92 @@ func TestStoreInteractionScreenshot_ConcurrentStoresKeepOne(t *testing.T) {
 		assert.Len(t, list.Items, 1, "one render")
 		assert.Len(t, storedKeys(t, store), 1, "one stored image; the losers' bytes are deleted")
 	}
+}
+
+// cancellingStore cancels the request context once the bytes are stored, and
+// refuses a Delete on a cancelled context — the way a real network store
+// fails when the caller's HTTP request has gone away.
+type cancellingStore struct {
+	*blobstore.Store
+	cancel context.CancelFunc
+}
+
+func (s cancellingStore) Put(ctx context.Context, key string, r io.Reader) (artifactstore.Ref, error) {
+	ref, err := s.Store.Put(ctx, key, r)
+	s.cancel()
+	return ref, err
+}
+
+func (s cancellingStore) Delete(ctx context.Context, ref artifactstore.Ref) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.Delete(ctx, ref)
+}
+
+// A request cancelled between the byte upload and the render create fails the
+// create; the cleanup must still delete the bytes rather than fail with the
+// same cancellation and leave them with no owner.
+func TestStoreInteractionScreenshot_CancelledContextStillDeletesBytes(t *testing.T) {
+	cases := []struct {
+		name      string
+		createErr func(ctx context.Context) error
+		wantIs    error
+	}{
+		{
+			name:      "create fails with the cancellation: bytes deleted, error returned",
+			createErr: func(ctx context.Context) error { return ctx.Err() },
+		},
+		{
+			name: "create loses the race (AlreadyExists): bytes deleted, Exists returned",
+			createErr: func(context.Context) error {
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "artifactrenders"}, "x")
+			},
+			wantIs: artifacts.ErrInteractionScreenshotExists,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := runtime.NewScheme()
+			require.NoError(t, spiceboxv1alpha1.AddToScheme(s))
+			mem := blobstore.NewMem()
+			t.Cleanup(func() { _ = mem.Close() })
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(liveSession()).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+					return tc.createErr(ctx)
+				},
+			}).Build()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			err := artifacts.StoreInteractionScreenshot(ctx, c, cancellingStore{Store: mem, cancel: cancel}, "ns", "s", "req-1", []byte(shotPNG))
+			require.Error(t, err)
+			if tc.wantIs != nil {
+				assert.ErrorIs(t, err, tc.wantIs)
+			}
+			assert.Empty(t, storedKeys(t, mem), "the stored bytes must not outlive a failed create")
+		})
+	}
+}
+
+// When the cleanup delete itself fails, a lost race is still reported as
+// Exists (with the delete failure attached), not as a generic error.
+func TestStoreInteractionScreenshot_FailedCleanupKeepsExists(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(s))
+	mem := blobstore.NewMem()
+	t.Cleanup(func() { _ = mem.Close() })
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(liveSession()).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "artifactrenders"}, "x")
+		},
+	}).Build()
+	err := artifacts.StoreInteractionScreenshot(context.Background(), c, failingDeleteStore{mem}, "ns", "s", "req-1", []byte(shotPNG))
+	assert.ErrorIs(t, err, artifacts.ErrInteractionScreenshotExists)
+	assert.ErrorContains(t, err, "delete refused")
+}
+
+type failingDeleteStore struct{ *blobstore.Store }
+
+func (failingDeleteStore) Delete(context.Context, artifactstore.Ref) error {
+	return errors.New("delete refused")
 }

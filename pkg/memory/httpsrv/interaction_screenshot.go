@@ -94,6 +94,9 @@ func (h *handler) serveInteractionScreenshot(w http.ResponseWriter, r *http.Requ
 		case errors.Is(err, artifacts.ErrInteractionScreenshotNoSession):
 			http.Error(w, "session not found", http.StatusNotFound)
 		case errors.Is(err, artifacts.ErrInteractionScreenshotExists):
+			// Logged: a lost race can also carry a failed delete of this
+			// request's now-unowned bytes, which only the log reports.
+			logger.Info("interaction screenshot: already stored for this request", append(kv, "err", err.Error())...)
 			http.Error(w, "a screenshot is already stored for this request", http.StatusConflict)
 		default:
 			logger.Info("interaction screenshot: store failed", append(kv, "err", err.Error())...)
