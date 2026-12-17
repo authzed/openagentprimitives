@@ -14,6 +14,7 @@ import (
 	"image"
 	"image/png"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -253,4 +254,82 @@ func TestCaptureRedacted_CoversPaddingBandOverflow(t *testing.T) {
 	img, err := png.Decode(bytes.NewReader(shot))
 	require.NoError(t, err)
 	assert.Zero(t, redPixels(img, border), "no glyph pixel of the typed credential may survive anywhere in the field's border box %v", border)
+}
+
+// A credential type that runs beside a capture (the runner dispatches a
+// turn's tool calls concurrently, and an approval-needing call captures while
+// its sibling types) must never yield a screenshot with the credential in
+// plaintext. The page's input handler blocks on a synchronous request the test
+// controls, so the capture is deterministically started while the credential
+// is being inserted, then let through once the insert finishes.
+func TestCaptureRedacted_ConcurrentTypeIsRedacted(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	page := glyphFieldPage(`height:40px;padding:0;font-size:24px;`,
+		`<script>document.getElementById("secret").addEventListener("input",function(){`+
+			`var x=new XMLHttpRequest();x.open("GET","/hold",false);x.send();});</script>`)
+	mux := http.NewServeMux()
+	mux.Handle("/", page)
+	mux.HandleFunc("/hold", func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		case <-time.After(20 * time.Second):
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	tools, sess, siteBase := browserRedactFixture(t, mux)
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+
+	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": siteBase + "/"}).IsError)
+	secretRef := refByName(t, tools, "SecretField")
+	entry, ok := sess.lookupRef(secretRef)
+	require.True(t, ok)
+	border := borderBoxScreenshotRect(t, sess, entry.backendNodeID)
+	require.False(t, border.Empty())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	typeTool := toolBy(t, tools, "type")
+	raw, err := json.Marshal(map[string]any{"ref": secretRef, "text": "{{login.site.test.username}}"})
+	require.NoError(t, err)
+	typeDone := make(chan agenttool.Result, 1)
+	typeErr := make(chan error, 1)
+	go func() {
+		res, err := typeTool.Execute(ctx, raw, &agenttool.SessionContext{})
+		typeErr <- err
+		typeDone <- res
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the credential insert never reached the page's input handler")
+	}
+
+	type capture struct {
+		shot []byte
+		err  error
+	}
+	captured := make(chan capture, 1)
+	go func() {
+		shot, err := sess.CaptureRedacted(ctx)
+		captured <- capture{shot, err}
+	}()
+	// Let the capture start and queue behind the insert before releasing it.
+	time.Sleep(200 * time.Millisecond)
+	releaseFn()
+
+	require.NoError(t, <-typeErr)
+	res := <-typeDone
+	require.False(t, res.IsError, "type: %s", res.Content)
+	got := <-captured
+	require.NoError(t, got.err, "the field is resolvable, so the capture must succeed")
+	img, err := png.Decode(bytes.NewReader(got.shot))
+	require.NoError(t, err)
+	assert.Zero(t, redPixels(img, border), "the credential typed during the capture must be painted over")
 }

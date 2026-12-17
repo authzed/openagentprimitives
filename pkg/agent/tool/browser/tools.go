@@ -476,6 +476,13 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agent
 			return nil
 		}
 		backendNodeID = e.backendNodeID
+		// The code is a secret: blank the field so read/find/screenshot redact it
+		// until a real navigation clears the blanking (spec §3.6), exactly as a
+		// filled credential field is treated. Marked here, under the browser lock
+		// and BEFORE the insert, so no other browser operation (an approval
+		// screenshot of a concurrent tool call) can see the field filled but not
+		// yet blanked. A failed insert only over-redacts.
+		t.sess.markBlanked(backendNodeID)
 		if ae := runAction(c, func(ac context.Context) error {
 			return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
 		}); ae != nil {
@@ -491,10 +498,6 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agent
 	if handled != nil {
 		return *handled
 	}
-	// The code is a secret: blank the field so read/find/screenshot redact it until
-	// a real navigation clears the blanking (spec §3.6), exactly as a filled
-	// credential field is treated.
-	t.sess.markBlanked(backendNodeID)
 	return okResult(fmt.Sprintf("entered the code into ref %s", ref))
 }
 
@@ -988,6 +991,14 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	// Focus the element and insert the (possibly substituted) text. InsertText
 	// fires the page's input events, so onchange/oninput handlers run.
 	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+		// Record the field for C5's blanking pass IFF a credential is about to
+		// land in it — under the browser lock and BEFORE the insert, so no other
+		// browser operation (an approval screenshot taken for a concurrent tool
+		// call of the same turn) can observe the credential in the field before
+		// it is marked. A failed insert only over-redacts.
+		if kinds.any() {
+			t.sess.markBlanked(backendNodeID)
+		}
 		if ae := runAction(c, func(ac context.Context) error {
 			return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
 		}); ae != nil {
@@ -1000,12 +1011,9 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 		return errResult("type failed: %v", runErr)
 	}
 
-	// Record the field for C5's blanking pass IFF a credential actually landed in
-	// it. A plain-text type (no placeholder) leaves nothing to blank, and is
-	// the agent's own entry, which a snapshot may show back to it.
-	if kinds.any() {
-		t.sess.markBlanked(backendNodeID)
-	} else {
+	// A plain-text type (no placeholder) leaves nothing to blank, and is the
+	// agent's own entry, which a snapshot may show back to it.
+	if !kinds.any() {
 		t.sess.markAgentTyped(backendNodeID)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))

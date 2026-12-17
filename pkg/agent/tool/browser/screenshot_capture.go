@@ -39,11 +39,19 @@ type ScreenshotProvider interface {
 // (blanked) field. It is FAIL-CLOSED: if any blanked field's box cannot be
 // resolved it returns an error and NO bytes, so the caller ships no screenshot
 // rather than one that might reveal a typed secret.
+//
+// It is safe beside a concurrent credential type on the same session: see the
+// blanked-set read below.
 func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
-	blanked := s.blankedNodes()
 	var shot []byte
 	var boxes []image.Rectangle
 	runErr := s.do(ctx, snapshotTimeout, func(c context.Context) error {
+		// Read the blanked set under the browser lock. Every credential insert
+		// marks its field inside its own locked section, before inserting, so
+		// a field holding a typed credential when this capture runs is always
+		// in the set. Read before the lock, a credential typed by a concurrent
+		// tool call between the read and the capture would be missed.
+		blanked := s.blankedNodes()
 		// Device pixel ratio: CaptureScreenshot pixels are DPR * CSS pixels,
 		// while GetBoxModel returns CSS pixels, so boxes must be scaled.
 		var dpr float64 = 1
