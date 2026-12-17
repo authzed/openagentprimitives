@@ -8293,12 +8293,13 @@ spec:
                               type: boolean
                             maxCallsPerMin:
                               description: |-
-                                MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                                MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                                viewing a session. Unset means 120; there is no unlimited value, so set a
+                                high number for a page that needs more.
                                 Enforced by a DEDICATED per-origin limiter on the app-tool call path
                                 (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                                 deliberately NOT a toolguard rule, which would also gate this
-                                MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                                unlimited.
+                                MCPServer's LLM-visible tools and strip its circuit breaker.
                               format: int32
                               minimum: 1
                               type: integer
@@ -15155,12 +15156,13 @@ spec:
                     type: boolean
                   maxCallsPerMin:
                     description: |-
-                      MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                      MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                      viewing a session. Unset means 120; there is no unlimited value, so set a
+                      high number for a page that needs more.
                       Enforced by a DEDICATED per-origin limiter on the app-tool call path
                       (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                       deliberately NOT a toolguard rule, which would also gate this
-                      MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                      unlimited.
+                      MCPServer's LLM-visible tools and strip its circuit breaker.
                     format: int32
                     minimum: 1
                     type: integer
@@ -17580,12 +17582,13 @@ spec:
                     type: boolean
                   maxCallsPerMin:
                     description: |-
-                      MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                      MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                      viewing a session. Unset means 120; there is no unlimited value, so set a
+                      high number for a page that needs more.
                       Enforced by a DEDICATED per-origin limiter on the app-tool call path
                       (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                       deliberately NOT a toolguard rule, which would also gate this
-                      MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                      unlimited.
+                      MCPServer's LLM-visible tools and strip its circuit breaker.
                     format: int32
                     minimum: 1
                     type: integer

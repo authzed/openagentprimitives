@@ -87,8 +87,8 @@ The first refresh is saved at once. The next save of the same widget starts at
 least five seconds after that one ends, and saves the page requested last, so a
 quick second click shows up a few seconds late and the pages in between are
 skipped. This limit is always on. It covers saving, not the tool calls
-themselves: those are unlimited unless the server sets
-`mcpUiAppTools.maxCallsPerMin`.
+themselves: those have their own limit, `mcpUiAppTools.maxCallsPerMin`, which is
+120 a minute when the server does not set it.
 
 ## A widget can ask for the height it needs
 

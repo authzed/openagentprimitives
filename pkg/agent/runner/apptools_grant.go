@@ -181,11 +181,15 @@ func (s *AppToolSources) add(name, origin string, ui *spiceboxv1alpha1.MCPUIAppT
 	enabled := ui != nil && ui.Enabled
 	s.Tools = append(s.Tools, appTools...)
 	s.Origins = append(s.Origins, AppToolOrigin(name, enabled, appTools))
-	if enabled && ui.MaxCallsPerMin != nil && *ui.MaxCallsPerMin > 0 {
-		if s.CallsPerMin == nil {
-			s.CallsPerMin = map[string]int32{}
-		}
-		s.CallsPerMin[origin] = *ui.MaxCallsPerMin
+	if !enabled {
+		return
+	}
+	if s.CallsPerMin == nil {
+		s.CallsPerMin = map[string]int32{}
+	}
+	s.CallsPerMin[origin] = spiceboxv1alpha1.DefaultAppToolCallsPerMin
+	if n := ui.MaxCallsPerMin; n != nil && *n > 0 {
+		s.CallsPerMin[origin] = *n
 	}
 }
 

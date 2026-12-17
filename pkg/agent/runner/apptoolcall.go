@@ -455,9 +455,10 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 	// (5) Per-origin rate limit (mcpUiAppTools.maxCallsPerMin), app-tool path
 	// only — deliberately NOT via toolguard, so a toolguard rule can't strip
 	// the origin's circuit breaker. Applies to BOTH branches: a side-effecting
-	// call fires an approval ask (Slack/webchat), itself spammable. An origin
-	// with no configured limit, or a tool with no Origin() (non-MCP), is
-	// unlimited; a nil AppToolRateLimiter (unwired caller/test) always allows.
+	// call fires an approval ask (Slack/webchat), itself spammable. Every
+	// origin with app tools has a limit (AppToolSources); a tool with no
+	// Origin() (non-MCP) has none, and a nil AppToolRateLimiter (unwired
+	// caller/test) always allows.
 	origin := ""
 	if ot, ok := t.(tool.OriginTool); ok {
 		origin = ot.Origin()

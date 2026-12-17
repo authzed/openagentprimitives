@@ -184,3 +184,46 @@ func TestRefreshAppTools(t *testing.T) {
 	require.Equal(t, channelevents.AppToolCallStatusOK, resp.Status, resp.Message)
 	assert.Contains(t, string(resp.Result), "new pod")
 }
+
+// An origin whose CR sets no limit must still have one: a viewer's clicks reach
+// its upstream directly.
+func TestAppToolSources_EveryEnabledOriginHasALimit(t *testing.T) {
+	ten := int32(10)
+	for _, tc := range []struct {
+		name string
+		ui   *spiceboxv1alpha1.MCPUIAppToolsSpec
+		want int32 // 0: not listed
+	}{
+		{name: "limit set: used", ui: &spiceboxv1alpha1.MCPUIAppToolsSpec{Enabled: true, MaxCallsPerMin: &ten}, want: 10},
+		{name: "limit unset: the default", ui: &spiceboxv1alpha1.MCPUIAppToolsSpec{Enabled: true}, want: spiceboxv1alpha1.DefaultAppToolCallsPerMin},
+		{name: "app tools off: none, as nothing can be called", ui: &spiceboxv1alpha1.MCPUIAppToolsSpec{}},
+		{name: "no stanza: none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s AppToolSources
+			cr := &spiceboxv1alpha1.MCPServer{}
+			cr.Name, cr.Spec.MCPUIAppTools = "srv", tc.ui
+			s.AddMCPServer(cr, nil)
+			s.AddSidecar(spiceboxv1alpha1.ResolvedSidecarToolbox{Name: "box", Ref: "box", Spec: spiceboxv1alpha1.SidecarToolboxSpec{MCPUIAppTools: tc.ui}}, nil)
+			want := map[string]int32{"mcpserver/srv": tc.want, "sidecartoolbox/box": tc.want}
+			if tc.want == 0 {
+				want = nil
+			}
+			assert.Equal(t, want, s.CallsPerMin)
+		})
+	}
+}
+
+// The default as a viewer meets it: a minute's calls go through, the next is refused.
+func TestSidecarAppTools_DefaultLimit(t *testing.T) {
+	var apps AppToolSources
+	apps.AddSidecar(dashToolbox(t, dashServer(t, "fresh"), &spiceboxv1alpha1.MCPUIAppToolsSpec{Enabled: true}), nil)
+	now := time.Now()
+	lim := NewAppToolRateLimiter(apps.CallsPerMin, func() time.Time { return now })
+	for i := range spiceboxv1alpha1.DefaultAppToolCallsPerMin {
+		require.True(t, lim.Allow("sidecartoolbox/dash-box"), "call %d", i+1)
+	}
+	assert.False(t, lim.Allow("sidecartoolbox/dash-box"))
+	now = now.Add(time.Second)
+	assert.True(t, lim.Allow("sidecartoolbox/dash-box"), "the allowance refills")
+}
