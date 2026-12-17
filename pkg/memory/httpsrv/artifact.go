@@ -204,8 +204,9 @@ func (h *handler) checkSystemBearer(w http.ResponseWriter, r *http.Request, a ac
 // {sess}, and refuses one with no AgentSession owner at all, so the reachable
 // set is exactly the renders of the session the token authorizes.
 //
-// This is a READ-side widening only. /inbound-asset, the one write route this
-// server mounts, stays on checkSystemBearer.
+// This is a READ-side widening only. Of the two routes that store bytes,
+// /inbound-asset stays on checkSystemBearer, and /render-input admits only a
+// token whose primary session is the one it writes for.
 //
 // sessionToken is the admitted per-session token, or "" when a system component
 // was admitted — the distinction a route needs to scope any memory capability

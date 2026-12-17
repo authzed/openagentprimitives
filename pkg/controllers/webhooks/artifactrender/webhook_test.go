@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	blobstore "github.com/authzed/openagentprimitives/pkg/platform/artifactstore/blob"
 )
 
 // liveUID is the UID of the live AgentSession ns1/sess that newWebhook seeds;
@@ -31,7 +32,7 @@ func newWebhook(t *testing.T) *Webhook {
 	}
 	c := fake.NewClientBuilder().WithScheme(s).
 		WithObjects(live("sess", liveUID), live("victim", "uid-victim")).Build()
-	return New(c, admission.NewDecoder(s))
+	return New(c, blobstore.NewMem(), admission.NewDecoder(s))
 }
 
 func sessionRef(apiVersion, name string, uid types.UID) metav1.OwnerReference {
@@ -76,8 +77,8 @@ func runnerOf(ns, session string) string {
 
 // A runner's ServiceAccount can create any ArtifactRender spec in its
 // namespace, and the operator reads and deletes spec.payloadRef with its own
-// unrestricted store. So a runner must be bound to its own session and must
-// not set payloadRef at all; every other principal passes through to RBAC.
+// unrestricted store. So a runner must be bound to its own session and may set
+// payloadRef only to the input it uploaded for that same render; every other principal passes through to RBAC.
 func TestWebhook(t *testing.T) {
 	const foreignRef = "mem://ns1/victim/workshop-draft/abc.oap"
 	gv := spiceboxv1alpha1.SchemeBuilder.GroupVersion.String()
@@ -85,6 +86,10 @@ func TestWebhook(t *testing.T) {
 	sibling := sessionRef(gv, "victim", "uid-victim")
 	withOwners := func(refs ...metav1.OwnerReference) func(*spiceboxv1alpha1.ArtifactRender) {
 		return func(cr *spiceboxv1alpha1.ArtifactRender) { cr.OwnerReferences = refs }
+	}
+
+	withRef := func(ref string) func(*spiceboxv1alpha1.ArtifactRender) {
+		return func(cr *spiceboxv1alpha1.ArtifactRender) { cr.Spec.Payload, cr.Spec.PayloadRef = nil, ref }
 	}
 
 	cases := []struct {
@@ -113,6 +118,26 @@ func TestWebhook(t *testing.T) {
 			cr: render("ns1", "sess", func(cr *spiceboxv1alpha1.ArtifactRender) {
 				cr.Spec.Payload, cr.Spec.PayloadRef = nil, "mem://ns1/sess/x"
 			}),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner names the input it uploaded for this render: allowed",
+			op:   admissionv1.Create, cr: render("ns1", "sess", withRef("mem://_render-input/ns1/sess/ar-1")),
+			username: runnerOf("ns1", "sess"), allowed: true,
+		},
+		{
+			name: "runner names the input it uploaded for another of its renders: denied",
+			op:   admissionv1.Create, cr: render("ns1", "sess", withRef("mem://_render-input/ns1/sess/ar-2")),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner names a sibling's uploaded input for a render of the same name: denied",
+			op:   admissionv1.Create, cr: render("ns1", "sess", withRef("mem://_render-input/ns1/victim/ar-1")),
+			username: runnerOf("ns1", "sess"), allowed: false,
+		},
+		{
+			name: "runner names its uploaded input but owns the render as a sibling: denied",
+			op:   admissionv1.Create, cr: render("ns1", "victim", withRef("mem://_render-input/ns1/sess/ar-1")),
 			username: runnerOf("ns1", "sess"), allowed: false,
 		},
 		{
@@ -211,7 +236,19 @@ func TestWebhook(t *testing.T) {
 func TestWebhook_NilReaderDeniesRunner(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, spiceboxv1alpha1.AddToScheme(s))
-	w := New(nil, admission.NewDecoder(s))
+	w := New(nil, blobstore.NewMem(), admission.NewDecoder(s))
 	resp := w.Handle(context.Background(), request(t, admissionv1.Create, render("ns1", "sess", nil), runnerOf("ns1", "sess")))
+	assert.False(t, resp.Allowed, "response: %+v", resp.Result)
+}
+
+// Without a store no ref can be resolved, so the webhook must refuse one that
+// would otherwise be the runner's own.
+func TestWebhook_NilStoreDeniesRunnerPayloadRef(t *testing.T) {
+	w := newWebhook(t)
+	w.store = nil
+	cr := render("ns1", "sess", func(cr *spiceboxv1alpha1.ArtifactRender) {
+		cr.Spec.Payload, cr.Spec.PayloadRef = nil, "mem://_render-input/ns1/sess/ar-1"
+	})
+	resp := w.Handle(context.Background(), request(t, admissionv1.Create, cr, runnerOf("ns1", "sess")))
 	assert.False(t, resp.Allowed, "response: %+v", resp.Result)
 }

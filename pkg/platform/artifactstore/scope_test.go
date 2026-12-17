@@ -51,3 +51,46 @@ func TestRequireSessionScope(t *testing.T) {
 		})
 	}
 }
+
+// A runner may name exactly one object: its own upload for this render.
+func TestRequireRenderInput(t *testing.T) {
+	store := blobstore.NewMem()
+	cases := []struct {
+		name            string
+		store           artifactstore.Store
+		ns, sess, rnd   string
+		ref             string
+		wantErrContains string
+	}{
+		{name: "the render's own upload: allowed", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://_render-input/ns1/s/ar-1"},
+		{name: "another render's upload in the same session: refused", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://_render-input/ns1/s/ar-2", wantErrContains: "not the input uploaded"},
+		{name: "another session's upload: refused", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://_render-input/ns1/victim/ar-1", wantErrContains: "not the input uploaded"},
+		{name: "another namespace's upload: refused", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://_render-input/ns2/s/ar-1", wantErrContains: "not the input uploaded"},
+		{name: "a longer key under the right one: refused", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://_render-input/ns1/s/ar-1/x", wantErrContains: "not the input uploaded"},
+		{name: "dot segments are compared raw: refused", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://_render-input/ns1/x/../s/ar-1", wantErrContains: "not the input uploaded"},
+		{name: "another artifact of the session: refused", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://ns1/s/tc-uid/stdout", wantErrContains: "not the input uploaded"},
+		{name: "foreign store: refused", store: store, ns: "ns1", sess: "s", rnd: "ar-1", ref: "gs://b/_render-input/ns1/s/ar-1", wantErrContains: "does not resolve"},
+		{name: "no render name: refused", store: store, ns: "ns1", sess: "s", ref: "mem://_render-input/ns1/s/", wantErrContains: "incomplete"},
+		{name: "nil store: refused", ns: "ns1", sess: "s", rnd: "ar-1", ref: "mem://_render-input/ns1/s/ar-1", wantErrContains: "no artifact store"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := artifactstore.RequireRenderInput(tc.store, tc.ns, tc.sess, tc.rnd, artifactstore.Ref(tc.ref))
+			if tc.wantErrContains == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tc.wantErrContains)
+		})
+	}
+}
+
+func TestParseRenderInputKey(t *testing.T) {
+	ns, sess, render, ok := artifactstore.ParseRenderInputKey(artifactstore.RenderInputKey("ns1", "s", "ar-1"))
+	assert.True(t, ok)
+	assert.Equal(t, []string{"ns1", "s", "ar-1"}, []string{ns, sess, render})
+	for _, key := range []string{"", "_render-input/", "_render-input/ns1/s", "_render-input/ns1//ar", "_render-input/ns1/s/ar/x", "ns1/s/_render-input/ar"} {
+		_, _, _, ok := artifactstore.ParseRenderInputKey(key)
+		assert.False(t, ok, "key %q", key)
+	}
+}

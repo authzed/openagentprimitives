@@ -86,6 +86,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
 	"github.com/authzed/openagentprimitives/pkg/authz/relwrites"
 	"github.com/authzed/openagentprimitives/pkg/authz/slotspec"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/css"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/html"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/image"
@@ -1653,6 +1654,7 @@ func run(cfg *config) error {
 		Clock:            clock.RealClock{},
 		Client:           c,
 		Artifacts:        artifactSvc,
+		RenderInputs:     memHTTP,
 		AppendSystemNote: apdNote,
 		// A closure over the stamped value rather than the string itself,
 		// because the capability's contract is a getter: the address is
@@ -2389,6 +2391,8 @@ func run(cfg *config) error {
 		// capability.RunnerEnv.Client/.Artifacts are wired from above.
 		Client:    c,
 		Artifacts: artifactSvc,
+		// Same client as RunnerEnv.RenderInputs above.
+		RenderInputs: memHTTP,
 
 		// ArtifactReader backs the attachment-hydration pass's native-block
 		// reads. Same value as capability.RunnerEnv.ArtifactReader above — not
@@ -3276,10 +3280,9 @@ func fetchRenderBytes(ctx context.Context, base, token, ns, sess, render string)
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, "", fmt.Errorf("runner: artifact endpoint status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	// Cap the read: the operator is trusted, but an unbounded ReadAll of a
-	// multi-MB render is needless memory pressure. 8 MiB comfortably covers any
-	// plausible artifact.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	// Over the limit is an error rather than a truncated read: a preview built
+	// from half a stylesheet looks finished and is wrong.
+	body, err := channelassets.ReadAtMost(resp.Body, channelassets.MaxArtifactBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("runner: read artifact body: %w", err)
 	}

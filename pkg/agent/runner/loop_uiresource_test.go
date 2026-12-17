@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,8 +19,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
@@ -51,7 +55,8 @@ func TestApplyUIResource_PublishesOfferAndClearsField(t *testing.T) {
 	out := applyUIResource(context.Background(), uiResourceDeps{}, pub.Publish, nil, "default", "sess-1", "", &escalated, in)
 
 	assert.Nil(t, out.UIResource, "UIResource must be cleared so it never reaches a later dispatch")
-	assert.Equal(t, "Widget summary the LLM already saw", out.Content, "Content (the Plan-1 summary) must be untouched")
+	assert.Equal(t, "Widget summary the LLM already saw\n\n"+widgetNotSavedNote, out.Content,
+		"nothing was stored, so the summary that says the widget was shown must be corrected")
 	require.Equal(t, 1, pub.count(), "exactly one envelope must be published (no persistence backend wired, so no widget_offer — only session_view_offer)")
 
 	offer := pub.lastSessionViewOffer(t)
@@ -312,6 +317,8 @@ func TestApplyUIResource_CRCreateFails_LogsClearsStillPublishesAnchor_NoWidgetOf
 	out := applyUIResource(ctx, deps, pub.Publish, nil, "default", "sess-1", "", &escalated, in)
 
 	assert.Nil(t, out.UIResource, "UIResource must still be cleared on CR-create failure")
+	assert.Equal(t, "Widget summary the LLM already saw\n\n"+widgetNotSavedNote, out.Content,
+		"the agent must learn the user cannot see the widget, without the raw error")
 	assert.False(t, sw.called, "status ref must NOT be recorded when persistence failed")
 
 	// Only the session_view_offer anchor was published — no widget_offer.
@@ -467,4 +474,67 @@ func runWidget(t *testing.T, w tool.UIResourceSpec) string {
 	assert.Equal(t, wantLead, sw.ref.LeadPage, "status leadPage")
 	assert.Equal(t, wantLead, offer.LeadPage, "live offer leadPage")
 	return key
+}
+
+// fixedUploader is a renderinput.Uploader returning a fixed outcome.
+type fixedUploader struct {
+	calls int
+	err   error
+}
+
+func (u *fixedUploader) UploadRenderInput(_ context.Context, ns, sess, render string, _ []byte) (string, error) {
+	u.calls++
+	return "mem://_render-input/" + ns + "/" + sess + "/" + render, u.err
+}
+
+func TestApplyUIResource_LargeWidget(t *testing.T) {
+	limit := int(channelassets.MaxWidgetBytes)
+	cases := []struct {
+		name        string
+		size        int
+		uploadErr   error
+		wantUploads int
+		wantStored  bool
+		wantNote    string
+	}{
+		{name: "at the limit: uploaded and stored, summary unchanged", size: limit, wantUploads: 1, wantStored: true},
+		{name: "one byte over: never uploaded, agent told the size and the limit", size: limit + 1, wantNote: "limit is 5.0 MiB"},
+		{name: "upload fails: not stored, agent told", size: limit, uploadErr: errors.New("operator gone"), wantUploads: 1, wantNote: widgetNotSavedNote},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := outage.Default
+			outage.Default = outage.Schedule{} // no waiting: the first failure is final
+			if tc.uploadErr == nil {
+				outage.Default = prev
+			}
+			t.Cleanup(func() { outage.Default = prev })
+
+			c := fake.NewClientBuilder().WithScheme(uiResourceTestScheme(t)).
+				WithInterceptorFuncs(readyOnCreateInterceptor()).Build()
+			up := &fixedUploader{err: tc.uploadErr}
+			sw := &recordingWidgetStatusWriter{}
+			pub := newFakePublisher(t)
+			escalated := false
+			in := tool.Result{
+				Content:    "summary",
+				UIResource: &tool.UIResourceSpec{URI: "ui://widget/1", HTML: bytes.Repeat([]byte("x"), tc.size)},
+			}
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			deps := uiResourceDeps{Client: c, Artifacts: uiResourceTestArtifactsService(), Inputs: up, Status: sw, PollInterval: time.Millisecond}
+			out := applyUIResource(ctx, deps, pub.Publish, nil, "default", "sess-1", "uid", &escalated, in)
+
+			assert.Nil(t, out.UIResource)
+			assert.Equal(t, tc.wantUploads, up.calls)
+			assert.Equal(t, tc.wantStored, sw.called)
+			if tc.wantNote == "" {
+				assert.Equal(t, "summary", out.Content)
+			} else {
+				assert.True(t, strings.HasPrefix(out.Content, "summary\n\n"), "content: %s", out.Content)
+				assert.Contains(t, out.Content, "NOT shown to the user")
+				assert.Contains(t, out.Content, tc.wantNote)
+				assert.NotContains(t, out.Content, "operator gone", "the raw error is for the log")
+			}
+		})
+	}
 }

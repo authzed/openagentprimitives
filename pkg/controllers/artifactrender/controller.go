@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -67,12 +68,6 @@ const ownerNotFoundRetry = 2 * time.Second
 // AgentSession does not exist (yet, or any more).
 var errOwnerSessionNotFound = errors.New("owning AgentSession not found")
 
-// defaultMaxOutputAbsolute is the operator-side cap that backstops every
-// renderer's MaxInputSize / MaxOutputSize. 10 MiB matches the figure
-// quoted in the channelassets design doc and the Renderer interface
-// godoc.
-const defaultMaxOutputAbsolute int64 = 10 << 20
-
 // Reconciler implements the ArtifactRender controller.
 type Reconciler struct {
 	Client client.Client
@@ -86,7 +81,7 @@ type Reconciler struct {
 	APIReader client.Reader
 
 	// MaxOutputAbsolute caps both input and output byte size in addition
-	// to per-renderer caps. <=0 falls back to defaultMaxOutputAbsolute.
+	// to per-renderer caps. <=0 falls back to channelassets.MaxArtifactBytes.
 	MaxOutputAbsolute int64
 
 	// ReplacedWidgetGrace is how long a replaced widget's render is kept; see
@@ -179,15 +174,13 @@ func (r *Reconciler) runRender(ctx context.Context, cr *spiceboxv1alpha1.Artifac
 		conditions.SetTrue(cr, &cr.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope,
 			spiceboxv1alpha1.ReasonArtifactRenderPayloadRefVerified)
 	}
-	payload, err := r.readPayload(ctx, cr)
+	payload, err := r.readPayload(ctx, cr, min(renderer.MaxInputSize(), r.absoluteCap()))
 	if err != nil {
-		return r.markFailed(ctx, cr, spiceboxv1alpha1.ReasonArtifactRenderInternalError,
-			fmt.Sprintf("read payload: %v", err))
-	}
-	if int64(len(payload)) > renderer.MaxInputSize() || int64(len(payload)) > r.absoluteCap() {
-		return r.markFailed(ctx, cr, spiceboxv1alpha1.ReasonArtifactRenderPayloadTooLarge,
-			fmt.Sprintf("input %d bytes exceeds limits (renderer max %d, operator absolute %d)",
-				len(payload), renderer.MaxInputSize(), r.absoluteCap()))
+		reason := spiceboxv1alpha1.ReasonArtifactRenderInternalError
+		if errors.Is(err, channelassets.ErrTooLarge) {
+			reason = spiceboxv1alpha1.ReasonArtifactRenderPayloadTooLarge
+		}
+		return r.markFailed(ctx, cr, reason, fmt.Sprintf("read payload: %v", err))
 	}
 
 	timeout := time.Duration(cr.Spec.TimeoutSeconds) * time.Second
@@ -257,16 +250,20 @@ func (r *Reconciler) markFailed(ctx context.Context, cr *spiceboxv1alpha1.Artifa
 
 // readPayload returns the input bytes from inline Spec.Payload or by
 // fetching Spec.PayloadRef from the artifactstore. Exactly one must be
-// set.
-func (r *Reconciler) readPayload(ctx context.Context, cr *spiceboxv1alpha1.ArtifactRender) ([]byte, error) {
+// set. Input over limit is channelassets.ErrTooLarge, and a payloadRef is
+// never read past it: the object's size is whatever was stored.
+func (r *Reconciler) readPayload(ctx context.Context, cr *spiceboxv1alpha1.ArtifactRender, limit int64) ([]byte, error) {
 	if len(cr.Spec.Payload) > 0 && cr.Spec.PayloadRef != "" {
 		return nil, errors.New("spec: only one of payload or payloadRef may be set")
 	}
 	if len(cr.Spec.Payload) > 0 {
+		if int64(len(cr.Spec.Payload)) > limit {
+			return nil, fmt.Errorf("%w: input is %d bytes, limit %d", channelassets.ErrTooLarge, len(cr.Spec.Payload), limit)
+		}
 		return cr.Spec.Payload, nil
 	}
 	if cr.Spec.PayloadRef != "" {
-		// runRender verified the ref (owner, owner UID, key prefix) and
+		// runRender verified the ref (owner, owner UID, key) and
 		// recorded it on this generation before calling here; refuse to read
 		// on any path that did not.
 		if !payloadRefVerified(cr) {
@@ -277,18 +274,18 @@ func (r *Reconciler) readPayload(ctx context.Context, cr *spiceboxv1alpha1.Artif
 			return nil, fmt.Errorf("artifactstore.Get: %w", err)
 		}
 		defer rc.Close()
-		buf := &bytes.Buffer{}
-		if _, err := buf.ReadFrom(rc); err != nil {
+		b, err := channelassets.ReadAtMost(rc, limit)
+		if err != nil {
 			return nil, fmt.Errorf("read payloadRef: %w", err)
 		}
-		return buf.Bytes(), nil
+		return b, nil
 	}
 	return nil, errors.New("spec: payload and payloadRef both empty")
 }
 
 func (r *Reconciler) absoluteCap() int64 {
 	if r.MaxOutputAbsolute <= 0 {
-		return defaultMaxOutputAbsolute
+		return channelassets.MaxArtifactBytes
 	}
 	return r.MaxOutputAbsolute
 }
@@ -302,19 +299,19 @@ func (r *Reconciler) absoluteCap() int64 {
 // by whoever created the CR. Without this check a session runner — whose Role
 // grants artifactrenders create — could name another session's (or another
 // namespace's) artifact, have it rendered into an output its own token may
-// fetch, and have it deleted on finalize. The admission webhook refuses
-// payloadRef from runners outright; this check runs regardless, so a webhook
-// that is down or unregistered is not a bypass:
+// fetch, and have it deleted on finalize. The admission webhook allows a runner
+// only the ref it uploaded for this render; this check runs regardless, so a
+// webhook that is down or unregistered is not a bypass:
 //
 //   - The render must have exactly one AgentSession owner
 //     (v1alpha1.SoleAgentSessionOwner). Two owners belong to neither.
 //   - That owner's UID must be the live AgentSession's. The ownerReference is
 //     written by the creator, so a name alone is only a claim; the UID binds
 //     it to the session the API server actually holds under that name.
-//   - The ref must resolve under that session's "<ns>/<session>/" prefix.
-//
-// The one legitimate payloadRef writer (the workshop draft route) stamps the
-// live session's UID and stores the payload under its prefix, so it passes.
+//   - The ref must be a render INPUT of that session (payloadRefOwner): the
+//     runner's upload for this very render, or the copy the workshop draft
+//     route stores for one. The session's other artifacts are refused too,
+//     since finalize deletes what the ref names.
 //
 // An owner that no longer exists is refused here. finalize handles that case
 // itself, because a render is normally finalized AFTER its session is gone.
@@ -358,7 +355,7 @@ func withinOwnerGrace(cr *spiceboxv1alpha1.ArtifactRender) bool {
 // never delete its payloadRef once the session is gone, and every such render
 // would leak its input object. Nothing is re-rendered: only the condition is
 // recorded, from the same check runRender applies (sole AgentSession owner,
-// live session UID, key prefix).
+// live session UID, key).
 //
 // It never widens deletion: a render whose session is already gone cannot be
 // verified, so it is recorded False and its payloadRef stays orphaned in the
@@ -388,15 +385,25 @@ func (r *Reconciler) backfillPayloadRefScope(ctx context.Context, cr *spiceboxv1
 }
 
 // payloadRefOwner is the part of the scope check that needs no API read: the
-// sole AgentSession owner and the key prefix. verdict is non-nil when either
-// fails.
+// sole AgentSession owner and the key the ref resolves to. verdict is non-nil
+// when either fails.
 func payloadRefOwner(store artifactstore.Store, cr *spiceboxv1alpha1.ArtifactRender) (metav1.OwnerReference, error) {
 	owner, ok := spiceboxv1alpha1.SoleAgentSessionOwner(cr.OwnerReferences)
 	if !ok {
 		return metav1.OwnerReference{}, fmt.Errorf("spec.payloadRef refused: ArtifactRender %s/%s does not have exactly one AgentSession owner to scope it to", cr.Namespace, cr.Name)
 	}
-	if err := artifactstore.RequireSessionScope(store, cr.Namespace, owner.Name, artifactstore.Ref(cr.Spec.PayloadRef)); err != nil {
-		return metav1.OwnerReference{}, fmt.Errorf("spec.payloadRef refused, a render may only read its owning session's artifacts: %w", err)
+	ref := artifactstore.Ref(cr.Spec.PayloadRef)
+	uploadErr := artifactstore.RequireRenderInput(store, cr.Namespace, owner.Name, cr.Name, ref)
+	if uploadErr == nil {
+		return owner, nil
+	}
+	if err := artifactstore.RequireSessionScope(store, cr.Namespace, owner.Name, ref); err != nil {
+		return metav1.OwnerReference{}, fmt.Errorf("spec.payloadRef refused, a render may only read an input stored for it by its owning session: %w", err)
+	}
+	// In scope, so the key resolved above and starts with "<ns>/<session>/".
+	key, err := store.Key(ref)
+	if err != nil || !strings.HasPrefix(key, path.Join(cr.Namespace, owner.Name, artifactstore.WorkshopRenderInputDir)+"/") {
+		return metav1.OwnerReference{}, fmt.Errorf("spec.payloadRef refused, it names an artifact of the session that is not a render input: %w", uploadErr)
 	}
 	return owner, nil
 }
@@ -429,7 +436,8 @@ func payloadRefVerified(cr *spiceboxv1alpha1.ArtifactRender) bool {
 // status is writable by a runner (the runner Role grants create but no update
 // and no status write). A render that never passed that check — refused, or
 // never rendered — keeps its payloadRef bytes: deleting nothing is the
-// fail-closed direction, and the key prefix is the owning session's own.
+// fail-closed direction, and the key is one of the owning session's render
+// inputs.
 //
 // A live session under the owner's name with a DIFFERENT UID is the same case:
 // session names are reused (channel-attached ones are deterministic), so the
