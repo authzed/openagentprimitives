@@ -431,6 +431,15 @@ func lintDeclarations(declared []oap.RequiredChannel) []oap.RequirementFinding {
 				"kind %q does not serve role %q; it serves %s",
 				rc.Kind, role, strings.Join(served, "|"))))
 		}
+		// Asked of the kind, like the role: a kind that cannot read a whole
+		// channel's history would have its Channel refused by the Channel
+		// controller after the install created it.
+		if rc.ChannelHistory {
+			if _, ok := kind.(channelkinds.ChannelHistoryReader); !ok {
+				findings = append(findings, declarationFinding(path+".channelHistory", fmt.Sprintf(
+					"kind %q cannot read channel history; drop channelHistory from this channel", rc.Kind)))
+			}
+		}
 	}
 	return findings
 }

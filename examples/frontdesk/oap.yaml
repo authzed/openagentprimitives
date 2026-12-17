@@ -25,3 +25,6 @@ requires:
       role: both
       name: frontdesk-slack
       purpose: "The Slack app people mention. frontdesk answers in the thread and posts its scheduled reports into the channel they were set up in."
+      # Lets frontdesk read the channel's earlier messages when a question
+      # refers to them. The install turns it on for the Channel it creates.
+      channelHistory: true

@@ -1089,6 +1089,8 @@ func (w channelWiring) wizardInput(p channelplan.ChannelPlan) channelkinds.Wizar
 		// This command IS the operator's shell — the process they typed it
 		// into, on their machine, with their PATH and their terminal.
 		OperatorShell: true,
+		// The bundle's declaration, stamped onto the Channel by Finish.
+		ChannelHistory: p.Required.ChannelHistory,
 	}
 }
 

@@ -35,8 +35,7 @@ changes.
 ## Prerequisites
 
 - A Slack app for frontdesk in your workspace. The install wizard walks through
-  creating it. For channel history it needs the `channels:history` and
-  `groups:history` scopes.
+  creating it; the app it sets up already asks for the history scopes.
 - [researcher](../researcher/) (or another delegable agent) installed in the
   same namespace.
 - A Slack directory sync in the namespace, so frontdesk knows who is in a
@@ -53,13 +52,8 @@ oap agent lint    examples/frontdesk
 oap agent install examples/frontdesk --namespace default
 ```
 
-The wizard connects the `frontdesk-slack` channel. Then let frontdesk read the
-channel's history:
-
-```bash
-kubectl -n default patch channel frontdesk-slack --type merge \
-  -p '{"spec":{"channelHistory":{"enabled":true}}}'
-```
+The wizard connects the `frontdesk-slack` channel, with channel history on (the
+bundle declares it).
 
 Invite the bot to a channel: `/invite @frontdesk`.
 

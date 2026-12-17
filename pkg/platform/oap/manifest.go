@@ -223,6 +223,13 @@ type RequiredChannel struct {
 	Name string `json:"name"`
 	// Purpose is operator-facing prose, shown before this channel's wizard.
 	Purpose string `json:"purpose,omitempty"`
+	// ChannelHistory, when true, has the install create this Channel with
+	// whole-channel history reads on (ChannelSpec.ChannelHistory), so an agent
+	// that answers from a channel's earlier discussion works from the install
+	// alone. Only for a kind that can read channel history; lint refuses it on
+	// any other. Installing the bundle is the operator's consent to it, as it
+	// is to the rest of the declaration.
+	ChannelHistory bool `json:"channelHistory,omitempty"`
 }
 
 // Content mirrors the packed layer digests for offline inspection. Unpack

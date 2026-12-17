@@ -1583,3 +1583,13 @@ func TestResolveDeclaredChannels_CreatesNoEndpointWhenWebdsExternalURLAlreadyHas
 		})
 	}
 }
+
+// The declared channelHistory reaches the wizard input every step of the run
+// is handed, so the Channel this install builds reads history.
+func TestWizardInput_CarriesTheDeclaredChannelHistory(t *testing.T) {
+	w, _ := wiringForTest(t)
+	p := planFor("slack", "demo-agent-slack")
+	assert.False(t, w.wizardInput(p).ChannelHistory, "not declared: not asked for")
+	p.Required.ChannelHistory = true
+	assert.True(t, w.wizardInput(p).ChannelHistory)
+}
