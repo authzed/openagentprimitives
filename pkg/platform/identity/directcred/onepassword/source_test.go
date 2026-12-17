@@ -150,6 +150,27 @@ func TestListWebsiteMapping(t *testing.T) {
 			},
 		},
 		{
+			name: "a public suffix, unlisted single label or IP literal is dropped; a registrable host is kept",
+			items: []listItem{{ID: "i1", Title: "A", Websites: []website{
+				{URL: "com", Autofill: autofillAnywhere},
+				{URL: "co.uk", Autofill: autofillAnywhere},
+				{URL: "localhost", Autofill: autofillAnywhere},
+				{URL: "1.2.3.4", Autofill: autofillAnywhere},
+				{URL: "https://[::1]/login", Autofill: autofillExactDomain},
+				{URL: "example.com", Autofill: autofillAnywhere},
+				{URL: "a.b.example.co.uk", Autofill: autofillExactDomain},
+			}}},
+			want: []directcred.Ref{{ID: "i1", Label: "A", Hosts: []directcred.Host{
+				{Name: "example.com", Exact: false},
+				{Name: "a.b.example.co.uk", Exact: true},
+			}}},
+		},
+		{
+			name:  "an item whose only website is a public suffix is omitted",
+			items: []listItem{{ID: "i1", Title: "A", Websites: []website{{URL: "com", Autofill: autofillAnywhere}}}},
+			want:  []directcred.Ref{},
+		},
+		{
 			name:  "an unknown autofill behavior is dropped (fail-closed)",
 			items: []listItem{{ID: "i1", Title: "A", Websites: []website{{URL: "example.com", Autofill: "SomethingNew"}}}},
 			want:  []directcred.Ref{},

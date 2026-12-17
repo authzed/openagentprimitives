@@ -91,6 +91,42 @@ func TestSecretSourceList(t *testing.T) {
 			},
 			wantErr: `"https://evil.com"`,
 		},
+		{
+			name: "public-suffix host key: refused, not widened to every site under it",
+			data: map[string][]byte{
+				"com.username": []byte("alice"),
+				"com.password": []byte("alicepw"),
+			},
+			wantErr: `"com"`,
+		},
+		{
+			name: "unlisted single-label host key: refused",
+			data: map[string][]byte{
+				"localhost.username": []byte("alice"),
+				"localhost.password": []byte("alicepw"),
+			},
+			wantErr: `"localhost"`,
+		},
+		{
+			name: "IP literal host key: refused",
+			data: map[string][]byte{
+				"1.2.3.4.username": []byte("alice"),
+				"1.2.3.4.password": []byte("alicepw"),
+			},
+			wantErr: `"1.2.3.4"`,
+		},
+		{
+			name: "multi-label registrable host under a two-label suffix: kept",
+			data: map[string][]byte{
+				"a.b.example.co.uk.username": []byte("alice"),
+				"a.b.example.co.uk.password": []byte("alicepw"),
+			},
+			wantRefs: []directcred.Ref{{
+				ID:    "a.b.example.co.uk",
+				Label: "a.b.example.co.uk",
+				Hosts: []directcred.Host{{Name: "a.b.example.co.uk", Exact: false}},
+			}},
+		},
 	}
 
 	for _, tc := range cases {

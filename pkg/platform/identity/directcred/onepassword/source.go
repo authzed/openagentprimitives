@@ -303,8 +303,10 @@ func (s *Source) resolveVaultID(ctx context.Context, c client, cfg directcred.Co
 // AnywhereOnWebsite -> suffix (non-exact) host, ExactDomain -> exact host,
 // anything else (Never, or an unknown behavior) -> dropped. Each website
 // value is treated as possibly a URL, so the hostname is parsed out first and
-// then canonicalized; a host browserpolicy rejects is dropped. Input order is
-// preserved.
+// then canonicalized; a host browserpolicy rejects is dropped, and so is one
+// directcred.CheckLoginHost refuses (a public suffix such as "com", or an IP
+// literal), since an item's websites can widen the browser allowlist. Input
+// order is preserved.
 func mapWebsites(sites []website) []directcred.Host {
 	var hosts []directcred.Host
 	for _, w := range sites {
@@ -320,6 +322,9 @@ func mapWebsites(sites []website) []directcred.Host {
 		canon, err := browserpolicy.CanonicalHost(hostFromWebsiteValue(w.URL))
 		if err != nil {
 			continue // a host the policy rejects is dropped.
+		}
+		if directcred.CheckLoginHost(canon) != nil {
+			continue // a public suffix or IP literal is too broad to be a login's host.
 		}
 		hosts = append(hosts, directcred.Host{Name: canon, Exact: exact})
 	}

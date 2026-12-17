@@ -5,8 +5,9 @@
 // without the agent ever seeing — or the runner ever persisting — the
 // values outside the moment of use.
 //
-// This package is pure contract + registry: no Kubernetes or client-go
-// imports, no backend logic. The two backends (1Password, Secret) live in
+// This package is pure contract + registry (plus CheckLoginHost, the one host
+// rule every backend shares): no Kubernetes or client-go imports, no backend
+// logic. The two backends (1Password, Secret) live in
 // their own packages under pkg/platform/identity/directcred/<kind>/ and
 // register themselves here via an init(), mirroring every other kind
 // registry in this repo (pkg/tools/kinds/registry, authkind/registry, …).
