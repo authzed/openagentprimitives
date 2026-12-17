@@ -417,6 +417,7 @@ func productionConsentLaunchAndRevocation(t *testing.T, inPlan, recurring, unatt
 	require.NotNil(t, scheduled.Spec.OpeningDetails)
 	assert.Contains(t, scheduled.Spec.OpeningDetails.References, v1.SessionOpeningDetailItem{Label: "Run", Text: occurrence.ID})
 	assert.Contains(t, scheduled.Spec.Prompt.Inline, "call update_opening_summary")
+	assert.Contains(t, scheduled.Spec.Prompt.Inline, "Give every phase of that plan a one-line why")
 	require.Contains(t, scheduled.Spec.Prompt.Inline, "only occurrence "+occurrence.ID)
 	require.Contains(t, scheduled.Spec.Prompt.Inline, "deliver at most one private message")
 	if unattended {
