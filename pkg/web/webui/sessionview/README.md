@@ -58,6 +58,63 @@ The `@mcp-ui/client` library's `"src"` render mode unconditionally adds
 `allow-same-origin` and is **never used** — the code forces the `srcDoc` path,
 and a test asserts it.
 
+## A widget can be updated in place
+
+By default every widget a tool returns is shown alongside the earlier ones. A
+server that returns a newer version of the same thing, such as a dashboard
+rebuilt each day, sets this on the resource:
+
+```json
+{ "_meta": { "agentprimitives.authzed.com/replace": true } }
+```
+
+The next widget from the same server with the same `ui://` address then takes
+the earlier one's place, on the next load and on pages already open. The flag is
+needed because servers commonly return one constant address for unrelated
+results. The operator deletes the replaced render a few minutes later.
+
+Live offers are not replayed, so each snapshot on the websocket also carries the
+current widgets. That is how a page learns of a replacement made before its
+socket opened or while it was down. The handler subscribes before it reads them,
+so nothing falls in between.
+
+## A widget can ask for the height it needs
+
+A widget frame is 480px tall until the widget reports its content height with
+the mcp-ui standard message `{ type: "ui-size-change", payload: { height } }`.
+The frame then grows to fit, between 480px and 20000px, and widens up to 1200px.
+The number is untrusted: the host relays it only from its own inner frame, and
+the shell clamps it and applies it to the sending widget alone.
+
+## A dashboard comes before the conversation
+
+A widget that is updated in place can lead the page, if the operator allows it
+on the server's `MCPServer` or `SidecarToolbox`:
+
+```yaml
+spec:
+  mcpUiWidgets:
+    leadPage: true
+```
+
+Both halves are needed. The replace flag above comes from the server, which may
+belong to a third party, so on its own it only lets the server update its own
+widget in the conversation. It cannot push the conversation out of sight.
+
+Such a widget carries `leadPage` both in the page's bootstrap and in the live
+offer. The conversation then sits in a panel between the dashboard and the
+message box, closed when the page loads. Other widgets stay in the conversation,
+and a session with no dashboard has the plain layout.
+
+The bar that opens the panel always says what the session is doing: a running
+turn, a lost connection, an error, or a wait for a person. An unanswered
+question is shown in full above the message box. The wait comes from
+`turn_activity` while the page is open, and from `Deps.WaitingCause` in each
+snapshot, because live events are not replayed.
+
+Keep both layouts on the same elements: an iframe reloads if it moves in the
+document.
+
 ## Content tokens are minted server-side
 
 The browser holds no signing key, so widget host URLs are minted at relay time.

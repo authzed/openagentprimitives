@@ -371,12 +371,13 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
 
+	recorded := metav1.NewTime(time.Now().Truncate(time.Second))
 	as := &spiceboxv1alpha1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: sess},
 		Status: spiceboxv1alpha1.AgentSessionStatus{
 			ActiveWidgets: []spiceboxv1alpha1.WidgetRef{
 				{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"},
-				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui"},
+				{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: &recorded, LeadPage: true},
 			},
 		},
 	}
@@ -387,12 +388,12 @@ func TestArtifactViewDeps_ActiveWidgets_ReadsSessionStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"}, got[0])
-	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui"}, got[1])
+	assert.Equal(t, sessionview.WidgetRef{ArtifactID: "artifact-w2", Tool: "render_table", RendererKind: "mcpui", Key: "k", RecordedAt: recorded.Time, LeadPage: true}, got[1])
 }
 
 // TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors proves a Get
 // failure (e.g. the session vanished) is returned, never swallowed into an
-// empty list at this layer — page.go's activeWidgetProps is the layer that
+// empty list at this layer — page.go's currentWidgets is the layer that
 // degrades it to "no widgets" for the bootstrap props.
 func TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors(t *testing.T) {
 	scheme := runtime.NewScheme()
@@ -402,6 +403,50 @@ func TestArtifactViewDeps_ActiveWidgets_MissingSession_Errors(t *testing.T) {
 
 	_, err := d.ActiveWidgets(context.Background(), "default", "nope")
 	assert.Error(t, err)
+}
+
+// The session view shows this above a dashboard, so it must name every wait a
+// person can end, and must not call a finished turn an unanswered question.
+func TestArtifactViewDeps_WaitingCause(t *testing.T) {
+	now := metav1.Now()
+	pending := func(category string) []spiceboxv1alpha1.PendingInteraction {
+		return []spiceboxv1alpha1.PendingInteraction{{Category: category}}
+	}
+	cases := []struct {
+		name   string
+		status spiceboxv1alpha1.AgentSessionStatus
+		want   string
+	}{
+		{name: "running: not waiting", status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseRunning}},
+		{name: "running and asked the user: awaiting_reply", want: channelevents.PauseCauseReply,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseRunning, AwaitingUserInputSince: &now}},
+		{name: "idle: finished, not asking", status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseIdle}},
+		{name: "succeeded: not waiting", status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded}},
+		{name: "pending interaction: awaiting_approval", want: channelevents.PauseCauseApproval,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseRunning, PendingInteractions: pending("tool_approval")}},
+		{name: "pending leakage approval: keeps its own cause", want: channelevents.PauseCauseLeakageApproval,
+			status: spiceboxv1alpha1.AgentSessionStatus{PendingInteractions: pending(categories.InfoLeakage)}},
+		{name: "start approval: awaiting_approval", want: channelevents.PauseCauseApproval,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingStartApproval}},
+		{name: "identity choice: awaiting_identity_choice", want: channelevents.PauseCauseIdentityChoice,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingIdentityChoice}},
+		{name: "failed: failed", want: channelevents.PauseCauseFailed,
+			status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseFailed}},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			as := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sess1"}, Status: tc.status}
+			d := &artifactViewDeps{webdDeps: &webdDeps{k8s: fake.NewClientBuilder().WithScheme(scheme).WithObjects(as).Build()}, logger: logr.Discard()}
+			got, err := d.WaitingCause(context.Background(), "default", "sess1")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			_, err = d.WaitingCause(context.Background(), "default", "nope")
+			assert.Error(t, err, "a failed read is returned, not reported as not waiting")
+		})
+	}
 }
 
 // TestArtifactViewDeps_WorkshopNamespacesFor_FiltersByOwnerAndReadiness proves

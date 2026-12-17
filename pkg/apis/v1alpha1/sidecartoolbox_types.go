@@ -112,6 +112,11 @@ type SidecarToolboxSpec struct {
 	// +optional
 	MCPUIAppTools *MCPUIAppToolsSpec `json:"mcpUiAppTools,omitempty"`
 
+	// MCPUIWidgets says how the session view shows the MCP-UI widgets this
+	// toolbox's tools return. Absent: they appear in the conversation.
+	// +optional
+	MCPUIWidgets *MCPUIWidgetsSpec `json:"mcpUiWidgets,omitempty"`
+
 	// SecretInputs binds secret-output handles (produced by an earlier tool
 	// call) to this toolbox. A toolbox with any SecretInput is "secret-gated":
 	// it is NOT injected into the agent pod; the operator runs it as a separate

@@ -1,1 +1,1 @@
-{ "key": "mcpui-host" }
+{ "key": "mcpui-host", "selfContained": true }

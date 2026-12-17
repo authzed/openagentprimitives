@@ -40,6 +40,9 @@ func (f *widgetFakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
 func (f *widgetFakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error) {
 	return nil, nil
 }
+func (f *widgetFakeDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	return "", nil
+}
 func (f *widgetFakeDeps) SignWidgetToken(ns, sess, artifactID string) (string, error) {
 	return "tok-" + artifactID, nil
 }
@@ -381,7 +384,7 @@ func TestLive_ForwardsWidgetOfferEnvelope_WithMintedHostURL(t *testing.T) {
 	_ = readLive(t, conn) // initial snapshot
 
 	evt := publishUntilDelivered(t, conn, pubConn, ns, name,
-		channelevents.KindWidgetOffer, channelevents.WidgetOfferPayload{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"})
+		channelevents.KindWidgetOffer, channelevents.WidgetOfferPayload{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui", Key: "k1", LeadPage: true})
 	require.Equal(t, "event", evt.Type)
 	require.NotNil(t, evt.Event)
 	assert.Equal(t, channelevents.KindWidgetOffer, evt.Event.Kind)
@@ -390,6 +393,8 @@ func TestLive_ForwardsWidgetOfferEnvelope_WithMintedHostURL(t *testing.T) {
 	require.NoError(t, json.Unmarshal(evt.Event.Payload, &pl))
 	assert.Equal(t, "artifact-w1", pl.ArtifactID)
 	assert.Equal(t, "render_chart", pl.Tool)
+	assert.Equal(t, "k1", pl.Key, "an open page needs the key to swap the widget it already shows")
+	assert.True(t, pl.LeadPage, "an open page needs to know the widget may lead")
 	assert.Equal(t, "https://sandbox.example/mcpui-host?ct=minted-artifact-w1", pl.HostURL,
 		"the live path must mint a ready-to-frame host URL, not forward a bare artifact id")
 }

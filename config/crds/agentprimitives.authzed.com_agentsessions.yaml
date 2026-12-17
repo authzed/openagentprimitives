@@ -412,6 +412,20 @@ spec:
                         finalized under — the durable handle the browser session-view page
                         fetches by.
                       type: string
+                    key:
+                      description: |-
+                        Key identifies a widget its server updates in place: a later widget with
+                        the same key takes this entry's position instead of being added after it.
+                        It is a digest of the server's origin and the ui:// address, so one server
+                        can never replace another's widget. Empty (the default) means the widget
+                        did not ask for that, and it is kept alongside every other.
+                      type: string
+                    leadPage:
+                      description: |-
+                        LeadPage puts this widget above the conversation in the session view. The
+                        runner sets it only together with Key, and only when the server's CR sets
+                        mcpUiWidgets.leadPage.
+                      type: boolean
                     origin:
                       description: |-
                         Origin is the MCPServer CR name whose ui:// resource produced this
@@ -427,6 +441,13 @@ spec:
                         Empty on a widget persisted before this field existed, which the pin
                         reads as "unknown origin" and therefore leaves unpinned — the same
                         posture those widgets already had.
+                      type: string
+                    recordedAt:
+                      description: |-
+                        RecordedAt is when this entry was written. The operator deletes a
+                        replaced widget's render some time after this, not at once, so a page
+                        that was opening it still can. Set only together with Key.
+                      format: date-time
                       type: string
                     rendererKind:
                       description: |-
@@ -3274,6 +3295,21 @@ spec:
                               type: integer
                           required:
                           - enabled
+                          type: object
+                        mcpUiWidgets:
+                          description: |-
+                            MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                            toolbox's tools return. Absent: they appear in the conversation.
+                          properties:
+                            leadPage:
+                              description: |-
+                                LeadPage puts a widget this server updates in place at the top of the
+                                session view, with the conversation closed below it. Meant for a dashboard.
+                                A widget counts as updated in place when the server sets
+                                "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                                other widgets stay in the conversation. A change applies to widgets shown
+                                by runs that start after it.
+                              type: boolean
                           type: object
                         name:
                           description: Name is the toolbox's toolspec-level name.

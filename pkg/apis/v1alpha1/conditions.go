@@ -1492,6 +1492,8 @@ const (
 	// render's sole AgentSession owner matched the live session by UID and
 	// spec.payloadRef resolves under that session's key prefix.
 	ReasonArtifactRenderPayloadRefVerified = "PayloadRefVerified"
+	// ReasonArtifactRenderWidgetReplaced: Replaced=True.
+	ReasonArtifactRenderWidgetReplaced = "WidgetReplaced"
 )
 
 // IdentitiesNamespace is the fixed namespace that holds cluster-scoped

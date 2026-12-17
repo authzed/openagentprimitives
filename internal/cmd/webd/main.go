@@ -1877,9 +1877,48 @@ func (d *artifactViewDeps) ActiveWidgets(ctx context.Context, ns, sess string) (
 	}
 	out := make([]sessionview.WidgetRef, 0, len(cur.Status.ActiveWidgets))
 	for _, w := range cur.Status.ActiveWidgets {
-		out = append(out, sessionview.WidgetRef{ArtifactID: w.ArtifactID, Tool: w.Tool, RendererKind: w.RendererKind})
+		ref := sessionview.WidgetRef{ArtifactID: w.ArtifactID, Tool: w.Tool, RendererKind: w.RendererKind, Key: w.Key, LeadPage: w.LeadPage}
+		if w.RecordedAt != nil {
+			ref.RecordedAt = w.RecordedAt.Time
+		}
+		out = append(out, ref)
 	}
 	return out, nil
+}
+
+// WaitingCause implements sessionview.Deps from the session's status.
+func (d *artifactViewDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	var cur spiceboxv1alpha1.AgentSession
+	if err := d.K8s().Get(ctx, client.ObjectKey{Namespace: ns, Name: sess}, &cur); err != nil {
+		return "", err
+	}
+	return waitingCause(&cur), nil
+}
+
+// waitingCause narrows derivePause to the pauses that need a person. Two of its
+// answers are not that: Succeeded, and Idle, which it reports as awaiting_reply
+// although the agent has finished rather than asked (channelevents.PauseCauseIdle).
+// A question the agent did ask leaves the phase at Running and is recorded in
+// status.awaitingUserInputSince instead.
+func waitingCause(s *spiceboxv1alpha1.AgentSession) string {
+	switch _, cause := derivePause(s); cause {
+	case "", channelevents.PauseCauseReply, channelevents.PauseCauseComplete:
+	default:
+		return cause
+	}
+	switch s.Status.Phase {
+	case spiceboxv1alpha1.AgentSessionPhaseAwaitingIdentityChoice:
+		return channelevents.PauseCauseIdentityChoice
+	case spiceboxv1alpha1.AgentSessionPhaseAwaitingApproval,
+		spiceboxv1alpha1.AgentSessionPhaseAwaitingDecision,
+		spiceboxv1alpha1.AgentSessionPhaseAwaitingStartApproval:
+		return channelevents.PauseCauseApproval
+	case spiceboxv1alpha1.AgentSessionPhaseRunning:
+		if s.Status.AwaitingUserInputSince != nil {
+			return channelevents.PauseCauseReply
+		}
+	}
+	return ""
 }
 
 // WidgetOriginOf implements interact.Deps: reads the MCPServer origin the

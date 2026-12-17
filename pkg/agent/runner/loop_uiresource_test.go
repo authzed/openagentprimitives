@@ -365,3 +365,106 @@ func TestApplyUIResource_PersistsWidget_WaitsOutAnOperatorRestart(t *testing.T) 
 	assert.True(t, sw.called, "the widget must be stored once the webhook is back")
 	assert.Equal(t, 2, pub.count(), "both widget_offer and session_view_offer must be published")
 }
+
+// The replace flag must reach all three places that act on it: the render's
+// label (the operator's cleanup), the status ref (the next page load) and the
+// live offer (pages already open), each with the same key.
+func TestApplyUIResource_ReplaceFlag_KeysRenderStatusAndOffer(t *testing.T) {
+	const origin, uri = "mcpserver/dash", "ui://dash/main"
+	base := tool.UIResourceSpec{URI: uri, Origin: origin, Meta: json.RawMessage(`{"agentprimitives.authzed.com/replace":true,"ui":{"csp":{}}}`)}
+	keyFor := func(mod func(*tool.UIResourceSpec)) string {
+		w := base
+		if mod != nil {
+			mod(&w)
+		}
+		return runWidget(t, w)
+	}
+	want := keyFor(nil)
+	require.NotEmpty(t, want, "a widget that asks to be updated in place must get a key")
+
+	cases := []struct {
+		name string
+		mod  func(*tool.UIResourceSpec)
+		same bool
+		none bool
+	}{
+		{name: "same server and address, new page: same key", mod: func(w *tool.UIResourceSpec) { w.HTML = []byte("<p>newer</p>") }, same: true},
+		{name: "another address: a different key", mod: func(w *tool.UIResourceSpec) { w.URI = "ui://dash/other" }},
+		{name: "another server using the same address: a different key", mod: func(w *tool.UIResourceSpec) { w.Origin = "mcpserver/evil" }},
+		{name: "flag absent: no key, so a constant address still stacks", mod: func(w *tool.UIResourceSpec) { w.Meta = json.RawMessage(`{"ui":{}}`) }, none: true},
+		{name: "flag false: no key", mod: func(w *tool.UIResourceSpec) {
+			w.Meta = json.RawMessage(`{"agentprimitives.authzed.com/replace":false}`)
+		}, none: true},
+		{name: "flag not a boolean: no key", mod: func(w *tool.UIResourceSpec) {
+			w.Meta = json.RawMessage(`{"agentprimitives.authzed.com/replace":"yes"}`)
+		}, none: true},
+		{name: "malformed _meta: no key", mod: func(w *tool.UIResourceSpec) { w.Meta = json.RawMessage(`{`) }, none: true},
+		{name: "no origin to scope it to: no key", mod: func(w *tool.UIResourceSpec) { w.Origin = "" }, none: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := keyFor(tc.mod)
+			switch {
+			case tc.none:
+				assert.Empty(t, got)
+			case tc.same:
+				assert.Equal(t, want, got)
+			default:
+				assert.NotEmpty(t, got)
+				assert.NotEqual(t, want, got)
+			}
+		})
+	}
+}
+
+// A widget leads the page only when the operator allows its server to AND the
+// server updates it in place. The server's own flag must never be enough: it
+// would let any third-party server close the conversation over itself.
+func TestApplyUIResource_LeadPageNeedsTheOperatorAndAKey(t *testing.T) {
+	replace := json.RawMessage(`{"agentprimitives.authzed.com/replace":true,"agentprimitives.authzed.com/leadPage":true,"leadPage":true}`)
+	for _, tc := range []struct {
+		name     string
+		meta     json.RawMessage
+		operator bool
+	}{
+		{name: "operator allows, updated in place: leads", meta: replace, operator: true},
+		{name: "server asks, operator does not allow: stays in the conversation", meta: replace},
+		{name: "operator allows, not updated in place: stays in the conversation", operator: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runWidget(t, tool.UIResourceSpec{URI: "ui://dash/main", Origin: "mcpserver/dash", Meta: tc.meta, LeadPage: tc.operator})
+		})
+	}
+}
+
+// runWidget passes w through applyUIResource and returns the key it was given,
+// having checked that the render, the status ref and the offer agree on it.
+func runWidget(t *testing.T, w tool.UIResourceSpec) string {
+	t.Helper()
+	if len(w.HTML) == 0 {
+		w.HTML = []byte("<p>page</p>")
+	}
+	c := fake.NewClientBuilder().WithScheme(uiResourceTestScheme(t)).
+		WithInterceptorFuncs(readyOnCreateInterceptor()).Build()
+	sw, pub, escalated := &recordingWidgetStatusWriter{}, newFakePublisher(t), false
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	applyUIResource(ctx, uiResourceDeps{Client: c, Artifacts: uiResourceTestArtifactsService(), Status: sw, PollInterval: time.Millisecond},
+		pub.Publish, nil, "default", "sess-1", types.UID("sess-uid-1"), &escalated, tool.Result{UIResource: &w})
+
+	var renders spiceboxv1alpha1.ArtifactRenderList
+	require.NoError(t, c.List(ctx, &renders))
+	require.Len(t, renders.Items, 1)
+	var env channelevents.Envelope
+	require.NoError(t, json.Unmarshal(pub.payloads[0], &env))
+	var offer channelevents.WidgetOfferPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &offer))
+
+	key := sw.ref.Key
+	assert.Equal(t, key, renders.Items[0].Labels[artifacts.LabelWidgetKey], "render label")
+	assert.Equal(t, key, offer.Key, "live offer")
+	assert.Equal(t, key != "", sw.ref.RecordedAt != nil, "recordedAt is set exactly when there is a key")
+	wantLead := key != "" && w.LeadPage
+	assert.Equal(t, wantLead, sw.ref.LeadPage, "status leadPage")
+	assert.Equal(t, wantLead, offer.LeadPage, "live offer leadPage")
+	return key
+}

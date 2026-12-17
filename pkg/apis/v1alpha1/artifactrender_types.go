@@ -189,6 +189,10 @@ const (
 	// metadata.generation is one higher, because the delete bumps it). False
 	// carries the refusal (Reason PayloadRefOutOfScope).
 	ArtifactRenderConditionPayloadRefInScope = "PayloadRefInScope"
+	// ArtifactRenderConditionReplaced is True on a widget render whose session
+	// shows a later widget in its place. Its transition time is when that
+	// happened, and the render is deleted some time after.
+	ArtifactRenderConditionReplaced = "Replaced"
 )
 
 func init() {
