@@ -44,6 +44,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/nats-io/nats.go"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -59,6 +60,7 @@ import (
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack/fakeslack"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/pipeline"
+	"github.com/authzed/openagentprimitives/pkg/channels/webhookqueue"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/githubapp"
 	"github.com/authzed/openagentprimitives/pkg/web/webui/channelwebhook"
 )
@@ -119,6 +121,16 @@ type FakeGitHub struct {
 	// format refuses.
 	mintRunID func() string
 
+	// workflow is the one workflow run this fixture knows about, with the pull
+	// request it belongs to: what the admission of a workflow_run delivery
+	// reads back to decide whether the delivery's claims are true. Nil until
+	// SeedWorkflowRun.
+	workflow *fakeWorkflowRun
+	// workflowPR is the number of the pull request the seeded run tested.
+	// Held apart from the run because GitHub leaves a fork pull request's run
+	// naming none, and the fixture must still be able to serve it when asked.
+	workflowPR int
+
 	installCalls        int
 	prReadCalls         int
 	checkRunListCalls   int
@@ -148,6 +160,10 @@ func newFakeGitHub(t *testing.T) *FakeGitHub {
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", g.handleMintToken)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", g.handlePRRead)
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", g.handleListCheckRuns)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/pulls", g.handleCommitPulls)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls", g.handleListPulls)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runs/{id}/attempts/{attempt}", g.handleWorkflowRunAttempt)
+	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/workflows/{file}/runs", g.handleWorkflowRuns)
 	mux.HandleFunc("POST /repos/{owner}/{repo}/check-runs", g.handleCreateCheckRun)
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/check-runs/{id}", g.handleUpdateCheckRun)
 	g.srv = httptest.NewServer(mux)
@@ -196,8 +212,157 @@ func (g *FakeGitHub) handlePRRead(w http.ResponseWriter, r *http.Request) {
 		// commit in front of it rather than the one it was created on.
 		"head": map[string]any{"sha": head},
 	}
+	// A seeded workflow run's pull request is served with the rest of what
+	// workflow admission checks it against: the base commit the run tested
+	// on, and the author the session will be owned by.
+	if wf, number := g.seededWorkflowPR(); wf != nil && strconv.Itoa(number) == r.PathValue("number") {
+		base := fakeWorkflowBaseSHA
+		if len(wf.PullRequests) == 1 {
+			base = wf.PullRequests[0].Base.SHA
+		}
+		resp["base"] = map[string]any{"sha": base}
+		resp["html_url"] = fmt.Sprintf("https://github.example.invalid/%s/%s/pull/%s", r.PathValue("owner"), r.PathValue("repo"), r.PathValue("number"))
+		resp["user"] = map[string]any{"login": "demo-contributor", "id": 4242}
+		resp["author_association"] = "MEMBER"
+		if wf.HeadRepository.Fork {
+			resp["author_association"] = "CONTRIBUTOR"
+			resp["head"] = map[string]any{"sha": head, "repo": map[string]any{"fork": true, "full_name": wf.HeadRepository.FullName}}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// fakeWorkflowRun is one GitHub Actions run as the REST API reports it, in the
+// fields workflow admission reads. The same shape arrives inside a
+// workflow_run delivery, which is what SeedWorkflowRun takes it from.
+type fakeWorkflowRun struct {
+	ID         int64  `json:"id"`
+	RunAttempt int    `json:"run_attempt"`
+	HeadSHA    string `json:"head_sha"`
+	Path       string `json:"path"`
+	Event      string `json:"event"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	Repository struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+	// HeadRepository is where the run's commit lives. When it is a fork, the
+	// pull request this fixture serves is a fork pull request from an outside
+	// contributor: the one shape of ineligible author a scenario needs.
+	HeadRepository struct {
+		FullName string `json:"full_name"`
+		Fork     bool   `json:"fork"`
+		Owner    struct {
+			Login string `json:"login"`
+		} `json:"owner"`
+	} `json:"head_repository"`
+	HeadBranch   string `json:"head_branch"`
+	PullRequests []struct {
+		Number int `json:"number"`
+		Head   struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
+	} `json:"pull_requests"`
+}
+
+// SeedWorkflowRun makes the fixture report the workflow run a workflow_run
+// delivery names, so that what the delivery claims and what the provider says
+// agree — the precondition for the delivery being admitted at all. It seeds
+// from the delivery rather than from a second description of the same run so
+// a scenario cannot state the two differently by accident; a scenario about a
+// delivery the provider CONTRADICTS would seed something else on purpose.
+//
+// prNumber is the pull request the run tested. A run on a fork names none, as
+// GitHub's do; the fixture then serves that pull request only to a lookup by
+// head branch, which is how admission has to find it.
+func (g *FakeGitHub) SeedWorkflowRun(t *testing.T, delivery []byte, prNumber int) {
+	t.Helper()
+	var ev struct {
+		Repository struct {
+			FullName string `json:"full_name"`
+		} `json:"repository"`
+		Run fakeWorkflowRun `json:"workflow_run"`
+	}
+	if err := json.Unmarshal(delivery, &ev); err != nil {
+		t.Fatalf("SeedWorkflowRun: decode workflow_run delivery: %v", err)
+	}
+	if ev.Run.ID <= 0 || ev.Repository.FullName == "" {
+		t.Fatalf("SeedWorkflowRun: the delivery names no workflow run or repository")
+	}
+	ev.Run.Repository.FullName = ev.Repository.FullName
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.workflow = &ev.Run
+	g.workflowPR = prNumber
+}
+
+// fakeWorkflowBaseSHA is the base commit served for a seeded pull request
+// whose run did not name one.
+const fakeWorkflowBaseSHA = "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e"
+
+func (g *FakeGitHub) seededWorkflowPR() (*fakeWorkflowRun, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.workflow, g.workflowPR
+}
+
+// handleListPulls serves GET .../pulls?head=owner:branch: the open pull
+// requests from one head branch, by number.
+func (g *FakeGitHub) handleListPulls(w http.ResponseWriter, r *http.Request) {
+	pulls := []map[string]any{}
+	if wf, number := g.seededWorkflowPR(); wf != nil && number > 0 && r.URL.Query().Get("state") == "open" &&
+		r.URL.Query().Get("head") == wf.HeadRepository.Owner.Login+":"+wf.HeadBranch {
+		pulls = append(pulls, map[string]any{"number": number})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(pulls)
+}
+
+func (g *FakeGitHub) seededWorkflow() *fakeWorkflowRun {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.workflow
+}
+
+// handleWorkflowRunAttempt serves GET .../actions/runs/{id}/attempts/{attempt}:
+// the authenticated read of the one attempt a delivery names.
+func (g *FakeGitHub) handleWorkflowRunAttempt(w http.ResponseWriter, r *http.Request) {
+	wf := g.seededWorkflow()
+	if wf == nil || strconv.FormatInt(wf.ID, 10) != r.PathValue("id") || strconv.Itoa(wf.RunAttempt) != r.PathValue("attempt") {
+		http.Error(w, "no such workflow run attempt", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(wf)
+}
+
+// handleWorkflowRuns serves GET .../actions/workflows/{file}/runs, filtered by
+// head_sha as the caller asks: every run of one workflow on one commit.
+func (g *FakeGitHub) handleWorkflowRuns(w http.ResponseWriter, r *http.Request) {
+	runs := []fakeWorkflowRun{}
+	if wf := g.seededWorkflow(); wf != nil && strings.HasSuffix(wf.Path, "/"+r.PathValue("file")) &&
+		wf.HeadSHA == r.URL.Query().Get("head_sha") {
+		runs = append(runs, *wf)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(runs), "workflow_runs": runs})
+}
+
+// handleCommitPulls serves GET .../commits/{sha}/pulls: the pull requests a
+// commit belongs to, by number. The caller reads each one in full afterwards.
+func (g *FakeGitHub) handleCommitPulls(w http.ResponseWriter, r *http.Request) {
+	pulls := []map[string]any{}
+	if wf := g.seededWorkflow(); wf != nil && wf.HeadSHA == r.PathValue("sha") {
+		for _, pr := range wf.PullRequests {
+			pulls = append(pulls, map[string]any{"number": pr.Number})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(pulls)
 }
 
 func checkRunKey(owner, repo, sha string) string { return owner + "/" + repo + "@" + sha }
@@ -855,6 +1020,64 @@ func (h *Harness) wireGitHubTransport(t *testing.T) {
 	// github kind would resolve its own default and a scenario would reach the
 	// real api.github.com; production leaves this empty.
 	h.runnerFactory.TriggerStatusAPIBaseURL = h.FakeGitHub.URL()
+	h.startAdmissionQueue(t)
+}
+
+// SetWebdBaseURL gives sessions started from here on an external web URL, so
+// a link to a session's result can be composed. Call before the session it is
+// meant for spawns.
+func (h *Harness) SetWebdBaseURL(u string) { h.runnerFactory.WebdBaseURL = u }
+
+// startAdmissionQueue runs the REAL webhook admission queue
+// (pkg/channels/webhookqueue), wired as internal/cmd/channelsd/main.go wires
+// it: a delivery the webhook route persisted is admitted against the provider
+// and, once ready, delivered through the same inbound pipeline as everything
+// else. Only two things differ from production: the provider is the fixture,
+// and the queue is swept every half second rather than on its 15-second tick,
+// so a scenario does not spend its budget waiting for a timer.
+func (h *Harness) startAdmissionQueue(t *testing.T) {
+	t.Helper()
+	if h.admissionQueueStarted {
+		return
+	}
+	if h.inboundPipeline == nil {
+		t.Fatalf("startAdmissionQueue: the inbound pipeline is not up; wire the github transport after the harness has started")
+	}
+	h.admissionQueueStarted = true
+	pl := h.inboundPipeline
+	q := &webhookqueue.Queue{
+		Client:             h.K8s,
+		Logger:             logr.Discard(),
+		ProviderAPIBaseURL: h.FakeGitHub.URL(),
+		Deliver: func(ctx context.Context, ev channelkinds.InboundEvent) error {
+			dec, err := pl.Deliver(ctx, ev)
+			if err != nil {
+				return err
+			}
+			if dec.Outcome != channelkinds.OutcomeRouted {
+				return fmt.Errorf("admitted webhook was not routed: %s", dec.Outcome)
+			}
+			return nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := q.Process(ctx); err != nil && ctx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "e2e: webhook admission: %v\n", err)
+				}
+			}
+		}
+	}()
 }
 
 // WireGitHubCredentials prepares an already-applied kind=github Channel for

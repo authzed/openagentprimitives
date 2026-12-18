@@ -37,6 +37,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	kindregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
+	"github.com/authzed/openagentprimitives/pkg/channels/webhookqueue"
 	"github.com/authzed/openagentprimitives/pkg/web/webui"
 )
 
@@ -255,6 +256,21 @@ func (u *UI) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	// A delivery its receiver wants admitted first is persisted before it is
+	// acknowledged, instead of being published: whether it starts a session
+	// is decided later, in channelsd, against the provider's API, and may
+	// take longer than any process stays up. This is not the deferral
+	// reported above — that delivery starts nothing; this one may.
+	if adm, ok := rcv.(channelkinds.WebhookAdmissionReceiver); ok && adm.RequiresAdmission(&ch, inb.Event) {
+		if err := webhookqueue.Enqueue(ctx, u.k8s, &ch, inb.Event, deliveryID, body); err != nil {
+			logger.Info("webhook: durable admission failed", "kind", kindName, "ns", ns, "channel", chName, "deliveryID", deliveryID, "err", err.Error())
+			http.Error(w, "durable admission unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 

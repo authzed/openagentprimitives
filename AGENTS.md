@@ -658,6 +658,14 @@ The two are mutually exclusive and the loader says so. Use `trigger` for
 anything a person did not type — a pull request, a cron, any inbound the agent
 did not get from a human.
 
+A trigger whose delivery does not start a session on arrival sets
+`"admitted": true`. The production route persists such a delivery and the kind
+admits it later against the provider — a `workflow_run` that completes the set
+of CI workflows a Channel waits for. The driver then seeds the fixture provider
+from the payload and finds the session by `channelKey` as a prefix, because the
+rest of the key is computed from cluster state during the run. See
+`workflow-run-admitted-report`.
+
 Three rules, each learned the hard way:
 
 - **Assert on the TOOL RESULT, not the reply.** A scripted transcript says the

@@ -59,6 +59,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/historyresp"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/outbound"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/pipeline"
+	"github.com/authzed/openagentprimitives/pkg/channels/webhookqueue"
 	"github.com/authzed/openagentprimitives/pkg/cli/clikit"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/sessionobservation" // include native event evidence when resuming the channels publisher audit chain
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
@@ -813,6 +814,23 @@ func run(rootCtx context.Context, cfg *config) error {
 		func(m *nats.Msg) { webhookInboundHandler(rootCtx, cli, pl, logger, m) }); err != nil {
 		return fmt.Errorf("subscribe %s: %w", channelevents.WebhookInboundSubject, err)
 	}
+
+	// Durable pre-session admission is provider-owned and independent of the
+	// NATS delivery subscription. It also repairs missed completion events by
+	// polling pending records until all configured dependencies are terminal.
+	admissionQueue := &webhookqueue.Queue{Client: cli, Logger: logger,
+		Deliver: func(ctx context.Context, ev channelkinds.InboundEvent) error {
+			decision, err := pl.Deliver(ctx, ev)
+			if err != nil {
+				return err
+			}
+			if decision.Outcome != channelkinds.OutcomeRouted {
+				return fmt.Errorf("admitted webhook was not routed: %s", decision.Outcome)
+			}
+			return nil
+		},
+	}
+	go admissionQueue.Run(rootCtx)
 
 	// Status watchdog: tracks "last setStatus emission" per session and
 	// fires warning/timeout messages when the agent goes silent. Listeners
