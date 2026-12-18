@@ -52,8 +52,8 @@ func (*writeDocumentTool) Description() string {
 		"`resource` is \"<type>:<id>\", as for record_observation. " +
 		"Read the document first and pass the revision you read as `based_on_revision` " +
 		"(0 creates a document that does not exist yet); the write becomes the next revision. " +
-		"If someone else has written since, the write is refused and names the current revision: " +
-		"read it again and rework your change on top of it. " +
+		"If someone else has written since, the write is refused: " +
+		"read the document again and rework your change on top of the revision it returns. " +
 		"`text` is the WHOLE document, not a diff. " +
 		"Only resources this session holds a document write grant on can be written to."
 }
@@ -228,12 +228,17 @@ func documentMovedOn(err error) bool {
 	return ok && status == http.StatusConflict
 }
 
-// movedOn builds the refusal for a write the document has moved past, naming
-// only the latest revision's NUMBER. The latest revision's text is read here
-// and dropped: write_document never returns document text, so that a write
-// cannot itself bring data into the session.
+// movedOn builds the refusal for a write the document has moved past. It says
+// only that: not the latest revision's text, and not its number either.
+// write_document is non-tainting because its result brings nothing into the
+// session, and a session can hold a write_document slot without being in the
+// view_document audience, so how many revisions a document has is for the
+// audience to learn, by reading it. The latest revision is looked up only to
+// tell a document that moved on from one that does not exist yet, and any
+// conflict already says the document exists; the revision itself is dropped
+// unread.
 func (t *writeDocumentTool) movedOn(ctx context.Context, dr memory.DocumentReader, sessionScope, dest memory.Scope, name string) tool.Result {
-	e, found, err := dr.GetDocument(ctx, sessionScope, dest, name, 0)
+	_, found, err := dr.GetDocument(ctx, sessionScope, dest, name, 0)
 	if err != nil {
 		return tool.Result{
 			Content: fmt.Sprintf("%s: %q on %s has moved on, and its latest revision could not be read: %v. Read it again before writing.", t.Name(), name, dest.ID, err),
@@ -249,16 +254,8 @@ func (t *writeDocumentTool) movedOn(ctx context.Context, dr memory.DocumentReade
 			Trusted: true,
 		}
 	}
-	c, err := documentrevision.Decode(e)
-	if err != nil {
-		return tool.Result{
-			Content: fmt.Sprintf("%s: %q on %s has moved on, and its latest revision could not be decoded. Read it again before writing.", t.Name(), name, dest.ID),
-			IsError: true,
-			Trusted: true,
-		}
-	}
 	return tool.Result{
-		Content: fmt.Sprintf("%s: %q on %s has moved on and is now at revision %d. Read it again and base your change on that revision.", t.Name(), name, dest.ID, c.Revision),
+		Content: fmt.Sprintf("%s: %q on %s has moved on since the revision this write was based on. Read it again and base your change on the revision it returns.", t.Name(), name, dest.ID),
 		IsError: true,
 		Trusted: true,
 	}

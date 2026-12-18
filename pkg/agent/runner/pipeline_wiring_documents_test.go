@@ -400,9 +400,9 @@ func TestWriteDocumentNeverAsksAnApprover(t *testing.T) {
 
 // write_document returns no document text, so it brings nothing into the
 // session and must not taint it: neither on success nor on the conflict
-// refusal, which reads the latest revision internally and returns only its
-// number. Undeclared, the coarse floor would taint the session with its own
-// participants and refuse the session's next write.
+// refusal, which looks the latest revision up internally and returns neither
+// its text nor its number. Undeclared, the coarse floor would taint the
+// session with its own participants and refuse the session's next write.
 func TestWriteDocumentDoesNotTaintItsOwnSessionAtPostToolCall(t *testing.T) {
 	l := &Loop{SessionKey: memory.NamespacedName{Namespace: "ns-a", Name: "sess-a"}}
 	assert.Equal(t, &hooks.ToolReadsDecl{BypassRequesterCheck: true}, l.memoryPoolReadsDecl(meta.WriteDocumentToolName))
@@ -424,9 +424,11 @@ func TestWriteDocumentDoesNotTaintItsOwnSessionAtPostToolCall(t *testing.T) {
 		res, err := meta.NewWriteDocument().Execute(context.Background(), json.RawMessage(args), documentsTestSession(pool))
 		require.NoError(t, err)
 		require.True(t, res.IsError)
-		require.Contains(t, res.Content, "revision 1", "fixture: the conflict path ran")
+		require.Contains(t, res.Content, "has moved on", "fixture: the conflict path ran")
 		require.NotContains(t, res.Content, "the secret latest text",
 			"the declaration rests on write_document never returning document text")
+		require.NotContains(t, res.Content, "revision 1",
+			"nor the latest revision's number, which is for the view_document audience")
 
 		appended, dec := taintAppendedFor(t, meta.WriteDocumentToolName, args, res.Content, true)
 		assert.Equal(t, pipeline.Allow, dec.Verdict)

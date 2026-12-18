@@ -1074,13 +1074,18 @@ func (l *Loop) memoryPoolReadsDecl(toolName string) *hooks.ToolReadsDecl {
 		// session, and the PreToolCall gate would then refuse the session's
 		// next write against that taint. A write brings nothing in.
 		//
-		// That holds ONLY because write_document returns no document text. On a
-		// conflict it reads the latest revision internally (GetDocument) and
-		// returns that revision's NUMBER alone, dropping the text; its success
-		// result is the caller's own resource and name and a number. If it ever
-		// returned text it read, this would have to declare view_document on
-		// the resource as read_document does, or that text would enter the
-		// session untainted.
+		// That holds ONLY because write_document returns nothing it read
+		// beyond whether the document exists, which any write learns anyway (a
+		// create on an existing name is refused). On a conflict it looks the
+		// latest revision up internally (GetDocument) to tell "moved on" from
+		// "does not exist yet", and returns neither that revision's text nor
+		// its number: a session can hold a write_document slot without being in
+		// the view_document audience, and how far a document has got is
+		// something read_document taints for. Its success result is the
+		// caller's own resource and name and the revision it just wrote. If it
+		// ever returned more of what it read, this would have to declare
+		// view_document on the resource as read_document does, or that would
+		// enter the session untainted.
 		return &hooks.ToolReadsDecl{BypassRequesterCheck: true}
 	}
 	if toolName == meta.RecordObservationToolName {

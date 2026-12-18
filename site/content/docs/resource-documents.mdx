@@ -251,18 +251,19 @@ A write is accepted only if revision `based_on_revision + 1` does not already ex
 and nothing is stored. The agent sees:
 
 ```text
-write_document: "lore" on dossier:dossier-1 has moved on and is now at revision 4. Read it again and base your change on that revision.
+write_document: "lore" on dossier:dossier-1 has moved on since the revision this write was based on. Read it again and base your change on the revision it returns.
 ```
 
-where `lore` is the document name, `dossier:dossier-1` the resource as `<type>:<id>` (the form the tool was
-given), and `4` the current revision. The same message
-covers a write that is behind and a write that skips ahead. Two other refusals are worded differently: a write
-ahead of a revision 1 nobody wrote says `… does not exist yet. Write it with based_on_revision 0 to create it.`,
-and if the latest revision cannot be read the message says so and tells the agent to read again.
+where `lore` is the document name and `dossier:dossier-1` the resource as `<type>:<id>` (the form the tool was
+given). The same message covers a write that is behind and a write that skips ahead. Two other refusals are
+worded differently: a write ahead of a revision 1 nobody wrote says `… does not exist yet. Write it with
+based_on_revision 0 to create it.`, and if the latest revision cannot be read the message says so and tells the
+agent to read again.
 
-**A refusal never includes document text.** It names the current revision's number and nothing else, and a
-successful write returns no text either. That matters for [information leakage](#information-leakage): a
-write that could return text would bring data into the session without the audience check that a read gets.
+**A refusal never includes document text or the current revision.** A successful write returns no text either,
+only the revision it wrote. That matters for [information leakage](#information-leakage): a session can hold a
+`write_document` slot without being in the `view_document` audience, and a write that returned what it read
+would bring data into the session without the audience check that a read gets.
 
 #### Who is recorded as the author
 

@@ -206,7 +206,10 @@ func TestWriteDocumentReadsTheActingSubjectAtWriteTime(t *testing.T) {
 	assert.Equal(t, 1, c.Revision, "based_on_revision 0 creates the document at revision 1")
 }
 
-func TestWriteDocumentConflictReportsOnlyTheRevisionNumber(t *testing.T) {
+// The refusal says the document moved on and nothing else: not its text, and
+// not its revision number, which a writer outside the view_document audience
+// could otherwise collect by probing with stale writes.
+func TestWriteDocumentConflictNamesNoRevision(t *testing.T) {
 	cases := []struct {
 		name string
 		err  func(t *testing.T) error
@@ -242,8 +245,10 @@ func TestWriteDocumentConflictReportsOnlyTheRevisionNumber(t *testing.T) {
 
 			assert.True(t, res.IsError)
 			assert.Equal(t,
-				`write_document: "lore" on dossier:d-1 has moved on and is now at revision 5. Read it again and base your change on that revision.`,
+				`write_document: "lore" on dossier:d-1 has moved on since the revision this write was based on. Read it again and base your change on the revision it returns.`,
 				res.Content)
+			assert.NotRegexp(t, `[0-9]`, strings.TrimPrefix(res.Content, `write_document: "lore" on dossier:d-1`),
+				"no revision number, the current one or any other")
 			assert.NotContains(t, res.Content, "SECRET", "a refusal must never carry document text")
 			assert.NotContains(t, res.Content, "new body", "a refusal must never echo the text either")
 			assert.True(t, res.Trusted, "the refusal is composed by the platform from validated values")

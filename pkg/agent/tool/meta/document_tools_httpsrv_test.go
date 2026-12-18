@@ -97,7 +97,7 @@ func TestDocumentToolsAgainstTheRealServer(t *testing.T) {
 }
 
 func TestWriteDocumentRecognisesTheRealServersConflicts(t *testing.T) {
-	const moved = `write_document: "lore" on dossier:d-1 has moved on and is now at revision 2. Read it again and base your change on that revision.`
+	const moved = `write_document: "lore" on dossier:d-1 has moved on since the revision this write was based on. Read it again and base your change on the revision it returns.`
 	cases := map[string]string{
 		// Someone else already wrote revision 2: a bare 409.
 		"stale": `{"resource":"dossier:d-1","name":"lore","text":"mine","based_on_revision":1,"summary":"mine"}`,
