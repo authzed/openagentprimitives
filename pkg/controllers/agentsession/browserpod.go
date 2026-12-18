@@ -261,7 +261,13 @@ func checkIdentityVerified(id *spiceboxv1alpha1.AgentIdentity, credName, tokenFi
 // Listing cadence: the directcred Source.List is called ONLY when there is no
 // prior status entry for this ref, when the session is waking this reconcile,
 // when the toolbox now binds a different identity than the prior list, or when
-// the credential's token-Secret fingerprint has changed since the prior list.
+// the credential's fingerprint has changed since the prior list. The
+// fingerprint is the digest of the source's token where it has one (the
+// onepassword token, which also keys the identity's vault pin), so a backend
+// whose items change under an unchanged token re-lists on the next wake. For a
+// source whose Secret IS the catalog (the secret source: no single token key)
+// it is the digest of that Secret's resourceVersion, so editing the login
+// Secret re-lists on the next reconcile.
 // A List runs only once the identity's own reconciler has verified the
 // credential as it stands (checkIdentityVerified); until then the reconcile
 // requeues. Otherwise the prior entry's catalog and identity-derived hosts
@@ -278,6 +284,16 @@ func checkIdentityVerified(id *spiceboxv1alpha1.AgentIdentity, credName, tokenFi
 // source List error (a 1Password rate-limit/network blip, say) -- is
 // returned unwrapped instead, so the caller requeues: a credentialed browser
 // session must not die permanently over a blip at session start or wake.
+//
+// A RUNNING session is not ended by its identity going away. When the
+// session's runner has started, this is not a wake, and the prior catalog was
+// listed from the same identity, then an identity or backing Secret that is
+// missing, or an identity that has not (re)verified the credential as it now
+// stands -- the window in which either is being deleted and recreated -- keeps
+// the prior catalog and its hosts (holdPriorCatalog): the browser keeps what it
+// was already granted, and nothing new is listed, so no new host is granted,
+// until the identity verifies again. At start and at wake the same conditions
+// still fail (missing) or requeue (unverified) as above.
 func (r *Reconciler) resolveBrowserCatalog(
 	ctx context.Context,
 	sess *spiceboxv1alpha1.AgentSession,
@@ -291,9 +307,17 @@ func (r *Reconciler) resolveBrowserCatalog(
 		return nil, "", "", nil, nil
 	}
 
+	prior := findResolvedBrowser(sess.Status.ResolvedBrowserToolboxes, ref)
+	// holdable: a running session whose prior catalog came from this same
+	// identity keeps it through the identity's own deletion/recreation window.
+	holdable := prior != nil && !waking && podAlreadyStarted(sess) && prior.IdentityName == identityName
+
 	var id spiceboxv1alpha1.AgentIdentity
 	if gErr := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: identityName}, &id); gErr != nil {
 		if errors.IsNotFound(gErr) {
+			if holdable {
+				return r.holdPriorCatalog(ctx, sess, prior, fmt.Sprintf("AgentIdentity %q not found", identityName))
+			}
 			// Permanent: the toolbox's identity ref names nothing; the operator
 			// must fix the ref or recreate the identity.
 			return nil, "", identityName, nil, fmt.Errorf("get AgentIdentity %q: %w: %v", identityName, errBrowserCatalogTerminal, gErr)
@@ -338,9 +362,12 @@ func (r *Reconciler) resolveBrowserCatalog(
 		return nil, "", identityName, nil, fmt.Errorf("credential %q has no backing Secret: %w", cred.Name, errBrowserCatalogTerminal)
 	}
 
-	secretData, rErr := r.readDirectCredSecret(ctx, sess, id.Namespace, secRef.Name)
+	secretData, secretRV, rErr := r.readDirectCredSecret(ctx, sess, id.Namespace, secRef.Name)
 	if rErr != nil {
 		if errors.IsNotFound(rErr) {
+			if holdable {
+				return r.holdPriorCatalog(ctx, sess, prior, fmt.Sprintf("credential Secret %q not found", secRef.Name))
+			}
 			// Permanent: the credential's secretRef names a Secret that does not
 			// exist -- a config problem on the CR, not a timing blip.
 			return nil, "", identityName, nil, fmt.Errorf("read credential Secret %q: %w: %v", secRef.Name, errBrowserCatalogTerminal, rErr)
@@ -366,12 +393,8 @@ func (r *Reconciler) resolveBrowserCatalog(
 		VaultID:    pinnedVaultID(&id, cred.Name),
 	}
 
-	// The set-once-per-token key: the hex SHA-256 of the token-Secret value at
-	// secRef.Key. Empty key (the vault-less secret source) hashes no bytes, so
-	// the fingerprint is constant and the catalog carries forward until a wake.
-	fingerprint = SecretTokenHash(secretData[secRef.Key])
+	fingerprint = browserCatalogFingerprint(secRef.Key, secretData, secretRV)
 
-	prior := findResolvedBrowser(sess.Status.ResolvedBrowserToolboxes, ref)
 	if prior != nil && !waking && prior.IdentityName == identityName && prior.CatalogFingerprint == fingerprint {
 		// Carry forward: no List call, no status churn. Identity hosts come from
 		// the carried catalog so the derive stays a pure function of it. The
@@ -382,6 +405,9 @@ func (r *Reconciler) resolveBrowserCatalog(
 	}
 
 	if vErr := checkIdentityVerified(&id, cred.Name, fingerprint); vErr != nil {
+		if holdable {
+			return r.holdPriorCatalog(ctx, sess, prior, vErr.Error())
+		}
 		// Transient: returned unwrapped so the caller requeues until the
 		// identity's reconciler has verified what is about to be listed.
 		return nil, "", identityName, nil, vErr
@@ -403,28 +429,58 @@ func (r *Reconciler) resolveBrowserCatalog(
 	return catalog, fingerprint, identityName, browserLoginHosts(catalog), nil
 }
 
+// browserCatalogFingerprint is the catalog's re-list key. Where the
+// credential names a token key, it is the digest of that token: the identity's
+// vault pin is recorded against the same digest (checkIdentityVerified), and a
+// vault backend's catalog changes only with the token or on a wake. Where it
+// names none, the Secret itself is the catalog, so the key is the digest of
+// the Secret's resourceVersion and any edit to it re-lists. A resourceVersion
+// rather than the data: hashing the values would put a digest of every stored
+// password onto session status.
+func browserCatalogFingerprint(tokenKey string, data map[string][]byte, resourceVersion string) string {
+	if tokenKey != "" {
+		return SecretTokenHash(data[tokenKey])
+	}
+	return SecretTokenHash([]byte("resourceVersion:" + resourceVersion))
+}
+
+// holdPriorCatalog returns a running session's prior catalog unchanged while
+// its identity cannot be verified (see resolveBrowserCatalog): the browser
+// keeps the hosts it was already granted and gains none. Logged every pass so
+// the hold is visible for as long as it lasts.
+func (r *Reconciler) holdPriorCatalog(
+	ctx context.Context,
+	sess *spiceboxv1alpha1.AgentSession,
+	prior *spiceboxv1alpha1.ResolvedBrowserToolbox,
+	why string,
+) ([]spiceboxv1alpha1.BrowserLoginRef, string, string, []directcred.Host, error) {
+	log.FromContext(ctx).Info("browser identity unavailable mid-session; keeping the prior login catalog and granting no new hosts until it verifies again",
+		"session", sess.Namespace+"/"+sess.Name, "browser", prior.Ref, "identity", prior.IdentityName, "reason", why)
+	return prior.Catalog, prior.CatalogFingerprint, prior.IdentityName, browserLoginHosts(prior.Catalog), nil
+}
+
 // readDirectCredSecret reads a directCredentials backing Secret's data
-// verbatim. When the SecretReader guard is wired it adopts the Secret first,
+// verbatim, with its resourceVersion. When the SecretReader guard is wired it adopts the Secret first,
 // and only when it is not adopted already (adoptCredentialSecret: this runs on
 // every reconcile, and the identity's own controller normally adopted it), then
 // reads through the guard's LIVE reader -- a just-adopted label is not yet in
 // the filtered cache -- mirroring materializeSidecarSecret. A missing Secret surfaces as the read error, which
 // the caller fails closed on.
-func (r *Reconciler) readDirectCredSecret(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ns, name string) (map[string][]byte, error) {
+func (r *Reconciler) readDirectCredSecret(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ns, name string) (map[string][]byte, string, error) {
 	var reader client.Reader = r.Client
 	if r.SecretReader != nil {
 		credRef := types.NamespacedName{Namespace: ns, Name: name}
 		ownerRef := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}
 		if aErr := r.adoptCredentialSecret(ctx, credRef, ownerRef); aErr != nil && !errors.IsNotFound(aErr) {
-			return nil, fmt.Errorf("adopt: %w", aErr)
+			return nil, "", fmt.Errorf("adopt: %w", aErr)
 		}
 		reader = r.SecretReader.Reader
 	}
 	var sec corev1.Secret
 	if gErr := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &sec); gErr != nil {
-		return nil, gErr
+		return nil, "", gErr
 	}
-	return sec.Data, nil
+	return sec.Data, sec.ResourceVersion, nil
 }
 
 // findResolvedBrowser returns the prior resolved entry for ref, or nil. Used by
