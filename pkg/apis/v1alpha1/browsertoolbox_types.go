@@ -222,7 +222,12 @@ type BrowserSite struct {
 	// API server authenticated, and kept in the
 	// agentprimitives.authzed.com/unattended-marked-by annotation, which a
 	// client cannot set. A site that is not granted this way (the slot refused it, say) is
-	// asked about like any other. It covers access to the site only: a class
+	// asked about like any other. The grant is for the literal Host, whether
+	// or not Exact is set: an unattended "example.com" grants act on
+	// example.com, and a subdomain such as www.example.com, which the site's
+	// suffix match still lets the browser reach, is asked about on its first
+	// acting call. List each host that should run unattended as its own site.
+	// It covers access to the site only: a class
 	// that requires an approved plan still requires one, and its plan gate asks
 	// a person for a phase even when every site in it is unattended. The third
 	// field-scoped XValidation rule on
