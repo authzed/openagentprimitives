@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -128,6 +129,20 @@ func (e *Executor) Run(ctx context.Context, p Point, in Input, host Host) (Outco
 			}
 			approved, by, timedOut, aerr := e.resolveApproval(ctx, host, *dec.Approval, timeout)
 			if aerr != nil && !timedOut {
+				// Nobody can decide this ask (a headless session). An ask whose
+				// kind chose NoApproversDeny refuses this one call and the turn
+				// goes on; every other ask fails closed below, as before.
+				if errors.Is(aerr, ErrNoApprovers) && dec.Approval.OnNoApprovers == NoApproversDeny {
+					audit = append(audit, AuditRecord{
+						Kind: "approval_no_approvers",
+						Fields: map[string]any{
+							"approvalKind": dec.Approval.Kind,
+							"err":          aerr.Error(),
+						},
+					})
+					def = dec.Definition
+					return finish(Deny, "this call needs a person's approval, but no one can approve it in this session, so it was refused and not run: "+aerr.Error(), h.Name())
+				}
 				// A publish failure arrives here as an error too; both are host
 				// primitive failures and fail closed the same way.
 				_ = host.Halt(ctx, "approval failed: "+aerr.Error())

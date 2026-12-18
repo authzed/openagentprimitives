@@ -210,6 +210,14 @@ type Bundle struct {
 	// needs nothing here.
 	FakeDeliverySurfaces bool `json:"fakeDeliverySurfaces,omitempty"`
 
+	// FakeFreeTextAnswers makes the `fake` kind declare a free-text answer
+	// surface (SupportsFreeTextAnswer) for this run, so a step that needs the
+	// person to type something back, request_human_step kind="code", is
+	// offered at all. The run's approver supplies the typed text
+	// (AutoApproveCode). Off by default, like FakeDeliverySurfaces, and
+	// restored after the run.
+	FakeFreeTextAnswers bool `json:"fakeFreeTextAnswers,omitempty"`
+
 	// AutoDeny is AutoApprove's negative: categories the watcher REFUSES as they
 	// appear.
 	//
@@ -241,6 +249,14 @@ type Bundle struct {
 	// be able to say who clicked. An identity without standing is refused by
 	// the approval path, which is itself worth a scenario.
 	AutoApproveAs string `json:"autoApproveAs,omitempty"`
+
+	// BrowserActionReview scripts the model that reviews browser actions
+	// (pkg/agent/tool/browser/actionreview): "proceed" and "ask" are its
+	// answer to every action put to it; "unparseable" answers out of form;
+	// "unavailable" fails every call. Empty means no review model at all. Each
+	// of the last three asks a person, which is the point of scenarios that set
+	// them; the review's deterministic half runs first either way.
+	BrowserActionReview string `json:"browserActionReview,omitempty"`
 
 	// MintedIDs are the ids the SYSTEM minted during the run, keyed by family
 	// and in mint order. The replay hands them back from the same components
@@ -835,6 +851,11 @@ type Assertions struct {
 	// planGate.approvalPrompts sibling requires plan-gate audit records a
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
+
+	// BrowserActionPrompts, when set, is the EXACT number of browser_action
+	// approval prompts the run published: the actions the review put to a
+	// person.
+	BrowserActionPrompts *int `json:"browserActionPrompts,omitempty"`
 
 	// ApprovalScreenshotAttached asserts that at least one published
 	// interaction approval prompt carries a screenshot link

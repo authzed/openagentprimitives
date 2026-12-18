@@ -78,6 +78,10 @@ func (*Kind) SupportsMonitoring() bool { return false }
 // Host, in the user's own process — which is why the answer is declared here.
 func (*Kind) SupportsLiveViewOffer() bool { return true }
 
+// SupportsFreeTextAnswer is false: this surface collects no typed answer on
+// an interaction card.
+func (*Kind) SupportsFreeTextAnswer() bool { return false }
+
 // NewMonitoringSender: local is client-hosted and never delivers
 // monitoring messages via channelsd.
 func (*Kind) NewMonitoringSender(_ channelkinds.Deps) channelkinds.MonitoringSender { return nil }

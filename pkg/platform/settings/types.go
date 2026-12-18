@@ -205,6 +205,10 @@ type EffectiveAuthz struct {
 	// an absent setting resolves to mention, the narrowest value, rather than
 	// to a nil every reader has to interpret.
 	Metaagent *v1.MetaagentConfig
+
+	// BrowserActionReviewModel is the operator default for the model that
+	// reviews browser actions; "" when no tier sets one.
+	BrowserActionReviewModel string
 }
 
 // Violation is a single resolution finding. Fatal violations drive

@@ -587,6 +587,10 @@ func (*Kind) SupportsMonitoring() bool { return true }
 // a sender that posts the "👁 View live" interaction button.
 func (*Kind) SupportsLiveViewOffer() bool { return true }
 
+// SupportsFreeTextAnswer is false: this surface collects no typed answer on
+// an interaction card.
+func (*Kind) SupportsFreeTextAnswer() bool { return false }
+
 // NewMonitoringSender returns the slack MonitoringSender, which posts
 // MonitoringEvents to the monitoring Channel's configured Slack channel.
 func (*Kind) NewMonitoringSender(deps channelkinds.Deps) channelkinds.MonitoringSender {

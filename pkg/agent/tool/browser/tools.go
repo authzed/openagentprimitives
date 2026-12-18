@@ -137,9 +137,10 @@ type browserTool struct {
 	// satisfies it in tests.
 	humanStep HumanStepRequester
 
-	// offerCode admits request_human_step kind="code". False until a channel
-	// can collect a person's typed answer: until then a code card could never
-	// be completed, so the kind is neither in the schema nor accepted.
+	// offerCode admits request_human_step kind="code". True only when the
+	// person answering the session's cards can type the code back
+	// (OfferHumanStepCode); otherwise a code card could never be completed, so
+	// the kind is neither in the schema nor accepted.
 	offerCode bool
 }
 
@@ -363,6 +364,13 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 		}
 	}
 	key := callKey(t.op, args)
+	if isActingOp(t.op) {
+		reviewed, refusal, ok := t.reviewedContext(ctx, a.Ref, a.Key)
+		if !ok {
+			return refusal, nil
+		}
+		return t.act(ctx, reviewed, a.Ref, a.Text, a.Key, a.Option, key), nil
+	}
 	switch t.op {
 	case "navigate":
 		if a.URL == "" {
@@ -385,21 +393,33 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 		return t.waitFor(ctx, a.Text, a.Ref, a.TimeoutSeconds), nil
 	case "query_logins":
 		return t.queryLogins(a.Filter, a.Host, a.Page), nil
-	case "type":
-		return t.afterAct(ctx, t.typeInto(ctx, a.Ref, a.Text)), nil
-	case "click":
-		return t.afterAct(ctx, t.click(ctx, a.Ref)), nil
-	case "press":
-		return t.afterAct(ctx, t.press(ctx, a.Key, key)), nil
-	case "select":
-		return t.afterAct(ctx, t.selectOption(ctx, a.Ref, a.Option)), nil
-	case "submit":
-		return t.afterAct(ctx, t.submit(ctx, a.Ref)), nil
 	case requestHumanStepOp:
 		return t.requestHumanStep(ctx, a.Kind, a.Prompt, a.Ref, key), nil
 	default:
 		return errResult("unknown browser tool %q", t.op), nil
 	}
+}
+
+// act runs one acting op. The op runs under reviewed, whose critical sections
+// first confirm the page still matches what was reviewed; the after-action
+// work runs under ctx, since the action itself changes the page.
+func (t *browserTool) act(ctx, reviewed context.Context, ref, text, key, option, callKey string) agenttool.Result {
+	var res agenttool.Result
+	switch t.op {
+	case "type":
+		res = t.typeInto(reviewed, ref, text)
+	case "click":
+		res = t.click(reviewed, ref)
+	case "press":
+		res = t.press(reviewed, key, callKey)
+	case "select":
+		res = t.selectOption(reviewed, ref, option)
+	case "submit":
+		res = t.submit(reviewed, ref)
+	default:
+		return errResult("unknown browser tool %q", t.op)
+	}
+	return t.afterAct(ctx, res)
 }
 
 // StateCapturer is implemented by a browser tool whose toolbox is `persistent`:
@@ -485,7 +505,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, c
 		}
 	case humanStepKindCode:
 		if !t.offerCode {
-			return errResult("request_human_step: kind=\"code\" is not available in this session, because nothing here can collect a typed code from a person; use kind=\"confirm\" for a step the person can finish on their own, or omit kind to ask someone to take over")
+			return errResult("request_human_step: kind=\"code\" is not available in this session, because its channel cannot collect a typed code from a person; use kind=\"confirm\" for a step the person can finish on their own, or omit kind to ask someone to take over")
 		}
 		return t.requestHumanStepCode(ctx, prompt, ref, callKey)
 	case "", "captcha":
@@ -500,6 +520,25 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, c
 	}
 }
 
+// liveHost reads the canonical host of the page the browser is on. A tool with
+// no session (a unit test) has no page and answers "".
+func (t *browserTool) liveHost(ctx context.Context) (string, error) {
+	if t.sess == nil {
+		return "", nil
+	}
+	var host string
+	if err := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+		host = hostInLock(c)
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	if host == "" {
+		return "", fmt.Errorf("the page is not on a site")
+	}
+	return host, nil
+}
+
 // requestHumanStepCode drives the kind:code handoff: block for the person's typed
 // code, then type it into the element `ref` names. ref is REQUIRED (the code has to
 // go somewhere), checked before blocking a human. The result is a STATUS only; the
@@ -509,7 +548,14 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref, cal
 	if ref == "" {
 		return errResult("request_human_step: kind=\"code\" requires a ref naming the input to type the code into — read the page first and pass the code field's ref")
 	}
-	outcome, err := t.humanStep.RequestCode(ctx, prompt, t.ScreenshotCapturer())
+	// The card names the site the page is on, so the person sees where their
+	// code will be typed before they give it. That is the host the call was
+	// authorized for, and typeHumanCode refuses to type anywhere else.
+	host, err := t.liveHost(ctx)
+	if err != nil {
+		return errResult("request_human_step: could not tell which site the page is on, so no code was asked for: %v", err)
+	}
+	outcome, err := t.humanStep.RequestCode(ctx, prompt, host, t.ScreenshotCapturer())
 	if err != nil {
 		return errResult("request_human_step failed: %v", err)
 	}
@@ -969,11 +1015,14 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	for {
 		var found bool
 		if e := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-			lines, refs, se := snapshot(c, 0, t.sess.snapValues())
+			// wait_for only checks PRESENCE (by name or backend node), so it must
+			// not publish this poll's refs: replacing the ref map would renumber
+			// the refs the caller already holds, and one could quietly name a
+			// different element. Only the lines are inspected.
+			lines, _, se := snapshot(c, 0, t.sess.snapValues())
 			if se != nil {
 				return se
 			}
-			t.sess.setRefs(refs)
 			for _, ln := range lines {
 				if text != "" && strings.Contains(strings.ToLower(ln.name), needle) {
 					found = true

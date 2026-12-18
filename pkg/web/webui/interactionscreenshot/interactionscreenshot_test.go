@@ -213,7 +213,9 @@ func TestInteractionScreenshot_EveryRefusalIsIndistinguishableFromNotFound(t *te
 		{name: "resolved request, person who could not decide it: not found", subject: participant,
 			mutate: func(d *fakeDeps) { d.req.Resolved = true }},
 		{name: "malformed link: not found", subject: approver,
-			rawURL: func(*testing.T) string { return "https://" + trustedHost + channelevents.InteractionScreenshotPath + "?request=" + reqRef }},
+			rawURL: func(*testing.T) string {
+				return "https://" + trustedHost + channelevents.InteractionScreenshotPath + "?request=" + reqRef
+			}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

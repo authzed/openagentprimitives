@@ -57,6 +57,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/authfail"
 	browsertoolboxsynth "github.com/authzed/openagentprimitives/pkg/agent/tool/browser"
+	"github.com/authzed/openagentprimitives/pkg/agent/tool/browser/actionreview"
 	mcpdispatch "github.com/authzed/openagentprimitives/pkg/agent/tool/mcp"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability"
@@ -324,6 +325,13 @@ type InProcessRunnerFactory struct {
 	// here (not only in internal/cmd/runner) is the "wire it in both places" rule:
 	// a future persistence bundle sets it, and the control is never silently off.
 	BrowserStateStore func(rt spiceboxv1alpha1.ResolvedBrowserToolbox) browsertoolboxsynth.StateStore
+
+	// BrowserReviewProvider is the model provider the browser action review
+	// asks, standing in for the session's own provider (production passes the
+	// runner's). nil means no review model, so every action the deterministic
+	// judge does not clear is put to a person — production's behaviour when
+	// the provider has no model to review with.
+	BrowserReviewProvider llm.Provider
 
 	// stampedBrowsers holds the browser toolboxes Harness.MarkBrowserReady
 	// declared ready, per session. A bundle's class deliberately does not
@@ -1256,7 +1264,14 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// tool-call time, after `loop` is assigned below) — the harness analogue of
 	// production's loopRef accessor. Shared by the boot pass and the refresher.
 	browserLoopFn := func() *runner.Loop { return loop }
-	browserTools, err := f.buildBrowserTools(sess, sess.Status.ResolvedBrowserToolboxes, browserAcceptsImages, browserLoopFn)
+	// The browser action review, as production wires it (internal/cmd/runner):
+	// one table of reviewed tools, added to by the boot pass and the refresher.
+	browserReview := actionreview.NewTable(f.BrowserReviewProvider, "anthropic", "")
+	var browserReviewHook *actionreview.Hook
+	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
+		browserReviewHook = browserReview.Hook()
+	}
+	browserTools, err := f.buildBrowserTools(sess, sess.Status.ResolvedBrowserToolboxes, browserAcceptsImages, browserLoopFn, browserReview)
 	if err != nil {
 		return nil, err
 	}
@@ -2200,6 +2215,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// then goes out with a "no screenshot" note, as in production.
 		ScreenshotStore: f.screenshotStore(),
 
+		// Reviews every acting browser call; nil without a browser.
+		BrowserActionReview: browserReviewHook,
+
 		// LabelStore is the same instance threaded into every MCPTool
 		// in buildMCPTools above. The Loop's approval-emit path
 		// snapshots it into the outbound ToolApprovalRequestPayload.
@@ -2419,7 +2437,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	if f.K8s != nil {
 		sessKey := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}
 		sidecarRefresh := f.newSidecarToolRefresher(sessKey, sessionCache)
-		browserRefresh := f.newBrowserToolRefresher(sessKey, browserAcceptsImages, browserLoopFn)
+		browserRefresh := f.newBrowserToolRefresher(sessKey, browserAcceptsImages, browserLoopFn, browserReview)
 		loop.ToolRefresher = func(ctx context.Context) (runner.ToolRefreshResult, error) {
 			sr, serr := sidecarRefresh(ctx)
 			br, berr := browserRefresh(ctx)
@@ -3422,7 +3440,7 @@ func portFromURL(raw string) (int32, bool) {
 // status at boot), so `resolved` is normally empty here and this is a no-op;
 // newBrowserToolRefresher picks up the stamped entry on the next turn. The boot
 // pass exists for production parity and for any entry already present at boot.
-func (f *InProcessRunnerFactory) buildBrowserTools(sess *spiceboxv1alpha1.AgentSession, resolved []spiceboxv1alpha1.ResolvedBrowserToolbox, acceptsImages bool, loopFn func() *runner.Loop) ([]tool.Tool, error) {
+func (f *InProcessRunnerFactory) buildBrowserTools(sess *spiceboxv1alpha1.AgentSession, resolved []spiceboxv1alpha1.ResolvedBrowserToolbox, acceptsImages bool, loopFn func() *runner.Loop, review *actionreview.Table) ([]tool.Tool, error) {
 	if len(resolved) == 0 {
 		return nil, nil
 	}
@@ -3432,6 +3450,7 @@ func (f *InProcessRunnerFactory) buildBrowserTools(sess *spiceboxv1alpha1.AgentS
 		if err != nil {
 			return nil, err
 		}
+		review.Add(rt.Spec.ActionReview, built)
 		out = append(out, built...)
 	}
 	return out, nil
@@ -3505,7 +3524,10 @@ func (f *InProcessRunnerFactory) synthBrowserToolbox(sess *spiceboxv1alpha1.Agen
 	if f.BrowserStateStore != nil {
 		store = f.BrowserStateStore(rt)
 	}
-	built, err := browsertoolboxsynth.Synthesize(rt, gateURL, token, acceptsImages, fetch, humanStep, store)
+	// kind="code" exactly as production decides it: from the session's channel
+	// kind. The fake kind declares no free-text surface unless a bundle opts in
+	// (fakeFreeTextAnswers).
+	built, err := browsertoolboxsynth.Synthesize(rt, gateURL, token, acceptsImages, fetch, humanStep, store, browsertoolboxsynth.OfferHumanStepCode(sess))
 	if err != nil {
 		return nil, fmt.Errorf("buildBrowserTools: browser %q: %w", rt.Ref, err)
 	}
@@ -3520,7 +3542,7 @@ func (f *InProcessRunnerFactory) synthBrowserToolbox(sess *spiceboxv1alpha1.Agen
 // BrowserPodIP), so a toolbox is synthesized once per pod IP and never
 // duplicated across turns — mirroring the sidecar refresher. Browser tools are
 // not secret-gated, so there is no secret-output gate here.
-func (f *InProcessRunnerFactory) newBrowserToolRefresher(sessKey types.NamespacedName, acceptsImages bool, loopFn func() *runner.Loop) func(ctx context.Context) (runner.ToolRefreshResult, error) {
+func (f *InProcessRunnerFactory) newBrowserToolRefresher(sessKey types.NamespacedName, acceptsImages bool, loopFn func() *runner.Loop, review *actionreview.Table) func(ctx context.Context) (runner.ToolRefreshResult, error) {
 	synthed := map[string]string{}
 	return func(ctx context.Context) (runner.ToolRefreshResult, error) {
 		var sess spiceboxv1alpha1.AgentSession
@@ -3539,6 +3561,7 @@ func (f *InProcessRunnerFactory) newBrowserToolRefresher(sessKey types.Namespace
 			if err != nil {
 				return runner.ToolRefreshResult{Added: added}, fmt.Errorf("inprocess browser refresh: %w", err)
 			}
+			review.Add(rt.Spec.ActionReview, built)
 			synthed[rt.Name] = rt.BrowserPodIP
 			added = append(added, built...)
 		}

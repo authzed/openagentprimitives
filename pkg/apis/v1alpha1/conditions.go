@@ -1053,6 +1053,11 @@ const (
 	// machinery and observable-only status as the approval conditions above — the
 	// phase stays derived from the runner's signed lifecycle projection.
 	AgentSessionConditionLoginHumanStepPending = "LoginHumanStepPending"
+	// AgentSessionConditionBrowserActionApprovalPending is True while a
+	// browser_action decision is outstanding: a browser action the review judged
+	// might change something that matters is waiting for a person to approve
+	// it. Same generic-park-handler machinery as the approval conditions above.
+	AgentSessionConditionBrowserActionApprovalPending = "BrowserActionApprovalPending"
 	// AgentSessionConditionScopeReviewPending is True while a cold-start scope_review
 	// decision is outstanding and turn-0 execution is blocked. Written by the operator
 	// from the folded lifecycle projection; cleared when the decision resolves.
@@ -2011,6 +2016,21 @@ const (
 	// wrong-keyed, vault verify failed, ...). The condition message says
 	// which, folding in the identity's own condition reason for the latter.
 	ReasonBrowserToolboxIdentityUnusable = "IdentityUnusable"
+
+	// BrowserToolboxConditionReviewModelResolved is True when every AgentClass
+	// that references this toolbox resolves a model to review its browser
+	// actions: the toolbox's spec.actionReview.model, else the settings
+	// default browserActionReviewModel the class resolved, else the class's
+	// model provider's fast model. False names the classes that resolve
+	// none; in their sessions every browser action the deterministic review
+	// does not clear is put to a person. Purely diagnostic: it does not
+	// affect Valid, since asking a person is the safe direction.
+	BrowserToolboxConditionReviewModelResolved = "ReviewModelResolved"
+	// ReasonBrowserToolboxReviewModelResolved is the True reason, including
+	// when no class references the toolbox yet.
+	ReasonBrowserToolboxReviewModelResolved = "ReviewModelResolved"
+	// ReasonBrowserToolboxNoReviewModel is the False reason.
+	ReasonBrowserToolboxNoReviewModel = "NoReviewModel"
 )
 
 // AgentSession sidecar-related fatal reasons.

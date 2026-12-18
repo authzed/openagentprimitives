@@ -1,0 +1,169 @@
+{
+  "name": "browser-action-review-asks-then-runs",
+  "description": "A browser action the review model judges consequential is put to a person, and runs once they approve it. The click on \"Confirm order\" (a form's submit button) is not cleared by the deterministic judge; the review model, scripted to answer ask, sends it to a person; the background approver approves the browser_action card; the click then runs and the page shows CONFIRMED. Asserted on the tool results and on the prompt counts: one plan-gate approval and one browser_action approval. The browser_action card also offers the redacted page screenshot as a link naming its own request (approvalScreenshotAttached).",
+  "agentDir": "testdata/browser-action-review-asks-then-runs/manifests",
+  "agentClass": "browser-action-review-asks-then-runs",
+  "extraManifests": [
+    "01-browser-toolbox"
+  ],
+  "autoApprove": [
+    "plan_phase",
+    "plan_amendment",
+    "tool_approval",
+    "browser_action"
+  ],
+  "browserActionReview": "ask",
+  "userTurns": [
+    "please confirm my order at http://{{browserSite}}/"
+  ],
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "confirm"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_plan",
+            "args": {
+              "name": "main",
+              "items": [
+                {
+                  "id": "s1",
+                  "label": "confirm the order",
+                  "status": "pending",
+                  "phase": "checkout_phase"
+                }
+              ],
+              "phases": [
+                {
+                  "id": "checkout_phase",
+                  "label": "Confirm the order",
+                  "why": "the user asked me to confirm their order",
+                  "permissions": [
+                    {
+                      "handle": "perm:act:web_host",
+                      "why": "confirming clicks the order button on the page"
+                    }
+                  ],
+                  "slots": [
+                    {
+                      "type": "web_host",
+                      "id": "host.docker.internal",
+                      "why": "the checkout page is on this host"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_plan"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "web_navigate",
+            "args": {
+              "url": "http://{{browserSite}}/"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "web_navigate",
+        "lastToolResultContains": "loaded"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "web_read",
+            "args": {}
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "web_read",
+        "lastToolResultContains": "Confirm order",
+        "capture": {
+          "confirmRef": "\\[(e\\d+)\\] button \"Confirm order\""
+        }
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "web_click",
+            "args": {
+              "ref": "{{confirmRef}}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "web_click",
+        "lastToolResultContains": "clicked"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "web_read",
+            "args": {}
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "web_read",
+        "lastToolResultContains": "CONFIRMED"
+      },
+      "reply": [
+        {
+          "text": "Your order is confirmed."
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "Your order is confirmed."
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "agentReplyContains": [
+      "Your order is confirmed."
+    ],
+    "toolsCalled": [
+      "web_navigate",
+      "web_read",
+      "web_click"
+    ],
+    "approvalPrompts": 2,
+    "browserActionPrompts": 1,
+    "planGate": {
+      "frozenPhases": 1,
+      "gatedAgainstFrozenPlan": true
+    },
+    "approvalScreenshotAttached": true
+  }
+}

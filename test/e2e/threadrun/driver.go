@@ -29,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	fakellm "github.com/authzed/openagentprimitives/pkg/agent/llm/fake"
+
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -137,6 +139,12 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// tool list of every scenario that ran after it.
 	if b.FakeDeliverySurfaces {
 		t.Cleanup(fakekind.EnableDeliverySurfaces())
+	}
+	// A free-text answer surface on the fake kind, for a bundle whose person
+	// types an answer back. BEFORE e2e.Start, because the browser tools offer
+	// request_human_step kind="code" from it when they are built.
+	if b.FakeFreeTextAnswers {
+		t.Cleanup(fakekind.EnableFreeTextAnswers())
 	}
 
 	// The ids the bundle says the run minted, wired to the components that mint
@@ -322,6 +330,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	t.Cleanup(func() { _ = artifactStore.Close() })
 	h.SetArtifactStore(artifactStore)
 	runArtifactRenders(t, h, artifactStore)
+	h.SetBrowserReviewProvider(browserReviewProvider(t, b.BrowserActionReview))
 
 	h.WaitForAgentClassValid(b.AgentClass, 30*time.Second)
 	// Every OTHER class the fixture declares, not just the one the bundle
@@ -500,6 +509,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// wantSessionPhaseFor is "" and this is a no-op.
 	checkSessionPhase(t, h, b)
 	checkApprovalPromptCount(t, h, b)
+	checkBrowserActionPromptCount(t, h, b)
 	checkApprovalScreenshotAttached(t, h, b)
 	checkApprovalCardRequestedBy(t, h, b)
 	checkSystemPrompt(t, h, b)
@@ -2837,4 +2847,48 @@ func checkArtifactsDelivered(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 			"no artifact whose ID contains %q reached the output channel; delivered artifact IDs were %v",
 			want, got)
 	}
+}
+
+// browserReviewProvider builds the scripted review model a bundle asks for
+// (Bundle.BrowserActionReview). It answers every review the same way.
+func browserReviewProvider(t *testing.T, mode string) llm.Provider {
+	t.Helper()
+	answer := func(text string) fakellm.Step {
+		return fakellm.Step{Resp: llm.Response{Content: []llm.ContentBlock{{Type: "text", Text: text}}}}
+	}
+	var step fakellm.Step
+	switch mode {
+	case "":
+		return nil
+	case "proceed":
+		step = answer(`{"decision":"proceed","reason":"changes nothing that matters"}`)
+	case "ask":
+		step = answer(`{"decision":"ask","reason":"it commits something"}`)
+	case "unparseable":
+		step = answer("Sure, go ahead and click it.")
+	case "unavailable":
+		step = fakellm.Step{Err: fakellm.ErrInjected}
+	default:
+		t.Fatalf("browserActionReview %q: want proceed, ask, unparseable or unavailable", mode)
+	}
+	script := make([]fakellm.Step, 64)
+	for i := range script {
+		script[i] = step
+	}
+	return fakellm.New(script)
+}
+
+// checkBrowserActionPromptCount asserts Assertions.BrowserActionPrompts.
+func checkBrowserActionPromptCount(t *testing.T, h *e2e.Harness, b bt.Bundle) {
+	t.Helper()
+	if b.Assert.BrowserActionPrompts == nil {
+		return
+	}
+	n := 0
+	for _, p := range h.PublishedApprovalPrompts() {
+		if p.Payload.Category == categories.BrowserAction {
+			n++
+		}
+	}
+	assert.Equal(t, *b.Assert.BrowserActionPrompts, n, "published browser_action prompts")
 }

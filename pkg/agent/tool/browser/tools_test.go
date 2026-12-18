@@ -49,7 +49,7 @@ func TestScreenshotOfferedOnlyWithImages(t *testing.T) {
 	}
 
 	hasScreenshot := func(acceptsImages bool) bool {
-		tools, err := Synthesize(rt, "http://127.0.0.1:1", "tok", acceptsImages, nil, nil, nil)
+		tools, err := Synthesize(rt, "http://127.0.0.1:1", "tok", acceptsImages, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("Synthesize: %v", err)
 		}
@@ -82,9 +82,9 @@ func TestActingToolsOfferedOnlyInActMode(t *testing.T) {
 	act := base
 	act.Spec.Interaction = "act"
 
-	ro, err := Synthesize(readonly, "http://127.0.0.1:1", "tok", true, nil, nil, nil)
+	ro, err := Synthesize(readonly, "http://127.0.0.1:1", "tok", true, nil, nil, nil, false)
 	assert.NoError(t, err)
-	ac, err := Synthesize(act, "http://127.0.0.1:1", "tok", true, nil, nil, nil)
+	ac, err := Synthesize(act, "http://127.0.0.1:1", "tok", true, nil, nil, nil, false)
 	assert.NoError(t, err)
 
 	actingSuffixes := []string{"_type", "_click", "_press", "_select", "_submit", "_request_human_step"}
@@ -152,7 +152,7 @@ func TestNavigationErrorClassification(t *testing.T) {
 // result as untrusted public content, which is what the runner's read gate
 // stamps onto the result's provenance tag.
 func TestBrowserToolsAreAlwaysUntrustedSources(t *testing.T) {
-	tools, err := Synthesize(spiceboxv1alpha1.ResolvedBrowserToolbox{Name: "web", Ref: "web"}, "http://127.0.0.1:1", "tok", true, nil, nil, nil)
+	tools, err := Synthesize(spiceboxv1alpha1.ResolvedBrowserToolbox{Name: "web", Ref: "web"}, "http://127.0.0.1:1", "tok", true, nil, nil, nil, false)
 	require.NoError(t, err)
 	require.NotEmpty(t, tools)
 	for _, tl := range tools {
