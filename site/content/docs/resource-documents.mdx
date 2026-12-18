@@ -344,10 +344,12 @@ which links to that session's page. Selecting one opens its history.
   replica and a test fails if that is raised.
 - **History is never pruned, and each revision stores the full text.** A document revised often grows storage by
   its size each time, up to 256 KiB a revision.
-- **A session's first write into a pool reads that pool's whole history.** The signer rebuilds its chain for a
-  scope from what is already stored, once per scope, so the first append-only write costs a read of the pool.
-  A write that fails, including one that loses a race to another writer, discards that chain, so the writer's
-  next write into the pool reads the whole history again.
+- **A session's first write into a pool reads that pool's whole history, text included.** The signer rebuilds its
+  chain for a scope from what is already stored, once per scope, so the first append-only write costs a read of
+  the pool, including observation-only sessions writing into a pool that holds documents. A write the server
+  refuses without storing anything, such as one that loses a race to another writer, keeps the chain, so the
+  retry reads nothing. A write whose outcome is unknown, such as a timeout or a server error, discards the chain,
+  and the writer's next write into the pool reads the whole history again.
 - **Listing reads every revision, but not its text.** `list_documents` derives the latest revision of each name
   from all the pool's revisions. It reads each revision's name, number, summary and author, a few hundred bytes,
   and leaves the text in the store, so its cost grows with the number of revisions, not their size.

@@ -33,6 +33,11 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("httpclient: status=%d body=%s", e.code, e.msg)
 }
 
+// HTTPStatus is the response's status, for a caller that asks by method
+// rather than importing this package (provenance.SigningMemory, which tells a
+// refused write from one whose outcome is unknown).
+func (e *statusError) HTTPStatus() int { return e.code }
+
 // StatusCode reports the HTTP status of a non-2xx response err came from,
 // when it came from one. A caller whose server answers a domain refusal by
 // status (the goal server's 409 conflict) uses it to rebuild that refusal.
@@ -89,6 +94,9 @@ func (e *sentinelError) Error() string {
 }
 
 func (e *sentinelError) Unwrap() error { return e.sentinel }
+
+// HTTPStatus is the response's status; see statusError.HTTPStatus.
+func (e *sentinelError) HTTPStatus() int { return e.status }
 
 type Client struct {
 	baseURL string

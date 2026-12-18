@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
@@ -148,11 +149,10 @@ func (m *SigningMemory) Put(ctx context.Context, e memory.Entry) (memory.Entry, 
 		out, err := m.Memory.Put(ctx, e)
 		if err != nil {
 			// Sign already advanced the in-memory chain head, but this entry
-			// did NOT land. Invalidate the seed so the next append re-derives
-			// the head from durable storage instead of building on a phantom
-			// entry — otherwise the chain gaps + forks (see
+			// did NOT land. Undo that advance so the next append does not
+			// build on a phantom entry — otherwise the chain gaps + forks (see
 			// signingmem_test.go and the audit-verify incident).
-			m.signer.InvalidateSeed(e.Scope)
+			m.unwindFailedPut(e, err)
 			return memory.Entry{}, err
 		}
 		// A nil error is NOT proof the signed entry landed at the position just
@@ -249,7 +249,7 @@ func (m *SigningMemory) PutToPool(ctx context.Context, sessionScope, poolScope m
 	}
 	out, err := pw.PutToPool(ctx, sessionScope, poolScope, e)
 	if err != nil {
-		m.signer.InvalidateSeed(poolScope)
+		m.unwindFailedPut(e, err)
 		return memory.Entry{}, err
 	}
 	if !samePosition(e.Provenance, out.Provenance) {
@@ -259,6 +259,56 @@ func (m *SigningMemory) PutToPool(ctx context.Context, sessionScope, poolScope m
 }
 
 var _ memory.PoolWriter = (*SigningMemory)(nil)
+
+// unwindFailedPut puts the chain head back after a signed Put of e failed.
+// The caller holds e.Scope's lock, so the head is still the one e's Sign left
+// unless some other writer of this Signer bypassed this SigningMemory.
+//
+// A refusal that provably stored nothing is undone in place: the head steps
+// back to the position e was signed on, and the next write signs from the same
+// head without reading anything. That is the normal outcome of a lost race on
+// a document (a 409), so it is the case that matters: re-seeding there made
+// every retry re-read the whole pool, document text included.
+//
+// Anything else invalidates the seed, as every failure used to: a timeout or a
+// 5xx may have stored e, and only the durable store can say where the chain
+// now ends. So does a refusal whose rewind does not apply.
+func (m *SigningMemory) unwindFailedPut(e memory.Entry, err error) {
+	if refusedBeforeStore(err) && m.signer.Rewind(e) {
+		return
+	}
+	m.signer.InvalidateSeed(e.Scope)
+}
+
+// httpStatusError is the shape of an error carrying the status of the memory
+// API response it came from, as httpclient's response errors do. Matched by
+// method rather than by type so this package does not import the client.
+type httpStatusError interface{ HTTPStatus() int }
+
+// refusedBeforeStore reports whether err is a write refusal that provably
+// stored nothing.
+//
+// In process that is memory.ErrAppendOnlyConflict: Local.Put answers it from
+// its pre-check, before the backend write, and only for an entry whose ID
+// holds different content — an identical retry of a write that did land is
+// answered with the stored entry instead, never with the conflict.
+//
+// Over HTTP it is a 409. The memory API answers a write 409 only for that
+// conflict (not a sentinel on the wire, so it arrives as a bare status) and
+// for documentrevision.ErrDocumentRevisionGap, which validateDocumentWrite
+// returns before Local.Put is called. httpclient may have sent the request more
+// than once after a 5xx or a dropped connection, but an earlier attempt that
+// did store e makes the next one a byte-identical re-put, which is answered
+// with the stored entry and never with 409.
+// TestSigningMemory_PutToPool_A409RetryDoesNotRereadThePool drives the real
+// client against the real handler so this cannot drift.
+func refusedBeforeStore(err error) bool {
+	if errors.Is(err, memory.ErrAppendOnlyConflict) {
+		return true
+	}
+	var se httpStatusError
+	return errors.As(err, &se) && se.HTTPStatus() == http.StatusConflict
+}
 
 // GetDocument forwards a document read to the inner memory. Nothing is signed
 // on a read; the method exists because SigningMemory embeds Memory as an
