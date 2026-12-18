@@ -317,6 +317,27 @@ func CreatedBy(sess *AgentSession, creator string) bool {
 	return ok && got == creator
 }
 
+// ChannelsdMintMarkFor is the AnnotationChannelsdMintedFor value channelsd
+// stamps on a session it mints for a conversation: the input Channel's name and
+// the conversation's LabelChannelKey value. Neither contains a "/" (a Channel
+// name is a DNS subdomain, the key label value is hex), so the pair is
+// unambiguous.
+func ChannelsdMintMarkFor(channelName, channelKeyLabel string) string {
+	return channelName + "/" + channelKeyLabel
+}
+
+// MintedByChannelsdFor reports whether channelsd minted sess for the
+// conversation (channelName, channelKeyLabel): its AnnotationChannelsdMintedFor
+// mark names exactly that conversation, and so do its channel labels.
+func MintedByChannelsdFor(sess *AgentSession, channelName, channelKeyLabel string) bool {
+	if sess == nil {
+		return false
+	}
+	return sess.Annotations[AnnotationChannelsdMintedFor] == ChannelsdMintMarkFor(channelName, channelKeyLabel) &&
+		sess.Labels[LabelChannelName] == channelName &&
+		sess.Labels[LabelChannelKey] == channelKeyLabel
+}
+
 // StartApprovalRequestRef returns the RequestRef of the pending start_approval
 // request sess is parked on, or "" when it is not parked.
 func StartApprovalRequestRef(sess *AgentSession) string {

@@ -59,6 +59,14 @@ const (
 	// what they asked for and must start their own thread.
 	ArchivedSessionNotYours = "archived_session_not_yours"
 
+	// SessionNameHeld — a new conversation's session could not start because
+	// the name it is given is held by a session that was not started for this
+	// conversation, so the message was not delivered into it. Degraded rather
+	// than critical: sending again does get through when the holder was
+	// another replica's session from before the mark existed, and otherwise an
+	// administrator can clear the name.
+	SessionNameHeld = "session_name_held"
+
 	// SessionOwnerRecordMissing — the session's ownership record has not been
 	// written yet, so the authorization check does not recognise its own
 	// starter. Degraded: usually a startup race that a retry clears.
@@ -293,6 +301,9 @@ func registerNotices() {
 		// reader what they wanted, so this is degraded rather than critical
 		// and stays a circle.
 		{Name: ArchivedSessionNotYours, Tone: channelinteractions.ToneDegraded},
+		// Refused, with a real next step (send again; failing that, an
+		// administrator clears the name), so a circle rather than a square.
+		{Name: SessionNameHeld, Tone: channelinteractions.ToneDegraded},
 		// Same shape, one level down the delegation tree: the message was
 		// refused, the agent is fine, and addressing the agent that delegated
 		// the work gets the reader what they wanted.
