@@ -289,14 +289,18 @@ func rollbackCredential(ctx context.Context, c client.Client, written writtenPre
 
 		var err error
 		if written.credential.filled {
+			// Edit a copy: a refused Update leaves the token on the cluster,
+			// and sec has to keep describing that Secret, so a report after
+			// the last attempt still warns that the token wins next run.
+			undo := sec.DeepCopy()
 			if written.credential.keyWasPresent {
-				sec.Data[NgrokAuthTokenKey] = []byte{}
+				undo.Data[NgrokAuthTokenKey] = []byte{}
 			} else {
-				delete(sec.Data, NgrokAuthTokenKey)
+				delete(undo.Data, NgrokAuthTokenKey)
 			}
 			// Update carries the version just read, so it is refused if the
 			// Secret moved since the comparison above.
-			err = c.Update(ctx, &sec)
+			err = c.Update(ctx, undo)
 		} else {
 			err = c.Delete(ctx, &sec, client.Preconditions{UID: &written.uid, ResourceVersion: &sec.ResourceVersion})
 		}

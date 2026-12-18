@@ -933,6 +933,71 @@ func TestWebdOnDemandPlanRollbackOfASecretThisRunOnlyFilledIn(t *testing.T) {
 	}
 }
 
+// TestWebdOnDemandPlanRollbackOfAFilledSecretThatKeepsConflicting. When every
+// attempt to take back a token this run filled in is refused as a conflict, the
+// Secret still holds that token, so the report must still say it is used in
+// preference to the environment next run. Each attempt edits the Secret before
+// its Update; the report has to describe the Secret as read, not that edit.
+func TestWebdOnDemandPlanRollbackOfAFilledSecretThatKeepsConflicting(t *testing.T) {
+	const otherKey = "fixture-other-key"
+	cases := []struct {
+		name string
+		data map[string][]byte
+	}{
+		{
+			name: "the Secret had no token key: the report still warns that the stored token wins next run",
+			data: map[string][]byte{otherKey: []byte("kept")},
+		},
+		{
+			name: "the Secret had an empty token key: the report still warns that the stored token wins next run",
+			data: map[string][]byte{NgrokAuthTokenKey: {}, otherKey: []byte("kept")},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(ngrokAuthTokenEnv, rollbackRunToken)
+			ctx := context.Background()
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: NgrokAuthTokenSecret, Namespace: cloud.WebdServiceNamespace, UID: "fixture-preexisting-uid",
+				},
+				Data: tc.data,
+			}
+			funcs := apiserverIdentity(nil)
+			update := funcs.Update
+			conflictSecretUpdates, conflicts := false, 0
+			funcs.Update = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, isSecret := obj.(*corev1.Secret); isSecret && conflictSecretUpdates {
+					conflicts++
+					return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, obj.GetName(),
+						errors.New("fixture: the object has been modified"))
+				}
+				return update(ctx, c, obj, opts...)
+			}
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).
+				WithObjects(externalURLConfigMap(demoDesktopURL), secret).
+				WithInterceptorFuncs(funcs).Build()
+			planned, err := PrepareWebdOnDemand(ctx, c, cloud.MustFor(cloud.KeyDesktop), nil)
+			require.NoError(t, err)
+			receipt, err := planned.Apply(ctx, &bytes.Buffer{}, c, cloud.MustFor(cloud.KeyDesktop), time.Millisecond)
+			require.Error(t, err, "nothing in this fixture publishes a URL")
+
+			conflictSecretUpdates = true
+			err = receipt.Rollback(ctx, c)
+
+			require.ErrorContains(t, err, "each of", "exhausted retries are reported, never dropped")
+			assert.Equal(t, credentialRollbackAttempts, conflicts, "every attempt reached the cluster")
+			assert.Contains(t, err.Error(), "in preference to",
+				"the Secret still holds this run's token, so the report says it wins next run")
+			assert.NotContains(t, err.Error(), rollbackRunToken, "the report never carries a credential")
+			var after corev1.Secret
+			require.NoError(t, c.Get(ctx, rollbackSecretKey, &after))
+			assert.Equal(t, rollbackRunToken, string(after.Data[NgrokAuthTokenKey]),
+				"the token this run filled in is still on the cluster")
+		})
+	}
+}
+
 func TestWebdOnDemandPlanRollbackNeverTargetsPreexistingObjects(t *testing.T) {
 	ctx := context.Background()
 	secret := &corev1.Secret{
