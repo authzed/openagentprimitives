@@ -2771,9 +2771,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				// fail with a DNS or routing error.
 				credSecretName := sidecarSecretName(rt.Ref)
 				if err := r.materializeSidecarSecret(ctx, &sess, &ac, *rt, credSecretName, argsHashKeyBytes); err != nil {
-					return r.markBootFailed(ctx, &sess,
-						sidecarMaterializeFailReason(err),
-						fmt.Sprintf("materialize cred secret for sidecar %q: %v", rt.Ref, err))
+					return r.sidecarReconcileFailed(ctx, &sess, rt.Ref,
+						fmt.Sprintf("materialize cred secret for sidecar %q", rt.Ref),
+						sidecarMaterializeFailReason(err), err)
 				}
 				// This sidecar gets the workshop identity ONLY when isWorkshopSidecar
 				// (computed above, and shared with the NetworkPolicy call) — every
@@ -2784,9 +2784,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				}
 				podState, podErr := r.reconcileSidecarPod(ctx, &sess, *rt, soSecretName, credSecretName, priorSidecarHash[rt.Ref], sidecarIdentity, wsNamespace)
 				if podErr != nil {
-					return r.markBootFailed(ctx, &sess,
-						spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
-						fmt.Sprintf("reconcile sidecar pod for %q: %v", rt.Ref, podErr))
+					return r.sidecarReconcileFailed(ctx, &sess, rt.Ref,
+						fmt.Sprintf("reconcile sidecar pod for %q", rt.Ref),
+						spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed, podErr)
 				}
 				podIP, replacing := podState.PodIP, podState.Replacing
 				// Record or clear the terminal-failure observation BEFORE the
@@ -2847,9 +2847,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			// In-pod sidecar: materialize the per-session cred Secret.
 			if err := r.materializeSidecarSecret(ctx, &sess, &ac, *rt, sidecarSecretName(rt.Ref), argsHashKeyBytes); err != nil {
-				return r.markBootFailed(ctx, &sess,
-					sidecarMaterializeFailReason(err),
-					fmt.Sprintf("materialize cred secret for sidecar %q: %v", rt.Ref, err))
+				return r.sidecarReconcileFailed(ctx, &sess, rt.Ref,
+					fmt.Sprintf("materialize cred secret for sidecar %q", rt.Ref),
+					sidecarMaterializeFailReason(err), err)
 			}
 		}
 
