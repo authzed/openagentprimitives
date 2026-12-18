@@ -231,15 +231,40 @@ type InteractionAudience struct {
 	// (resolved via the owner-derived approver model). Decision authz is
 	// re-checked server-side; this list is for delivery routing only.
 	Approvers []ExternalIdentity `json:"approvers,omitempty"`
-	// PublicNote asks the surface to additionally post a non-actionable
-	// "approval pending" note visible to the whole conversation (Slack:
-	// in-thread note alongside the private prompt).
+	// PublicNote asks the surface to post an "approval pending" note visible
+	// to the whole conversation the request was raised in. The note's TEXT is
+	// PublicNoteBody and nothing else from this payload. Whether the note also
+	// offers the decision is the surface's choice: Slack posts it in-thread
+	// and makes it the place an approver in that conversation acts from —
+	// directly, or through a private review step, per the category's
+	// CardIsPublic — while approvers outside the conversation are sent the
+	// card privately.
 	PublicNote bool `json:"publicNote,omitempty"`
 	// PublicNoteBody is the exact inert text a surface posts as the public
 	// "approval pending" note when PublicNote is true. Publisher-authored;
-	// rendered inert (never interpreted as markup adjacent to actions). Empty
-	// ⇒ the surface posts a generic "approval pending" note.
+	// rendered inert (never interpreted as markup), and it must be safe for
+	// everybody in the conversation to read, since any action the surface
+	// adds to the note sits beside it. Empty ⇒ the surface posts a generic
+	// "approval pending" note.
 	PublicNoteBody string `json:"publicNoteBody,omitempty"`
+	// PublicNoteRequester and PublicNoteAction describe the request as a
+	// fact — who asked, and what they asked to do ("join this session") —
+	// rather than as a status. A surface derives every rendering of the note
+	// from them: "<requester> asked to <action>." while it is pending, and
+	// "<requester>'s request to <action> was approved." (declined, expired)
+	// once it is resolved, so a resolved note never still reads as pending.
+	//
+	// Optional, and both or neither. With them set, PublicNoteBody becomes
+	// pending-only extra detail, shown under the request line while the
+	// request is open and dropped once it resolves. Without them, the note is
+	// PublicNoteBody throughout, which must then read correctly beside an
+	// outcome as well as while pending (tool_approval's "<agent> wants to
+	// <what>"). PublicNoteAction is publisher copy and rendered inert; the
+	// requester is a structured identity the surface renders itself. Only
+	// who asked and what kind of request it is may appear here: the note is
+	// read by the whole conversation.
+	PublicNoteRequester *ExternalIdentity `json:"publicNoteRequester,omitempty"`
+	PublicNoteAction    string            `json:"publicNoteAction,omitempty"`
 }
 
 // InteractionRequestPayload is the body of a KindInteractionRequest envelope.

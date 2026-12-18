@@ -9,31 +9,62 @@
 //     ActionKindDecision action as a Block Kit button whose value encodes
 //     {v:"interaction", r:requestRef, d:actionId, c:category, s:sessRef}
 //     (buttoncodec.go's shared codec, discInteraction discriminator).
-//     Delivered per the category's channelinteractions.Surface hint
-//     (SurfaceDMOnly always opens a DM; the default posts
-//     ephemeral-with-DM-fallback) to every identity in Audience.Requester or
-//     Audience.Approvers depending on Scope. The delivery lands in s.delivery,
+//     Delivered to every identity in Audience.Requester or
+//     Audience.Approvers depending on Scope, one of two ways:
+//
+//     A request that posts a PUBLIC NOTE (Audience.PublicNote, in a session
+//     that has a conversation to post in) is offered from that note. The note
+//     shows only the publisher's PublicNoteBody and carries either the
+//     decision buttons or a Review button, per the category's CardIsPublic
+//     (interaction_public_note.go, interaction_review.go). An approver known
+//     to be in the conversation (interaction_presence.go) is sent nothing
+//     else — unless the card is private and no durable copy of the request
+//     is kept, when the note alone could strand them after a restart and
+//     they are sent the card too. Every other approver is sent the full card
+//     by direct message. No private in-channel prompt is posted.
+//
+//     A request shown again posts a new note and retires the one before it,
+//     so one note at a time carries live controls. Its "Interrupt & Send Now"
+//     button never goes on the note: it rides the direct message, and is
+//     offered in a private in-channel message to an approver the note
+//     reaches.
+//
+//     Any other request is delivered per the category's
+//     channelinteractions.Surface hint (SurfaceDMOnly always opens a DM; the
+//     default posts ephemeral-with-DM-fallback).
+//
+//     Either way, every privately-sent card and the note land in s.delivery,
 //     keyed by RequestRef, whenever deliveryEditable(p) says a later
-//     interaction_applied will need to edit it in place.
+//     interaction_applied will need to settle them.
+//
 //   - KindInteractionApplied{Category: credential_link, Outcome: resolved}:
 //     posts a "connected" notice at the resolved tone. credential_link resolves
 //     out-of-band (an OAuth callback, not a click), so there is no response_url
 //     to route from; the recipient comes from SessionInfo.SessionInitiator
 //     instead (the category's DecideRequester policy — requester = session
 //     starter).
+//
 //   - KindInteractionApplied for any other category (a decision-kind category's
-//     outcome — approved/denied/expired): edits the clicker's own ephemeral/DM
-//     in place via the response_url that round-tripped from the decision
+//     outcome — approved/denied/expired): edits the public note, the message
+//     that was clicked, and every card sent by direct message, into the
+//     resolved card — the full card on a message only its recipient reads,
+//     and on the public note only what the conversation may see (the verdict
+//     and the publisher's note text, unless the category's card is public).
+//     Nothing is deleted. The clicked message is reached
+//     through the response_url that round-tripped from the decision
 //     (listener.go's handleInteractionDecisionClick sets
-//     InteractionDecisionPayload.ResponseRef = the click's cb.ResponseURL; the
-//     decision pipe copies it verbatim onto Applied.ResponseRef — see
-//     pkg/channels/channelsd/pipeline/interaction_decision.go). When
-//     ResponseRef is empty (the decision resolved without a click —
-//     identity_choice's timeout path, publishIdentityChoiceTimeoutApplied), it
-//     falls back to a best-effort SessionInitiator notice.
+//     InteractionDecisionPayload.ResponseRef; the decision pipe copies it
+//     verbatim onto Applied.ResponseRef — see
+//     pkg/channels/channelsd/pipeline/interaction_decision.go); the note and
+//     the direct messages by their recorded refs. When nothing at all could
+//     be settled (the decision resolved without a click and with nothing
+//     recorded — identity_choice's timeout path,
+//     publishIdentityChoiceTimeoutApplied), it falls back to a best-effort
+//     SessionInitiator notice.
 //
 // buildInteractionRequestBlocks appends the Show-Details button whenever the
-// request payload carries Details; the cache-write happens here in sendRequest
+// request payload carries Details — on a privately-sent card only, never on a
+// public note; the cache-write happens here in sendRequest
 // (s.delivery.recordDetails), while the click handler
 // (handleInteractionDetailsAction) and modal render
 // (renderInteractionDetailsModal) live in interaction_details.go.
@@ -78,8 +109,16 @@ type interactionSender struct {
 	// unset-limit default.
 	deps channelkinds.Deps
 
+	// members asks Slack who is in a conversation, for deciding which
+	// approvers a public note already reaches (interaction_presence.go). A
+	// true nil interface when there is no token to ask with; presence then
+	// falls through to the directory's record. membersFingerprint is the
+	// per-token key its calls are paced under.
+	members            conversationMembersLister
+	membersFingerprint string
+
 	// tickMu guards tickCancel. The request path (sendRequest → launchExpiryTicker)
-	// writes it; the applied path (sendApplied → cancelExpiryTicker) and each
+	// writes it; the applied path (sendApplied → stopExpiryTicker) and each
 	// ticker goroutine's self-cleanup read+delete it, on different goroutines —
 	// so the map is mutex-guarded (see interaction_ticker.go).
 	tickMu sync.Mutex
@@ -92,7 +131,11 @@ type interactionSender struct {
 }
 
 func newInteractionSender(deps channelkinds.Deps) *interactionSender {
-	return &interactionSender{client: newSlackAPIClient(deps.Secret), delivery: newInteractionDeliveryStore(), deps: deps}
+	members, fp := newConversationMembersLister(deps.Secret)
+	return &interactionSender{
+		client: newSlackAPIClient(deps.Secret), delivery: newInteractionDeliveryStore(), deps: deps,
+		members: members, membersFingerprint: fp,
+	}
 }
 
 func (s *interactionSender) httpCli() *http.Client {
@@ -122,14 +165,12 @@ func (s *interactionSender) Send(ctx context.Context, sess channelkinds.SessionI
 // sendRejected renders a per-clicker decision rejection: the decision pipe
 // refused this click (lacked standing, was a spectator on an already-resolved
 // prompt, a category mismatch, or a bound-handler failure), so the clicker is
-// told why their click did nothing. It posts to the click's own response_url
-// with replace_original:false — a NEW ephemeral scoped to that clicker, WITHOUT
-// touching the shared prompt (a rejected click never resolves the card, so the
-// real approver's prompt must survive). Mirrors the listener's surfaceClickFailure
-// response_url shape (replace_original:false). Best-effort like the applied edit:
-// an empty/expired response_url leaves the clicker without inline feedback (there
-// is no other surface to fall back to on a reject, since the prompt is intact) —
-// logged, not fatal.
+// told why their click did nothing, privately and in the thread they clicked
+// in (deliverClickReply, click_reply.go) — never by touching the message that
+// was clicked. That message may be the public note every approver in the
+// conversation acts from, so replacing it would take the request away from
+// all of them; and a rejected click never resolves the card, so the real
+// approver's must survive.
 func (s *interactionSender) sendRejected(ctx context.Context, sess channelkinds.SessionInfo, env channelevents.Envelope) error {
 	logger := log.FromContext(ctx).WithValues("session", sess.Namespace+"/"+sess.Name, "kind", "interaction_decision_rejected")
 
@@ -138,55 +179,32 @@ func (s *interactionSender) sendRejected(ctx context.Context, sess channelkinds.
 		return fmt.Errorf("interaction sender: parse rejected payload: %w", err)
 	}
 
-	text := interactionRejectionText(p)
-	if p.ResponseRef == "" {
-		logger.Info("interaction sender: decision rejected has no response_url; clicker left without inline feedback",
-			"requestRef", p.RequestRef, "category", p.Category, "class", p.Class)
-		return nil
+	// Where the refused click was made, as the listener remembered it. A miss
+	// (another process, a restart, an expired entry) leaves only the
+	// response_url, which Slack shows at channel level for a threaded click.
+	var target clickTarget
+	if s.delivery != nil && p.ResponseRef != "" {
+		target, _ = s.delivery.clicks.take(p.ResponseRef, time.Now())
 	}
-	if err := postToResponseURL(ctx, s.httpCli(), p.ResponseRef, map[string]any{
-		"replace_original": false, "text": text,
-	}); err != nil {
-		return fmt.Errorf("interaction sender: post rejection response_url (requestRef=%s, class=%s): %w", p.RequestRef, p.Class, err)
+	clicker := ""
+	if p.Clicker.Kind == identity.KindSlack {
+		clicker = string(p.Clicker.ExternalID)
+	}
+	reply := rejectionReply(p.Class, p.Reason, p.OriginalDecider, p.OriginalOutcome, false)
+	post := func(ctx context.Context, url string, body any) error {
+		return postToResponseURL(ctx, s.httpCli(), url, body)
+	}
+	if err := deliverClickReply(ctx, s.client, post, target, clicker, p.ResponseRef, reply, logger, p.RequestRef); err != nil {
+		return fmt.Errorf("interaction sender: reply to a refused decision (class=%s): %w", p.Class, err)
 	}
 	return nil
-}
-
-// interactionRejectionText renders the one-line reason shown to a clicker whose
-// decision was refused. The already_resolved spectator class names the original
-// decider (a Slack <@mention> when the decider is a Slack identity, else their
-// email) and the outcome they applied, so a late clicker sees who resolved it;
-// every other class renders the pipe-supplied Reason at the degraded tone.
-func interactionRejectionText(p channelevents.InteractionDecisionRejectedPayload) string {
-	if p.Class == "already_resolved" {
-		who := "someone else"
-		if p.OriginalDecider != nil {
-			switch {
-			case p.OriginalDecider.Kind == "slack" && p.OriginalDecider.ExternalID != "":
-				who = "<@" + string(p.OriginalDecider.ExternalID) + ">"
-			case p.OriginalDecider.Email != "":
-				who = string(p.OriginalDecider.Email)
-			}
-		}
-		msg := ":" + toneChip(channelinteractions.ToneHousekeeping, true) + ": This request was already resolved by " + who
-		if p.OriginalOutcome != "" {
-			msg += " (" + p.OriginalOutcome + ")"
-		}
-		return msg + "."
-	}
-	reason := strings.TrimSpace(p.Reason)
-	if reason == "" {
-		reason = "your click could not be applied"
-	}
-	// Degraded: the click did not land, but the request itself is unaffected
-	// and clicking again usually works.
-	return ":" + toneChip(channelinteractions.ToneDegraded, false) + ": " + reason + "."
 }
 
 // sendRequest renders an InteractionRequestPayload and delivers it to every
 // recipient in scope — Audience.Requester (one addressee) or
 // Audience.Approvers (the owner-derived approver model's single approver) —
-// per the category's channelinteractions.Surface hint (deliverPrompt).
+// from its public note when it posts one, else per the category's
+// channelinteractions.Surface hint (deliverPrompt); see the file-top comment.
 // AudienceParticipants is a third, recipient-less scope handled separately by
 // postBroadcast: a plain post to the session channel/thread rather than a
 // per-recipient ephemeral/DM fan-out. The delivery is recorded (see
@@ -269,7 +287,7 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 			return fmt.Errorf("interaction sender: %w (broadcast, requestRef=%s)", err, p.RequestRef)
 		}
 		if s.delivery != nil && deliveryEditable(p) {
-			s.delivery.record(p.RequestRef, broadcastRef, deliveryRef{})
+			s.delivery.record(p.RequestRef, []promptDelivery{{Ref: broadcastRef}}, deliveryRef{})
 		}
 		// Cache Details regardless of deliveryEditable: the Show-Details button
 		// renders off Details alone, so a Details-only broadcast still needs
@@ -282,7 +300,47 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		return fmt.Errorf("interaction sender: unknown audience scope %q (requestRef=%s)", p.Audience.Scope, p.RequestRef)
 	}
 
-	var lastRef deliveryRef
+	// A request that posts a public note is OFFERED from that note: an
+	// approver who is in the conversation acts from it and is sent nothing
+	// else, and only an approver who is not there gets the card privately, by
+	// direct message. No private in-channel prompt is posted beside a note —
+	// it vanished on reload, could not be settled for anybody who had not
+	// clicked it, and repeated what the note already said.
+	//
+	// offeredFromNote is decided by the same two facts postPublicNote uses, so
+	// the two cannot disagree: with no conversation to post in there is no
+	// note, and every approver is then reached directly. Who is "in the
+	// conversation" is resolved once, here, for the whole request.
+	noteChannelID := ""
+	if sess.Channel != nil {
+		noteChannelID = sess.Channel.External["channel_id"]
+	}
+	offeredFromNote := p.Audience.PublicNote && noteChannelID != ""
+	// alsoDirect sends the card by direct message even to an approver the
+	// note reaches. It is for the one case where the note alone can strand
+	// them: the card is private, so the note offers only Review, and no
+	// durable copy of the request is kept, so after a restart Review has
+	// nothing to open. The direct message does not depend on that copy — a
+	// decision made from it needs only the click. Both facts are the
+	// registry's; a category nobody registered has neither and is treated the
+	// same, which errs toward asking twice.
+	noteCategory, _ := channelinteractions.Get(p.Category)
+	alsoDirect := !noteCategory.CardIsPublic && !noteCategory.KeepsRequest()
+	// Who is in the conversation only matters when somebody there might be
+	// left without a direct message. When every approver gets one anyway the
+	// answer would be thrown away, and asking is not free — a paged Slack
+	// call and possibly a directory read, on the delivery path, before
+	// anybody has been notified. So it is not asked, and presence stays the
+	// zero value, which knows nobody.
+	var presence channelPresence
+	if offeredFromNote && !alsoDirect {
+		presence = s.presenceFor(ctx, sess, p.RequestRef, logger)
+	}
+
+	// One entry per recipient the card was sent to privately, so the
+	// resolution can settle every one of them — not only the prompt of
+	// whoever clicked.
+	var prompts []promptDelivery
 	delivered := false
 	// Every recipient this loop addresses has already been canonical→user_id
 	// resolved, at the cost of a live users.lookupByEmail for an email-typed
@@ -338,11 +396,31 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		// p.Lead is validated non-empty by InteractionRequestPayload.Validate, so
 		// deliverPrompt always has a non-empty DM thread title — which is what
 		// keeps mobile agent_view titling meaningful.
-		ref, err := s.deliverPrompt(ctx, sess, slackUserID, surface, blocks, p.Lead)
+		if offeredFromNote && presence.has(slackUserID, canon) && !alsoDirect {
+			// Positively known to be in the conversation: the note is their
+			// prompt, and it names them. The card is not sent to them.
+			delivered = true
+			// The one thing they would otherwise lose is the interrupt button
+			// of a request being shown again, which lives on the private card
+			// and never on the note.
+			if env.ResurfaceInterruptRequestID != "" {
+				s.offerInterruptPrivately(ctx, sess, slackUserID, env, sessRef, p.RequestRef, logger)
+			}
+			continue
+		}
+		recipientSurface := surface
+		if offeredFromNote {
+			// Not known to be there, so the note may never reach them. A
+			// direct message always, never an in-channel private prompt —
+			// which, for somebody who IS there after all, would be exactly
+			// the duplicate the note replaces.
+			recipientSurface = channelinteractions.SurfaceDMOnly
+		}
+		ref, err := s.deliverPrompt(ctx, sess, slackUserID, recipientSurface, blocks, p.Lead)
 		if err != nil {
 			return fmt.Errorf("interaction sender: %w (requestRef=%s)", err, p.RequestRef)
 		}
-		lastRef = ref
+		prompts = append(prompts, promptDelivery{Ref: ref, SlackUserID: slackUserID})
 		delivered = true
 	}
 	// Nothing reached anybody. This is a FAILURE, not a benign skip: the
@@ -363,12 +441,32 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 	// forever, since the applied-edit path finds it only via a delivery record
 	// this sender never writes when nothing delivered.
 	var publicNoteBody string
+	// What the note offers the conversation: the decision itself, or a
+	// private review step, per the category (notePromptActions). Never the
+	// interrupt button of a request being shown again — that goes only on a
+	// privately-sent card, or privately to an approver the note reaches (see
+	// offerInterruptPrivately).
+	var noteActions []slackapi.BlockElement
+	if offeredFromNote {
+		noteActions = notePromptActions(p, sessRef)
+	}
+	// A request shown again posts a NEW note, lower in the conversation where
+	// it will be seen. The note it posted before is found here, before the
+	// record is replaced, and retired once the new one is up.
+	var earlierNoteRef deliveryRef
+	if s.delivery != nil {
+		_, earlierNoteRef, _ = s.delivery.get(p.RequestRef)
+	}
 	if delivered {
 		if p.Audience.PublicNote {
 			body := p.Audience.PublicNoteBody
 			if body == "" {
 				body = "Approval pending."
 			}
+			// A publisher that described its request as a fact (who asked,
+			// what for) gets the line composed from it, which can later be
+			// restated as an outcome; see InteractionAudience.PublicNoteAction.
+			requestLine, structured := pendingNoteLine(p.Audience)
 			// publicNoteText makes the publisher's sentence inert and THEN
 			// names who the channel is waiting on: without the mentions a
 			// reader cannot tell whether the answer is coming from them, a
@@ -379,13 +477,36 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 			// Read p.Audience.PublicNoteBody exactly once, here: the composed
 			// value below is what BOTH sinks get — postPublicNote and, further
 			// down, launchExpiryTicker's re-render.
-			publicNoteBody = publicNoteText(body,
-				approverMentions(ctx, s.client, noteApprovers, resolvedIDs, logger, p.RequestRef))
-			nref, err := s.postPublicNote(ctx, sess, p.RequestRef, publicNoteBody)
+			mentions := approverMentions(ctx, s.client, noteApprovers, resolvedIDs, logger, p.RequestRef)
+			if structured {
+				// Already inert, with its requester mention composed live.
+				publicNoteBody = withApproverClause(requestLine, mentions)
+			} else {
+				publicNoteBody = publicNoteText(body, mentions)
+			}
+			nref, err := s.postPublicNote(ctx, sess, p.RequestRef, publicNoteBody, noteActions...)
 			if err != nil {
 				return fmt.Errorf("interaction sender: %w", err)
 			}
 			publicNote = nref
+			// Exactly one note for a request carries live controls. With the
+			// new one up, the earlier one's ticker is stopped FIRST — a tick
+			// re-renders the note with its buttons — and then the note is
+			// edited to a line saying it was superseded.
+			if earlierNoteRef.TS != "" && earlierNoteRef != publicNote && publicNote.TS != "" {
+				// stopExpiryTicker WAITS for it: a tick already inside its
+				// chat.update when the ticker is cancelled would otherwise
+				// land after the edit below and put "pending" and the live
+				// button back on a note recorded as retired, which resolution
+				// then never touches. If the ticker cannot be seen to stop,
+				// the note is recorded as not retired, so resolution settles
+				// it whatever that last tick did.
+				stopped := s.stopExpiryTicker(p.RequestRef, logger)
+				retired := s.retireEarlierNote(ctx, p.RequestRef, earlierNoteRef, logger) && stopped
+				if s.delivery != nil {
+					s.delivery.noteSuperseded(p.RequestRef, earlierNote{Ref: earlierNoteRef, Retired: retired})
+				}
+			}
 		}
 		// Record the delivery ONLY when a later interaction_applied will need to
 		// edit it — i.e. the prompt carries a decision action or a public note.
@@ -393,7 +514,7 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		// never edited, so recording it would leak an entry nothing ever drops.
 		// deliveryEditable bounds the store to genuinely-pending interactions.
 		if s.delivery != nil && deliveryEditable(p) {
-			s.delivery.record(p.RequestRef, lastRef, publicNote)
+			s.delivery.record(p.RequestRef, prompts, publicNote)
 			// Cache the payload alongside the refs: the interaction_applied
 			// that edits them carries a verdict but none of this prompt's
 			// detail, so without it the resolved card can say "Approved" but
@@ -413,11 +534,11 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		// note to caption (only tool_approval sets PublicNote today). It
 		// periodically edits the note's deliveryRef with publicNoteBody plus an
 		// elapsed caption, and is cancelled when the interaction_applied edit
-		// for this RequestRef arrives (sendApplied → cancelExpiryTicker) or
+		// for this RequestRef arrives (sendApplied → stopExpiryTicker) or
 		// self-stops on max duration / an edit error. A skipped public note (no
 		// channel context → empty deliveryRef) has nothing to caption.
 		if p.ExpiresAt != nil && p.Audience.PublicNote && publicNote.TS != "" {
-			s.launchExpiryTicker(publicNote, p.RequestRef, time.Now(), publicNoteBody, logger)
+			s.launchExpiryTicker(publicNote, p.RequestRef, time.Now(), publicNoteBody, logger, noteActions...)
 		}
 	}
 	return nil
@@ -438,13 +559,16 @@ func (s *interactionSender) sendApplied(ctx context.Context, sess channelkinds.S
 	}
 
 	// The interaction is resolved: stop its public-post expiry ticker (if any)
-	// BEFORE editing any surface, so a straggler tick can't overwrite the
-	// resolved note. A no-op when no ticker was launched (only ExpiresAt +
+	// BEFORE editing any surface, and wait for it — a tick Slack has already
+	// received would otherwise land after the resolved edit and put the
+	// pending text and live buttons back on a note nothing edits again. If the
+	// ticker cannot be shown to be finished (logged by stopExpiryTicker) the
+	// resolution goes ahead regardless: the outcome must still be shown. A no-op when no ticker was launched (only ExpiresAt +
 	// PublicNote interactions have one) — covers every applied category, not just
 	// the decision path below. A decision rejection (sendRejected) deliberately
 	// does NOT cancel: a rejected click leaves the prompt pending, so the ticker
 	// must keep running.
-	s.cancelExpiryTicker(p.RequestRef)
+	s.stopExpiryTicker(p.RequestRef, logger)
 
 	if p.Category != "credential_link" {
 		return s.sendDecisionApplied(ctx, sess, p, logger)
@@ -487,31 +611,46 @@ func (s *interactionSender) sendApplied(ctx context.Context, sess channelkinds.S
 // (identity_choice, permission_request today; any future ActionKindDecision
 // category generically, since the request-side rendering already treats
 // decision actions category-agnostically — see buildInteractionRequestBlocks).
-// It edits BOTH surfaces a request may have produced — the clicker's own
-// prompt and any public note posted alongside it — then drops the delivery
-// record, since the interaction is resolved and nothing will edit it again.
-// That record/drop pairing is what keeps the in-process store bounded.
+// It settles EVERY surface a request produced — the public note and every
+// card that was sent privately — then drops the delivery record, since the
+// interaction is resolved and nothing will edit it again. That record/drop
+// pairing is what keeps the in-process store bounded.
 //
-//  1. Edit the prompt: prefer the clicker's response_url when the decision
-//     carried one (replace_original:true edits exactly what they saw) —
-//     best-effort, since an expired/5xx response_url is logged, not fatal, and
-//     falls through to the recorded prompt ref rather than aborting the
-//     resolution bookkeeping below; else fall back to the recorded prompt ref
-//     via UpdateMessageContext, which covers a decision resolved without a
-//     click (a timeout) that still has a known prompt location.
-//  2. Edit the recorded public note (best-effort): strips its buttons down
-//     to the outcome line. A miss (nothing recorded, e.g. no public note was
-//     posted) is a silent no-op; a failed edit is logged, not fatal — the
-//     interaction is already resolved regardless of whether the note updates.
-//  3. Drop the delivery record unconditionally (no-op-safe on a missing
+//  1. Edit the recorded public note (best-effort) into the resolved card,
+//     which takes its buttons off. The note is read by the whole
+//     conversation, so it gets the PUBLIC form of the card
+//     (buildInteractionAppliedPublicBlocks): the full card only when the
+//     category declares its card public, otherwise the verdict, who decided
+//     and the publisher's note text. The full card stays on the copies that
+//     were sent privately (step 3). A miss (nothing recorded, e.g. no public
+//     note was posted) is a silent no-op; a failed edit is logged, not fatal
+//     — the interaction is already resolved regardless of whether the note
+//     updates.
+//  2. Edit the message that was CLICKED, through its response_url, when the
+//     decision carried one (replace_original:true). Nothing is ever deleted.
+//     Which message that is depends on where the click happened: the
+//     clicker's own direct message or private prompt, or — for a decision
+//     made from the public note, directly or through its review step — the
+//     note itself, which makes this a second route to the same edit as step
+//     1 and the only one left after a restart has lost the note's ref.
+//     Best-effort: an expired/5xx response_url is logged, not fatal.
+//  3. Edit every recorded card that can be reached by ref — each approver's
+//     direct message, or a broadcast post — to the same outcome, so nobody
+//     is left holding a stale card with live buttons. This is also the whole
+//     path for a decision resolved without a click (a timeout). One failed
+//     edit is logged and does not stop the others. A private in-channel
+//     prompt (only a request with no public note delivers one) is out of
+//     reach unless it is the one that was clicked: Slack lets an ephemeral
+//     be changed only through the response_url of a click on it.
+//  4. Drop the delivery record unconditionally (no-op-safe on a missing
 //     entry) — the interaction is resolved either way.
-//  4. If neither surface was edited (no response_url, no recorded prompt —
-//     e.g. identity_choice's publishIdentityChoiceTimeoutApplied when the
-//     store never had an entry), fall back to a best-effort notice to the
-//     session initiator, the same recipient-resolution credential_link's
-//     out-of-band path uses, generalized to any category. A missing
-//     SessionInitiator is a graceful skip, not an error (mirrors
-//     credential_link).
+//  5. If nothing at all was settled (no note, no response_url, nothing
+//     editable recorded — e.g. identity_choice's
+//     publishIdentityChoiceTimeoutApplied when the store never had an
+//     entry), fall back to a best-effort notice to the session initiator,
+//     the same recipient-resolution credential_link's out-of-band path uses,
+//     generalized to any category. A missing SessionInitiator is a graceful
+//     skip, not an error (mirrors credential_link).
 func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channelkinds.SessionInfo, p channelevents.InteractionAppliedPayload, logger logr.Logger) error {
 	outcomeText := interactionOutcomeText(p)
 
@@ -528,16 +667,59 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 		}
 	}
 	appliedBlocks := buildInteractionAppliedBlocks(p, cachedReq)
+	// The same outcome for a reader the card was never sent to. Identical to
+	// appliedBlocks when the category's card is public; otherwise the verdict
+	// and the publisher's public sentence only. Every write below picks one of
+	// the two by WHO can read the message it lands on, never by convenience.
+	publicBlocks := buildInteractionAppliedPublicBlocks(p, cachedReq)
 
-	// 1. Edit the prompt: prefer the clicker's response_url (edits exactly what
-	//    they saw); else the recorded prompt ref; else fall back to a notice.
+	// A miss (channelsd restarted, another replica delivered the request)
+	// leaves both empty, and every by-ref step below degrades to a skip.
+	var prompts []promptDelivery
+	var noteRef deliveryRef
+	if s.delivery != nil {
+		prompts, noteRef, _ = s.delivery.get(p.RequestRef)
+	}
+
+	// 1. Edit the public note (best-effort) into the resolved card — the
+	//    public form of it: the whole conversation reads this message.
+	noteEdited := false
+	if noteRef.TS != "" {
+		if _, _, _, err := s.client.UpdateMessageContext(ctx, noteRef.ChannelID, noteRef.TS,
+			notifyOption(outcomeText),
+			slackapi.MsgOptionBlocks(publicBlocks...)); err != nil {
+			logger.Info("interaction sender: edit public note failed (best-effort)", "requestRef", p.RequestRef, "err", err.Error())
+		} else {
+			noteEdited = true
+		}
+	}
+
+	// An earlier note for this request that could not be retired when a newer
+	// one replaced it may still read as pending; settle it now, in the public
+	// form. One that was retired already says it was superseded and is left
+	// alone. Best-effort.
+	if s.delivery != nil {
+		for _, earlier := range s.delivery.earlierNotes(p.RequestRef) {
+			if earlier.Retired || earlier.Ref.TS == "" {
+				continue
+			}
+			if _, _, _, err := s.client.UpdateMessageContext(ctx, earlier.Ref.ChannelID, earlier.Ref.TS,
+				notifyOption(outcomeText),
+				slackapi.MsgOptionBlocks(publicBlocks...)); err != nil {
+				logger.Info("interaction sender: edit earlier public note failed (best-effort)",
+					"requestRef", p.RequestRef, "channel", earlier.Ref.ChannelID, "ts", earlier.Ref.TS, "err", err.Error())
+			}
+		}
+	}
+
+	// 2. Edit the clicked message through its response_url.
 	// The response_url POST is best-effort, like every other surface edit in
 	// this function: the interaction is already resolved (the pipe published
 	// this Applied), so a cosmetic failure here — an expired/5xx response_url —
-	// must not abort the resolution bookkeeping below (recorded-prompt-ref
-	// edit, public-note edit, delivery-record drop, initiator fallback). On
-	// failure, log and leave editedPrompt false so those steps still run.
-	editedPrompt := false
+	// must not abort the resolution bookkeeping below (the by-ref edits, the
+	// delivery-record drop, the initiator fallback). On failure, log and
+	// leave settledByResponseURL false so those steps still run.
+	settledByResponseURL := false
 	if p.ResponseRef != "" {
 		// blocks, not text alone: a response_url body with no blocks replaces
 		// the clicker's whole card with one line of text, discarding the ask
@@ -545,51 +727,93 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 		// escapeSlackText, not the raw outcomeText: Slack parses a response_url
 		// body's "text" as mrkdwn exactly like MsgOptionText's field, and this
 		// string is the runner's on the queued_messages path (see
-		// interactionOutcomeText). The two chat.update sinks below reach the
-		// same door through notifyOption; this one has no MsgOption to carry
-		// it, so it escapes here.
-		if err := postToResponseURL(ctx, s.httpCli(), p.ResponseRef, map[string]any{
-			"replace_original": true, "text": escapeSlackText(outcomeText), "blocks": appliedBlocks,
-		}); err != nil {
+		// interactionOutcomeText). The chat.update sinks reach the same door
+		// through notifyOption; this one has no MsgOption to carry it, so it
+		// escapes here.
+		//
+		// WHICH card depends on what the click may have been on. With a public
+		// note in play it may have been the note — pressed directly, or
+		// through the review modal, which borrows the note's response_url —
+		// so the body must be fit for the whole conversation. If the click was
+		// in fact on a direct message, step 3 edits that message by ref
+		// straight afterwards and restores the full card there. With no note,
+		// the click can only have been on a card sent to the clicker.
+		// With nothing recorded at all the click's origin is simply unknown,
+		// and unknown is treated as public.
+		clickedBlocks := appliedBlocks
+		if noteRef.TS != "" || len(prompts) == 0 {
+			clickedBlocks = publicBlocks
+		}
+		body := map[string]any{
+			"replace_original": true, "text": escapeSlackText(outcomeText), "blocks": clickedBlocks,
+		}
+		if err := postToResponseURL(ctx, s.httpCli(), p.ResponseRef, body); err != nil {
 			logger.Info("interaction sender: post response_url failed (best-effort)", "requestRef", p.RequestRef, "err", err.Error())
 		} else {
-			editedPrompt = true
+			settledByResponseURL = true
 		}
 	}
 
-	var promptRef, noteRef deliveryRef
-	var haveRecord bool
-	if s.delivery != nil {
-		promptRef, noteRef, haveRecord = s.delivery.get(p.RequestRef)
+	// The privately-sent card the response_url has already edited, so step 3
+	// does not edit it a second time. Known only for a request with NO public
+	// note, where a click can only have come from the clicker's own card:
+	// found by who decided (the delivery record keeps each recipient's card
+	// under their Slack user id), or — when the request produced exactly one
+	// card — that card, which is how a broadcast (one public post, no
+	// recipient) and a resolution naming no decider are matched.
+	//
+	// With a public note there is no telling: an approver who was sent a
+	// direct message may have clicked the note instead, and the response_url
+	// then edited the note and not their message. So every card is edited by
+	// ref; editing one twice is harmless, and leaving one stale is not.
+	alreadyEdited := -1
+	if settledByResponseURL && noteRef.TS == "" {
+		clickerID := ""
+		if p.DecidedBy != nil && p.DecidedBy.Kind == identity.KindSlack {
+			clickerID = string(p.DecidedBy.ExternalID)
+		}
+		alreadyEdited = promptIndexFor(prompts, clickerID)
+		if alreadyEdited < 0 && len(prompts) == 1 {
+			alreadyEdited = 0
+		}
 	}
-	if !editedPrompt && haveRecord && promptRef.TS != "" {
-		if _, _, _, err := s.client.UpdateMessageContext(ctx, promptRef.ChannelID, promptRef.TS,
+
+	// 3. Edit every other recorded card by ref, so no recipient is left with
+	//    a stale card whose buttons still look live. This is also the whole
+	//    path for a decision resolved without a click (a timeout).
+	settledAny := noteEdited || settledByResponseURL
+	for i, d := range prompts {
+		if d.Ref.TS == "" || i == alreadyEdited {
+			continue
+		}
+		// Slack accepts a chat.update for a DM or a channel post, but not for
+		// an ephemeral: that can only be changed through the response_url of a
+		// click on it. So another recipient's private in-channel prompt cannot
+		// be settled from here, and is deliberately not attempted. Only a
+		// request with no public note delivers one.
+		if d.Ref.Ephemeral {
+			continue
+		}
+		if _, _, _, err := s.client.UpdateMessageContext(ctx, d.Ref.ChannelID, d.Ref.TS,
 			notifyOption(outcomeText),
 			slackapi.MsgOptionBlocks(appliedBlocks...)); err != nil {
-			logger.Info("interaction sender: edit prompt failed (best-effort)", "requestRef", p.RequestRef, "err", err.Error())
-		} else {
-			editedPrompt = true
+			logger.Info("interaction sender: edit prompt failed (best-effort)",
+				"requestRef", p.RequestRef, "recipient", d.SlackUserID, "channel", d.Ref.ChannelID, "err", err.Error())
+			continue
 		}
+		settledAny = true
 	}
 
-	// 2. Edit the public note (best-effort): strip buttons → outcome line.
-	if haveRecord && noteRef.TS != "" {
-		if _, _, _, err := s.client.UpdateMessageContext(ctx, noteRef.ChannelID, noteRef.TS,
-			notifyOption(outcomeText),
-			slackapi.MsgOptionBlocks(appliedBlocks...)); err != nil {
-			logger.Info("interaction sender: edit public note failed (best-effort)", "requestRef", p.RequestRef, "err", err.Error())
-		}
-	}
-
-	// The interaction is resolved — drop its delivery record so the in-process
-	// store stays bounded. It is the drop half of sendRequest's record/drop
-	// pairing, and a no-op when nothing was recorded.
+	// 4. The interaction is resolved — drop its delivery record so the
+	//    in-process store stays bounded. It is the drop half of sendRequest's
+	//    record/drop pairing, and a no-op when nothing was recorded.
 	if s.delivery != nil {
 		s.delivery.drop(p.RequestRef)
 	}
 
-	// 3. Neither edited (timeout, no record, no channel): notice to initiator.
-	if !editedPrompt {
+	// 5. Nothing settled (timeout with no record, only private in-channel
+	//    prompts nobody clicked): notice to initiator.
+	if !settledAny {
 		if sess.SessionInitiator.IsZero() {
 			logger.Info("interaction sender: decision applied has no editable surface and no session initiator; notice skipped",
 				"requestRef", p.RequestRef, "category", p.Category, "outcome", p.Outcome)
@@ -599,8 +823,16 @@ func (s *interactionSender) sendDecisionApplied(ctx context.Context, sess channe
 		if err != nil {
 			return fmt.Errorf("interaction sender: resolve session initiator (decision applied, requestRef=%s): %w", p.RequestRef, err)
 		}
+		// The initiator gets the full card only if the card was sent to them
+		// in the first place (identity_choice asks the initiator; an approval
+		// usually asks somebody else). Otherwise they are a reader like any
+		// other and get the public form.
+		noticeBlocks := publicBlocks
+		if promptIndexFor(prompts, slackUserID) >= 0 {
+			noticeBlocks = appliedBlocks
+		}
 		if _, err := s.deliverPrompt(ctx, sess, slackUserID, channelinteractions.SurfaceEphemeralDMFallback,
-			appliedBlocks, outcomeText); err != nil {
+			noticeBlocks, outcomeText); err != nil {
 			return fmt.Errorf("interaction sender: %w (decision applied, requestRef=%s)", err, p.RequestRef)
 		}
 	}

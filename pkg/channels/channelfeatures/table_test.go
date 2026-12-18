@@ -89,6 +89,33 @@ func TestActiveForResultIsDeduplicatedAndStable(t *testing.T) {
 	assert.Equal(t, got, again, "order must be stable across calls (no map iteration leaking out)")
 }
 
+// A recommended feature is asked for at setup but must never be REQUIRED:
+// ActiveFor feeds the missing-permission check, so a recommended feature
+// appearing there would report every channel set up before it as broken.
+func TestRecommendedIsRequestedButNeverRequired(t *testing.T) {
+	all := map[Feature]bool{}
+	for _, f := range All() {
+		all[f] = true
+	}
+	require.NotEmpty(t, Recommended())
+
+	everything := map[string]string{}
+	for name := range Capabilities() {
+		everything[name] = `{}`
+	}
+	activeWithEverything, err := ActiveFor(classWith(everything))
+	require.NoError(t, err)
+	activeWithNothing, err := ActiveFor(nil)
+	require.NoError(t, err)
+
+	for _, f := range Recommended() {
+		assert.True(t, all[f], "recommended feature %q must be in All()", f)
+		assert.NotContains(t, Baseline(), f, "recommended feature %q must not be baseline", f)
+		assert.NotContains(t, activeWithNothing, f, "recommended feature %q must not be required with no class", f)
+		assert.NotContains(t, activeWithEverything, f, "recommended feature %q must not be required by any capability", f)
+	}
+}
+
 func TestBaselineIsASubsetOfAll(t *testing.T) {
 	all := map[Feature]bool{}
 	for _, f := range All() {

@@ -7,7 +7,7 @@
 // agentclass#start_session; without it the session is created PARKED
 // (AnnotationStartApprovalRequestRef, phase AwaitingStartApproval via the
 // operator), no started_by tuple is written, and a start_approval
-// interaction_request is DM'd to the platform admins
+// interaction_request is raised for the platform admins
 // (platform#start_session holders). The admin's decision is applied by
 // decideStartApproval.
 //
@@ -303,6 +303,7 @@ func (p *Pipeline) finalizeStartApproval(
 				sess.Namespace, sess.Name)
 	}
 
+	guest := toEnvelopeIdentity(ev.ExternalIDs)
 	req := channelevents.InteractionRequestPayload{
 		AgentSessionRef: channelevents.SessionRef{Namespace: sess.Namespace, Name: sess.Name},
 		Category:        categories.StartApproval,
@@ -317,10 +318,14 @@ func (p *Pipeline) finalizeStartApproval(
 			{ID: "deny", Label: "Deny", Style: channelevents.ActionStyleDanger, Kind: channelevents.ActionKindDecision},
 		},
 		Audience: channelevents.InteractionAudience{
-			Scope:          channelevents.AudienceApprovers,
-			Approvers:      startAdminApprovers(adminSubjects),
-			PublicNote:     true,
-			PublicNoteBody: "⏳ Approval needed — starting a session here needs an admin's approval. They've been asked.",
+			Scope:     channelevents.AudienceApprovers,
+			Approvers: startAdminApprovers(adminSubjects),
+			// Who asked and what for, which the surface states while it is
+			// pending and restates as the outcome once an admin decides
+			// (InteractionAudience.PublicNoteAction).
+			PublicNote:          true,
+			PublicNoteRequester: &guest,
+			PublicNoteAction:    "start a session here",
 		},
 	}
 	if err := req.Validate(); err != nil {

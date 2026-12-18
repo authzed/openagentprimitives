@@ -46,6 +46,7 @@ func TestDeliverPromptDMOnlyOpensDMEvenWithChannel(t *testing.T) {
 	assert.True(t, fc.openedDM, "SurfaceDMOnly must open a DM even though a channel is present")
 	assert.False(t, fc.postedEphemeral, "SurfaceDMOnly must not post ephemeral")
 	assert.NotEqual(t, "C1", ref.ChannelID, "delivery landed in the DM, not the session channel")
+	assert.False(t, ref.Ephemeral, "a DM is a real message, editable by ref")
 	assert.Len(t, fc.setTitleCalls, 1, "DM thread is titled so it surfaces in the mobile Messages tab")
 }
 
@@ -66,6 +67,7 @@ func TestDeliverPromptDefaultSurfaceChannelPresentPostsEphemeral(t *testing.T) {
 	assert.False(t, fc.openedDM, "no DM fallback needed when the ephemeral post succeeds")
 	assert.Equal(t, "C1", ref.ChannelID, "delivery ref carries the session channel")
 	assert.NotEmpty(t, ref.TS, "delivery ref carries the posted ts")
+	assert.True(t, ref.Ephemeral, "an in-channel private prompt is recorded as an ephemeral")
 }
 
 // TestDeliverPromptDefaultSurfaceEphemeralUserNotInChannelFallsBackToDM
@@ -83,14 +85,30 @@ func TestDeliverPromptDefaultSurfaceEphemeralUserNotInChannelFallsBackToDM(t *te
 	assert.True(t, fc.postedEphemeral, "ephemeral post was attempted first")
 	assert.True(t, fc.openedDM, "user_not_in_channel triggers the DM fallback")
 	assert.NotEqual(t, "C1", ref.ChannelID, "delivery landed in the DM, not the session channel")
+	assert.False(t, ref.Ephemeral, "a DM is a real message, editable by ref")
+}
+
+// soloPrompt is the delivery record of a request that reached one recipient.
+func soloPrompt(ref deliveryRef) []promptDelivery {
+	return []promptDelivery{{Ref: ref, SlackUserID: "U_RECIPIENT"}}
 }
 
 func TestDeliveryStoreRoundTrips(t *testing.T) {
 	st := newInteractionDeliveryStore()
-	st.record("r1", deliveryRef{ChannelID: "C1", TS: "1.1"}, deliveryRef{ChannelID: "C2", TS: "2.2"})
-	prompt, note, ok := st.get("r1")
+	st.record("r1", []promptDelivery{
+		{Ref: deliveryRef{ChannelID: "C1", TS: "1.1", Ephemeral: true}, SlackUserID: "U_FIRST"},
+		{Ref: deliveryRef{ChannelID: "D2", TS: "1.2"}, SlackUserID: "U_SECOND"},
+	}, deliveryRef{ChannelID: "C2", TS: "2.2"})
+	prompts, note, ok := st.get("r1")
 	require.True(t, ok)
-	assert.Equal(t, "C1", prompt.ChannelID)
+	require.Len(t, prompts, 2, "every recipient's prompt is kept, not only the last one")
+	assert.Equal(t, "C1", prompts[0].Ref.ChannelID)
+	assert.True(t, prompts[0].Ref.Ephemeral, "the in-channel prompt is remembered as an ephemeral")
+	assert.Equal(t, "U_SECOND", prompts[1].SlackUserID)
+	assert.False(t, prompts[1].Ref.Ephemeral, "the DM is remembered as editable by ref")
+	assert.Equal(t, 1, promptIndexFor(prompts, "U_SECOND"))
+	assert.Equal(t, -1, promptIndexFor(prompts, "U_NOBODY"), "a user nothing was delivered to has no prompt")
+	assert.Equal(t, -1, promptIndexFor(prompts, ""), "an empty id never matches a broadcast's recipient-less prompt")
 	assert.Equal(t, "C2", note.ChannelID)
 	_, _, ok = st.get("missing")
 	assert.False(t, ok, "unknown requestRef is a graceful miss")
@@ -98,7 +116,7 @@ func TestDeliveryStoreRoundTrips(t *testing.T) {
 
 func TestDeliveryStoreDropRemovesEntry(t *testing.T) {
 	st := newInteractionDeliveryStore()
-	st.record("r1", deliveryRef{ChannelID: "C1", TS: "1.1"}, deliveryRef{})
+	st.record("r1", soloPrompt(deliveryRef{ChannelID: "C1", TS: "1.1"}), deliveryRef{})
 	_, _, ok := st.get("r1")
 	require.True(t, ok, "precondition: entry recorded")
 
