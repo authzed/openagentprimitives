@@ -21,6 +21,12 @@ import (
 const (
 	OutcomeAllowed = "allowed"
 	OutcomeDenied  = "denied"
+	// OutcomeNotGranted records a standing grant that was declared but not
+	// made (a BrowserToolbox site marked unattended whose slot precondition
+	// held it out). It is not a denial of anything: no call was refused, and
+	// the permission is asked about like any other when first needed. Kept
+	// distinct from OutcomeDenied so a deny lookup never reads it as one.
+	OutcomeNotGranted = "not_granted"
 )
 
 // OutcomeOf maps an allow/deny boolean to the canonical string.
@@ -40,7 +46,7 @@ func OutcomeOf(allowed bool) string {
 // is wired; all are omitempty so existing records (and tools without pin
 // records) serialize cleanly without the pin block.
 type Decision struct {
-	Outcome string `json:"outcome"` // OutcomeAllowed | OutcomeDenied
+	Outcome string `json:"outcome"` // OutcomeAllowed | OutcomeDenied | OutcomeNotGranted
 	// Subject is the canonical identity the Check evaluated for.
 	Subject string `json:"subject"`
 	// ResourceType is the SpiceDB object type the Check targeted.
@@ -60,6 +66,19 @@ type Decision struct {
 	// Message is the human-readable explanation, primarily the denial reason;
 	// usually empty on an allow.
 	Message string `json:"message,omitempty"`
+	// GrantedBy names the standing configuration that granted this permission
+	// without anyone being asked, as "<kind>:<namespace>/<name>#<setting>" (a
+	// BrowserToolbox site declared unattended, for one). Empty on every record
+	// of a Check, and on every grant a person approved: those are recorded with
+	// their approver. Its presence is how an audit finds what no person decided.
+	GrantedBy string `json:"grantedBy,omitempty"`
+	// ConfiguredBy is who set that standing configuration, when a record of it
+	// exists: an authenticated Kubernetes username captured at admission, or
+	// "not recorded" when the configuration predates the record or nothing
+	// captured it. ConfiguredByKind classifies it (user, serviceaccount,
+	// system). Both empty when GrantedBy is.
+	ConfiguredBy     string `json:"configuredBy,omitempty"`
+	ConfiguredByKind string `json:"configuredByKind,omitempty"`
 
 	// Pin provenance, filled by the runner from the tool's ProvenanceRecord.
 

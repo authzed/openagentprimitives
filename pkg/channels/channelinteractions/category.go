@@ -139,6 +139,10 @@ type Category struct {
 	Deciders DeciderPolicy
 	// Resurface says how a pending interaction re-reaches a returning user.
 	Resurface ResurfacePolicy
+	// Response says what the decision pipe does with a free-text answer the
+	// decider typed alongside their decision. The zero value declares none, which
+	// is every category that is decided by a button alone.
+	Response ResponseHandling
 	// Surface hints how rich surfaces deliver this category's prompt.
 	Surface SurfaceType
 	// Resume says how the RUNNER wakes when this category's decision is applied.
@@ -240,6 +244,18 @@ func (c Category) Validate() error {
 	default:
 		return fmt.Errorf("interaction category %q: unknown resurface policy %q", c.Name, c.Resurface)
 	}
+	switch c.Response {
+	case ResponseNone:
+	case ResponseTransient:
+		// The answer reaches the runner on a live message timed to the applied
+		// envelope that resumes it. A category the runner does not resume on has
+		// no reader for it.
+		if c.Resume != ResumeApproval {
+			return fmt.Errorf("interaction category %q: a transient response requires an approval the runner resumes on", c.Name)
+		}
+	default:
+		return fmt.Errorf("interaction category %q: unknown response handling %d", c.Name, c.Response)
+	}
 	switch c.Surface {
 	case SurfaceEphemeralDMFallback, SurfaceDMOnly:
 	default:
@@ -247,3 +263,27 @@ func (c Category) Validate() error {
 	}
 	return nil
 }
+
+// ResponseHandling is a category's declaration of what happens to the
+// free-text answer a decider may type alongside their decision
+// (InteractionDecisionPayload.ResponseText).
+//
+// It is declared here, on the category, so the decision pipe has ONE rule to
+// apply and no consumer of a decision or of its resolution has to know which
+// categories carry a secret.
+type ResponseHandling int
+
+const (
+	// ResponseNone is the zero value: the category takes no typed answer. One
+	// sent anyway is discarded by the decision pipe before the decision is
+	// looked at, and the category is handled exactly as it was before typed
+	// answers existed.
+	ResponseNone ResponseHandling = iota
+	// ResponseTransient declares the answer sensitive and single-use: a login
+	// code, for one. It is delivered to the session's runner once, on a
+	// KindInteractionResponse message, and held nowhere else. The applied
+	// envelope, and so everything built from it (the retained resolution a
+	// re-interacting reader is shown, the interaction history, every channel
+	// surface), records only that an answer was supplied.
+	ResponseTransient
+)

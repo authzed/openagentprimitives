@@ -1,6 +1,9 @@
 package approval
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
@@ -57,14 +60,51 @@ func FromApplied(pl channelevents.InteractionAppliedPayload) (d Decision, delive
 		// Denied and expired both resume as false; only an explicit approval is
 		// true. A client-side timeout that already forgot the request makes the
 		// false a no-op.
+		//
+		// ResponseSupplied is the applied envelope's record that the decider
+		// also typed an answer (a login code). The answer is not on the
+		// envelope; the Orchestrator attaches it from its own live message.
 		return Decision{
-			Approved:   pl.Outcome == channelevents.OutcomeApproved,
-			ApproverID: approverID,
-			Approver:   approver,
-			Reason:     pl.Reason,
+			Approved:         pl.Outcome == channelevents.OutcomeApproved,
+			ApproverID:       approverID,
+			Approver:         approver,
+			Reason:           pl.Reason,
+			ResponseSupplied: pl.ResponseSupplied,
 		}, true, true
 
 	default:
 		return Decision{}, false, true
 	}
+}
+
+// DeliverResponseEnvelope decodes a raw KindInteractionResponse message and
+// hands its text to the Orchestrator, which keeps it only for a request this
+// process is waiting on and joins it to that request's decision.
+//
+// One function for the runner and the e2e harness, for the reason FromApplied
+// is: two decoders of one message drift, and here a drifted one could log or
+// keep a secret. The text is a typed login code or the like. The error this
+// returns names what was wrong with the message and the request it was for,
+// never its content, so a caller can log it as it stands.
+func (o *Orchestrator) DeliverResponseEnvelope(data []byte) error {
+	var env channelevents.Envelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return errors.New("interaction response: undecodable envelope")
+	}
+	if env.Kind != channelevents.KindInteractionResponse {
+		return fmt.Errorf("interaction response: unexpected kind %q", env.Kind)
+	}
+	var pl channelevents.InteractionResponsePayload
+	if err := json.Unmarshal(env.Payload, &pl); err != nil {
+		return errors.New("interaction response: undecodable payload")
+	}
+	if pl.Category == "" || pl.RequestRef == "" || pl.Text == "" {
+		return fmt.Errorf("interaction response: incomplete payload (category %q, request %q)", pl.Category, pl.RequestRef)
+	}
+	cat, ok := channelinteractions.Get(pl.Category)
+	if !ok || cat.Response != channelinteractions.ResponseTransient {
+		return fmt.Errorf("interaction response: category %q declares no transient response (request %q)", pl.Category, pl.RequestRef)
+	}
+	o.DeliverResponse(pl.RequestRef, pl.Text)
+	return nil
 }
