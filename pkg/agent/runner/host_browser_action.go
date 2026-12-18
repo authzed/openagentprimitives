@@ -40,7 +40,7 @@ func (h *runnerHost) buildBrowserActionPending(ctx context.Context, reqID string
 		return nil, fmt.Errorf("resolve browser_action approvers: %w", err)
 	}
 	if len(approvers) == 0 {
-		return nil, fmt.Errorf("browser_action approval has no resolvable approvers for %s", approveSet)
+		return nil, fmt.Errorf("browser_action approval has no resolvable approvers for %s: %w", approveSet, pipeline.ErrNoApprovers)
 	}
 
 	// The card expires when the call stops waiting: the ask's own timeout,

@@ -14,6 +14,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
+	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
 )
 
 // askKindsPublishedElsewhere are kinds raised outside the runner's pipeline and
@@ -177,3 +180,17 @@ func moduleRoot(t *testing.T) string {
 }
 
 func osDirFS(dir string) fs.FS { return os.DirFS(dir) }
+
+// TestNoApproversPolicyFor pins which approval kinds end the session when
+// nobody can decide them and which refuse only the one call. Only a browser
+// action refuses; every other kind keeps the fail-closed halt.
+func TestNoApproversPolicyFor(t *testing.T) {
+	for _, kind := range registeredApprovalKinds() {
+		want := pipeline.NoApproversHalt
+		if kind == categories.BrowserAction {
+			want = pipeline.NoApproversDeny
+		}
+		assert.Equal(t, want, noApproversPolicyFor(kind), "approval kind %q", kind)
+	}
+	assert.Equal(t, pipeline.NoApproversHalt, noApproversPolicyFor("not-registered"), "an unknown kind halts")
+}

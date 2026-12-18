@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/channels/notice"
@@ -254,6 +255,23 @@ const (
 	TimeoutHalt                      // fail-closed; end the session
 )
 
+// NoApproversPolicy is what the executor does when an approval cannot be asked
+// at all because nobody may decide it (the host's publish fails with
+// ErrNoApprovers): a headless session, say, whose approve set resolves to no
+// one. NoApproversHalt is the zero value, so an ask that does not choose keeps
+// the fail-closed behaviour every approval kind had before the policy existed.
+type NoApproversPolicy int
+
+const (
+	NoApproversHalt NoApproversPolicy = iota // fail closed; end the session
+	NoApproversDeny                          // refuse this one call; the turn continues
+)
+
+// ErrNoApprovers marks a host publish failure whose cause is that nobody can
+// decide the approval. Hosts wrap it; the executor tests for it with errors.Is
+// to apply ApprovalAsk.OnNoApprovers. Any other publish failure halts.
+var ErrNoApprovers = errors.New("no one can decide this approval")
+
 // ApprovalAsk signals the executor to pause: publish an approval request, await
 // a human decision (bounded by Timeout), then resume (approve) or Deny.
 type ApprovalAsk struct {
@@ -262,6 +280,10 @@ type ApprovalAsk struct {
 	Payload   map[string]any // rendering details for the channel
 	Timeout   time.Duration  // 0 ⇒ Host's default
 	OnTimeout TimeoutPolicy  // default TimeoutDeny; stamped from the lifecycle decisionParams table
+	// OnNoApprovers is what happens when nobody can decide this ask. Default
+	// NoApproversHalt; stamped per ask kind from the runner's approval-kind
+	// table, next to OnTimeout.
+	OnNoApprovers NoApproversPolicy
 
 	// CoalesceKey names the DECISION this ask represents. Concurrent asks
 	// carrying the same key resolve as one: the first publishes and awaits, the

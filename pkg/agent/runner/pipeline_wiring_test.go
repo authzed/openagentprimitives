@@ -287,6 +287,8 @@ func TestBuildPipelineRegistry_BrowserActionReview_WaitsTheApprovalTimeout(t *te
 	require.NotNil(t, found, "browser_action_review must be registered at PreToolCall")
 	assert.Equal(t, 2*time.Minute, found.Timeout)
 	assert.Equal(t, l.resolvedApprovalTimeout(), found.Timeout)
+	assert.Equal(t, pipeline.NoApproversDeny, found.OnNoApprovers,
+		"a browser action nobody can approve is refused, not a reason to end the session")
 }
 
 // untrustedFakeTool is a fakeTool that declares itself an untrusted source, as

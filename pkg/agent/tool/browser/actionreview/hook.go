@@ -61,7 +61,10 @@ type Hook struct {
 	Timeout time.Duration
 	// OnTimeout is stamped on every ask.
 	OnTimeout pipeline.TimeoutPolicy
-	Logger    *slog.Logger
+	// OnNoApprovers is stamped on every ask: what happens when nobody can
+	// approve the action (a headless session).
+	OnNoApprovers pipeline.NoApproversPolicy
+	Logger        *slog.Logger
 }
 
 // Name implements pipeline.Hook.
@@ -114,10 +117,11 @@ func (h *Hook) Eval(ctx context.Context, in pipeline.Input) pipeline.Decision {
 	return pipeline.Decision{
 		Audit: []pipeline.AuditRecord{record(in.Tool.Name, "asked", by, reason, facts)},
 		Approval: &pipeline.ApprovalAsk{
-			Kind:      AskKind,
-			Summary:   "Approve a browser action on " + facts.Host,
-			Timeout:   h.Timeout,
-			OnTimeout: h.OnTimeout,
+			Kind:          AskKind,
+			Summary:       "Approve a browser action on " + facts.Host,
+			Timeout:       h.Timeout,
+			OnTimeout:     h.OnTimeout,
+			OnNoApprovers: h.OnNoApprovers,
 			Payload: map[string]any{
 				"tool":   in.Tool.Name,
 				"facts":  facts,

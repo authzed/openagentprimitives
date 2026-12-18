@@ -490,7 +490,7 @@ func (h *runnerHost) buildToolCallPending(ctx context.Context, reqID string, ask
 		// InteractionRequestPayload.Validate also rejects for AudienceApprovers
 		// scope). Parity with buildToolCallApprovalAsk's raise-time
 		// "no one has standing to approve" guard.
-		return nil, fmt.Errorf("tool_call approval has no resolvable approvers for %s", approverSetDescription(sessionApproveSet, resourceOwnerSets))
+		return nil, fmt.Errorf("tool_call approval has no resolvable approvers for %s: %w", approverSetDescription(sessionApproveSet, resourceOwnerSets), pipeline.ErrNoApprovers)
 	}
 	// An approval the clicking viewer can act on is a TRUST EVENT that must
 	// auto-reveal chrome; one only somebody else can act on must not. Both sides
@@ -701,7 +701,7 @@ func (h *runnerHost) buildPreconditionWaiverPending(ctx context.Context, reqID s
 	if len(approvers) == 0 {
 		// Fail closed rather than publish an undeliverable prompt (Validate rejects
 		// an empty approvers scope too). Parity with the raise half's guard.
-		return nil, fmt.Errorf("precondition_waiver approval has no resolvable approvers for %s", approverSetDescription(sessionApproveSet, resourceOwnerSets))
+		return nil, fmt.Errorf("precondition_waiver approval has no resolvable approvers for %s: %w", approverSetDescription(sessionApproveSet, resourceOwnerSets), pipeline.ErrNoApprovers)
 	}
 
 	// Details: the grant-write inputs the waiver handler reads back
@@ -861,7 +861,7 @@ func (h *runnerHost) buildLeakagePending(ctx context.Context, reqID string, ask 
 		return nil, fmt.Errorf("resolve info_leakage approvers: %w", aerr)
 	}
 	if len(approvers) == 0 {
-		return nil, fmt.Errorf("info_leakage approval has no resolvable data owners for %s", strings.Join(approverSubjects, ", "))
+		return nil, fmt.Errorf("info_leakage approval has no resolvable data owners for %s: %w", strings.Join(approverSubjects, ", "), pipeline.ErrNoApprovers)
 	}
 
 	pl := channelevents.InteractionRequestPayload{
@@ -1008,7 +1008,7 @@ func (h *runnerHost) buildContentInspectionPending(ctx context.Context, reqID st
 		// No reachable approver means the gate cannot be answered — fail closed
 		// rather than publish an undeliverable prompt (Validate rejects an empty
 		// approvers scope too).
-		return nil, fmt.Errorf("content_inspection approval has no resolvable approvers for %s", approveSet)
+		return nil, fmt.Errorf("content_inspection approval has no resolvable approvers for %s: %w", approveSet, pipeline.ErrNoApprovers)
 	}
 
 	// AgentDisplayName intentionally NOT stamped via a rendered Field — that
@@ -1075,7 +1075,7 @@ func (h *runnerHost) buildLoginHumanStepPending(ctx context.Context, reqID strin
 		return nil, fmt.Errorf("resolve login_human_step approvers: %w", aerr)
 	}
 	if len(approvers) == 0 {
-		return nil, fmt.Errorf("login_human_step approval has no resolvable approvers for %s", sessionApproveSet)
+		return nil, fmt.Errorf("login_human_step approval has no resolvable approvers for %s: %w", sessionApproveSet, pipeline.ErrNoApprovers)
 	}
 
 	pl := channelevents.InteractionRequestPayload{
@@ -2219,7 +2219,7 @@ func (h *runnerHost) buildPlanGatePending(
 	if len(approvers) == 0 {
 		// Fail closed rather than publish a prompt nobody can answer — an
 		// unanswerable gate is a hang, and Validate rejects an empty scope anyway.
-		return nil, fmt.Errorf("%s approval has no resolvable approvers for %s", category, approveSet)
+		return nil, fmt.Errorf("%s approval has no resolvable approvers for %s: %w", category, approveSet, pipeline.ErrNoApprovers)
 	}
 
 	// Severity drives the styling, but never by recolouring the confirm button

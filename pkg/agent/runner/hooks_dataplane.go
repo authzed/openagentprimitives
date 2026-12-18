@@ -44,6 +44,7 @@ func init() {
 			return nil
 		}
 		l.BrowserActionReview.OnTimeout = timeoutPolicyFor(categories.BrowserAction)
+		l.BrowserActionReview.OnNoApprovers = noApproversPolicyFor(categories.BrowserAction)
 		// The card expires on the class's approval timeout (loginHumanStepTTL);
 		// the call must stop waiting at the same moment.
 		l.BrowserActionReview.Timeout = l.resolvedApprovalTimeout()

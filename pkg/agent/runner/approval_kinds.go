@@ -28,6 +28,10 @@ type approvalKind interface {
 	// expiredCategory is the interaction category whose card is cleared when
 	// a request of askKind expires unanswered; "" publishes nothing.
 	expiredCategory(askKind string) string
+	// onNoApprovers is what the executor does with an ask of this kind that
+	// nobody can decide (pipeline.ErrNoApprovers at publish): halt the session,
+	// or refuse just the one call.
+	onNoApprovers() pipeline.NoApproversPolicy
 }
 
 var approvalKinds = map[string]approvalKind{}
@@ -42,6 +46,16 @@ func registerApprovalKind(askKind string, k approvalKind) {
 		panic("runner: approval kind registered twice: " + askKind)
 	}
 	approvalKinds[askKind] = k
+}
+
+// noApproversPolicyFor is the pipeline.NoApproversPolicy an ask of askKind
+// carries, from its registered kind. An unregistered kind halts: it would be
+// refused at publish anyway.
+func noApproversPolicyFor(askKind string) pipeline.NoApproversPolicy {
+	if k, ok := approvalKindFor(askKind); ok {
+		return k.onNoApprovers()
+	}
+	return pipeline.NoApproversHalt
 }
 
 // approvalKindFor returns the registered kind, ok=false for any other.
@@ -81,6 +95,10 @@ func (toolCallApproval) build(ctx context.Context, h *runnerHost, reqID string, 
 func (toolCallApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionToolCall
 }
+
+// onNoApprovers: halt, the fail-closed default every kind had before the
+// policy existed.
+func (toolCallApproval) onNoApprovers() pipeline.NoApproversPolicy { return pipeline.NoApproversHalt }
 
 func (toolCallApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
 	toolName := ""
@@ -138,6 +156,12 @@ func (leakageShareApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionLeakageShare
 }
 
+// onNoApprovers: halt, the fail-closed default every kind had before the
+// policy existed.
+func (leakageShareApproval) onNoApprovers() pipeline.NoApproversPolicy {
+	return pipeline.NoApproversHalt
+}
+
 func (leakageShareApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
 	if d.Approved && pa.leakagePayload != nil {
 		if effectErr := h.leakagePostApprove(ctx, pa.leakagePayload); effectErr != nil {
@@ -185,6 +209,12 @@ func (contentInspectionApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionContentInspect
 }
 
+// onNoApprovers: halt, the fail-closed default every kind had before the
+// policy existed.
+func (contentInspectionApproval) onNoApprovers() pipeline.NoApproversPolicy {
+	return pipeline.NoApproversHalt
+}
+
 func (contentInspectionApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
 	// No grant-write effect: the executor uses `approved` to allow or
 	// withhold the flagged tool I/O. Audit is handled by the contentguard
@@ -207,6 +237,10 @@ func (planGateApproval) build(ctx context.Context, h *runnerHost, reqID string, 
 func (planGateApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionToolCall
 }
+
+// onNoApprovers: halt, the fail-closed default every kind had before the
+// policy existed.
+func (planGateApproval) onNoApprovers() pipeline.NoApproversPolicy { return pipeline.NoApproversHalt }
 
 func (planGateApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
 	// No grant write: the plan gate's authority is the folded log, not a
@@ -235,6 +269,12 @@ func (preconditionWaiverApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionToolCall
 }
 
+// onNoApprovers: halt, the fail-closed default every kind had before the
+// policy existed.
+func (preconditionWaiverApproval) onNoApprovers() pipeline.NoApproversPolicy {
+	return pipeline.NoApproversHalt
+}
+
 func (preconditionWaiverApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
 	return false
 }
@@ -255,6 +295,12 @@ func (preferenceSaveApproval) build(ctx context.Context, h *runnerHost, reqID st
 
 func (preferenceSaveApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionToolCall
+}
+
+// onNoApprovers: halt, the fail-closed default every kind had before the
+// policy existed.
+func (preferenceSaveApproval) onNoApprovers() pipeline.NoApproversPolicy {
+	return pipeline.NoApproversHalt
 }
 
 func (preferenceSaveApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
@@ -286,6 +332,12 @@ func (loginHumanStepApproval) build(ctx context.Context, h *runnerHost, reqID st
 
 func (loginHumanStepApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionToolCall
+}
+
+// onNoApprovers: halt, the fail-closed default every kind had before the
+// policy existed.
+func (loginHumanStepApproval) onNoApprovers() pipeline.NoApproversPolicy {
+	return pipeline.NoApproversHalt
 }
 
 func (loginHumanStepApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
@@ -326,6 +378,14 @@ func (browserActionApproval) build(ctx context.Context, h *runnerHost, reqID str
 
 func (browserActionApproval) decisionKind() lifecyclecore.DecisionKind {
 	return lifecyclecore.DecisionToolCall
+}
+
+// onNoApprovers: refuse the one action. A session with nobody who can approve
+// (a headless one) used to halt at its first browser action the review did
+// not clear; the action is now refused and the model is told why, while the
+// session keeps every action the review does clear.
+func (browserActionApproval) onNoApprovers() pipeline.NoApproversPolicy {
+	return pipeline.NoApproversDeny
 }
 
 func (browserActionApproval) afterDecision(ctx context.Context, h *runnerHost, pa *pendingApproval, d approval.Decision, awaitErr error, timedOut bool) bool {
