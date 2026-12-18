@@ -210,6 +210,14 @@ type Bundle struct {
 	// needs nothing here.
 	FakeDeliverySurfaces bool `json:"fakeDeliverySurfaces,omitempty"`
 
+	// FakeFreeTextAnswers makes the `fake` kind declare a free-text answer
+	// surface (SupportsFreeTextAnswer) for this run, so a step that needs the
+	// person to type something back, request_human_step kind="code", is
+	// offered at all. The run's approver supplies the typed text
+	// (AutoApproveCode). Off by default, like FakeDeliverySurfaces, and
+	// restored after the run.
+	FakeFreeTextAnswers bool `json:"fakeFreeTextAnswers,omitempty"`
+
 	// AutoDeny is AutoApprove's negative: categories the watcher REFUSES as they
 	// appear.
 	//

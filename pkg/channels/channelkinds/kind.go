@@ -175,6 +175,19 @@ type Kind interface {
 	// a button nobody rendered.
 	SupportsLiveViewOffer() bool
 
+	// SupportsFreeTextAnswer declares whether a person deciding an interaction
+	// card on this surface can type a free-text answer that returns with the
+	// decision (InteractionDecisionPayload.ResponseText): the sign-in code a
+	// login_human_step card asks for, say. A surface that renders only the
+	// card's buttons answers false.
+	//
+	// It is asked BEFORE a tool offers a step that needs such an answer. A card
+	// on a surface with no text input can only be approved empty, so offering
+	// the step there would park the call until the card expired. Declared, like
+	// SupportsLiveViewOffer, because the runner that asks has no Deps to build a
+	// sender with.
+	SupportsFreeTextAnswer() bool
+
 	// NewMonitoringSender returns the kind's MonitoringSender for
 	// delivering cluster-level framework MonitoringEvents to a
 	// role=monitoring Channel. Return nil to opt out — and say so in

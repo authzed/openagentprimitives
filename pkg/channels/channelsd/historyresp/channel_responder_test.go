@@ -51,8 +51,9 @@ func (kindStub) SubChannelSender(_ string, _ channelkinds.Deps) channelkinds.Sen
 func (kindStub) NewStreamDeltaSink(_ channelkinds.Deps) channelkinds.StreamDeltaSink {
 	return nil
 }
-func (kindStub) SupportsMonitoring() bool    { return false }
-func (kindStub) SupportsLiveViewOffer() bool { return false }
+func (kindStub) SupportsMonitoring() bool     { return false }
+func (kindStub) SupportsLiveViewOffer() bool  { return false }
+func (kindStub) SupportsFreeTextAnswer() bool { return false }
 
 func (kindStub) NewMonitoringSender(_ channelkinds.Deps) channelkinds.MonitoringSender {
 	return nil

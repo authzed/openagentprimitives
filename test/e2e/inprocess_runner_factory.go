@@ -3524,7 +3524,10 @@ func (f *InProcessRunnerFactory) synthBrowserToolbox(sess *spiceboxv1alpha1.Agen
 	if f.BrowserStateStore != nil {
 		store = f.BrowserStateStore(rt)
 	}
-	built, err := browsertoolboxsynth.Synthesize(rt, gateURL, token, acceptsImages, fetch, humanStep, store)
+	// kind="code" exactly as production decides it: from the session's channel
+	// kind. The fake kind declares no free-text surface unless a bundle opts in
+	// (fakeFreeTextAnswers).
+	built, err := browsertoolboxsynth.Synthesize(rt, gateURL, token, acceptsImages, fetch, humanStep, store, browsertoolboxsynth.OfferHumanStepCode(sess))
 	if err != nil {
 		return nil, fmt.Errorf("buildBrowserTools: browser %q: %w", rt.Ref, err)
 	}

@@ -1586,7 +1586,9 @@ func run(cfg *config) error {
 		// disables capture/inject in Synthesize. The operator created the Secret
 		// empty and pinned the runner Role's get;update to exactly it.
 		store := newBrowserStateStore(c, ns, &sess, rt)
-		built, serr := browsertoolboxsynth.Synthesize(rt, gateURL, token, browserAcceptsImages, fetch, humanStep, store)
+		// request_human_step offers kind="code" only where the person who
+		// answers this session's cards can type it back.
+		built, serr := browsertoolboxsynth.Synthesize(rt, gateURL, token, browserAcceptsImages, fetch, humanStep, store, browsertoolboxsynth.OfferHumanStepCode(&sess))
 		if serr != nil {
 			return nil, serr
 		}

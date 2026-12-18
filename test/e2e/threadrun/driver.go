@@ -140,6 +140,12 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	if b.FakeDeliverySurfaces {
 		t.Cleanup(fakekind.EnableDeliverySurfaces())
 	}
+	// A free-text answer surface on the fake kind, for a bundle whose person
+	// types an answer back. BEFORE e2e.Start, because the browser tools offer
+	// request_human_step kind="code" from it when they are built.
+	if b.FakeFreeTextAnswers {
+		t.Cleanup(fakekind.EnableFreeTextAnswers())
+	}
 
 	// The ids the bundle says the run minted, wired to the components that mint
 	// them. t.Errorf rather than t.Fatalf: the minter is called on whichever

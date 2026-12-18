@@ -137,9 +137,10 @@ type browserTool struct {
 	// satisfies it in tests.
 	humanStep HumanStepRequester
 
-	// offerCode admits request_human_step kind="code". False until a channel
-	// can collect a person's typed answer: until then a code card could never
-	// be completed, so the kind is neither in the schema nor accepted.
+	// offerCode admits request_human_step kind="code". True only when the
+	// person answering the session's cards can type the code back
+	// (OfferHumanStepCode); otherwise a code card could never be completed, so
+	// the kind is neither in the schema nor accepted.
 	offerCode bool
 }
 
@@ -504,7 +505,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, c
 		}
 	case humanStepKindCode:
 		if !t.offerCode {
-			return errResult("request_human_step: kind=\"code\" is not available in this session, because nothing here can collect a typed code from a person; use kind=\"confirm\" for a step the person can finish on their own, or omit kind to ask someone to take over")
+			return errResult("request_human_step: kind=\"code\" is not available in this session, because its channel cannot collect a typed code from a person; use kind=\"confirm\" for a step the person can finish on their own, or omit kind to ask someone to take over")
 		}
 		return t.requestHumanStepCode(ctx, prompt, ref, callKey)
 	case "", "captcha":
