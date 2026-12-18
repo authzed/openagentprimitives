@@ -1,16 +1,49 @@
 package slack
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"slices"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/relsync"
 )
 
+// directoryConfig is this kind's spec.config.
+type directoryConfig struct {
+	// Channels, when set, is the whole set of channels (by ID) this source
+	// syncs, instead of every channel the bot token can list. Paging and then
+	// fetching every public channel of a large workspace makes an unrestricted
+	// pass take hours under Slack's rate limits; a source that only needs the
+	// channels an agent works in names them here.
+	Channels []string `json:"channels,omitempty"`
+}
+
+// parseDirectoryConfig reads spec.config strictly. An unreadable config is an
+// error rather than "no config": a misspelled field silently falling back to
+// a whole-workspace sync would undo the very restriction it was written for.
+func parseDirectoryConfig(raw json.RawMessage) (directoryConfig, error) {
+	var cfg directoryConfig
+	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return cfg, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return directoryConfig{}, fmt.Errorf("slack directory config: %w", err)
+	}
+	if slices.Contains(cfg.Channels, "") {
+		return directoryConfig{}, fmt.Errorf("slack directory config: channels contains an empty channel ID")
+	}
+	return cfg, nil
+}
+
 var _ relsync.Configurable = (*SyncKind)(nil)
 
-// ConfigScreens returns no screens: this kind syncs whatever channels and
-// members its bot token reaches (SyncKind's own doc), so there is nothing
-// beyond credential and endpoint to ask. Returning nil rather than a screen
+// ConfigScreens returns no screens: by default this kind syncs whatever
+// channels and members its bot token reaches (SyncKind's own doc), so there is
+// nothing beyond credential and endpoint to ask. The optional channel
+// allowlist (directoryConfig) is set on spec.config directly. Returning nil rather than a screen
 // with no real question is the deliberate "asks nothing" case
 // relsync.Configurable's own doc calls out — not a placeholder left unwired.
 func (k *SyncKind) ConfigScreens(prior relsync.ExistingConfig) []relsync.ConfigScreen {

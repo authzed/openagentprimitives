@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -192,10 +193,28 @@ var directoryClientFactory = func(creds relsync.SourceParams) slackDirectoryClie
 // which are not directory scopes) and excluding already-archived channels:
 // an archived channel simply drops out of enumeration and is reaped by the
 // next complete pass, the same as a deleted one.
+//
+// A source whose config names its channels lists exactly those, as one
+// complete page, with no Slack call at all; a named channel that no longer
+// exists is FetchScope's to notice, as for a listed one.
 func (k *SyncKind) ListScopes(ctx context.Context, creds relsync.SourceParams, after relsync.Cursor) (relsync.ScopePage, error) {
 	token, err := after.ForKind(k.Name())
 	if err != nil {
 		return relsync.ScopePage{}, err
+	}
+	cfg, err := parseDirectoryConfig(creds.Config)
+	if err != nil {
+		return relsync.ScopePage{}, err
+	}
+	if len(cfg.Channels) > 0 {
+		ids := slices.Clone(cfg.Channels)
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
+		scopes := make([]relsync.Scope, 0, len(ids))
+		for _, id := range ids {
+			scopes = append(scopes, relsync.Scope{ID: relsync.ScopeID(id), ResourceType: slackChannelResourceType})
+		}
+		return relsync.ScopePage{Scopes: scopes, Complete: true}, nil
 	}
 
 	cli := directoryClientFactory(creds)

@@ -37,15 +37,20 @@ func TestDesktopBakeImages(t *testing.T) {
 	for _, im := range prod {
 		assert.NotEqual(t, "ap-toolchain-claude", im.Name, "regular desktop bake must not carry toolchains")
 	}
-	// Dev app: AlwaysOnImages + every toolchain, so coder-bot works fully offline.
+	// Dev app: AlwaysOnImages + every toolchain, so coder-bot works fully
+	// offline, + the web search sidecar, whose :dev tag no registry serves.
 	dev := DesktopBakeImages(true)
-	assert.Len(t, dev, len(AlwaysOnImages())+len(Toolchains))
+	assert.Len(t, dev, len(AlwaysOnImages())+len(Toolchains)+1)
 	names := map[string]bool{}
 	for _, im := range dev {
 		names[im.Name] = true
 	}
 	for _, tc := range Toolchains {
 		assert.Truef(t, names[tc.Name], "dev desktop bake must include %q", tc.Name)
+	}
+	assert.True(t, names[Websearchd.Name], "dev desktop bake must include the web search sidecar")
+	for _, im := range prod {
+		assert.NotEqual(t, Websearchd.Name, im.Name, "regular desktop bake leaves the opt-in web search sidecar out")
 	}
 }
 

@@ -1,0 +1,52 @@
+# The web search toolbox: search and fetch, served by the ap-websearchd image.
+# Runs in its own pod (isolation: isolated), so the search key never enters
+# the agent's runner. Both tools are passthrough: a query or a URL has no
+# authorization resource to check, and their results are marked untrusted.
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: SidecarToolbox
+metadata:
+  name: researcher-websearch
+spec:
+  name: websearch
+  version: "1"
+  intent: >-
+    Web search and fetch. search returns titles, URLs and snippets only; fetch
+    reads a single https URL as plain text, capped, with a larger page saved
+    as an artifact and returned as an excerpt.
+  source:
+    image: ap-websearchd:dev
+  sandbox:
+    class: researcher-websearch-sandbox
+  isolation: isolated
+  transport:
+    port: 8080
+    path: /mcp
+    healthcheck:
+      path: /healthz
+      timeoutSeconds: 30
+  upstreamAuth:
+    provider: api-key
+    envVar: WEBSEARCH_API_KEY
+  tools:
+    - name: search
+      intent: "Search the web for results matching a query. Returns titles, URLs, and short snippets only — no page bodies."
+      args:
+        allowedFields: ["query", "limit"]
+      effects:
+        readOnly: true
+      trust:
+        returnMetadata:
+          source: untrustedPublic
+      permission:
+        stateImpact: passthrough
+    - name: fetch
+      intent: "Fetch the text content of a single https URL. HTML is reduced to plain text before it is measured against the size cap; a page over the cap is saved as an artifact and returned as an excerpt plus a handle."
+      args:
+        allowedFields: ["url"]
+      effects:
+        readOnly: true
+      trust:
+        returnMetadata:
+          source: untrustedPublic
+      permission:
+        stateImpact: passthrough

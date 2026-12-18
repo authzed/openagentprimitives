@@ -20,9 +20,12 @@ import (
 // private because answers and output manifests may contain credentials;
 // diagnostic formatting and JSON expose counts only.
 type PreparedRun struct {
-	wizard   channelkinds.Wizard
-	input    channelkinds.WizardInput
-	handoff  *channelkinds.HandoffSpec
+	wizard  channelkinds.Wizard
+	input   channelkinds.WizardInput
+	handoff *channelkinds.HandoffSpec
+	// inputs is every question the kind declared, its handoff's fallbacks
+	// included; SensitiveValues reads their types.
+	inputs   []oap.Question
 	answers  map[string]string
 	state    *tui.State
 	opts     tui.Options
@@ -45,13 +48,26 @@ func (p PreparedRun) MarshalJSON() ([]byte, error) {
 
 // SensitiveValues returns answer values for registration with the install
 // redactor. Callers must not render or serialize them.
+//
+// Every answer is sensitive EXCEPT one to a question the kind declared as
+// non-secret. Registering those too replaced the agent's name, a "false" and
+// the channel name with redaction tags wherever they appeared in the install's
+// output — including the app manifest and the finishing command the operator
+// has to copy. An answer no question declares (one a handoff or Resolve
+// produced, a minted token among them) stays redacted: nothing says it is safe.
 func (p *PreparedRun) SensitiveValues() []string {
 	if p == nil {
 		return nil
 	}
+	public := map[string]bool{}
+	for _, q := range p.inputs {
+		if q.Type != oap.QSecret {
+			public[q.Name] = true
+		}
+	}
 	values := make([]string, 0, len(p.answers))
-	for _, value := range p.answers {
-		if value != "" {
+	for key, value := range p.answers {
+		if value != "" && !public[key] {
 			values = append(values, value)
 		}
 	}
@@ -110,7 +126,7 @@ func PrepareRun(
 		known[key] = value
 	}
 	return &PreparedRun{
-		wizard: w, input: wizIn, handoff: handoff,
+		wizard: w, input: wizIn, handoff: handoff, inputs: allInputs,
 		answers: known, state: answered, opts: opts,
 	}, answered, nil
 }
