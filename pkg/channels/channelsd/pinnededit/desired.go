@@ -50,7 +50,10 @@ func Desired(sess *v1alpha1.AgentSession) (channelkinds.OpeningMessageContent, b
 		case "":
 			// not started yet; leave whatever the projection had
 		default:
-			if badge == "" {
+			// The runner projects in_progress for every triggered session until
+			// it concludes, so in_progress is as open to the gate as no
+			// projection at all — otherwise the gate never fires in production.
+			if badge == "" || badge == v1alpha1.OpeningBadgeInProgress {
 				// An Idle session's runner has YIELDED — nothing is actively in
 				// progress. A registered idle-status gate may force a terminal
 				// badge (e.g. a triggered, humanless session that will never

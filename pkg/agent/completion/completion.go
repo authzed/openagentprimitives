@@ -57,6 +57,18 @@ type Requirement interface {
 	Check(ctx context.Context, in Input) (Finding, error)
 }
 
+// BypassObserver is an optional Requirement extension for a kind whose bypass
+// changes what the session should report about itself. The completion gate
+// calls ObserveBypass on each unmet requirement implementing it, after the
+// bypass was recorded and before the round ends — so a bypass that was refused
+// or could not be recorded is never observed.
+//
+// Like Check, it reaches its own state through the session (State); the
+// registered value stays stateless.
+type BypassObserver interface {
+	ObserveBypass(sess *tool.SessionContext, reason string)
+}
+
 // Input is what a Check reads. It carries the runner-side session handle rather
 // than per-kind wiring so the registry stays the only thing a new kind has to
 // touch: a kind reaches its own observation source through SessionContext

@@ -96,6 +96,13 @@ func recomputePinnedMessage(ctx context.Context, sess *tool.SessionContext, hasO
 	if ts, ok := triggerstatus.TryFrom(sess); ok {
 		if o, done := ts.Concluded(); done {
 			concluded, outcome = true, string(o)
+		} else if reason, declined := ts.Declined(); declined {
+			// The agent finished without answering its trigger and said why
+			// (a bypass of trigger-status-concluded). That is this round's
+			// outcome: "couldn't finish", with the reason in place of whatever
+			// progress body the agent last wrote. A real answer still outranks
+			// it, above.
+			concluded, outcome, body = true, string(spiceboxv1alpha1.OpeningBadgeCouldNotFinish), reason
 		}
 	}
 	if concluded {

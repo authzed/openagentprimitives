@@ -131,7 +131,25 @@ func (g completionGate) check(ctx context.Context, toolName string, bypassReason
 			IsError: true, Trusted: true,
 		}, false
 	}
+	observeBypass(sess, reason, unmet)
 	return tool.Result{}, true
+}
+
+// observeBypass tells each unmet requirement that cares that it was bypassed,
+// resolved through the same registry lookup Evaluate used. The trigger-status
+// requirement uses this to keep the agent's reason as the round's outcome, so
+// the pinned opening message says "couldn't finish" and why instead of reading
+// "in progress" forever.
+func observeBypass(sess *tool.SessionContext, reason string, unmet []completion.Unmet) {
+	for _, u := range unmet {
+		r, ok := completion.Get(u.Key)
+		if !ok {
+			continue // the synthetic check-failed entry, or an unregistered key
+		}
+		if o, ok := r.(completion.BypassObserver); ok {
+			o.ObserveBypass(sess, reason)
+		}
+	}
 }
 
 // refusalMessage renders the unmet set for the model: what is missing, per
