@@ -254,10 +254,40 @@ func (w *recordingRelWriter) WriteRelationships(_ context.Context, rels []authz.
 
 func (w *recordingRelWriter) DeleteRelationships(context.Context, []authz.Relation) error { return nil }
 
+// TestUnattendedBrowserSiteGrants_LiteralHostOnly: a non-exact unattended
+// example.com grants example.com and nothing else. www.example.com, which the
+// site's suffix match lets the browser reach, gets no grant and is asked about.
+func TestUnattendedBrowserSiteGrants_LiteralHostOnly(t *testing.T) {
+	toolboxes := []spiceboxv1alpha1.ResolvedBrowserToolbox{{
+		Name: "browser", Ref: "web",
+		Spec: spiceboxv1alpha1.BrowserToolboxSpec{Access: spiceboxv1alpha1.BrowserAccess{
+			Mode:     "allowlist",
+			Identity: "web-creds",
+			Sites:    []spiceboxv1alpha1.BrowserSite{{Host: "example.com", Unattended: true}},
+		}},
+	}}
+	w := &recordingRelWriter{}
+	require.NoError(t, GrantUnattendedBrowserSites(context.Background(), UnattendedGrantDeps{
+		Mem: memory.NewLocal(inmem.NewBackend()), Writer: w,
+		Session: authz.SessionRef{Namespace: "ns", Name: "s1"}, Class: browserActingClass("multi"),
+		SessionExpiration: time.Hour, Logger: logr.Discard(),
+	}, toolboxes))
+
+	var granted []string
+	for _, r := range w.written {
+		if r.ResourceType == browserschema.WebHostType {
+			granted = append(granted, r.ResourceID)
+		}
+	}
+	assert.Equal(t, []string{"example=2Ecom"}, granted, "the literal host is granted")
+	assert.NotContains(t, granted, "www=2Eexample=2Ecom", "www.example.com is not granted for an unattended example.com")
+}
+
 // TestGrantUnattendedBrowserSites_RecordsOnlyTheSitesItGranted: the web_host
 // slot's precondition holds out one of two unattended sites. Only the other is
-// granted, and only it gets a "granted without a prompt" audit record — a record
-// for the held-out site would name a grant that does not exist.
+// granted and recorded as allowed; the held-out site gets a not-granted record
+// of its own, so the audit shows the declaration was seen and not honored, and
+// never an allowed record for a grant that does not exist.
 func TestGrantUnattendedBrowserSites_RecordsOnlyTheSitesItGranted(t *testing.T) {
 	class := browserActingClass("multi")
 	class.Spec.Authz.Slots[0].Requires = []spiceboxv1alpha1.SlotPrecondition{{CEL: `slot.resourceID.startsWith("app")`}}
@@ -294,11 +324,22 @@ func TestGrantUnattendedBrowserSites_RecordsOnlyTheSitesItGranted(t *testing.T) 
 		Kinds: []string{authzdecision.KindName},
 	})
 	require.NoError(t, err)
-	var recorded []string
+	byOutcome := map[string][]authzdecision.Decision{}
 	for _, e := range res.Entries {
 		var d authzdecision.Decision
 		require.NoError(t, json.Unmarshal(e.Content, &d))
-		recorded = append(recorded, d.ResourceID)
+		byOutcome[d.Outcome] = append(byOutcome[d.Outcome], d)
 	}
-	assert.Equal(t, []string{"app=2Eexample=2Ecom"}, recorded, "only the granted site is recorded as granted")
+	require.Len(t, byOutcome[authzdecision.OutcomeAllowed], 1, "only the granted site is recorded as granted")
+	assert.Equal(t, "app=2Eexample=2Ecom", byOutcome[authzdecision.OutcomeAllowed][0].ResourceID)
+
+	require.Len(t, byOutcome[authzdecision.OutcomeNotGranted], 1, "the held-out site gets a not-granted record")
+	held := byOutcome[authzdecision.OutcomeNotGranted][0]
+	assert.Equal(t, "billing=2Eexample=2Ecom", held.ResourceID)
+	assert.Equal(t, browserschema.WebHostType, held.ResourceType)
+	assert.Equal(t, "act", held.Permission)
+	assert.Equal(t, UnattendedGrantedBy("ns", "web"), held.GrantedBy, "it names the toolbox that declared it")
+	assert.Contains(t, held.Message, "not granted")
+	assert.Contains(t, held.Message, "precondition")
+	assert.Empty(t, byOutcome[authzdecision.OutcomeDenied], "a held-out declaration is not a denial")
 }
