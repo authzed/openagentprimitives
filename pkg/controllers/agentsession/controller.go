@@ -2560,6 +2560,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	resolvedSidecars := make([]spiceboxv1alpha1.ResolvedSidecarToolbox, 0, len(ac.Spec.SidecarToolboxes))
 	anyAwaitingSecret := false
+	// sidecarRetries collects the sidecar setup steps that failed transiently
+	// on a running session this pass. They do not end the pass: the rest of
+	// the reconcile, runner crash detection included, still runs, and the
+	// joined error is returned at the end so controller-runtime backs off.
+	var sidecarRetries []sidecarSetupRetry
 	// sidecarRequeue, when nonzero, is the requeue interval the reconcile ends
 	// with on behalf of a separate-pod sidecar that does NOT hold the runner: one
 	// still awaiting its secret-output (re-triggered so the sidecar pod is
@@ -2771,9 +2776,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				// fail with a DNS or routing error.
 				credSecretName := sidecarSecretName(rt.Ref)
 				if err := r.materializeSidecarSecret(ctx, &sess, &ac, *rt, credSecretName, argsHashKeyBytes); err != nil {
-					return r.sidecarReconcileFailed(ctx, &sess, rt.Ref,
+					retry, res, ferr := r.sidecarStepFailed(ctx, &sess, rt.Ref,
 						fmt.Sprintf("materialize cred secret for sidecar %q", rt.Ref),
 						sidecarMaterializeFailReason(err), err)
+					if retry == nil {
+						return res, ferr
+					}
+					sidecarRetries = append(sidecarRetries, *retry)
+					keepObservedSidecarState(rt, sess.Status.ResolvedSidecarToolboxes)
+					continue
 				}
 				// This sidecar gets the workshop identity ONLY when isWorkshopSidecar
 				// (computed above, and shared with the NetworkPolicy call) — every
@@ -2784,9 +2795,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				}
 				podState, podErr := r.reconcileSidecarPod(ctx, &sess, *rt, soSecretName, credSecretName, priorSidecarHash[rt.Ref], sidecarIdentity, wsNamespace)
 				if podErr != nil {
-					return r.sidecarReconcileFailed(ctx, &sess, rt.Ref,
+					retry, res, ferr := r.sidecarStepFailed(ctx, &sess, rt.Ref,
 						fmt.Sprintf("reconcile sidecar pod for %q", rt.Ref),
 						spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed, podErr)
+					if retry == nil {
+						return res, ferr
+					}
+					sidecarRetries = append(sidecarRetries, *retry)
+					keepObservedSidecarState(rt, sess.Status.ResolvedSidecarToolboxes)
+					continue
 				}
 				podIP, replacing := podState.PodIP, podState.Replacing
 				// Record or clear the terminal-failure observation BEFORE the
@@ -2847,9 +2864,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			// In-pod sidecar: materialize the per-session cred Secret.
 			if err := r.materializeSidecarSecret(ctx, &sess, &ac, *rt, sidecarSecretName(rt.Ref), argsHashKeyBytes); err != nil {
-				return r.sidecarReconcileFailed(ctx, &sess, rt.Ref,
+				retry, res, ferr := r.sidecarStepFailed(ctx, &sess, rt.Ref,
 					fmt.Sprintf("materialize cred secret for sidecar %q", rt.Ref),
 					sidecarMaterializeFailReason(err), err)
+				if retry == nil {
+					return res, ferr
+				}
+				sidecarRetries = append(sidecarRetries, *retry)
 			}
 		}
 
@@ -2880,6 +2901,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			sess.Status.ObservedPins = spiceboxv1alpha1.UpsertObservedPin(sess.Status.ObservedPins, op.Name, pin)
 		}
+	}
+
+	// Surface (or clear) the sidecar setup steps being retried. Outside the
+	// sidecar block, so a class that drops its last sidecar still clears a
+	// stale True.
+	if err := r.recordSidecarSetupRetries(ctx, &sess, sidecarRetries); err != nil {
+		return ctrl.Result{}, err
+	}
+	// endPass wraps the returns below that would otherwise end the pass without
+	// an error: while a sidecar setup step is being retried they return its
+	// error instead, so controller-runtime backs off and asks again — even for a
+	// session parked Idle, which nothing else would requeue.
+	endPass := func(res ctrl.Result, err error) (ctrl.Result, error) {
+		if err != nil || len(sidecarRetries) == 0 || isTerminalPhase(sess.Status.Phase) {
+			return res, err
+		}
+		return ctrl.Result{}, sidecarRetryError(sidecarRetries)
 	}
 
 	// Reap separate-pod sidecar pods owned by this session whose toolbox ref has
@@ -3283,7 +3321,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		if done {
 			sess.Status.ObservedGeneration = sess.Generation
-			return result, r.applyStatus(ctx, &sess)
+			return endPass(result, r.applyStatus(ctx, &sess))
 		}
 	}
 
@@ -3293,7 +3331,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// parked".
 	if isTerminalForPodLifecycle(sess.Status.Phase) {
 		sess.Status.ObservedGeneration = sess.Generation
-		return ctrl.Result{}, r.applyStatus(ctx, &sess)
+		return endPass(ctrl.Result{}, r.applyStatus(ctx, &sess))
 	}
 
 	// Start is idempotent, returning nil on AlreadyExists; the in-process factory
@@ -3328,7 +3366,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		r.setFalseCondition(&sess, spiceboxv1alpha1.AgentSessionConditionRunnerReady,
 			spiceboxv1alpha1.ReasonRunnerCreating, "runner spawned")
-		return ctrl.Result{}, r.applyStatus(ctx, &sess)
+		return endPass(ctrl.Result{}, r.applyStatus(ctx, &sess))
 	case err != nil:
 		return ctrl.Result{}, err
 	}
@@ -3402,7 +3440,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// condition and falls through, letting derivePhase below pick the real
 	// steady-state phase.
 	if res, proceed, err := r.reconcileCredentialUpdatePark(ctx, &sess); err != nil || !proceed {
-		return res, err
+		return endPass(res, err)
 	}
 
 	// Derive the canonical phase from the folded lifecycle log, once, at the end
@@ -3459,11 +3497,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	sess.Status.ObservedGeneration = sess.Generation
+	// A sidecar setup step retried this pass ends the pass with its error
+	// (endPass), so controller-runtime retries it with backoff; the rest of the
+	// pass, crash detection included, has already run.
 	// RequeueAfter is nonzero only while a secret-gated sidecar awaits its secret,
 	// so the sidecar pod is created as soon as the runner produces it, or while a
 	// sidecar sits terminally failed. Neither holds the runner — the sidecar step
 	// does not return early for them — so this only schedules the next look.
-	return ctrl.Result{RequeueAfter: sidecarRequeue}, r.applyStatus(ctx, &sess)
+	return endPass(ctrl.Result{RequeueAfter: sidecarRequeue}, r.applyStatus(ctx, &sess))
 }
 
 func (r *Reconciler) finalize(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {
