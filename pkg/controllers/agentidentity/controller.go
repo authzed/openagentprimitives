@@ -73,6 +73,12 @@ import (
 // `kubectl create secret` is the case being optimized for.
 const secretArrivalRequeue = 30 * time.Second
 
+// directCredentialUnusableRequeue is how soon an identity whose directcred
+// backend could not build a client from its token is verified again. The
+// failure may be a network blip that clears by itself, and nothing else would
+// trigger a reconcile for it.
+const directCredentialUnusableRequeue = time.Minute
+
 // PlatformLinker is the reconciler's narrow view of SpiceDB: the single write
 // that links an AgentIdentity to the singleton platform object. Satisfied by
 // *spicedb.Client.
@@ -289,6 +295,16 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, a *spiceboxv1alpha1.Ag
 				// early return never reaches), so an existing pin is PRESERVED
 				// rather than erased when a rotated token stops verifying.
 				return r.setInvalid(ctx, a, prior, spiceboxv1alpha1.ReasonAgentIdentityDirectCredentialInvalid, fmt.Sprintf("credentials[%s]: %v", c.Name, err))
+			case errors.Is(err, directcred.ErrCredentialUnusable):
+				// The backend could not build a client from the token: revoked,
+				// malformed, or unreachable, and it cannot say which. Valid=False
+				// so no session lists or fills with it, plus a timed re-check so
+				// a blip clears without an edit. Checked before the transient
+				// default, which the same error also matches. The prior pin is
+				// left in place (step 4 is not reached), as for a verdict.
+				return r.setInvalidAndRetry(ctx, a, prior, spiceboxv1alpha1.ReasonAgentIdentityDirectCredentialUnusable,
+					fmt.Sprintf("credentials[%s]: the %s backend could not use this credential's token (revoked, malformed, or unreachable); retrying: %v",
+						c.Name, c.DirectCredentials.Source, err), directCredentialUnusableRequeue)
 			default:
 				// Transient: an API error, or a directcred backend that did not
 				// answer (directcred.ErrBackendUnavailable, including a Verify

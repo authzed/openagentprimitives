@@ -293,8 +293,9 @@ func TestVerifyBackendUnavailableIsMarked(t *testing.T) {
 		src             *Source
 		data            map[string][]byte
 		wantUnavailable bool
+		wantUnusable    bool
 	}{
-		{name: "client construction fails: marked unavailable", src: sourceWithClientErr(errors.New("dial tcp: i/o timeout")), data: tokenData(), wantUnavailable: true},
+		{name: "client construction fails: marked unavailable and unusable", src: sourceWithClientErr(errors.New("dial tcp: i/o timeout")), data: tokenData(), wantUnavailable: true, wantUnusable: true},
 		{name: "listing vaults fails: marked unavailable", src: sourceWith(&fakeClient{listVaultsErr: errors.New("rate limited")}), data: tokenData(), wantUnavailable: true},
 		{name: "two vaults visible: a verdict, not marked", src: sourceWith(&fakeClient{vaults: []vault{{ID: "a", Title: "A"}, {ID: "b", Title: "B"}}}), data: tokenData()},
 		{name: "vault name mismatch: a verdict, not marked", src: sourceWith(&fakeClient{vaults: []vault{{ID: "a", Title: "A"}}}), data: tokenData()},
@@ -305,6 +306,8 @@ func TestVerifyBackendUnavailableIsMarked(t *testing.T) {
 			_, err := tc.src.Verify(context.Background(), directcred.Config{SecretData: tc.data, Vault: "Prod"})
 			require.Error(t, err)
 			assert.Equal(t, tc.wantUnavailable, errors.Is(err, directcred.ErrBackendUnavailable))
+			assert.Equal(t, tc.wantUnusable, errors.Is(err, directcred.ErrCredentialUnusable),
+				"only a client that could not be built from the token marks the credential unusable")
 		})
 	}
 }

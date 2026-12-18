@@ -501,3 +501,57 @@ func TestDirectCredential_BackendUnavailableRequeues(t *testing.T) {
 		})
 	}
 }
+
+// TestDirectCredential_UnusableTokenInvalidatesAndRetries: when the backend
+// cannot build a client from the token (revoked, malformed, or unreachable,
+// and it cannot say which), the identity goes Valid=False with
+// DirectCredentialUnusable, so no session lists or fills with it, and the
+// reconcile asks to run again on a timer rather than waiting for an edit. The
+// prior pin is kept, and a later successful verify restores Valid=True.
+func TestDirectCredential_UnusableTokenInvalidatesAndRetries(t *testing.T) {
+	env := testenv.Shared(t)
+	r, ctx := directCredReconciler(env)
+	key := types.NamespacedName{Namespace: "default", Name: "id-unusable"}
+
+	configureFake(t, func(directcred.Config) (directcred.Pin, error) {
+		return directcred.Pin{VaultID: "vault-abc", VaultName: "demo-vault"}, nil
+	})
+	require.NoError(t, env.Client.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "op-token-unusable", Namespace: "default"},
+		Data:       map[string][]byte{"token": []byte("ops-token-v1")},
+	}))
+	require.NoError(t, env.Client.Create(ctx, directCredAI("id-unusable", "op-token-unusable", "demo-vault")))
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err, "first reconcile")
+	require.Equal(t, metav1.ConditionTrue, validCond(t, env, "id-unusable").Status)
+
+	// Rotate to a token the backend cannot build a client from.
+	configureFake(t, func(directcred.Config) (directcred.Pin, error) {
+		return directcred.Pin{}, fmt.Errorf("onepassword: creating client: invalid token: %w: %w",
+			directcred.ErrCredentialUnusable, directcred.ErrBackendUnavailable)
+	})
+	var sec corev1.Secret
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "op-token-unusable"}, &sec))
+	sec.Data["token"] = []byte("ops-token-revoked")
+	require.NoError(t, env.Client.Update(ctx, &sec))
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err, "the verdict is recorded, not returned")
+	assert.Positive(t, res.RequeueAfter, "the identity is re-verified on a timer")
+	cond := validCond(t, env, "id-unusable")
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status, "an unusable token makes the identity invalid")
+	assert.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityDirectCredentialUnusable, cond.Reason)
+	assert.Contains(t, cond.Message, "could not use this credential's token")
+	assert.NotContains(t, cond.Message, "ops-token-revoked", "the token never reaches the condition")
+	assert.Equal(t, fp("ops-token-v1"), pinFP(t, env, "id-unusable"), "the prior pin is kept")
+
+	// The backend answers again: the retry restores Valid=True.
+	configureFake(t, func(directcred.Config) (directcred.Pin, error) {
+		return directcred.Pin{VaultID: "vault-abc", VaultName: "demo-vault"}, nil
+	})
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	assert.Equal(t, metav1.ConditionTrue, validCond(t, env, "id-unusable").Status)
+	assert.Equal(t, fp("ops-token-revoked"), pinFP(t, env, "id-unusable"), "the pin moves to the token that now verifies")
+}

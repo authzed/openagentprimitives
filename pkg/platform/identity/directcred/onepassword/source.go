@@ -156,9 +156,10 @@ func (s *Source) Verify(ctx context.Context, cfg directcred.Config) (directcred.
 	if err != nil {
 		if token != "" {
 			// The token was present, so the failure was building the client,
-			// which authenticates against the backend: the SDK error cannot be
-			// told apart from a network failure, so it is not a verdict.
-			err = unavailable(err)
+			// which authenticates against the backend: a revoked or malformed
+			// token and a network failure look the same here. Marked both
+			// unavailable (retry) and unusable (do not use it meanwhile).
+			err = unusable(err)
 		}
 		return directcred.Pin{}, err
 	}
@@ -402,6 +403,18 @@ func (e unavailableErr) Error() string   { return e.err.Error() }
 func (e unavailableErr) Unwrap() []error { return []error{directcred.ErrBackendUnavailable, e.err} }
 
 func unavailable(err error) error { return unavailableErr{err: err} }
+
+// unusableErr marks err as both directcred.ErrBackendUnavailable and
+// directcred.ErrCredentialUnusable, keeping its text byte-identical for the
+// same reason unavailableErr does.
+type unusableErr struct{ err error }
+
+func (e unusableErr) Error() string { return e.err.Error() }
+func (e unusableErr) Unwrap() []error {
+	return []error{directcred.ErrCredentialUnusable, directcred.ErrBackendUnavailable, e.err}
+}
+
+func unusable(err error) error { return unusableErr{err: err} }
 
 // wrapErr adds operation context to an error without introducing the token.
 func wrapErr(op string, err error) error {

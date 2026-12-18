@@ -188,6 +188,15 @@ const (
 	// carries the verify error (which names vaults/counts, never the token).
 	ReasonAgentIdentityDirectCredentialInvalid = "DirectCredentialInvalid"
 
+	// ReasonAgentIdentityDirectCredentialUnusable: the directcred backend
+	// could not build a client from a type=directCredentials credential's
+	// token. The token is revoked or malformed, or the backend could not be
+	// reached to say which, and the backend's error cannot tell those apart.
+	// Valid=False so nothing lists or fills with a token that may be dead, and
+	// the identity is re-verified on a timer rather than waiting for an edit,
+	// so a network blip clears by itself.
+	ReasonAgentIdentityDirectCredentialUnusable = "DirectCredentialUnusable"
+
 	// PlatformLinked reasons. ReasonPlatformLinkFailed is TRANSIENT (SpiceDB
 	// unreachable, schema not composed yet) and keeps being retried. The two
 	// Unrepresentable* reasons are PERMANENT: a Kubernetes name may contain

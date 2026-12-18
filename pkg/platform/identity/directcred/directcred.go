@@ -40,6 +40,15 @@ import (
 // configuration changes. Test with errors.Is.
 var ErrBackendUnavailable = errors.New("directcred: backend unavailable")
 
+// ErrCredentialUnusable marks a Source error where the backend could not
+// build a client from the credential at all: the token is revoked or
+// malformed, or the backend could not be reached, and the backend's error
+// does not say which. It is carried alongside ErrBackendUnavailable (a caller
+// that only retries still retries), and a caller that records a verdict
+// reports the credential as unusable while it keeps retrying. Test with
+// errors.Is.
+var ErrCredentialUnusable = errors.New("directcred: credential unusable")
+
 // Kind strings a Source registers under. Every later task (the two
 // backends, the AgentIdentity/AgentSession controllers, the setup flow)
 // matches against these constants rather than a literal string.
