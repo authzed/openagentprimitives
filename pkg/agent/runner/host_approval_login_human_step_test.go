@@ -110,7 +110,7 @@ func TestBuildLoginHumanStepPending_CodeAsk_SetsResponseInput(t *testing.T) {
 	codeAsk := pipeline.ApprovalAsk{
 		Kind:    "login_human_step",
 		Summary: "enter the emailed code",
-		Payload: map[string]any{"prompt": "enter the emailed code", "wants_code": true},
+		Payload: map[string]any{"prompt": "enter the emailed code", "wants_code": true, "page_host": "app.example.com"},
 	}
 	reqID, err := h.PublishApproval(context.Background(), codeAsk)
 	require.NoError(t, err)
@@ -123,6 +123,10 @@ func TestBuildLoginHumanStepPending_CodeAsk_SetsResponseInput(t *testing.T) {
 	require.NotNil(t, pl.ResponseInput, "a kind:code ask must carry a free-text ResponseInput")
 	assert.NotEmpty(t, pl.ResponseInput.Placeholder)
 	assert.True(t, pl.ResponseInput.Required)
+	assert.Contains(t, pl.Fields, channelevents.InteractionField{Label: "Code goes to", Value: "app.example.com"},
+		"the card names the site the code will be typed into")
+	require.NotNil(t, pl.Excerpt)
+	assert.NotContains(t, pl.Excerpt.Content, "app.example.com", "the host is a trusted field, not part of the model's prompt")
 	assert.NoError(t, pl.Validate())
 }
 

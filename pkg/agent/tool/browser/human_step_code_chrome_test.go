@@ -73,6 +73,8 @@ func TestRequestHumanStepCode_RoundTripNoLeak(t *testing.T) {
 	require.False(t, res.IsError, "the code round-trip must succeed: %s", res.Content)
 
 	assert.Equal(t, 1, hs.codeCalls, "the code card must have blocked through the requester once")
+	require.NotEmpty(t, hs.codeHost, "the code card must name the site the code goes to")
+	assert.Contains(t, siteBase, hs.codeHost, "the named site is the page's own host")
 	assert.Equal(t, 0, hs.confirmCalls, "the code path must not use the confirm path")
 
 	// 1) The tool RESULT is a status only — never the code.

@@ -520,6 +520,25 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, c
 	}
 }
 
+// liveHost reads the canonical host of the page the browser is on. A tool with
+// no session (a unit test) has no page and answers "".
+func (t *browserTool) liveHost(ctx context.Context) (string, error) {
+	if t.sess == nil {
+		return "", nil
+	}
+	var host string
+	if err := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+		host = hostInLock(c)
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	if host == "" {
+		return "", fmt.Errorf("the page is not on a site")
+	}
+	return host, nil
+}
+
 // requestHumanStepCode drives the kind:code handoff: block for the person's typed
 // code, then type it into the element `ref` names. ref is REQUIRED (the code has to
 // go somewhere), checked before blocking a human. The result is a STATUS only; the
@@ -529,7 +548,14 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref, cal
 	if ref == "" {
 		return errResult("request_human_step: kind=\"code\" requires a ref naming the input to type the code into — read the page first and pass the code field's ref")
 	}
-	outcome, err := t.humanStep.RequestCode(ctx, prompt, t.ScreenshotCapturer())
+	// The card names the site the page is on, so the person sees where their
+	// code will be typed before they give it. That is the host the call was
+	// authorized for, and typeHumanCode refuses to type anywhere else.
+	host, err := t.liveHost(ctx)
+	if err != nil {
+		return errResult("request_human_step: could not tell which site the page is on, so no code was asked for: %v", err)
+	}
+	outcome, err := t.humanStep.RequestCode(ctx, prompt, host, t.ScreenshotCapturer())
 	if err != nil {
 		return errResult("request_human_step failed: %v", err)
 	}

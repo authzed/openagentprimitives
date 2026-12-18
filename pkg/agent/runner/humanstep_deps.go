@@ -144,7 +144,7 @@ type humanStepCodeHost interface {
 // expects a free-text answer back), block for the decision ON THE SAME HOST, then
 // read the human's typed code off that host. Writes nothing; the caller types the
 // code into the page. A timeout is fail-closed (TimedOut, no code).
-func (s *humanStepRequester) RequestCode(ctx context.Context, prompt string, capturer browsertool.BrowserScreenshotCapturer) (browsertool.HumanStepCodeOutcome, error) {
+func (s *humanStepRequester) RequestCode(ctx context.Context, prompt, pageHost string, capturer browsertool.BrowserScreenshotCapturer) (browsertool.HumanStepCodeOutcome, error) {
 	if s.binder == nil {
 		return browsertool.HumanStepCodeOutcome{}, fmt.Errorf("human step unavailable (session not ready)")
 	}
@@ -161,7 +161,8 @@ func (s *humanStepRequester) RequestCode(ctx context.Context, prompt string, cap
 		// ask is otherwise identical): buildLoginHumanStepPending reads it to set
 		// the payload's ResponseInput, so a surface renders a free-text box and
 		// carries the typed code back as the decision's ResponseText.
-		Payload: map[string]any{"prompt": prompt, "wants_code": true},
+		// page_host is the site the code will be typed into, shown on the card.
+		Payload: map[string]any{"prompt": prompt, "wants_code": true, "page_host": pageHost},
 	})
 	if err != nil {
 		return browsertool.HumanStepCodeOutcome{}, err

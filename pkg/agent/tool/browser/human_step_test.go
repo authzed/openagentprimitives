@@ -25,6 +25,7 @@ type fakeHumanStep struct {
 	codePrompt  string
 	codeOutcome HumanStepCodeOutcome
 	codeErr     error
+	codeHost    string
 
 	captchaCalls  int
 	captchaPrompt string
@@ -37,7 +38,8 @@ func (f *fakeHumanStep) Confirm(_ context.Context, prompt string, _ BrowserScree
 	return f.outcome, f.confirmErr
 }
 
-func (f *fakeHumanStep) RequestCode(_ context.Context, prompt string, _ BrowserScreenshotCapturer) (HumanStepCodeOutcome, error) {
+func (f *fakeHumanStep) RequestCode(_ context.Context, prompt, host string, _ BrowserScreenshotCapturer) (HumanStepCodeOutcome, error) {
+	f.codeHost = host
 	f.codeCalls++
 	f.codePrompt = prompt
 	return f.codeOutcome, f.codeErr

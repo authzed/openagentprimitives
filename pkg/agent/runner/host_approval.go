@@ -1098,6 +1098,12 @@ func (h *runnerHost) buildLoginHumanStepPending(ctx context.Context, reqID strin
 			Placeholder: "Enter the code",
 			Required:    true,
 		}
+		// The site the code will be typed into, read by the runner from the
+		// live page (not model-authored), so it is a trusted field. The person
+		// checks it before giving a code meant for one site to another.
+		if host := extractString(ask.Payload, "page_host"); host != "" {
+			pl.Fields = append(pl.Fields, channelevents.InteractionField{Label: "Code goes to", Value: host})
+		}
 	}
 	// Best-effort redacted screenshot — see buildPlanGatePending's identical
 	// gate; request_human_step is itself a browser tool (D-R3), so the same
