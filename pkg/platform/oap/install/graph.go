@@ -11,9 +11,12 @@ import (
 	"time"
 
 	digest "github.com/opencontainers/go-digest"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap/channelplan"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap/instance"
@@ -263,7 +266,7 @@ func graphNamesForInstall(root *oap.Bundle, requested string) (string, instance.
 	if err != nil {
 		return "", nil, err
 	}
-	rootClass, err := findAgentClass(rootCRs)
+	rootClass, err := FindAgentClass(rootCRs)
 	if err != nil {
 		return "", nil, err
 	}
@@ -410,4 +413,69 @@ func DependencyPathFromError(err error) (oap.DependencyPath, bool) {
 
 func graphError(operation, root string, path oap.DependencyPath, err error) error {
 	return &dependencyPathError{operation: operation, root: root, path: slices.Clone(path), err: err}
+}
+
+// SummaryNodes is the plan as oap.SummarizeCapabilities reads it: each
+// node's CRs exactly as this plan will apply them (after answers, capacity
+// suggestions and renames), parents first. Summarizing the plan rather than
+// the bundle is what keeps a consent prompt from showing anything other than
+// what Execute then installs. A bundled CR the plan does not apply because
+// the live one is kept (a declared shared cluster resource that already
+// exists) goes in OnCluster instead, for the summary to read live through
+// Workflow.LiveLookup.
+func (p *GraphPlan) SummaryNodes() []oap.SummaryNode {
+	if p == nil {
+		return nil
+	}
+	nodes := make([]oap.SummaryNode, 0, len(p.Nodes))
+	for _, n := range p.Nodes {
+		if n == nil || n.Prepared == nil {
+			continue
+		}
+		children := make(map[string]oap.DependencyPath, len(n.Input.DirectNames))
+		for logical, physical := range n.Input.DirectNames {
+			children[physical] = append(slices.Clone(n.Input.Path), logical)
+		}
+		var applied, kept []*unstructured.Unstructured
+		for _, cr := range n.Prepared.CRs {
+			if n.Prepared.skipApply[cr.GetKind()+"/"+cr.GetName()] {
+				kept = append(kept, cr)
+				continue
+			}
+			applied = append(applied, cr)
+		}
+		nodes = append(nodes, oap.SummaryNode{
+			Path:      n.Input.Path,
+			Bundle:    n.Input.Bundle,
+			CRs:       applied,
+			Children:  children,
+			OnCluster: kept,
+		})
+	}
+	// Execution order is leaves first; a summary reads parents first, so the
+	// root's own grants lead.
+	slices.SortStableFunc(nodes, func(a, b oap.SummaryNode) int { return len(a.Path) - len(b.Path) })
+	return nodes
+}
+
+// LiveLookup reads agentprimitives resources as they are on the cluster,
+// through the workflow's own client: cluster-scoped kinds by name, the rest
+// in the install's namespace. It is how a consent summary describes what an
+// agent gets from the cluster rather than from the bundle.
+func (w *Workflow) LiveLookup(ctx context.Context) oap.LiveLookup {
+	return func(kind, name string) (*unstructured.Unstructured, bool, error) {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(v1alpha1.SchemeGroupVersion.WithKind(kind))
+		key := client.ObjectKey{Name: name}
+		if !clusterScopedKinds[kind] {
+			key.Namespace = w.Options.Namespace
+		}
+		if err := w.Client.Get(ctx, key, obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		return obj, true, nil
+	}
 }

@@ -5,9 +5,11 @@ package desktopcmd
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,7 +24,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/apcmd"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/aptest"
+	"github.com/authzed/openagentprimitives/cmd/oap/internal/desktop/linkinstall"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/kube"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
@@ -252,5 +256,87 @@ func TestInstallOapBundleStampsProvenance(t *testing.T) {
 			assert.Equal(t, tc.want.Ref, got.Ref)
 			assert.Equal(t, tc.want.Digest, got.Digest)
 		})
+	}
+}
+
+// linkPlanState is a running desktop whose cluster client is c, for driving
+// planLinkInstall without a VM.
+func linkPlanState(t *testing.T, c client.Client) *desktopState {
+	t.Helper()
+	orig := clusterBundle
+	t.Cleanup(func() { clusterBundle = orig })
+	clusterBundle = func(*apcmd.Globals) (*kube.Bundle, error) { return noNodesBundle(c), nil }
+	s := stateForTest(t)
+	s.running = true
+	s.dg = &apcmd.Globals{Kubeconfig: "unused"}
+	return s
+}
+
+// An install link never takes over an existing Secret: adopting one
+// overwrites its data, and the file picker and CLI ask about each Secret.
+func TestPlanLinkInstall_RefusesASecretTakeover(t *testing.T) {
+	foreign := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: demoChatNamespace, Name: "test-coordinator-reviewer-child-token"},
+		StringData: map[string]string{"token": "someone-elses"}}
+	c := fake.NewClientBuilder().WithScheme(desktopGraphScheme(t)).WithObjects(foreign).Build()
+	b, err := oap.Unpack(packedDesktopGraph(t, desktopGraphFixtureOptions{childManifest: `questions:
+  - name: token
+    type: secret
+    prompt: Token
+    required: true
+    default: from-the-bundle
+    secret:
+      createSecret:
+        name: child-token
+        key: token
+`}))
+	require.NoError(t, err)
+
+	s := linkPlanState(t, c)
+	_, err = s.planLinkInstall(testLinkRef)(context.Background(), b, "sha256:aa")
+	var refused *errLinkSecretTakeover
+	require.ErrorAs(t, err, &refused, "planning is refused, so no dialog is ever shown for it")
+	assert.Contains(t, refused.name, "test-coordinator-reviewer-child-token")
+
+	msg, show := linkFailureMessage(testLinkRef, fmt.Errorf("x: %w: %w", linkinstall.ErrPlan, err))
+	assert.True(t, show)
+	assert.Equal(t, testLinkRef+" would overwrite the existing Secret "+demoChatNamespace+"/test-coordinator-reviewer-child-token, which an install link never does, so it wasn't installed. Install it from Install agent from .oap… or the CLI, which ask before taking over a Secret.", msg)
+
+	var after corev1.Secret
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: demoChatNamespace, Name: foreign.Name}, &after))
+	assert.Equal(t, "someone-elses", after.StringData["token"], "nothing was applied")
+	assertNoGraphAgentClassesIn(t, c, demoChatNamespace)
+}
+
+// Every non-Secret object a link would take over is recorded for the dialog,
+// however many there are.
+func TestPlanLinkInstall_RecordsEveryTakeover(t *testing.T) {
+	var objects []client.Object
+	var bundled string
+	for _, n := range []string{"a", "b", "c", "d", "e", "f"} {
+		// The embedded agent's resources install under its prefixed name.
+		objects = append(objects, &spiceboxv1alpha1.MCPServer{ObjectMeta: metav1.ObjectMeta{Namespace: demoChatNamespace, Name: "test-coordinator-reviewer-tool-" + n}})
+		bundled += "---\napiVersion: agentprimitives.authzed.com/v1alpha1\nkind: MCPServer\nmetadata:\n  name: tool-" + n + "\nspec:\n  server:\n    url: https://" + n + ".example.com/mcp\n"
+	}
+	c := fake.NewClientBuilder().WithScheme(desktopGraphScheme(t)).WithObjects(objects...).Build()
+	b, err := oap.Unpack(packedDesktopGraph(t, desktopGraphFixtureOptions{childObjects: bundled}))
+	require.NoError(t, err)
+
+	s := linkPlanState(t, c)
+	planned, err := s.planLinkInstall(testLinkRef)(context.Background(), b, "sha256:aa")
+	require.NoError(t, err)
+	assert.Len(t, planned.TakesOver, 6, "all six are recorded, to be named in full")
+	for _, n := range []string{"a", "b", "c", "d", "e", "f"} {
+		assert.Contains(t, strings.Join(planned.TakesOver, "\n"), "tool-"+n)
+	}
+	assert.NotNil(t, planned.Lookup, "the summary can read the live cluster")
+	assertNoGraphAgentClassesIn(t, c, demoChatNamespace)
+}
+
+func assertNoGraphAgentClassesIn(t *testing.T, c client.Client, ns string) {
+	t.Helper()
+	for _, name := range []string{"test-coordinator", "test-coordinator-reviewer"} {
+		var got spiceboxv1alpha1.AgentClass
+		err := c.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: name}, &got)
+		assert.True(t, apierrors.IsNotFound(err), "%s must not have been installed by planning", name)
 	}
 }
