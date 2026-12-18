@@ -430,7 +430,7 @@ func buildIdentityWithDirectCred(identity, cred, source, secretName, vault strin
 				Name: cred, Type: "directCredentials",
 				DirectCredentials: &spiceboxv1alpha1.DirectCredentialsSource{
 					Source:    source,
-					SecretRef: spiceboxv1alpha1.SecretKeyRef{Name: secretName},
+					SecretRef: spiceboxv1alpha1.DirectCredentialSecretRef{Name: secretName},
 					Vault:     vault,
 				},
 			}},
