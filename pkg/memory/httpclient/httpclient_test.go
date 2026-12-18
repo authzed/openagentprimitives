@@ -135,6 +135,25 @@ func TestClientMethods(t *testing.T) {
 		assert.Empty(t, got.Entries)
 	})
 
+	t.Run("Query with a projection POSTs to _query: the keyed route cannot carry one", func(t *testing.T) {
+		q := memory.Query{
+			Scope:           memory.Scope{Kind: "session", ID: "ns/n"},
+			Kinds:           []string{"turn"},
+			OmitContentKeys: []string{"text"},
+		}
+		cap := run(t, func(_ *captured, w http.ResponseWriter, _ *http.Request) {
+			require.NoError(t, json.NewEncoder(w).Encode(memory.QueryResult{}))
+		}, func(c *Client) error {
+			_, err := c.Query(ctx, q)
+			return err
+		})
+		assert.Equal(t, http.MethodPost, cap.method)
+		assert.Equal(t, "/memory/_query/ns/n", cap.path)
+		var sent memory.Query
+		require.NoError(t, json.Unmarshal(cap.body, &sent))
+		assert.Equal(t, []string{"text"}, sent.OmitContentKeys)
+	})
+
 	t.Run("SendSignal: POST /memory/_signal/<ns>/<n> with Signal body", func(t *testing.T) {
 		sig := memory.Signal{
 			Kind:  "session/closed",

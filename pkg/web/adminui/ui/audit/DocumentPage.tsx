@@ -1,6 +1,6 @@
 import * as React from "react";
 import {
-  Alert, AlertDescription, Badge, Markdown,
+  Alert, AlertDescription, Badge, Button, Markdown,
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@ap/design";
 import { DetailPage, type DetailTab } from "../shell/DetailPage";
@@ -14,12 +14,15 @@ const TABS: DetailTab[] = [
   { id: "revisions", label: "Revisions" },
 ];
 
-// DocumentPage is one document's page: its latest text (Current) and every
-// revision with who wrote it, when, and what changed (Revisions). The text is
-// agent-written from untrusted input, so it only ever reaches the screen
-// through the shared Markdown component (which never renders raw HTML), with
-// images shown as text so the text cannot make the admin's browser fetch a URL
-// with the admin's cookies, or as plain text in the diff.
+// DocumentPage is one document's page: its latest text (Current) and its
+// revisions with who wrote them, when, and what changed (Revisions). The API
+// serves the history a page at a time, newest first; older pages are loaded on
+// request and appended, so a long history never arrives in one response.
+//
+// The text is agent-written from untrusted input, so it only ever reaches the
+// screen through the shared Markdown component (which never renders raw HTML),
+// with images shown as text so the text cannot make the admin's browser fetch
+// a URL with the admin's cookies, or as plain text in the diff.
 export function DocumentPage({ apiBase, id, tab }: { apiBase: string; id: string; tab?: string }) {
   const { resource, name } = parseDocumentRouteId(id);
   const activeTab = tab === "revisions" ? "revisions" : "current";
@@ -27,12 +30,20 @@ export function DocumentPage({ apiBase, id, tab }: { apiBase: string; id: string
   const [doc, setDoc] = React.useState<DocumentResponse | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [notFound, setNotFound] = React.useState(false);
+  const [loadingOlder, setLoadingOlder] = React.useState(false);
+  const [olderError, setOlderError] = React.useState<string | null>(null);
+  // The document this page shows; a page that arrives after navigating to
+  // another document is dropped.
+  const current = React.useRef("");
+  current.current = `${apiBase} ${resource} ${name}`;
 
   React.useEffect(() => {
     let active = true;
     setDoc(null);
     setError(null);
     setNotFound(false);
+    setLoadingOlder(false);
+    setOlderError(null);
     getDocument(apiBase, resource, name)
       .then((d) => { if (active) setDoc(d); })
       .catch((e: Error) => {
@@ -42,6 +53,33 @@ export function DocumentPage({ apiBase, id, tab }: { apiBase: string; id: string
       });
     return () => { active = false; };
   }, [apiBase, resource, name]);
+
+  // loadOlder appends the next page of history. Skipped and missing counts
+  // are per page, so they add up.
+  const loadOlder = React.useCallback(() => {
+    const before = doc?.nextBefore;
+    if (!before || loadingOlder) return;
+    const forDoc = current.current;
+    setLoadingOlder(true);
+    setOlderError(null);
+    getDocument(apiBase, resource, name, before)
+      .then((page) => {
+        if (current.current !== forDoc) return;
+        setDoc((d) =>
+          d && d.nextBefore === before
+            ? {
+                ...d,
+                revisions: [...d.revisions, ...page.revisions.filter((r) => r.revision < before)],
+                skipped: (d.skipped ?? 0) + (page.skipped ?? 0),
+                missing: (d.missing ?? 0) + (page.missing ?? 0),
+                nextBefore: page.nextBefore,
+              }
+            : d,
+        );
+      })
+      .catch((e: Error) => { if (current.current === forDoc) setOlderError(e.message); })
+      .finally(() => { if (current.current === forDoc) setLoadingOlder(false); });
+  }, [apiBase, resource, name, doc?.nextBefore, loadingOlder]);
 
   return (
     <DetailPage
@@ -62,23 +100,34 @@ export function DocumentPage({ apiBase, id, tab }: { apiBase: string; id: string
       ) : (
         <div className="space-y-3">
           <SkippedNotice skipped={doc.skipped} />
-          <MissingNotice missing={doc.missing} latest={doc.revisions[0]?.revision} />
-          {activeTab === "revisions" ? <Revisions doc={doc} /> : <Current doc={doc} />}
+          <MissingNotice missing={doc.missing} from={doc.nextBefore ?? 1} latest={latestOf(doc)} />
+          {activeTab === "revisions" ? (
+            <Revisions doc={doc} onLoadOlder={loadOlder} loadingOlder={loadingOlder} olderError={olderError} />
+          ) : (
+            <Current doc={doc} />
+          )}
         </div>
       )}
     </DetailPage>
   );
 }
 
-// MissingNotice says some revisions between 1 and the latest are not in the
-// store at all, so the history (and any diff across the gap) is incomplete.
-function MissingNotice({ missing, latest }: { missing?: number; latest?: number }) {
+// latestOf is the document's highest revision: what the API says, or the
+// newest revision it sent when it does not say.
+function latestOf(doc: DocumentResponse): number | undefined {
+  return doc.latest ?? doc.revisions[0]?.revision;
+}
+
+// MissingNotice says some revisions in the loaded range (from up to the
+// latest) are not in the store at all, so the history (and any diff across the
+// gap) is incomplete.
+function MissingNotice({ missing, from, latest }: { missing?: number; from: number; latest?: number }) {
   if (!missing) return null;
   return (
     <Alert>
       <AlertDescription>
         {missing} {missing === 1 ? "revision" : "revisions"}
-        {latest ? ` between 1 and ${latest}` : ""} {missing === 1 ? "is" : "are"} missing from the store.
+        {latest ? ` between ${from} and ${latest}` : ""} {missing === 1 ? "is" : "are"} missing from the store.
       </AlertDescription>
     </Alert>
   );
@@ -108,7 +157,12 @@ function Current({ doc }: { doc: DocumentResponse }) {
   );
 }
 
-function Revisions({ doc }: { doc: DocumentResponse }) {
+function Revisions({ doc, onLoadOlder, loadingOlder, olderError }: {
+  doc: DocumentResponse;
+  onLoadOlder: () => void;
+  loadingOlder: boolean;
+  olderError: string | null;
+}) {
   const [selected, setSelected] = React.useState<number | null>(null);
   const revs = doc.revisions;
   if (revs.length === 0) return <p className="text-sm text-muted-foreground">No revisions.</p>;
@@ -151,7 +205,22 @@ function Revisions({ doc }: { doc: DocumentResponse }) {
           ))}
         </TableBody>
       </Table>
-      <RevisionDetail rev={shown} previous={revs.find((r) => r.revision === shown.revision - 1)} />
+      {doc.nextBefore ? (
+        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+          <span>
+            Showing revisions {doc.nextBefore} to {latestOf(doc)}. Older revisions are loaded on request.
+          </span>
+          <Button variant="outline" size="sm" disabled={loadingOlder} onClick={onLoadOlder}>
+            {loadingOlder ? "Loading…" : "Load older revisions"}
+          </Button>
+          {olderError && <span className="text-destructive">Could not load older revisions: {olderError}</span>}
+        </div>
+      ) : null}
+      <RevisionDetail
+        rev={shown}
+        previous={revs.find((r) => r.revision === shown.revision - 1)}
+        previousNotLoaded={doc.nextBefore !== undefined && shown.revision - 1 < doc.nextBefore}
+      />
     </div>
   );
 }
@@ -160,7 +229,12 @@ function Revisions({ doc }: { doc: DocumentResponse }) {
 // Revision 1 is diffed against nothing. Any other revision whose predecessor
 // is missing or unreadable is not diffed against an older one, which would
 // pass off several revisions' changes as one; it says so and shows the text.
-function RevisionDetail({ rev, previous }: { rev: DocumentRevision; previous?: DocumentRevision }) {
+// A predecessor in a page not loaded yet is said to be that, not unavailable.
+function RevisionDetail({ rev, previous, previousNotLoaded }: {
+  rev: DocumentRevision;
+  previous?: DocumentRevision;
+  previousNotLoaded?: boolean;
+}) {
   const first = rev.revision === 1;
   const comparable = first || previous !== undefined;
   const diff = React.useMemo(
@@ -175,7 +249,9 @@ function RevisionDetail({ rev, previous }: { rev: DocumentRevision; previous?: D
           ? ", first revision"
           : previous
             ? `, changes since revision ${previous.revision}`
-            : ", previous revision unavailable"}
+            : previousNotLoaded
+              ? ", previous revision not loaded"
+              : ", previous revision unavailable"}
       </h3>
       {comparable && <DiffView lines={diff} />}
       <h3 className="text-sm font-semibold">Text</h3>

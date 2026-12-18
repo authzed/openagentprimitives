@@ -1105,25 +1105,34 @@ export interface DocumentRevision {
   text: string;
 }
 
-// DocumentResponse mirrors admind.documentResponse (GET /documents/{resource}/{name}).
+// DocumentResponse mirrors admind.documentResponse (GET /documents/{resource}/{name}):
+// one page of a document's history, at most 20 revisions.
 export interface DocumentResponse {
   resource: string;
   name: string;
+  latest?: number; // the document's highest revision, whichever page this is
   revisions: DocumentRevision[]; // newest first
   skipped?: number;
-  // missing counts revisions between 1 and the latest that the store does not hold.
+  // missing counts revisions in this page's range that the store does not hold.
   missing?: number;
+  // nextBefore is the `before` that fetches the next, older page; absent once
+  // the page reaches revision 1.
+  nextBefore?: number;
 }
 
 // getDocuments fetches every document's latest revision for the Documents page.
 export const getDocuments = (apiBase: string): Promise<DocumentsResponse> =>
   getJSON<DocumentsResponse>(`${apiBase}/documents`);
 
-// getDocument fetches one document's full history, newest revision first.
+// getDocument fetches one page of a document's history, newest revision first:
+// from the latest, or from just below `before` (a previous page's nextBefore).
 // resource is "<type>:<id>"; both parts are URL-encoded into single path
 // segments (the server refuses '/' in either).
-export const getDocument = (apiBase: string, resource: string, name: string): Promise<DocumentResponse> =>
-  getJSON<DocumentResponse>(`${apiBase}/documents/${encodeURIComponent(resource)}/${encodeURIComponent(name)}`);
+export const getDocument = (apiBase: string, resource: string, name: string, before?: number): Promise<DocumentResponse> =>
+  getJSON<DocumentResponse>(
+    `${apiBase}/documents/${encodeURIComponent(resource)}/${encodeURIComponent(name)}` +
+      (before ? `?before=${before}` : ""),
+  );
 
 // getMemory fetches the Memory browser payload: per-Kind rollups, plus an entry
 // list when `kind` (recent entries) or `q` (ranked search) is given.

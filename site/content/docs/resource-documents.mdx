@@ -317,14 +317,16 @@ which links to that session's page. Selecting one opens its history.
 - The page is gated by the platform permission `view_audit`, like the other Audit pages.
 - **It is not filtered by `view_document`.** An admin with `view_audit` sees every document on every resource,
   whatever the resource's own audience says.
-- The history lists every revision, newest first, with its time, author (agent class, acting subject and writing
-  session) and summary. A revision whose stored entry carries no signature is marked **unsigned**.
-- If any revision between 1 and the latest is missing from the store, the page says how many.
+- The history lists revisions newest first, 20 at a time, with each one's time, author (agent class, acting
+  subject and writing session) and summary. A longer history says which revisions it is showing, and **Load
+  older revisions** fetches the next 20. A revision whose stored entry carries no signature is marked
+  **unsigned**.
+- If any revision in the range shown is missing from the store, the page says how many.
 - Selecting a revision shows a line diff against the revision before it, then the revision's text. The diff
   shows only changed lines with context and at most 1,000 rows; past that it says so and the full text is shown
   below it. Revision 1 is labelled the first revision. A revision whose immediate predecessor is missing or
   could not be read is not diffed against an older one: the page says the previous revision is unavailable and
-  shows the text.
+  shows the text. The oldest revision loaded so far says its previous revision is not loaded yet.
 - Text is rendered as plain text in the diff, and as Markdown elsewhere with no raw HTML, no `javascript:` or
   `data:` links, and no images: an image is shown as its Markdown source, so a document cannot make the admin's
   browser fetch a URL.
@@ -346,10 +348,11 @@ which links to that session's page. Selecting one opens its history.
   scope from what is already stored, once per scope, so the first append-only write costs a read of the pool.
   A write that fails, including one that loses a race to another writer, discards that chain, so the writer's
   next write into the pool reads the whole history again.
-- **Listing reads every revision's text.** `list_documents` returns no text, but the server derives the latest
-  revision of each name by reading all the pool's revisions. A resource with many large documents lists slowly.
-- **The admin list is a bounded scan.** It reads at most 20,000 of the newest revisions. Past that the list is
-  built from those and marked truncated, so an old document that has not changed for a long time can be missing
-  from it. The history page for a document you name is not bounded this way.
+- **Listing reads every revision, but not its text.** `list_documents` derives the latest revision of each name
+  from all the pool's revisions. It reads each revision's name, number, summary and author, a few hundred bytes,
+  and leaves the text in the store, so its cost grows with the number of revisions, not their size.
+- **The admin list is a bounded scan.** It reads at most 20,000 of the newest revisions, without their text. Past
+  that the list is built from those and marked truncated, so an old document that has not changed for a long
+  time can be missing from it. The history page for a document you name reads 20 revisions at a time.
 - **Revisions that cannot be decoded are skipped,** and the admin page says how many, as it does for revisions
   missing from the store.

@@ -15,6 +15,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/turn"
+	"github.com/authzed/openagentprimitives/pkg/memory/memtest"
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
 	memsqlite "github.com/authzed/openagentprimitives/pkg/memory/sqlite"
 )
@@ -642,4 +643,9 @@ func TestBackend_QueryAllScopes(t *testing.T) {
 		require.Len(t, res.Entries, 1)
 		assert.Equal(t, "approval-2", res.Entries[0].ID)
 	})
+}
+
+func TestBackend_QueryOmitContentKeys(t *testing.T) {
+	c, _ := newTestClient(t)
+	memtest.CheckContentProjection(t, memsqlite.NewBackend(c))
 }

@@ -56,6 +56,12 @@ type Author struct {
 	Subject    string `json:"subject"` // acting subject: "user:…", "service:…" or "agentsession:…"
 }
 
+// TextKey is the Content key a revision's text is stored under. A reader that
+// needs a revision's name, number, summary or author but not its text names it
+// in memory.Query.OmitContentKeys, so a listing does not read up to
+// MaxTextBytes per revision to throw it away.
+const TextKey = "text"
+
 // Content is one document revision's payload.
 type Content struct {
 	Name     string `json:"name"`

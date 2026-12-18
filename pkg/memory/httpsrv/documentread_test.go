@@ -279,6 +279,63 @@ func TestListDocuments(t *testing.T) {
 	assert.NotContains(t, body, "lore text", "a listing names documents and carries no text")
 }
 
+// readSizeBackend records how many Content bytes each Query read out of the
+// store, so a test can tell a listing that projects the text away from one
+// that reads it and drops it.
+type readSizeBackend struct {
+	memory.Backend
+	queries      int
+	contentBytes int
+}
+
+func (b *readSizeBackend) Query(ctx context.Context, q memory.Query) (memory.QueryResult, error) {
+	res, err := b.Backend.Query(ctx, q)
+	b.queries++
+	for _, e := range res.Entries {
+		b.contentBytes += len(e.Content)
+	}
+	return res, err
+}
+
+// A listing reads names and revision numbers, not text. Several documents of
+// several large revisions each make a listing that read the text cost
+// megabytes; projected, the whole read is a few hundred bytes a revision.
+func TestListDocumentsDoesNotReadRevisionText(t *testing.T) {
+	backend := &readSizeBackend{Backend: meminmem.NewBackend()}
+	h := newHandlerWithPools(t, stubPools{readGrants: []string{"dossier:d-1"}})
+	h.mem = memory.NewLocal(backend)
+
+	scope, err := memory.ParseResourceRef("dossier:d-1")
+	require.NoError(t, err)
+	big := strings.Repeat("x", 200<<10)
+	const docs, revisions = 3, 4
+	for _, name := range []string{"alpha", "beta", "gamma"}[:docs] {
+		for rev := 1; rev <= revisions; rev++ {
+			e, err := documentrevision.NewEntry(documentrevision.Content{
+				Name: name, Revision: rev, Text: big, Summary: "a large revision",
+				Author: documentrevision.Author{Session: tokenSessionRef, AgentClass: "default/dossier", Subject: "user:alice"},
+			})
+			require.NoError(t, err)
+			e.Scope = scope
+			_, err = h.mem.Put(memory.SystemContext(context.Background(), "test-seed"), e)
+			require.NoError(t, err)
+		}
+	}
+	backend.queries, backend.contentBytes = 0, 0
+
+	got := listDocuments(t, h, docPool)
+
+	require.Len(t, got, docs)
+	for i, name := range []string{"alpha", "beta", "gamma"} {
+		assert.Equal(t, name, got[i].Name)
+		assert.Equal(t, revisions, got[i].Revision)
+	}
+	require.Equal(t, 1, backend.queries, "one scan of the pool")
+	assert.Less(t, backend.contentBytes, docs*revisions*1024,
+		"the listing read %d bytes of content for %d revisions of %d bytes each: it read the text",
+		backend.contentBytes, docs*revisions, len(big))
+}
+
 func TestListDocumentsEmpty(t *testing.T) {
 	h := newHandlerWithPools(t, stubPools{readGrants: []string{"dossier:d-1"}})
 

@@ -166,7 +166,9 @@ func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request, quer
 
 // handleListDocuments serves GET /memory/_documents/{ns}/{name}?pool=: every
 // document in a resource pool with its latest revision and that revision's
-// time, sorted by name. It carries no text.
+// time, sorted by name. It carries no text, and it reads none: the query
+// projects each revision's text away, so a listing costs a few hundred bytes
+// per revision however large the documents are.
 func (h *handler) handleListDocuments(w http.ResponseWriter, r *http.Request, query url.Values) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -178,8 +180,9 @@ func (h *handler) handleListDocuments(w http.ResponseWriter, r *http.Request, qu
 		return
 	}
 	res, err := h.mem.Query(documentReadContext(r.Context()), memory.Query{
-		Scope: pool,
-		Kinds: []string{documentrevision.KindName},
+		Scope:           pool,
+		Kinds:           []string{documentrevision.KindName},
+		OmitContentKeys: []string{documentrevision.TextKey},
 	})
 	if err != nil {
 		failRequest(w, r, pool, "list documents", err)

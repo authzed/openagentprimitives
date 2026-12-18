@@ -14,6 +14,25 @@ import (
 // than the hard finding a genuinely missing signature deserves.
 const selectEntryColumns = "SELECT scope_kind, scope_id, kind, entry_id, created_at, tags, content, links, provenance"
 
+// selectColumns is selectEntryColumns with content projected through
+// json_remove when omit names keys (Query.OmitContentKeys), plus the args that
+// projection binds. The SELECT list precedes WHERE, so its args come first. A
+// key that is not a plain identifier is skipped, which reads more than was
+// asked and never less; Local.Query refuses one before it gets here.
+func selectColumns(omit []string) (string, []any) {
+	var paths []any
+	for _, k := range omit {
+		if memory.ValidContentKey(k) {
+			paths = append(paths, "$."+k)
+		}
+	}
+	if len(paths) == 0 {
+		return selectEntryColumns, nil
+	}
+	return "SELECT scope_kind, scope_id, kind, entry_id, created_at, tags, json_remove(content, " +
+		placeholders(len(paths)) + "), links, provenance", paths
+}
+
 // buildQuery translates a memory.Query into SQLite SQL and ? args, mirroring
 // the postgres builder: link filters are single-hop subqueries, tag filters
 // require ALL listed tags, and FieldEquals uses the ->> top-level-key extractor.
@@ -111,7 +130,8 @@ func buildQuery(q memory.Query) (string, []any, []string) {
 		add(clause, vals...)
 	}
 
-	sql := selectEntryColumns + " FROM memory_entry WHERE " +
+	cols, colArgs := selectColumns(q.OmitContentKeys)
+	sql := cols + " FROM memory_entry WHERE " +
 		strings.Join(where, " AND ")
 
 	switch {
@@ -132,7 +152,7 @@ func buildQuery(q memory.Query) (string, []any, []string) {
 		sql += " LIMIT ?"
 		args = append(args, q.Limit)
 	}
-	return sql, args, dropped
+	return sql, append(colArgs, args...), dropped
 }
 
 // buildCrossScopeQuery builds the admin cross-scope SQL: kind+time filtered
@@ -160,9 +180,10 @@ func buildCrossScopeQuery(q memory.CrossScopeQuery) (string, []any) {
 	}
 
 	// IMPORTANT: the column list MUST match buildQuery's SELECT verbatim
-	// (both share selectEntryColumns) because we reuse scanEntry below to
-	// decode rows.
-	sql := selectEntryColumns + " FROM memory_entry WHERE " +
+	// (both use selectColumns) because we reuse scanEntry below to decode
+	// rows.
+	cols, colArgs := selectColumns(q.OmitContentKeys)
+	sql := cols + " FROM memory_entry WHERE " +
 		strings.Join(where, " AND ")
 
 	// Deterministic total order so pagination never duplicates/skips.
@@ -179,7 +200,7 @@ func buildCrossScopeQuery(q memory.CrossScopeQuery) (string, []any) {
 		sql += " OFFSET ?"
 		args = append(args, q.Offset)
 	}
-	return sql, args
+	return sql, append(colArgs, args...)
 }
 
 func placeholders(n int) string {

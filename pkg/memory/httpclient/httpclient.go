@@ -244,11 +244,12 @@ func (c *Client) ListDocuments(ctx context.Context, sessionScope, poolScope memo
 }
 
 // isRich reports whether q needs the POST /_query route (anything beyond
-// a single-Kind scope listing).
+// a single-Kind scope listing). A projection counts: the keyed listing route
+// has no way to carry one, and sending it there would quietly read everything.
 func isRich(q memory.Query) bool {
 	return len(q.Kinds) != 1 || len(q.IDs) > 0 || len(q.LinkedTo) > 0 ||
 		len(q.LinkedFrom) > 0 || len(q.Tags) > 0 || len(q.FieldEquals) > 0 ||
-		q.Since != nil || q.Until != nil
+		q.Since != nil || q.Until != nil || len(q.OmitContentKeys) > 0
 }
 
 func (c *Client) Query(ctx context.Context, q memory.Query) (memory.QueryResult, error) {

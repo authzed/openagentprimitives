@@ -225,6 +225,62 @@ describe("DocumentPage", () => {
     expect(screen.queryByTestId("diff")).toBeNull();
   });
 
+  it("loads older revisions on request and then diffs across the page boundary", async () => {
+    const first = Array.from({ length: 20 }, (_, i) => rev(25 - i, `line\nv${25 - i}`));
+    const older = Array.from({ length: 5 }, (_, i) => rev(5 - i, `line\nv${5 - i}`));
+    const fetchMock = vi.fn(async (url: string) =>
+      url.endsWith("?before=6")
+        ? jsonResponse({ resource: "dossier:acme", name: "lore", latest: 25, revisions: older })
+        : jsonResponse({ resource: "dossier:acme", name: "lore", latest: 25, revisions: first, nextBefore: 6 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DocumentPage apiBase="/admin/api" id={ID} tab="revisions" />);
+    await waitFor(() => expect(screen.getByText("summary 25")).toBeTruthy());
+
+    expect(screen.getAllByRole("row").slice(1)).toHaveLength(20);
+    expect(screen.getByText(/Showing revisions 6 to 25/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show revision 6" }));
+    expect(screen.getByText("Revision 6, previous revision not loaded")).toBeTruthy();
+    expect(screen.queryByTestId("diff")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load older revisions" }));
+    await waitFor(() => expect(screen.getByText("summary 1")).toBeTruthy());
+    expect(fetchMock.mock.calls[1][0]).toBe("/admin/api/documents/dossier%3Aacme/lore?before=6");
+    expect(screen.getAllByRole("row").slice(1)).toHaveLength(25);
+    expect(screen.getByText(/changes since revision 5/)).toBeTruthy();
+    expect(screen.getByTestId("diff")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Load older revisions" })).toBeNull();
+    expect(screen.queryByText(/Showing revisions/)).toBeNull();
+  });
+
+  it("adds up missing revisions across loaded pages", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      url.endsWith("?before=3")
+        ? jsonResponse({ resource: "dossier:acme", name: "lore", latest: 5, revisions: [rev(1, "a")], missing: 1 })
+        : jsonResponse({ resource: "dossier:acme", name: "lore", latest: 5, revisions: [rev(5, "e"), rev(3, "c")], missing: 1, nextBefore: 3 }),
+    ));
+    render(<DocumentPage apiBase="/admin/api" id={ID} tab="revisions" />);
+    await waitFor(() => expect(screen.getByText("1 revision between 3 and 5 is missing from the store.")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Load older revisions" }));
+    await waitFor(() => expect(screen.getByText("2 revisions between 1 and 5 are missing from the store.")).toBeTruthy());
+  });
+
+  it("says so when older revisions fail to load, and keeps what it has", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      url.includes("?before=")
+        ? jsonResponse({ error: "boom" }, 500)
+        : jsonResponse({ resource: "dossier:acme", name: "lore", latest: 3, revisions: [rev(3, "c")], nextBefore: 3 }),
+    ));
+    render(<DocumentPage apiBase="/admin/api" id={ID} tab="revisions" />);
+    await waitFor(() => expect(screen.getByText("summary 3")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Load older revisions" }));
+    await waitFor(() => expect(screen.getByText(/Could not load older revisions: boom/)).toBeTruthy());
+    expect(screen.getByText("summary 3")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Load older revisions" })).toBeTruthy();
+  });
+
   it("bounds the diff view for a huge revision and says so", async () => {
     const big = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join("\n");
     stub({ resource: "dossier:acme", name: "lore", revisions: [rev(1, big)] });

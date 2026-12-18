@@ -1,8 +1,10 @@
 package admind
 
 import (
+	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
@@ -15,6 +17,12 @@ const documentsPageSize = 500
 // memory rollup: past it the list is a prefix of the newest revisions and says
 // so with truncated. A var only so a test can lower it.
 var documentsMaxScan = 20000
+
+// documentHistoryPageSize is how many revisions one history response carries,
+// newest first. Each carries its text, up to documentrevision.MaxTextBytes, so
+// a page is at most 5 MiB of text however long the history is; older
+// revisions are fetched a page at a time with ?before=.
+const documentHistoryPageSize = 20
 
 // documentRow is one document on one resource, as the Documents list shows it.
 // It carries no text: a revision can be 256 KiB and the list names hundreds.
@@ -43,15 +51,25 @@ type documentRevisionRow struct {
 	Text      string                  `json:"text"`
 }
 
+// documentResponse is one page of a document's history: the revisions from
+// just below ?before= (or from the latest) down, at most
+// documentHistoryPageSize of them.
 type documentResponse struct {
-	Resource  string                `json:"resource"`
-	Name      string                `json:"name"`
+	Resource string `json:"resource"`
+	Name     string `json:"name"`
+	// Latest is the document's highest revision, whichever page this is.
+	Latest    int                   `json:"latest"`
 	Revisions []documentRevisionRow `json:"revisions"` // newest first
-	// Skipped counts revisions that failed to decode and so are not in Revisions.
+	// Skipped counts revisions in this page's range that failed to decode and
+	// so are not in Revisions.
 	Skipped int `json:"skipped,omitempty"`
-	// Missing counts revisions between 1 and the latest that the store does not
+	// Missing counts revisions in this page's range that the store does not
 	// hold at all, so are not in Revisions either.
 	Missing int `json:"missing,omitempty"`
+	// NextBefore is the ?before= that fetches the next, older page: the
+	// lowest revision this page's range covers. Absent once the page reaches
+	// revision 1.
+	NextBefore int `json:"nextBefore,omitempty"`
 }
 
 // handleDocuments serves GET /admin/v1/documents: every document on every
@@ -71,6 +89,9 @@ scan:
 			ScopeKind: memory.ScopeKindResource,
 			Kinds:     []string{documentrevision.KindName},
 			OrderDesc: true, Limit: documentsPageSize, Offset: offset,
+			// A row carries no text, so none is read: a page of 500 full
+			// revisions could otherwise be 125 MiB of text thrown away.
+			OmitContentKeys: []string{documentrevision.TextKey},
 		})
 		if err != nil {
 			a.cfg.Logger.Info("admind: documents query failed", "err", err.Error())
@@ -115,10 +136,12 @@ scan:
 	writeJSON(w, http.StatusOK, documentsResponse{Documents: rows, Truncated: truncated, Skipped: skipped})
 }
 
-// handleDocument serves GET /admin/v1/documents/{resource}/{name}: one
-// document's full history, newest revision first. {resource} is "<type>:<id>"
-// in a single path segment (ResourceScope refuses '/' in either half, so it
-// never needs more than one).
+// handleDocument serves GET /admin/v1/documents/{resource}/{name}[?before=N]:
+// one page of a document's history, newest revision first, text included.
+// Without ?before= the page starts at the latest revision; with it, at N-1.
+// Each page is at most documentHistoryPageSize revisions, and NextBefore names
+// the next one. {resource} is "<type>:<id>" in a single path segment
+// (ResourceScope refuses '/' in either half, so it never needs more than one).
 func (a *Admind) handleDocument(w http.ResponseWriter, r *http.Request) {
 	ref, name := r.PathValue("resource"), r.PathValue("name")
 	scope, err := memory.ParseResourceRef(ref)
@@ -129,6 +152,14 @@ func (a *Admind) handleDocument(w http.ResponseWriter, r *http.Request) {
 	if err := documentrevision.ValidName(name); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad document name: "+err.Error())
 		return
+	}
+	before := 0
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		before, err = strconv.Atoi(raw)
+		if err != nil || before < 2 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("before must be an integer of at least 2, got %q", raw))
+			return
+		}
 	}
 	ctx := memory.WithSystemApproval(r.Context(), "operator:admind")
 
@@ -152,8 +183,15 @@ func (a *Admind) handleDocument(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "document decode failed: "+derr.Error())
 		return
 	}
-	ids := make([]string, 0, hc.Revision)
-	for rev := 1; rev <= hc.Revision; rev++ {
+	// The page's range, [lo, hi]. A ?before= past the latest starts at the
+	// latest, as a first page does.
+	hi := hc.Revision
+	if before > 0 && before-1 < hi {
+		hi = before - 1
+	}
+	lo := max(1, hi-documentHistoryPageSize+1)
+	ids := make([]string, 0, hi-lo+1)
+	for rev := lo; rev <= hi; rev++ {
 		ids = append(ids, documentrevision.EntryID(name, rev))
 	}
 	entries, err := get(ctx, ids)
@@ -163,8 +201,11 @@ func (a *Admind) handleDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := documentResponse{Resource: scope.ID, Name: name, Revisions: make([]documentRevisionRow, 0, len(entries)),
-		Missing: len(ids) - len(entries)}
+	resp := documentResponse{Resource: scope.ID, Name: name, Latest: hc.Revision,
+		Revisions: make([]documentRevisionRow, 0, len(entries)), Missing: len(ids) - len(entries)}
+	if lo > 1 {
+		resp.NextBefore = lo
+	}
 	for _, e := range entries {
 		c, derr := documentrevision.Decode(e)
 		if derr != nil {

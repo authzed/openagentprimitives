@@ -84,3 +84,20 @@ func TestKindIsExcludedFromSearchButSessionReadable(t *testing.T) {
 	require.Contains(t, memory.SearchExcludedKinds(), KindName)
 	require.True(t, memory.SessionMayRead(KindName), "excluded from search, not from reads")
 }
+
+// TextKey is what a listing names to leave the text out, so it has to be the
+// key the text is actually stored under: a stale name would project nothing
+// away and every listing would read the text again.
+func TestTextKeyIsTheStoredTextKey(t *testing.T) {
+	require.Contains(t, memory.ContentKeys(Kind{}.ContentSchema()), TextKey)
+	require.True(t, memory.ValidContentKey(TextKey))
+
+	e, err := NewEntry(Content{Name: "lore", Revision: 1, Text: "the text", Summary: "s"})
+	require.NoError(t, err)
+	e.Content = memory.StripContentKeys(e.Content, []string{TextKey})
+	c, err := Decode(e)
+	require.NoError(t, err)
+	require.Empty(t, c.Text)
+	require.Equal(t, "lore", c.Name)
+	require.Equal(t, "s", c.Summary)
+}

@@ -212,6 +212,7 @@ func (b *Backend) Query(_ context.Context, q memory.Query) (memory.QueryResult, 
 	if q.Limit > 0 && len(matched) > q.Limit {
 		matched = matched[:q.Limit]
 	}
+	project(matched, q.OmitContentKeys)
 
 	return memory.QueryResult{Entries: matched}, nil
 }
@@ -264,7 +265,20 @@ func (b *Backend) QueryAllScopes(_ context.Context, q memory.CrossScopeQuery) (m
 	if q.Limit > 0 && len(matched) > q.Limit {
 		matched = matched[:q.Limit]
 	}
+	project(matched, q.OmitContentKeys)
 	return memory.QueryResult{Entries: matched}, nil
+}
+
+// project applies a query's OmitContentKeys to the entries it returns. Each
+// entry is already a copy, and StripContentKeys allocates new Content rather
+// than editing the stored bytes, so the stored entry is untouched.
+func project(entries []memory.Entry, omit []string) {
+	if len(omit) == 0 {
+		return
+	}
+	for i := range entries {
+		entries[i].Content = memory.StripContentKeys(entries[i].Content, omit)
+	}
 }
 
 func setOf(xs []string) map[string]struct{} {

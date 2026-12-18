@@ -596,6 +596,9 @@ func (m *Local) Query(ctx context.Context, q Query) (QueryResult, error) {
 			"scope", q.Scope.ID, "kinds", q.Kinds, "err", err.Error())
 		return QueryResult{}, err
 	}
+	if err := validateContentProjection(q.OmitContentKeys); err != nil {
+		return QueryResult{}, err
+	}
 	if err := m.authorizeKindRead(ctx, q.Kinds, "query"); err != nil {
 		return QueryResult{}, err
 	}
@@ -626,6 +629,9 @@ func (m *Local) QueryAllScopes(ctx context.Context, q CrossScopeQuery) (QueryRes
 	}
 	if len(q.Kinds) == 0 {
 		return QueryResult{}, fmt.Errorf("memory: CrossScopeQuery requires at least one Kind")
+	}
+	if err := validateContentProjection(q.OmitContentKeys); err != nil {
+		return QueryResult{}, err
 	}
 	return m.backend.QueryAllScopes(ctx, q)
 }
