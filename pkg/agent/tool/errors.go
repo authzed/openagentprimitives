@@ -73,6 +73,28 @@ func WrapInputSchema(argsSchema json.RawMessage, extraProps ...map[string]json.R
 	return out
 }
 
+// UnwrapArgsEnvelope returns the inner args map of an {operation_id, _reason,
+// args} envelope, and m unchanged otherwise. It fires only when the envelope
+// shape is intact (operation_id present and args a map), the same rule the
+// tool-call authorization hook applies before it resolves a call's permission
+// and resource. A tool with a FLAT schema whose Execute reads the call's
+// arguments must read them through this too: the hook authorizes the inner map,
+// so a call that arrives enveloped and is executed from the outer object acts on
+// arguments nobody authorized.
+func UnwrapArgsEnvelope(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	if _, ok := m[OperationIDField]; !ok {
+		return m
+	}
+	inner, ok := m[ArgsField].(map[string]any)
+	if !ok {
+		return m
+	}
+	return inner
+}
+
 // ArgParseError returns the canonical IsError tool.Result for an arguments-JSON
 // decode failure, in a form the LLM can retry from. hint is the JSON shape to
 // retry with, e.g. `{"text": "the message body"}`. Authored once here so every

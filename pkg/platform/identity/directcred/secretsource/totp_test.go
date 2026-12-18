@@ -91,6 +91,34 @@ func TestTOTP(t *testing.T) {
 	})
 }
 
+// TestTOTPRejectsSeedlessAndNonTOTPInput pins that an input with no usable
+// TOTP seed is an error, never a code: the library HMACs an empty seed with an
+// empty key and returns a plausible six digits, and an hotp URI is counter
+// based, so either would have the filler submit a wrong code. The error must
+// not echo the input (it may carry a seed).
+func TestTOTPRejectsSeedlessAndNonTOTPInput(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty string: error", raw: ""},
+		{name: "whitespace only: error", raw: " \t  "},
+		{name: "otpauth totp URI with no secret: error", raw: "otpauth://totp/x:y?issuer=x"},
+		{name: "otpauth hotp URI: error", raw: "otpauth://hotp/x:y?secret=JBSWY3DPEHPK3PXP&counter=1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, err := secretsource.CodeAt(tc.raw, time.Unix(rfc6238SHA1Time, 0).UTC())
+			require.Error(t, err)
+			assert.Empty(t, code)
+			if tc.raw != "" {
+				assert.NotContains(t, err.Error(), tc.raw, "the error must not echo the input")
+			}
+			assert.NotContains(t, err.Error(), "JBSWY3DPEHPK3PXP", "the error must not echo a seed")
+		})
+	}
+}
+
 // generateAt round-trips raw (an otpauth:// URI or bare seed) through a
 // Fetch'd Credential's OTP closure, pinned at t via the exported test hook
 // so the test is deterministic without sleeping or mocking time.Now.

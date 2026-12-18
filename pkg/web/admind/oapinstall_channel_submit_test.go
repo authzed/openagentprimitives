@@ -32,7 +32,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
 
-	// The bento kind is this file's fixture wizard: it declares five real
+	// The bento kind is this file's fixture wizard: it declares six real
 	// questions, honors the Channel name and AgentClass it is handed, derives
 	// its Secret's name from the Channel's, and reaches no network from any of
 	// its four methods. Registered the way internal/cmd/operator's main
@@ -371,8 +371,8 @@ func TestChannelSetup_AChannelAlreadyOursIsANoOpNotAFailure(t *testing.T) {
 //
 // A STUB KIND rather than bento, because bento has no question this fixture can
 // leave unanswered: the plan seeds its AgentClass, which makes its remaining
-// defaults unambiguous, so every one of its five questions arrives with a
-// Default. A test that used it would assert an empty list and pass whatever the
+// defaults unambiguous, so every one of its six questions arrives with a
+// Default or is optional. A test that used it would assert an empty list and pass whatever the
 // route did.
 func TestChannelSetup_ARequiredAnswerNobodySuppliedIsReportedAsAForm(t *testing.T) {
 	c := installedCluster(t)

@@ -418,6 +418,14 @@ func TestBrowserPolicyFollowsToolboxEdit(t *testing.T) {
 	live.Spec.Access.Sites = nil
 	require.NoError(t, env.Client.Update(ctx, &live), "edit the BrowserToolbox")
 
+	// The edit reaches the session through the BrowserToolbox watch, not only
+	// through a reconcile something else happened to trigger.
+	var mapped []string
+	for _, req := range r.WatchedObjectRequestsForTest(ctx, &live) {
+		mapped = append(mapped, req.Name)
+	}
+	require.Contains(t, mapped, "s-browser-edit", "the BrowserToolbox watch re-enqueues the referencing session")
+
 	reconcileToWork(t, ctx, r, "s-browser-edit")
 
 	require.NoError(t, env.Client.Get(ctx, npKey, &np), "browser NetworkPolicy still exists")

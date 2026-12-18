@@ -508,6 +508,14 @@ func TestSafeNext(t *testing.T) {
 		{name: "backslash escape rejected", next: "/\\evil", want: false},
 		{name: "absolute http URL rejected", next: "http://evil.example/path", want: false},
 		{name: "no leading slash rejected", next: "relative/path", want: false},
+		// http.Redirect path.Cleans the value AFTER this check, so a backslash
+		// behind a dot segment would surface as a leading "/\".
+		{name: "backslash behind a dot segment rejected", next: `/./\evil.example`, want: false},
+		{name: "backslash behind a parent segment rejected", next: `/session-view/../\evil.example`, want: false},
+		{name: "backslash in a fragment rejected", next: `/#/../\evil.example`, want: false},
+		{name: "control character rejected", next: "/\t/evil.example", want: false},
+		{name: "backslash in the query is data, not a path", next: `/session-view/ns/s?q=a\b`, want: true},
+		{name: "absolute URL in the query is data, not a target", next: "/session-view/ns/s?u=https://evil.example/", want: true},
 	}
 
 	for _, tc := range cases {
@@ -518,7 +526,7 @@ func TestSafeNext(t *testing.T) {
 	}
 }
 
-// TestSafeNext_EndToEnd_MaliciousNextDropped asserts that a malicious absolute
+// TestSafeNext_EndToEnd_MaliciousNextDropped asserts that a malicious
 // next supplied to /oidc/login is NOT followed — the 302 Location must be
 // the reconstructed /link?d=...&sig=... fallback, not the attacker URL.
 func TestSafeNext_EndToEnd_MaliciousNextDropped(t *testing.T) {
@@ -532,17 +540,26 @@ func TestSafeNext_EndToEnd_MaliciousNextDropped(t *testing.T) {
 		map[string]channelkinds.WebAuthenticator{},
 		makeAgentSessionWithKind(ns, name, canon, "slack"))
 
-	raw := mintVerifiedLink(t, srv.deps.LinkSigner, sessRef, canon)
-	d, sig, ok := splitSignedLink(raw)
-	require.True(t, ok)
+	for _, maliciousNext := range []string{
+		"https://attacker.example/steal-tokens",
+		"//attacker.example/steal-tokens",
+		// Browsers read "/\host" as "//host", and http.Redirect collapses the
+		// dot segment in front of it.
+		`/./\attacker.example/steal-tokens`,
+		`/session-view/../\attacker.example/steal-tokens`,
+	} {
+		t.Run(maliciousNext, func(t *testing.T) {
+			// One link per case: a session-bootstrap link is single-use.
+			raw := mintVerifiedLink(t, srv.deps.LinkSigner, sessRef, canon)
+			d, sig, ok := splitSignedLink(raw)
+			require.True(t, ok)
 
-	maliciousNext := "https://attacker.example/steal-tokens"
-	rec := doOIDCLogin(t, srv, d, sig, maliciousNext)
-	require.Equal(t, http.StatusFound, rec.Code)
+			rec := doOIDCLogin(t, srv, d, sig, maliciousNext)
+			require.Equal(t, http.StatusFound, rec.Code)
 
-	loc := rec.Header().Get("Location")
-	assert.NotEqual(t, maliciousNext, loc, "malicious next must NOT be followed")
-	assert.False(t, strings.HasPrefix(loc, "https://attacker.example"), "must not redirect to attacker URL")
-	// Must fall back to /link reconstruction.
-	assert.True(t, strings.HasPrefix(loc, "/link?"), "invalid next must fall back to /link, got %q", loc)
+			// Must fall back to /link reconstruction.
+			loc := rec.Header().Get("Location")
+			assert.True(t, strings.HasPrefix(loc, "/link?"), "invalid next must fall back to /link, got %q", loc)
+		})
+	}
 }

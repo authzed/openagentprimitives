@@ -10,6 +10,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 
 	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
+	mcptool "github.com/authzed/openagentprimitives/pkg/agent/tool/mcp"
 	sidecartoolboxsynth "github.com/authzed/openagentprimitives/pkg/agent/tool/sidecartoolbox"
 	imagepin "github.com/authzed/openagentprimitives/pkg/authz/pinning/kinds/image"
 	mcpprobe "github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
@@ -89,11 +90,11 @@ func ProbeSynthSidecar(
 	provenance *ToolProvenance,
 	sp *StatusPatcher,
 	sessionCache *mcpprobe.SessionCache,
-) ([]agenttool.Tool, error) {
+) (mcptool.SynthesizeResult, error) {
 	live, perr := prober(ctx, url)
 	if perr != nil {
 		recordReachability(ctx, sp, rt.Name, false, nil, fmt.Sprintf("probe %s: %v", url, perr))
-		return nil, fmt.Errorf("probe %q at %s: %w", rt.Name, url, perr)
+		return mcptool.SynthesizeResult{}, fmt.Errorf("probe %q at %s: %w", rt.Name, url, perr)
 	}
 	observed := probeToolNames(live)
 	built, serr := sidecartoolboxsynth.Synthesize(rt, live, sessionCache)
@@ -101,9 +102,9 @@ func ProbeSynthSidecar(
 		// tools/list succeeded but the allowlist is unsatisfied (drift): record
 		// what the server DID offer so the mismatch is diagnosable from status.
 		recordReachability(ctx, sp, rt.Name, false, observed, serr.Error())
-		return nil, fmt.Errorf("synthesize %q: %w", rt.Name, serr)
+		return mcptool.SynthesizeResult{}, fmt.Errorf("synthesize %q: %w", rt.Name, serr)
 	}
-	stampSidecarProvenance(rt, built, observedPins, provenance)
+	stampSidecarProvenance(rt, built.Dispatchable(), observedPins, provenance)
 	recordReachability(ctx, sp, rt.Name, true, observed, "")
 	return built, nil
 }

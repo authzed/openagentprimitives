@@ -357,7 +357,8 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 	// no-op for widget callers, whose ToolName is already a synthesized
 	// t.Name().
 	toolName := synthesize.NormalizeName(req.ToolName)
-	t, found := l.AppTools[toolName]
+	appTools := l.appToolRegistry()
+	t, found := appTools[toolName]
 	if !found {
 		// The most likely cause is not a bad request but the three-way grant:
 		// the tool exists on some origin and never made the intersection, so
@@ -365,7 +366,7 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 		// between what the UI asked for and what it got is visible in one line.
 		slog.Default().Info("app-tool call rejected: tool not in the browser-callable registry",
 			"session", ns+"/"+name, "tool", req.ToolName, "requester", subj.String(),
-			"registered", slices.Sorted(maps.Keys(l.AppTools)))
+			"registered", slices.Sorted(maps.Keys(appTools)))
 		resp := channelevents.AppToolCallResponse{Status: channelevents.AppToolCallStatusNotFound, Message: "unknown app tool"}
 		s.uiAction.settle(ctx, resp)
 		return resp
@@ -454,9 +455,10 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 	// (5) Per-origin rate limit (mcpUiAppTools.maxCallsPerMin), app-tool path
 	// only — deliberately NOT via toolguard, so a toolguard rule can't strip
 	// the origin's circuit breaker. Applies to BOTH branches: a side-effecting
-	// call fires an approval ask (Slack/webchat), itself spammable. An origin
-	// with no configured limit, or a tool with no Origin() (non-MCP), is
-	// unlimited; a nil AppToolRateLimiter (unwired caller/test) always allows.
+	// call fires an approval ask (Slack/webchat), itself spammable. Every
+	// origin with app tools has a limit (AppToolSources); a tool with no
+	// Origin() (non-MCP) has none, and a nil AppToolRateLimiter (unwired
+	// caller/test) always allows.
 	origin := ""
 	if ot, ok := t.(tool.OriginTool); ok {
 		origin = ot.Origin()
@@ -531,9 +533,17 @@ func (l *Loop) handleAppToolCallReq(ctx context.Context, ia InteractChecker, ns,
 	// an agent-UI action, which is metered like any other tool call.
 	if autoRun {
 		callCtx := l.appToolExecCtx(ctx, sess, operationID)
+		// Taken before the call, so overlapping refreshes rank by when they were
+		// asked for and not by which answers first.
+		ticket := l.widgetSaves.ticket()
 		res, oc := l.executeToolContained(callCtx, sess, t, toolName, envArgs, operationID, appToolAutoJustification,
 			containParams{requester: subj, subjects: []string{subj.String()}, proxyExec: true, uiDataBinding: s.dataBinding})
 		resp := appToolResponseFor(res, oc)
+		// Only for a call from a widget: a data binding and an agent-UI action
+		// have no widget to update.
+		if res.UIResource != nil && req.WidgetOrigin != "" && oc.Phase == containRanOK && !res.IsError {
+			l.saveWidgetRefresh(ctx, req.WidgetOrigin, ticket, res.UIResource)
+		}
 		s.uiAction.settle(ctx, resp)
 		return resp
 	}

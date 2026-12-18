@@ -1,0 +1,44 @@
+# Fixture agent for the docs-link-reaches-the-agent bronzethread bundle.
+#
+# demo-guide is toolless and sets spec.docs. The link appears NOWHERE else in
+# this file — not in the description, not in the authored system prompt — so
+# the only route by which it can reach the composed prompt is the runner's own
+# documentation section.
+apiVersion: v1
+kind: Secret
+metadata: {name: docslink-placeholder, namespace: default}
+type: Opaque
+stringData: {api-key: "unused-by-the-test-provider"}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: docslink-fake-creds, namespace: default}
+type: Opaque
+stringData: {placeholder: "unused-by-the-fake-channel"}
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata: {name: demo-guide, namespace: default}
+spec:
+  displayName: DemoGuide
+  description: "E2E fixture agent. Do not deploy to a real cluster."
+  docs: "https://docs.example.com/agents/demo-guide#getting-started"
+  model:
+    provider: test
+    name: scripted
+    apiKey: {name: docslink-placeholder, key: api-key}
+  systemPrompt:
+    inline: |
+      You are a fixture agent for the agentprimitives e2e harness.
+      DO NOT deploy to a real cluster — your model provider is `test`.
+  budget: {maxTurns: 50, maxTokens: 100000, maxDuration: "1h"}
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: Channel
+metadata: {name: demo-guide-fake, namespace: default}
+spec:
+  kind: fake
+  role: both
+  agentClass: demo-guide
+  credentialsRef: {secretName: docslink-fake-creds}
+  fake: {echo: false}

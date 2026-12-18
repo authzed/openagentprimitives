@@ -75,6 +75,7 @@ func TestPersistentBrowserStateSecretLifecycle(t *testing.T) {
 	require.NoError(t, env.Client.Create(ctx, sec), "create login Secret")
 	id := browserLoginIdentity("btb-state-id", "btb-state-logins")
 	require.NoError(t, env.Client.Create(ctx, id), "create AgentIdentity")
+	markIdentityVerified(t, env, "btb-state-id")
 
 	// UNSET state + a bound identity → effective persistent (C-R5 behavior a).
 	tb := browserToolbox("btb-state", "aa.com")
@@ -187,6 +188,7 @@ func TestExplicitEphemeralWithIdentityHasNoStateSecret(t *testing.T) {
 	require.NoError(t, env.Client.Create(ctx, sec), "create login Secret")
 	id := browserLoginIdentity("btb-xe-id", "btb-xe-logins")
 	require.NoError(t, env.Client.Create(ctx, id), "create AgentIdentity")
+	markIdentityVerified(t, env, "btb-xe-id")
 
 	tb := browserToolbox("btb-xe", "aa.com")
 	tb.Spec.State = spiceboxv1alpha1.BrowserStateEphemeral // explicit ephemeral
@@ -226,6 +228,7 @@ func TestBrowserStateSecretOwnerReferenceIsReasserted(t *testing.T) {
 	require.NoError(t, env.Client.Create(ctx, sec))
 	id := browserLoginIdentity("btb-own-id", "btb-own-logins")
 	require.NoError(t, env.Client.Create(ctx, id))
+	markIdentityVerified(t, env, "btb-own-id")
 	tb := browserToolbox("btb-own", "aa.com")
 	tb.Spec.State = ""
 	tb.Spec.Access.Identity = "btb-own-id"

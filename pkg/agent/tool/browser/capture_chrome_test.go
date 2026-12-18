@@ -125,6 +125,38 @@ func TestBrowserPersistentStateCaptureInjectRoundTrip(t *testing.T) {
 	assert.Equal(t, "dark", gotPref, "injected localStorage must be restored on the origin")
 }
 
+// TestBrowserReconnectRestoresLocalStorageSeed: the localStorage seed script is
+// registered on the tab, and Close (an interrupt) tears the tab down. A session
+// that injected on its first attach, was interrupted before the origin loaded,
+// and then reconnected must still restore the origin's saved keys — and must not
+// save the empty storage it would otherwise find over them.
+func TestBrowserReconnectRestoresLocalStorageSeed(t *testing.T) {
+	fx := startFixture(t, siteHandler())
+	saved, err := marshalBlob(stateBlob{Origins: []originStorage{{Origin: fx.siteBase, Local: map[string]string{"prefs": "dark"}}}})
+	require.NoError(t, err)
+	store := &fakeStateStore{data: saved}
+
+	sess := newSession(fx.gateURL, chromeToken)
+	sess.store = store
+	sess.logName = "reconnect"
+	t.Cleanup(sess.Close)
+
+	// First attach injects, on about:blank: the origin has not loaded yet.
+	var ignore any
+	evalOn(t, sess, `0`, &ignore)
+	sess.Close() // an interrupt, before the origin ever loaded
+
+	navSession(t, sess, fx.siteBase+"/")
+	var gotPref string
+	evalOn(t, sess, `localStorage.getItem("prefs") || ""`, &gotPref)
+	assert.Equal(t, "dark", gotPref, "the reconnected tab must restore the origin's saved localStorage")
+
+	require.NoError(t, sess.captureAndPersist(context.Background()))
+	var blob stateBlob
+	require.NoError(t, json.Unmarshal(store.data, &blob))
+	assert.Equal(t, "dark", localValue(blob, "prefs"), "a capture after the reconnect must not overwrite the saved keys")
+}
+
 // TestBrowserEphemeralCapturesNothing proves a nil store (ephemeral toolbox)
 // never writes anything, even after an explicit capture call.
 func TestBrowserEphemeralCapturesNothing(t *testing.T) {

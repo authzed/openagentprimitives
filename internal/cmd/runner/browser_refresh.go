@@ -90,8 +90,10 @@ func terminallyFailedBrowsers(prevNotified map[string]string, resolved []spicebo
 // mutates it in place and is not safe for concurrent use; the loop calls the
 // refresher sequentially.
 //
-// A synthesize failure is returned and leaves the recorded address unchanged,
-// so the next turn retries and the previous tools stay in place meanwhile. On
+// A synthesize failure leaves that browser's recorded address unchanged, so
+// the next turn retries and its previous tools stay in place meanwhile. It is
+// returned when no browser synthesized in the pass, and logged otherwise so the
+// loop still applies the tools that did. On
 // success the previous tools' shared browser connection is closed: they are
 // about to be replaced and would otherwise hold a connection to a pod that is
 // gone.
@@ -173,15 +175,37 @@ func newBrowserToolRefresher(
 			}
 		}
 
+		// A failed browser does not stop the pass: a sibling processed earlier
+		// in it has already closed its old connection and recorded its new
+		// address, so dropping its tools here would leave it broken for the
+		// life of the runner. The failed one keeps its recorded address unset,
+		// so the next pass retries it.
+		var firstErr error
 		for _, rt := range newlyReadyBrowsers(synthed, resolved) {
 			built, err := synth(ctx, rt)
 			if err != nil {
-				return res, fmt.Errorf("browser refresh: browser toolbox %q: %w", rt.Name, err)
+				err = fmt.Errorf("browser refresh: browser toolbox %q: %w", rt.Name, err)
+				if firstErr == nil {
+					firstErr = err
+				} else {
+					slog.Default().Info("browser refresh: synthesize failed; will retry next turn",
+						"session", sessKey.String(), "browser", rt.Name, "err", err.Error())
+				}
+				continue
 			}
 			closeBrowserTools(ctx, sessKey, rt.Name, live[rt.Name])
 			live[rt.Name] = built
 			synthed[rt.Name] = rt.BrowserPodIP
 			res.Added = append(res.Added, built...)
+		}
+		if firstErr != nil && len(res.Added) == 0 {
+			return res, firstErr
+		}
+		if firstErr != nil {
+			// Returning the error would make the loop discard the tools that
+			// did synthesize; log it instead and hand those back.
+			slog.Default().Info("browser refresh: synthesize failed; will retry next turn",
+				"session", sessKey.String(), "err", firstErr.Error())
 		}
 		return res, nil
 	}

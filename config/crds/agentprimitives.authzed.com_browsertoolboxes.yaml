@@ -46,6 +46,19 @@ spec:
           offered (spec.interaction) and the site list a tool checks before it asks
           the gate. Those follow an edit the next time the pod is created.
 
+          What the site policy protects against: the hostname allowlist/blocklist is
+          enforced by the gate, the proxy Chrome is configured to send all of its
+          traffic through. It holds against a misbehaving agent (one that navigates,
+          or is prompted into navigating, somewhere it should not), not against a
+          compromised Chrome renderer. Chrome shares the gate's network namespace,
+          and the browser pod's NetworkPolicy allows TCP 80/443 to public IPs, so
+          code that takes over the renderer can dial a public host directly without
+          going through the gate. On a cluster whose CNI does not enforce
+          NetworkPolicy (kindnet, Docker Desktop), the gate is the only egress
+          barrier, private and link-local ranges included. An egress proxy outside
+          the pod, which would make the allowlist hold at the network layer, is
+          planned.
+
           Phase A deliberately ships a narrow field subset: Access covers only an
           explicit allowlist/blocklist of sites (Task 1's pkg/tools/browserpolicy
           decides admission from it), Interaction is act/readonly, and State is
@@ -57,7 +70,8 @@ spec:
           Trust model. A compromised runner can read the bound identity's website
           logins: its Role grants get on exactly those credential Secrets, by name.
           A code a person types for request_human_step is authorized by the
-          login-step card alone. Who marked a site unattended is the API server's
+          login-step card, and is typed only into a page on a host the session holds
+          web_host act on. Who marked a site unattended is the API server's
           authenticated username, so it relies on the cluster's username prefixes
           (system:, system:serviceaccount:), and a GitOps controller is recorded as
           its own service account.
@@ -180,7 +194,12 @@ spec:
                             API server authenticated, and kept in the
                             agentprimitives.authzed.com/unattended-marked-by annotation, which a
                             client cannot set. A site that is not granted this way (the slot refused it, say) is
-                            asked about like any other. It covers access to the site only: a class
+                            asked about like any other. The grant is for the literal Host, whether
+                            or not Exact is set: an unattended "example.com" grants act on
+                            example.com, and a subdomain such as www.example.com, which the site's
+                            suffix match still lets the browser reach, is asked about on its first
+                            acting call. List each host that should run unattended as its own site.
+                            It covers access to the site only: a class
                             that requires an approved plan still requires one, and its plan gate asks
                             a person for a phase even when every site in it is unattended. The third
                             field-scoped XValidation rule on

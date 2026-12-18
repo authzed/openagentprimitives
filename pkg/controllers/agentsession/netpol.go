@@ -432,13 +432,12 @@ func BuildSidecarNetworkPolicy(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv
 // 169.254.169.254), and the CGNAT shared-address space (100.64.0.0/10) from
 // the browser pod's "anywhere" TCP 80/443 egress rule.
 //
-// This is deliberately not the same literal set any Go-side check already
-// covers: browsergate's own dialer (pkg/tools/browsergate) refuses a
-// resolved private/metadata/loopback address but has no CGNAT carve-out
-// (RFC 6598 space is not "private" in net/netip's sense) -- this
-// NetworkPolicy except-list is the layer that closes that specific gap, at
-// the CNI level, for every destination the gate's own guard does not
-// already deny.
+// Every one of these ranges, CGNAT included, is also refused at dial time by
+// browsergate's own dialer (pkg/tools/browsergate, through
+// browserpolicy.IsPrivateOrMetadataHost). This except-list is defense in
+// depth at the CNI level, not the only barrier, so dropping a range from
+// either layer still leaves it blocked by the other -- but keep the two in
+// step rather than relying on that.
 var browserEgressExceptCIDRs = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",

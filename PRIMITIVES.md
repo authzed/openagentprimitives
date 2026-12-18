@@ -182,8 +182,11 @@ MCP servers, validated against a toolspec.
     grants `get` on exactly those credential Secrets, by name, and nothing
     wider;
   - a code a person types for `request_human_step` is authorized by the
-    login-step card alone, by whoever can decide it, and typed into the page the
-    agent named;
+    login-step card, by whoever can decide it, and typed into the page the agent
+    named only while that page is on a host the session may act on: the call is
+    gated like any acting call, on the `web_host` `act` grant for the page host,
+    and the code is not entered if the page has moved to another host by the
+    time the person answers;
   - who marked a site `unattended` is the API server's authenticated username,
     so it relies on the cluster's username prefixes (`system:` for system
     components, `system:serviceaccount:` for service accounts), and a GitOps

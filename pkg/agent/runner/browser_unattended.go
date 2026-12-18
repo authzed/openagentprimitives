@@ -191,7 +191,11 @@ type UnattendedGrantDeps struct {
 // Every site granted gets an authorization-decision record naming the toolbox
 // whose configuration granted it (GrantedBy). A person's approval is recorded
 // with the approver it came from, so the two cannot be mistaken for each
-// other, and an auditor can find every grant nobody was asked about.
+// other, and an auditor can find every grant nobody was asked about. A site the
+// slot's precondition held out gets its own record, with the not-granted
+// outcome (authzdecision.OutcomeNotGranted), as well as a log line: the auditor
+// sees that the declaration was there and why it was not honored, and an
+// "allowed" record never stands for a grant that was not made.
 //
 // The grants are ordinary slot grants: they expire, are revoked and are torn
 // down with the session exactly as an approved one is.
@@ -221,13 +225,28 @@ func GrantUnattendedBrowserSites(ctx context.Context, deps UnattendedGrantDeps, 
 	}
 	scope := memory.Scope{Kind: "session", ID: deps.Session.Namespace + "/" + deps.Session.Name}
 	writeCtx := memory.WithSystemApproval(ctx, "browser_unattended")
-	if err := authz.BindApproved(writeCtx, deps.Mem, scope, deps.Session, deps.Writer, bindings,
+	bound, err := authz.BindApprovedReportingBound(writeCtx, deps.Mem, scope, deps.Session, deps.Writer, bindings,
 		authz.EnforcePreconditions,
-		authz.SlotGrantExpiry(now(), deps.SessionExpiration), deps.Logger, now); err != nil {
+		authz.SlotGrantExpiry(now(), deps.SessionExpiration), deps.Logger, now)
+	if err != nil {
 		return fmt.Errorf("bind unattended browser sites: %w", err)
+	}
+	// A site whose slot precondition held it out was not granted, so it gets
+	// a not-granted record rather than a "granted without a prompt" one: an
+	// audit reading an allowed record would look for a grant that does not
+	// exist. It still falls back to an approval at its first acting call.
+	boundIDs := make(map[string]bool, len(bound))
+	for _, b := range bound {
+		boundIDs[b.ResourceID.String()] = true
 	}
 	var recordErrs []error
 	for _, g := range grants {
+		granted := boundIDs[g.Binding.ResourceID.String()]
+		if !granted {
+			slog.Info("browser toolbox: unattended site held out by the web_host slot's precondition; not granted, it will ask on its first acting call",
+				"session", deps.Session.Namespace+"/"+deps.Session.Name,
+				"browser", g.Toolbox, "toolboxRef", g.ToolboxRef, "host", g.Host)
+		}
 		decision := authzdecision.Decision{
 			Outcome:      authzdecision.OutcomeAllowed,
 			Subject:      "agentsession:" + deps.Session.Namespace + "/" + deps.Session.Name,
@@ -246,8 +265,13 @@ func GrantUnattendedBrowserSites(ctx context.Context, deps UnattendedGrantDeps, 
 		}
 		decision.Message = fmt.Sprintf("granted without a prompt: BrowserToolbox %q declares %s unattended (%s)",
 			g.ToolboxRef, g.Host, marked)
+		if !granted {
+			decision.Outcome = authzdecision.OutcomeNotGranted
+			decision.Message = fmt.Sprintf("not granted: BrowserToolbox %q declares %s unattended (%s), but the %s slot's precondition held it out; it is asked about on its first acting call",
+				g.ToolboxRef, g.Host, marked, g.Binding.ResourceType)
+		}
 		if err := authzdecision.Record(writeCtx, deps.Mem, scope, "unattended:"+g.ToolboxRef+":"+g.Host, decision); err != nil {
-			recordErrs = append(recordErrs, fmt.Errorf("record unattended grant of %s: %w", g.Host, err))
+			recordErrs = append(recordErrs, fmt.Errorf("record unattended %s of %s: %w", decision.Outcome, g.Host, err))
 		}
 	}
 	// A grant with no record is a grant an audit cannot find. The grant itself

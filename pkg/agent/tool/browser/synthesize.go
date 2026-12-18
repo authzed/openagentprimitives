@@ -98,10 +98,13 @@ var actingOps = []opSpec{
 		op: requestHumanStepOp,
 		description: "Ask a person to complete a sign-in step you can't do yourself; the result is a STATUS only and never contains a code or secret. " +
 			"With kind=\"confirm\" it posts a card with a Done button and BLOCKS until the person confirms (use this for a push notification they approve on their phone, or any \"do X then press Done\" step). " +
-			"With kind=\"code\" it asks the person for an emailed or texted code and, once they provide it, types it into the input you name with ref and BLOCKS until then — you never see the code, it is entered for you (read the page first to get the code field's ref). " +
 			"Omit kind to report a CAPTCHA or any other step a person must take over — a notice is sent and the call reports that human intervention is needed (it does not wait). " +
 			"The prompt should say plainly what the person needs to do.",
-		schema: `{"type":"object","properties":{"kind":{"type":"string","enum":["confirm","code"],"description":"\"confirm\" posts a Done button and blocks until a person confirms. \"code\" asks for an emailed/SMS code and types it into ref for you. Omit kind entirely to report a CAPTCHA or other step needing a person."},"prompt":{"type":"string","description":"A short message telling the person what to do (e.g. \"approve the push notification on your phone\", or \"enter the 6-digit code we emailed you\")."},"ref":{"type":"string","description":"Required for kind=\"code\": a ref (e.g. e3) from a prior read naming the input the code should be typed into."}},"required":["prompt"]}`,
+		// kind="code" is not in the schema: no channel can yet collect a
+		// person's typed answer, so the step could never finish. The tool
+		// refuses it too (browserTool.offerCode), so a model that asks anyway
+		// gets a clear answer rather than a card nobody can complete.
+		schema: `{"type":"object","properties":{"kind":{"type":"string","enum":["confirm"],"description":"\"confirm\" posts a Done button and blocks until a person confirms. Omit kind entirely to report a CAPTCHA or other step needing a person."},"prompt":{"type":"string","description":"A short message telling the person what to do (e.g. \"approve the push notification on your phone\")."}},"required":["prompt"]}`,
 	},
 }
 

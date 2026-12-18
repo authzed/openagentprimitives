@@ -21,6 +21,12 @@ import (
 const (
 	OutcomeAllowed = "allowed"
 	OutcomeDenied  = "denied"
+	// OutcomeNotGranted records a standing grant that was declared but not
+	// made (a BrowserToolbox site marked unattended whose slot precondition
+	// held it out). It is not a denial of anything: no call was refused, and
+	// the permission is asked about like any other when first needed. Kept
+	// distinct from OutcomeDenied so a deny lookup never reads it as one.
+	OutcomeNotGranted = "not_granted"
 )
 
 // OutcomeOf maps an allow/deny boolean to the canonical string.
@@ -40,7 +46,7 @@ func OutcomeOf(allowed bool) string {
 // is wired; all are omitempty so existing records (and tools without pin
 // records) serialize cleanly without the pin block.
 type Decision struct {
-	Outcome string `json:"outcome"` // OutcomeAllowed | OutcomeDenied
+	Outcome string `json:"outcome"` // OutcomeAllowed | OutcomeDenied | OutcomeNotGranted
 	// Subject is the canonical identity the Check evaluated for.
 	Subject string `json:"subject"`
 	// ResourceType is the SpiceDB object type the Check targeted.

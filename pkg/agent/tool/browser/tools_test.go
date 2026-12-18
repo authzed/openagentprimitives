@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
 
@@ -143,5 +145,19 @@ func TestNavigationErrorClassification(t *testing.T) {
 			assert.Equal(t, tc.wantDenial, isProxyDenial(tc.errText), "isProxyDenial")
 			assert.Equal(t, tc.wantUnreachable, isProxyUnreachable(tc.errText), "isProxyUnreachable")
 		})
+	}
+}
+
+// TestBrowserToolsAreAlwaysUntrustedSources: every browser tool reports its
+// result as untrusted public content, which is what the runner's read gate
+// stamps onto the result's provenance tag.
+func TestBrowserToolsAreAlwaysUntrustedSources(t *testing.T) {
+	tools, err := Synthesize(spiceboxv1alpha1.ResolvedBrowserToolbox{Name: "web", Ref: "web"}, "http://127.0.0.1:1", "tok", true, nil, nil, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, tools)
+	for _, tl := range tools {
+		u, ok := tl.(agenttool.UntrustedSourceTool)
+		require.True(t, ok, "%s must implement UntrustedSourceTool", tl.Name())
+		assert.True(t, u.UntrustedSource(), "%s", tl.Name())
 	}
 }
