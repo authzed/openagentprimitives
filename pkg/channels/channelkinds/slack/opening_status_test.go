@@ -51,6 +51,6 @@ func TestOpeningUpdateRetainsInstructionButton(t *testing.T) {
 	require.NoError(t, err)
 	var blocks slackapi.Blocks
 	require.NoError(t, json.Unmarshal([]byte(msgOptionBlocksJSON(t, c.updateCalls[0].opts)), &blocks))
-	require.True(t, hasActionBlockWithID(blocks.BlockSet, sessionInstructionsActionID))
-	require.Equal(t, "plain_text", blocks.BlockSet[0].(*slackapi.SectionBlock).Text.Type)
+	require.True(t, hasActionBlockWithID(blocks.BlockSet, sessionDetailsActionID), "every rewrite of the status keeps Show details")
+	assert.Equal(t, "<@USER> literal summary", headerText(t, blocks.BlockSet))
 }

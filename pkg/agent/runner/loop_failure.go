@@ -86,7 +86,11 @@ func (l *Loop) fireSessionEnd(ctx context.Context, reason string) {
 		// surface reading it opens a "reply to the agent" affordance. Sharing it
 		// here would open one at the end of every turn, over the agent's closing
 		// statement.
-		l.emitActivity(ctx, true, channelevents.PauseCauseIdle)
+		if l.GoalRun {
+			l.emitActivity(ctx, true, channelevents.PauseCauseComplete)
+		} else {
+			l.emitActivity(ctx, true, channelevents.PauseCauseIdle)
+		}
 	case "failed":
 		l.emitActivity(ctx, true, channelevents.PauseCauseFailed)
 	}

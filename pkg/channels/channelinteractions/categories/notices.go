@@ -162,6 +162,12 @@ const (
 	// will work. That is also why the thread is not terminal.
 	AgentUnavailable = "agent_unavailable"
 
+	// GoalExecutionDecided — a manager approved or declined a goal's request to
+	// run, announced in the conversation that asked: who decided and, for an
+	// approval, when the first run is. The card records the click; this tells
+	// everyone else in the conversation what it unlocked.
+	GoalExecutionDecided = "goal_execution_decided"
+
 	// GoalApprovalExpiring — a group goal's approval runs out soon, and its
 	// managers have been asked to renew it. Routine: renewing is an ordinary
 	// approval, and nothing has failed yet; the notice carries the next step
@@ -312,6 +318,8 @@ func registerNotices() {
 		// Lifecycle churn. The thread carries on either way; the reader is
 		// being kept informed, not asked for anything.
 		{Name: GoalApprovalExpiring, Tone: channelinteractions.ToneRoutine},
+		// Resolved either way: the question the card asked is answered.
+		{Name: GoalExecutionDecided, Tone: channelinteractions.ToneResolved},
 		{Name: SessionContinuedInherited, Tone: channelinteractions.ToneHousekeeping},
 		{Name: ThreadTakeoverInherited, Tone: channelinteractions.ToneHousekeeping},
 		// …except this one, where history did NOT carry over. Degraded rather

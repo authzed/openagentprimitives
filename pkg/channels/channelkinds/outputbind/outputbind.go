@@ -160,8 +160,16 @@ func SessionOpening(inputCh *spiceboxv1alpha1.Channel, channelKey, event string,
 // decided once, at creation, and the annotation is its record. Asking the kind
 // again by name would offer a session the tools for an opening it never got.
 //
+// A session created with spec.openingSummary (a goal run) has one too: the
+// summary is posted as its opening and kept current the same way, so the agent
+// gets the same tool to write the opening's body.
+//
 // A blank value counts as absent, matching SessionOpening, which never returns
 // one.
 func HasSessionOpening(sess *spiceboxv1alpha1.AgentSession) bool {
-	return sess != nil && strings.TrimSpace(sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening]) != ""
+	if sess == nil {
+		return false
+	}
+	return strings.TrimSpace(sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening]) != "" ||
+		strings.TrimSpace(sess.Spec.OpeningSummary) != ""
 }

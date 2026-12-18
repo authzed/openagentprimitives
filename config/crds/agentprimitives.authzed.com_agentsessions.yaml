@@ -251,6 +251,64 @@ spec:
                 - name
                 - natsSubjectPrefix
                 type: object
+              openingDetails:
+                description: |-
+                  OpeningDetails is the platform's structured account of why a session
+                  with an OpeningSummary started and under what terms: what a channel
+                  shows behind its opening's details control, ahead of the exact inline
+                  instructions. Written once by whatever creates the session; render every
+                  value as plain text.
+                properties:
+                  references:
+                    description: References are identifiers (a goal ID, a run ID),
+                      shown last and small.
+                    items:
+                      description: SessionOpeningDetailItem is one labeled line. Label
+                        may be empty.
+                      properties:
+                        label:
+                          maxLength: 80
+                          type: string
+                        text:
+                          maxLength: 1000
+                          type: string
+                      required:
+                      - text
+                      type: object
+                    maxItems: 8
+                    type: array
+                  sections:
+                    description: Sections are shown in order.
+                    items:
+                      description: SessionOpeningDetailSection is one headed group
+                        of lines.
+                      properties:
+                        heading:
+                          maxLength: 80
+                          type: string
+                        items:
+                          items:
+                            description: SessionOpeningDetailItem is one labeled line.
+                              Label may be empty.
+                            properties:
+                              label:
+                                maxLength: 80
+                                type: string
+                              text:
+                                maxLength: 1000
+                                type: string
+                            required:
+                            - text
+                            type: object
+                          maxItems: 12
+                          type: array
+                      required:
+                      - heading
+                      - items
+                      type: object
+                    maxItems: 8
+                    type: array
+                type: object
               openingSummary:
                 description: |-
                   OpeningSummary optionally replaces the initial instruction bubble with a

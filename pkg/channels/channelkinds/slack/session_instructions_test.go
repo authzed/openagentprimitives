@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	slackapi "github.com/slack-go/slack"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -103,12 +104,111 @@ func TestInstructionsClick_AuthorizesTheClicker(t *testing.T) {
 	}
 }
 
-func TestOpeningBlocks_AlwaysExposeInstructions(t *testing.T) {
-	blocks := openingBlocks("<@USER> <https://bad.example> *summary*", "default/async")
-	require.Equal(t, "plain_text", blocks[0].(*slackapi.SectionBlock).Text.Type)
-	require.True(t, hasActionBlockWithID(blocks, sessionInstructionsActionID))
-	v, ok := decodeApprovalButtonValue(instructionsButton("default/async", "View exact instructions", 0).Value)
-	require.True(t, ok)
-	require.Equal(t, discSessionInstructions, v.V)
-	require.Equal(t, "default/async", v.S)
+func headerText(t *testing.T, blocks []slackapi.Block) string {
+	t.Helper()
+	for _, b := range blocks {
+		if h, ok := b.(*slackapi.HeaderBlock); ok {
+			require.Equal(t, "plain_text", h.Text.Type, "a header is inert text: a goal's title can never ping anyone")
+			return h.Text.Text
+		}
+	}
+	require.Fail(t, "no header block")
+	return ""
+}
+
+// The opening shows the goal's name as inert text, the agent's own sentence
+// under it, the run's status, and one control: Show details.
+func TestOpeningBlocks_TitleAgentLineStatusAndShowDetails(t *testing.T) {
+	blocks := openingBlocks(openingView{
+		Title: "<@USER> Weekly digest", Body: "Pulling together *this week's* changes.", Badge: v1.OpeningBadgeInProgress,
+	}, "default/async")
+
+	assert.Equal(t, "<@USER> Weekly digest", headerText(t, blocks))
+	text := blocksText(blocks)
+	assert.Contains(t, text, "Pulling together *this week's* changes.")
+	assert.Contains(t, text, "In progress")
+	assert.True(t, hasActionBlockWithID(blocks, sessionDetailsActionID))
+	assert.False(t, hasActionBlockWithID(blocks, sessionInstructionsActionID), "the raw prompt is one level down, inside the details")
+}
+
+func TestOpeningBlocks_LongTitleFitsSlacksHeaderLimit(t *testing.T) {
+	blocks := openingBlocks(openingView{Title: strings.Repeat("🦊", 400)}, "default/async")
+	assert.LessOrEqual(t, len([]rune(headerText(t, blocks))), 150)
+}
+
+func testDetails() *v1.SessionOpeningDetails {
+	return &v1.SessionOpeningDetails{
+		Sections: []v1.SessionOpeningDetailSection{
+			{Heading: "Goal", Items: []v1.SessionOpeningDetailItem{{Label: "Goal", Text: "<!channel> Weekly digest"}}},
+			{Heading: "Why it ran", Items: []v1.SessionOpeningDetailItem{{Label: "When", Text: "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC"}}},
+		},
+		References: []v1.SessionOpeningDetailItem{{Label: "Goal", Text: "goal-1"}, {Label: "Run", Text: "occ-1"}},
+	}
+}
+
+func TestDetailsModal_SectionsReferencesAndTheExactInstructions(t *testing.T) {
+	view := detailsModal(testDetails(), "default/async")
+
+	assert.Equal(t, "Run details", view.Title.Text)
+	var headings []string
+	for _, b := range view.Blocks.BlockSet {
+		if h, ok := b.(*slackapi.HeaderBlock); ok {
+			headings = append(headings, h.Text.Text)
+		}
+	}
+	assert.Equal(t, []string{"Goal", "Why it ran"}, headings)
+	text := blocksText(view.Blocks.BlockSet)
+	assert.Contains(t, text, "&lt;!channel&gt; Weekly digest", "values are escaped: a goal's text stays inert")
+	assert.NotContains(t, text, "<!channel>")
+	assert.Contains(t, text, "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC")
+	assert.Contains(t, text, "occ-1")
+	assert.True(t, hasActionBlockWithID(view.Blocks.BlockSet, sessionInstructionsActionID), "the exact instructions stay one click away")
+}
+
+func TestDetailsModal_StaysUnderSlacksBlockLimit(t *testing.T) {
+	d := &v1.SessionOpeningDetails{}
+	for range 8 {
+		sec := v1.SessionOpeningDetailSection{Heading: "h"}
+		for range 12 {
+			sec.Items = append(sec.Items, v1.SessionOpeningDetailItem{Label: "l", Text: "t"})
+		}
+		d.Sections = append(d.Sections, sec)
+	}
+	assert.LessOrEqual(t, len(detailsModal(d, "default/async").Blocks.BlockSet), 100)
+}
+
+func TestDetailsClick(t *testing.T) {
+	cases := []struct {
+		name    string
+		allowed bool
+		details *v1.SessionOpeningDetails
+		want    string
+		notWant string
+	}{
+		{name: "allowed: the run's details", allowed: true, details: testDetails(), want: "Scheduled run, due", notWant: "exact private instructions"},
+		{name: "denied: nothing about the run", details: testDetails(), want: "unavailable", notWant: "Scheduled run"},
+		{name: "allowed, a session with no details: the exact instructions", allowed: true, want: "exact private instructions"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &instructionsClient{}
+			auth := &instructionsAuthority{allowed: tc.allowed}
+			sess := &v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "async"}, Spec: v1.AgentSessionSpec{
+				Prompt: v1.PromptSource{Inline: "exact private instructions"}, OpeningSummary: "Weekly digest", OpeningDetails: tc.details}}
+			l := &slackListener{api: api, idents: NewIdentityCache(8), installedTeamID: "T_TEST", deps: channelkinds.Deps{K8sClient: fake.NewClientBuilder().WithScheme(settingsTestScheme(t)).WithObjects(sess).Build(), AuthzReader: auth}}
+			l.idents.Put(userInfo{UserID: "U_CLICKER", Email: "clicker@example.com", TeamID: "T_TEST"})
+			cb := slackapi.InteractionCallback{TriggerID: "trigger", ActionCallback: slackapi.ActionCallbacks{BlockActions: []*slackapi.BlockAction{{ActionID: sessionDetailsActionID, Value: detailsButton("default/async").Value}}}}
+			cb.User.ID = "U_CLICKER"
+
+			handled, err := l.handleSessionInstructionsAction(context.Background(), cb)
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Len(t, api.views, 1)
+			text := blocksText(api.views[0].Blocks.BlockSet)
+			assert.Contains(t, text, tc.want)
+			if tc.notWant != "" {
+				assert.NotContains(t, text, tc.notWant)
+			}
+		})
+	}
 }

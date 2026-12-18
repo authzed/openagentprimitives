@@ -185,10 +185,15 @@ func (c countingCommitter) CheckGoalConsent(ctx context.Context, request memory.
 
 func (c *groupConsentFlow) click(t *testing.T, email string) (channelinteractions.Outcome, error) {
 	t.Helper()
+	return c.decide(t, email, "approve")
+}
+
+func (c *groupConsentFlow) decide(t *testing.T, email, action string) (channelinteractions.Outcome, error) {
+	t.Helper()
 	card := c.card
 	ctx := channelevents.WithComponentDecisionIngress(memory.WithCaller(memory.WithSystemApproval(context.Background(), "system:channelsd"), "system:channelsd"))
 	return c.handler(ctx, channelinteractions.Decision{Session: card.AgentSessionRef, Request: &card,
-		Payload: channelevents.InteractionDecisionPayload{Category: card.Category, RequestRef: card.RequestRef, ActionID: "approve", Decider: channelevents.ExternalIdentity{Kind: "email", Email: identity.Email(email)}}})
+		Payload: channelevents.InteractionDecisionPayload{Category: card.Category, RequestRef: card.RequestRef, ActionID: action, Decider: channelevents.ExternalIdentity{Kind: "email", Email: identity.Email(email)}}})
 }
 
 // executionTuples are the relations written on this goal's execution grant.
@@ -459,4 +464,67 @@ func TestGroupConsentDecisionEventForAnIneligibleGoalIsConsumed(t *testing.T) {
 	due, err := c.store.Due(operatorCtx(), g.Execution.Terms.DueAt.Add(time.Minute), 100)
 	require.NoError(t, err)
 	assert.Empty(t, due, "nothing scheduled")
+}
+
+func decidedNotice(t *testing.T, c *groupConsentFlow) (channelevents.Envelope, channelevents.InteractionRequestPayload) {
+	t.Helper()
+	require.Len(t, c.notices, 1, "one notice in the conversation that asked")
+	var n channelevents.InteractionRequestPayload
+	require.NoError(t, json.Unmarshal(c.notices[0].Payload, &n))
+	assert.Equal(t, categories.GoalExecutionDecided, n.Category)
+	require.NoError(t, n.Validate())
+	return c.notices[0], n
+}
+
+func field(n channelevents.InteractionRequestPayload, label string) (channelevents.InteractionField, bool) {
+	for _, f := range n.Fields {
+		if f.Label == label {
+			return f, true
+		}
+	}
+	return channelevents.InteractionField{}, false
+}
+
+// An approval is announced where it was asked for: who approved, and when the
+// first run is, so nobody has to open the card to learn what it unlocked.
+func TestGroupConsentApprovalIsAnnouncedInTheConversationThatAsked(t *testing.T) {
+	c := newGroupConsentFlow(t)
+	_, err := c.click(t, "alice@example.com")
+	require.NoError(t, err)
+	g := c.stored(t)
+	require.Empty(t, c.notices, "nothing is announced until the approval has been acted on")
+
+	require.NoError(t, c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"}))
+
+	env, n := decidedNotice(t, c)
+	assert.Equal(t, c.published.Session, env.Session, "posted in the conversation the card was in")
+	assert.Equal(t, "Approved: "+g.Title, n.Lead)
+	by, ok := field(n, "Approved by")
+	require.True(t, ok)
+	assert.Equal(t, "alice@example.com", by.Value)
+	require.Len(t, by.Mentions, 1, "the approver is carried as an identity a channel can mention")
+	assert.Equal(t, identity.Email("alice@example.com"), by.Mentions[0].Email)
+	next, ok := field(n, "First run")
+	require.True(t, ok)
+	assert.Equal(t, g.Execution.Terms.DueAt.UTC().Format("Mon 2 Jan 2006, 15:04 UTC"), next.Value)
+}
+
+// A decline is announced too, with what to do next; it schedules nothing.
+func TestGroupConsentDeclineIsAnnouncedInTheConversationThatAsked(t *testing.T) {
+	c := newGroupConsentFlow(t)
+	_, err := c.decide(t, "alice@example.com", "deny")
+	require.NoError(t, err)
+	g := c.stored(t)
+
+	require.NoError(t, c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"}))
+
+	_, n := decidedNotice(t, c)
+	assert.Equal(t, "Declined: "+g.Title, n.Lead)
+	by, ok := field(n, "Declined by")
+	require.True(t, ok)
+	assert.Equal(t, "alice@example.com", by.Value)
+	assert.NotEmpty(t, n.NextStep)
+	due, err := c.store.Due(operatorCtx(), g.Execution.Terms.DueAt.Add(time.Minute), 100)
+	require.NoError(t, err)
+	assert.Empty(t, due, "a declined goal is not scheduled")
 }

@@ -993,7 +993,8 @@
       "approver@example.com now manages it",
       "Asked the goal's managers"
     ],
-    "approvalPrompts": 5,
+    "approvalPrompts": 6,
+    "noticeCounts": {"goal_execution_decided": 1},
     "goalRuns": [
       {
         "proposal": "reported_success",

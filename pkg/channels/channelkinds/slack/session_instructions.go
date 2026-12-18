@@ -16,7 +16,10 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 )
 
-const sessionInstructionsActionID = "view_session_instructions"
+const (
+	sessionInstructionsActionID = "view_session_instructions"
+	sessionDetailsActionID      = "view_session_details"
+)
 
 func instructionsButton(sessRef, label string, page int) *slackapi.ButtonBlockElement {
 	return slackapi.NewButtonBlockElement(sessionInstructionsActionID,
@@ -24,18 +27,113 @@ func instructionsButton(sessRef, label string, page int) *slackapi.ButtonBlockEl
 		slackapi.NewTextBlockObject("plain_text", label, false, false))
 }
 
-func openingBlocks(summary, sessRef string) []slackapi.Block {
-	return []slackapi.Block{
-		slackapi.NewSectionBlock(slackapi.NewTextBlockObject("plain_text", summary, false, false), nil, nil),
-		slackapi.NewActionBlock("", instructionsButton(sessRef, "View exact instructions", 0)),
+func detailsButton(sessRef string) *slackapi.ButtonBlockElement {
+	return slackapi.NewButtonBlockElement(sessionDetailsActionID,
+		encodeApprovalButtonValue(discSessionDetails, "0", "", sessRef),
+		slackapi.NewTextBlockObject("plain_text", "Show details", false, false))
+}
+
+// openingView is what a summary-mode opening shows: the platform's title, the
+// agent's own line under it, and the run's status.
+type openingView struct {
+	Title string
+	Body  string
+	Badge v1.OpeningBadge
+	Link  string
+}
+
+// slackHeaderMax is Slack's limit on a header block's text.
+const slackHeaderMax = 150
+
+// openingBlocks renders a summary-mode opening. The title is a header, which is
+// plain text, so nothing a goal's author wrote can mention anyone; the body is
+// the agent's, written through the same leakage gate as a reply and rendered
+// like one. Why the session started is behind Show details, and the exact
+// instructions one level further down.
+func openingBlocks(o openingView, sessRef string) []slackapi.Block {
+	title := []rune(o.Title)
+	if len(title) > slackHeaderMax {
+		title = append(title[:slackHeaderMax-1], '…')
 	}
+	blocks := []slackapi.Block{slackapi.NewHeaderBlock(slackapi.NewTextBlockObject("plain_text", string(title), false, false))}
+	if o.Body != "" {
+		blocks = append(blocks, slackapi.NewSectionBlock(slackapi.NewTextBlockObject("mrkdwn", o.Body, false, false), nil, nil))
+	}
+	var status []string
+	if label := openingBadgeLabel(o.Badge); label != "" {
+		status = append(status, label)
+	}
+	if o.Link != "" {
+		status = append(status, "<"+o.Link+"|View report>")
+	}
+	if len(status) > 0 {
+		blocks = append(blocks, slackapi.NewContextBlock("", slackapi.NewTextBlockObject("mrkdwn", strings.Join(status, " · "), false, false)))
+	}
+	return append(blocks, slackapi.NewActionBlock("", detailsButton(sessRef)))
+}
+
+// openingFallbackText is the notification text for a summary-mode opening.
+func openingFallbackText(o openingView) string {
+	if o.Body == "" {
+		return o.Title
+	}
+	return o.Title + ": " + o.Body
+}
+
+// slackModalMaxBlocks is Slack's limit on blocks in a modal view.
+const slackModalMaxBlocks = 100
+
+// detailsModal shows the platform's account of why a session started, every
+// value escaped so it stays inert, with the exact instructions one click away.
+func detailsModal(d *v1.SessionOpeningDetails, sessRef string) slackapi.ModalViewRequest {
+	// Room for the references, the instructions button and a truncation note.
+	const reserved = 3
+	var blocks []slackapi.Block
+	truncated := false
+sections:
+	for _, sec := range d.Sections {
+		if len(blocks)+2 > slackModalMaxBlocks-reserved {
+			truncated = true
+			break
+		}
+		blocks = append(blocks, slackapi.NewHeaderBlock(slackapi.NewTextBlockObject("plain_text", sec.Heading, false, false)))
+		for _, it := range sec.Items {
+			if len(blocks)+1 > slackModalMaxBlocks-reserved {
+				truncated = true
+				break sections
+			}
+			text := escapeSlackText(it.Text)
+			if it.Label != "" {
+				text = "*" + escapeSlackText(it.Label) + "*\n" + text
+			}
+			blocks = append(blocks, slackapi.NewSectionBlock(slackapi.NewTextBlockObject("mrkdwn", text, false, false), nil, nil))
+		}
+	}
+	if truncated {
+		blocks = append(blocks, slackapi.NewContextBlock("", slackapi.NewTextBlockObject("plain_text", "Some details were left out; the exact instructions have everything.", false, false)))
+	}
+	var refs []string
+	for _, r := range d.References {
+		refs = append(refs, escapeSlackText(r.Label)+": `"+escapeSlackText(r.Text)+"`")
+	}
+	if len(refs) > 0 {
+		blocks = append(blocks, slackapi.NewContextBlock("", slackapi.NewTextBlockObject("mrkdwn", strings.Join(refs, " · "), false, false)))
+	}
+	blocks = append(blocks, slackapi.NewActionBlock("", instructionsButton(sessRef, "Exact instructions", 0)))
+	return slackapi.ModalViewRequest{Type: slackapi.VTModal, Title: slackapi.NewTextBlockObject("plain_text", "Run details", false, false), Close: slackapi.NewTextBlockObject("plain_text", "Close", false, false), Blocks: slackapi.Blocks{BlockSet: blocks}}
+}
+
+func unavailableModal(title, message string) slackapi.ModalViewRequest {
+	return slackapi.ModalViewRequest{Type: slackapi.VTModal, Title: slackapi.NewTextBlockObject("plain_text", title, false, false), Close: slackapi.NewTextBlockObject("plain_text", "Close", false, false),
+		Blocks: slackapi.Blocks{BlockSet: []slackapi.Block{slackapi.NewSectionBlock(slackapi.NewTextBlockObject("plain_text", message, false, false), nil, nil)}}}
 }
 
 func (s *slackSender) sendSessionOpening(ctx context.Context, sess channelkinds.SessionInfo, channelID, threadTS string, opening channelevents.SessionOpening) (channelkinds.SubChannelSendResult, error) {
 	if opening.Summary == "" || opening.Instructions == "" {
 		return channelkinds.SubChannelSendResult{}, fmt.Errorf("session opening requires a summary and exact instructions")
 	}
-	opts := []slackapi.MsgOption{slackapi.MsgOptionText(opening.Summary, false), slackapi.MsgOptionBlocks(openingBlocks(opening.Summary, sess.Namespace+"/"+sess.Name)...)}
+	view := openingView{Title: opening.Summary}
+	opts := []slackapi.MsgOption{slackapi.MsgOptionText(openingFallbackText(view), false), slackapi.MsgOptionBlocks(openingBlocks(view, sess.Namespace+"/"+sess.Name)...)}
 	if threadTS != "" {
 		opts = append(opts, slackapi.MsgOptionTS(threadTS))
 	}
@@ -90,53 +188,73 @@ type viewUpdater interface {
 	UpdateViewContext(context.Context, slackapi.ModalViewRequest, string, string, string) (*slackapi.ViewResponse, error)
 }
 
+// inspectableSession returns the session behind a details or instructions
+// button, but only to a clicker who may interact with it: both views describe
+// a run's terms and instructions, which are the session's, not the channel's.
+func (l *slackListener) inspectableSession(ctx context.Context, slackUser, sessRef string) (*v1.AgentSession, error) {
+	ns, name, valid := strings.Cut(sessRef, "/")
+	if !valid || ns == "" || name == "" || l.deps.K8sClient == nil || l.deps.AuthzReader == nil {
+		return nil, fmt.Errorf("session or instruction reader unavailable")
+	}
+	canonical, err := l.resolveCanonicalForSlackUser(ctx, slackUser)
+	if err != nil {
+		return nil, err
+	}
+	if canonical == "" {
+		return nil, fmt.Errorf("clicker identity unavailable")
+	}
+	owner := identity.CanonicalFromTrusted(strings.TrimPrefix(canonical, "user:"), "Slack-signed instruction-view click")
+	allowed, err := l.deps.AuthzReader.CheckInteract(ctx, ns, name, owner, true)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, fmt.Errorf("session access denied")
+	}
+	var sess v1.AgentSession
+	if err := l.deps.K8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &sess); err != nil {
+		return nil, err
+	}
+	return &sess, nil
+}
+
+// handleSessionInstructionsAction answers the opening's Show details button and
+// the Exact instructions pages under it. A session recorded without details (one
+// created before they existed) shows its exact instructions instead.
 func (l *slackListener) handleSessionInstructionsAction(ctx context.Context, cb slackapi.InteractionCallback) (bool, error) {
 	for _, a := range cb.ActionCallback.BlockActions {
-		if a.ActionID != sessionInstructionsActionID && a.ActionID != sessionInstructionsActionID+"_previous" && a.ActionID != sessionInstructionsActionID+"_next" {
+		details := a.ActionID == sessionDetailsActionID
+		if !details && a.ActionID != sessionInstructionsActionID && a.ActionID != sessionInstructionsActionID+"_previous" && a.ActionID != sessionInstructionsActionID+"_next" {
 			continue
 		}
 		v, ok := decodeApprovalButtonValue(a.Value)
-		if !ok || v.V != discSessionInstructions {
+		if !ok || (details && v.V != discSessionDetails) || (!details && v.V != discSessionInstructions) {
 			return true, fmt.Errorf("invalid session instructions button")
-		}
-		ns, name, valid := strings.Cut(v.S, "/")
-		text := "Exact instructions are unavailable."
-		var readErr error
-		if !valid || ns == "" || name == "" || l.deps.K8sClient == nil || l.deps.AuthzReader == nil {
-			readErr = fmt.Errorf("session or instruction reader unavailable")
-		} else {
-			canonical, err := l.resolveCanonicalForSlackUser(ctx, cb.User.ID)
-			if err != nil {
-				readErr = err
-			} else if canonical == "" {
-				readErr = fmt.Errorf("clicker identity unavailable")
-			} else {
-				owner := identity.CanonicalFromTrusted(strings.TrimPrefix(canonical, "user:"), "Slack-signed instruction-view click")
-				allowed, err := l.deps.AuthzReader.CheckInteract(ctx, ns, name, owner, true)
-				if err != nil {
-					readErr = err
-				} else if !allowed {
-					readErr = fmt.Errorf("session access denied")
-				} else {
-					var sess v1.AgentSession
-					if err := l.deps.K8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &sess); err != nil {
-						readErr = err
-					} else if sess.Spec.Prompt.Inline == "" {
-						readErr = fmt.Errorf("inline instructions unavailable")
-					} else {
-						text = sess.Spec.Prompt.Inline
-					}
-				}
-			}
-		}
-		if readErr != nil {
-			log.FromContext(ctx).Info("session instructions unavailable", "session", v.S, "clicker", cb.User.ID, "err", readErr)
 		}
 		page, err := strconv.Atoi(v.R)
 		if err != nil {
 			return true, fmt.Errorf("invalid instructions page: %w", err)
 		}
-		view := instructionModal(text, v.S, page)
+		sess, err := l.inspectableSession(ctx, cb.User.ID, v.S)
+		if err == nil && !details && sess.Spec.Prompt.Inline == "" {
+			err = fmt.Errorf("inline instructions unavailable")
+		}
+		var view slackapi.ModalViewRequest
+		switch {
+		case err != nil:
+			log.FromContext(ctx).Info("session details unavailable", "session", v.S, "clicker", cb.User.ID, "details", details, "err", err)
+			if details {
+				view = unavailableModal("Run details", "Run details are unavailable.")
+			} else {
+				view = instructionModal("Exact instructions are unavailable.", v.S, 0)
+			}
+		case details && sess.Spec.OpeningDetails != nil:
+			view = detailsModal(sess.Spec.OpeningDetails, v.S)
+		case sess.Spec.Prompt.Inline == "":
+			view = unavailableModal("Run details", "Run details are unavailable.")
+		default:
+			view = instructionModal(sess.Spec.Prompt.Inline, v.S, page)
+		}
 		if cb.View.ID != "" {
 			updater, ok := l.api.(viewUpdater)
 			if !ok {
@@ -147,7 +265,7 @@ func (l *slackListener) handleSessionInstructionsAction(ctx context.Context, cb 
 			_, err = l.api.OpenViewContext(ctx, cb.TriggerID, view)
 		}
 		if err != nil {
-			return true, fmt.Errorf("show exact instructions: %w", err)
+			return true, fmt.Errorf("show session details: %w", err)
 		}
 		return true, nil
 	}
