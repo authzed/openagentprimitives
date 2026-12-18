@@ -203,6 +203,10 @@ func TestIntegration_UnattendedBrowserGrant_RealSpiceDB(t *testing.T) {
 		assert.Equal(t, authz.OutcomeDenied, actAllowed(ctx, c, sess, host),
 			"%s is outside what the toolbox declares unattended and must get no grant", host)
 	}
+	// The grant is for the literal host. A subdomain the non-exact site still
+	// lets the browser reach is asked about, not granted.
+	assert.Equal(t, authz.OutcomeDenied, actAllowed(ctx, c, sess, "www."+unattendedHost),
+		"a subdomain of an unattended site is not granted")
 
 	// The audit trail says these were granted without a prompt, and by which
 	// toolbox. A person's approval never carries GrantedBy, so the two cannot be

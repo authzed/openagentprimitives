@@ -350,12 +350,13 @@ func wireExistingSession(
 	subject string,
 	onTerminal func(terminalNotice),
 ) (*sessionEntry, error) {
-	if sess.Spec.InputChannel == nil {
-		return nil, fmt.Errorf("session %q has no bound input channel", key.String())
+	binding := chatBinding(sess)
+	if binding == nil {
+		return nil, fmt.Errorf("session %q is not bound to a browser channel", key.String())
 	}
 	var ch spiceboxv1alpha1.Channel
-	if err := d.K8s().Get(context.Background(), client.ObjectKey{Namespace: key.Namespace, Name: sess.Spec.InputChannel.Name}, &ch); err != nil {
-		return nil, fmt.Errorf("load the bound Channel %q: %w", sess.Spec.InputChannel.Name, err)
+	if err := d.K8s().Get(context.Background(), client.ObjectKey{Namespace: key.Namespace, Name: binding.Name}, &ch); err != nil {
+		return nil, fmt.Errorf("load the bound Channel %q: %w", binding.Name, err)
 	}
 
 	// The ATTACHING subject, not the CR's starter: ext/principal seed
@@ -517,6 +518,12 @@ func deleteChatK8sObjects(ctx context.Context, d Deps, sess *spiceboxv1alpha1.Ag
 	k8s := d.K8s()
 	if err := k8s.Delete(ctx, sess); err != nil && !apierrors.IsNotFound(err) {
 		d.Logger().Info("chat: delete AgentSession failed during teardown", "session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+	}
+	// A role=output Channel is authored, not minted for this conversation: every
+	// other session of its class posts through it, so neither it nor its Secret
+	// is this conversation's to delete.
+	if ch.Spec.Role == spiceboxv1alpha1.ChannelRoleOutput {
+		return
 	}
 	if err := k8s.Delete(ctx, ch); err != nil && !apierrors.IsNotFound(err) {
 		d.Logger().Info("chat: delete Channel failed during teardown", "channel", ch.Namespace+"/"+ch.Name, "err", err.Error())

@@ -13,6 +13,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/browser"
+	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/outbound"
 	"github.com/authzed/openagentprimitives/pkg/web/browsersession"
 )
@@ -764,16 +765,29 @@ func (r *Registry) interactableChatSession(ctx context.Context, key sessionKey, 
 		}
 		return nil, ErrSessionNotFound
 	}
-	// A session with no input channel (or a non-browser one) has no chat plane
-	// to serve — a shape check, not an authorization one, so it stays ahead of
+	// A session whose output is read somewhere else has no chat plane to serve
+	// — a shape check, not an authorization one, so it stays ahead of
 	// checkInteract and answers ErrSessionNotFound regardless of standing.
-	if sess.Labels[spiceboxv1alpha1.LabelChannelKind] != browser.KindName || sess.Spec.InputChannel == nil {
+	if chatBinding(&sess) == nil {
 		return nil, ErrSessionNotFound // a Slack/CLI session, not a chat conversation
 	}
 	if err := r.checkInteract(ctx, key, subject); err != nil {
 		return nil, err
 	}
 	return &sess, nil
+}
+
+// chatBinding returns the binding that puts sess on the chat plane, or nil when
+// it is not there. It is the session's OUTBOUND binding: what makes a session
+// readable here is where its replies go, not where its prompt came from. For a
+// conversation started in a browser the two are the same Channel; a scheduled
+// session has the schedule as its input and the view as its output.
+func chatBinding(sess *spiceboxv1alpha1.AgentSession) *spiceboxv1alpha1.ChannelBinding {
+	b := spiceboxv1alpha1.OutboundBinding(sess)
+	if b == nil || !chregistry.IsBrowserSurface(b.Kind) {
+		return nil
+	}
+	return b
 }
 
 // rehydrate re-attaches this process to an existing chat AgentSession — one a

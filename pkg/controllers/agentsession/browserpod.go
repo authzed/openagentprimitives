@@ -14,14 +14,17 @@ import (
 	stderrors "errors"
 	"fmt"
 	"sort"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -81,6 +84,11 @@ const (
 // SidecarPodName's plain concatenation: the pod NAME is left whole (a pod may
 // be named with up to 253 bytes) and BuildBrowserPod gives a long-named pod a
 // hostname that fits a DNS label through podspec.ApplyHostname.
+//
+// The concatenation is ambiguous across sessions ("a" + ref "b-browser-c" and
+// "a-browser-b" + ref "c" collide), so every object under these names is
+// checked for this session's controller reference before it is adopted; see
+// checkBrowserObjectOwner.
 func BrowserPodName(sess *spiceboxv1alpha1.AgentSession, ref string) string {
 	return sess.Name + "-browser-" + ref
 }
@@ -194,6 +202,78 @@ func DeriveBrowserEffectiveSites(spec spiceboxv1alpha1.BrowserToolboxSpec, ident
 // checkCredentialSecret error is commented "transient (API error) — requeue".
 var errBrowserCatalogTerminal = stderrors.New("browser catalog: permanent misconfiguration")
 
+// errBrowserIdentityUnverified marks a catalog that must not be listed yet:
+// the bound identity's own reconciler has not (re)verified the credential the
+// session is about to list with. Transient -- the identity reconciler settling
+// fixes it -- so it is returned unwrapped by errBrowserCatalogTerminal and the
+// reconcile requeues with backoff.
+var errBrowserIdentityUnverified = stderrors.New("bound AgentIdentity has not verified this credential")
+
+const (
+	// MaxBrowserCatalogLogins caps how many logins one toolbox's catalog may
+	// carry onto AgentSession status. Must equal the MaxItems marker on
+	// ResolvedBrowserToolbox.Catalog. Past it the session fails visibly
+	// rather than retrying a status write the apiserver will keep refusing.
+	// With MaxBrowserLoginHosts it bounds the catalog, its identity-derived
+	// effectiveSites, and the gate policy ConfigMap well under the object
+	// size limits.
+	MaxBrowserCatalogLogins = 500
+	// MaxBrowserLoginHosts caps the hosts one login may carry. Must equal the
+	// MaxItems marker on BrowserLoginRef.Hosts.
+	MaxBrowserLoginHosts = 16
+
+	// browserCatalogListTimeout bounds one directcred Source.List call. The
+	// backend's SDK sets no deadline of its own and the call runs on the
+	// session reconciler's worker; a timeout is transient like any List error.
+	browserCatalogListTimeout = 30 * time.Second
+)
+
+// checkBrowserCatalogSize refuses a listing larger than the status fields can
+// hold, naming the count and the cap.
+func checkBrowserCatalogSize(refs []directcred.Ref) error {
+	if len(refs) > MaxBrowserCatalogLogins {
+		return fmt.Errorf("the identity lists %d logins, more than the %d a session catalog can hold; narrow the vault or login Secret: %w",
+			len(refs), MaxBrowserCatalogLogins, errBrowserCatalogTerminal)
+	}
+	for _, ref := range refs {
+		if len(ref.Hosts) > MaxBrowserLoginHosts {
+			return fmt.Errorf("login %q has %d websites, more than the %d a catalog entry can hold: %w",
+				ref.ID, len(ref.Hosts), MaxBrowserLoginHosts, errBrowserCatalogTerminal)
+		}
+	}
+	return nil
+}
+
+// checkIdentityVerified reports whether id's own reconciler has verified the
+// credential credName as it stands now, which is the precondition for listing
+// with it. Its Valid condition must be True for the current generation (so a
+// spec edit -- a new credential, a changed vault -- has been seen), and any
+// vault it pinned for credName must have been pinned against the token the
+// session just read (so a rotated token has been re-verified). For a source
+// that pins a vault, a verified identity always carries the pin; one that does
+// not (the secret source) has nothing further to match. Without this a session
+// could list before verification ran and, with no pin to pass, resolve the
+// vault by name, skipping the exactly-one-vault check.
+func checkIdentityVerified(id *spiceboxv1alpha1.AgentIdentity, credName, tokenFingerprint string) error {
+	cond := meta.FindStatusCondition(id.Status.Conditions, spiceboxv1alpha1.AgentIdentityConditionValid)
+	switch {
+	case cond == nil:
+		return fmt.Errorf("AgentIdentity %q has no Valid condition yet: %w", id.Name, errBrowserIdentityUnverified)
+	case cond.Status != metav1.ConditionTrue:
+		return fmt.Errorf("AgentIdentity %q is not Valid (%s): %w", id.Name, cond.Reason, errBrowserIdentityUnverified)
+	case id.Status.ObservedGeneration != id.Generation:
+		return fmt.Errorf("AgentIdentity %q status is for generation %d, spec is at %d: %w",
+			id.Name, id.Status.ObservedGeneration, id.Generation, errBrowserIdentityUnverified)
+	}
+	for _, pv := range id.Status.PinnedVaults {
+		if pv.Credential == credName && pv.TokenFingerprint != tokenFingerprint {
+			return fmt.Errorf("AgentIdentity %q credential %q was verified against a different token: %w",
+				id.Name, credName, errBrowserIdentityUnverified)
+		}
+	}
+	return nil
+}
+
 // resolveBrowserCatalog resolves the bound identity's login catalog and the
 // identity-derived hosts for one BrowserToolbox ref, honoring the
 // once-per-start, again-on-wake listing cadence (spec §1.5). It returns empty
@@ -201,8 +281,17 @@ var errBrowserCatalogTerminal = stderrors.New("browser catalog: permanent miscon
 //
 // Listing cadence: the directcred Source.List is called ONLY when there is no
 // prior status entry for this ref, when the session is waking this reconcile,
-// or when the credential's token-Secret fingerprint has changed since the
-// prior list. Otherwise the prior entry's catalog and identity-derived hosts
+// when the toolbox now binds a different identity than the prior list, or when
+// the credential's fingerprint has changed since the prior list. The
+// fingerprint is the digest of the source's token where it has one (the
+// onepassword token, which also keys the identity's vault pin), so a backend
+// whose items change under an unchanged token re-lists on the next wake. For a
+// source whose Secret IS the catalog (the secret source: no single token key)
+// it is the digest of that Secret's resourceVersion, so editing the login
+// Secret re-lists on the next reconcile.
+// A List runs only once the identity's own reconciler has verified the
+// credential as it stands (checkIdentityVerified); until then the reconcile
+// requeues. Otherwise the prior entry's catalog and identity-derived hosts
 // are carried forward verbatim, so a steady-state reconcile makes no List call
 // and rewrites nothing. Values never leave the Source: List returns only
 // {id, label, hosts}.
@@ -216,6 +305,16 @@ var errBrowserCatalogTerminal = stderrors.New("browser catalog: permanent miscon
 // source List error (a 1Password rate-limit/network blip, say) -- is
 // returned unwrapped instead, so the caller requeues: a credentialed browser
 // session must not die permanently over a blip at session start or wake.
+//
+// A RUNNING session is not ended by its identity going away. When the
+// session's runner has started, this is not a wake, and the prior catalog was
+// listed from the same identity, then an identity or backing Secret that is
+// missing, or an identity that has not (re)verified the credential as it now
+// stands -- the window in which either is being deleted and recreated -- keeps
+// the prior catalog and its hosts (holdPriorCatalog): the browser keeps what it
+// was already granted, and nothing new is listed, so no new host is granted,
+// until the identity verifies again. At start and at wake the same conditions
+// still fail (missing) or requeue (unverified) as above.
 func (r *Reconciler) resolveBrowserCatalog(
 	ctx context.Context,
 	sess *spiceboxv1alpha1.AgentSession,
@@ -229,9 +328,17 @@ func (r *Reconciler) resolveBrowserCatalog(
 		return nil, "", "", nil, nil
 	}
 
+	prior := findResolvedBrowser(sess.Status.ResolvedBrowserToolboxes, ref)
+	// holdable: a running session whose prior catalog came from this same
+	// identity keeps it through the identity's own deletion/recreation window.
+	holdable := prior != nil && !waking && podAlreadyStarted(sess) && prior.IdentityName == identityName
+
 	var id spiceboxv1alpha1.AgentIdentity
 	if gErr := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: identityName}, &id); gErr != nil {
 		if errors.IsNotFound(gErr) {
+			if holdable {
+				return r.holdPriorCatalog(ctx, sess, prior, fmt.Sprintf("AgentIdentity %q not found", identityName))
+			}
 			// Permanent: the toolbox's identity ref names nothing; the operator
 			// must fix the ref or recreate the identity.
 			return nil, "", identityName, nil, fmt.Errorf("get AgentIdentity %q: %w: %v", identityName, errBrowserCatalogTerminal, gErr)
@@ -276,9 +383,12 @@ func (r *Reconciler) resolveBrowserCatalog(
 		return nil, "", identityName, nil, fmt.Errorf("credential %q has no backing Secret: %w", cred.Name, errBrowserCatalogTerminal)
 	}
 
-	secretData, rErr := r.readDirectCredSecret(ctx, sess, id.Namespace, secRef.Name)
+	secretData, secretRV, rErr := r.readDirectCredSecret(ctx, sess, id.Namespace, secRef.Name)
 	if rErr != nil {
 		if errors.IsNotFound(rErr) {
+			if holdable {
+				return r.holdPriorCatalog(ctx, sess, prior, fmt.Sprintf("credential Secret %q not found", secRef.Name))
+			}
 			// Permanent: the credential's secretRef names a Secret that does not
 			// exist -- a config problem on the CR, not a timing blip.
 			return nil, "", identityName, nil, fmt.Errorf("read credential Secret %q: %w: %v", secRef.Name, errBrowserCatalogTerminal, rErr)
@@ -304,50 +414,94 @@ func (r *Reconciler) resolveBrowserCatalog(
 		VaultID:    pinnedVaultID(&id, cred.Name),
 	}
 
-	// The set-once-per-token key: the hex SHA-256 of the token-Secret value at
-	// secRef.Key. Empty key (the vault-less secret source) hashes no bytes, so
-	// the fingerprint is constant and the catalog carries forward until a wake.
-	fingerprint = SecretTokenHash(secretData[secRef.Key])
+	fingerprint = browserCatalogFingerprint(secRef.Key, secretData, secretRV)
 
-	prior := findResolvedBrowser(sess.Status.ResolvedBrowserToolboxes, ref)
-	if prior != nil && !waking && prior.CatalogFingerprint == fingerprint {
+	if prior != nil && !waking && prior.IdentityName == identityName && prior.CatalogFingerprint == fingerprint {
 		// Carry forward: no List call, no status churn. Identity hosts come from
-		// the carried catalog so the derive stays a pure function of it.
+		// the carried catalog so the derive stays a pure function of it. The
+		// identity must match too: the secret source's fingerprint is constant
+		// across identities, so a toolbox re-pointed at another identity would
+		// otherwise keep the old identity's logins and allowed hosts.
 		return prior.Catalog, prior.CatalogFingerprint, identityName, browserLoginHosts(prior.Catalog), nil
 	}
 
-	refs, lErr := src.List(ctx, cfg)
+	if vErr := checkIdentityVerified(&id, cred.Name, fingerprint); vErr != nil {
+		if holdable {
+			return r.holdPriorCatalog(ctx, sess, prior, vErr.Error())
+		}
+		// Transient: returned unwrapped so the caller requeues until the
+		// identity's reconciler has verified what is about to be listed.
+		return nil, "", identityName, nil, vErr
+	}
+
+	lctx, cancel := context.WithTimeout(ctx, browserCatalogListTimeout)
+	defer cancel()
+	refs, lErr := src.List(lctx, cfg)
 	if lErr != nil {
-		// Transient: a rate-limit/network blip against the directcred backend
-		// (e.g. 1Password). Returned unwrapped so the caller requeues.
+		// Transient: a rate-limit/network blip or timeout against the
+		// directcred backend (e.g. 1Password). Returned unwrapped so the caller
+		// requeues.
 		return nil, "", identityName, nil, fmt.Errorf("list logins: %w", lErr)
+	}
+	if sErr := checkBrowserCatalogSize(refs); sErr != nil {
+		return nil, "", identityName, nil, sErr
 	}
 	catalog = browserLoginRefs(refs)
 	return catalog, fingerprint, identityName, browserLoginHosts(catalog), nil
 }
 
+// browserCatalogFingerprint is the catalog's re-list key. Where the
+// credential names a token key, it is the digest of that token: the identity's
+// vault pin is recorded against the same digest (checkIdentityVerified), and a
+// vault backend's catalog changes only with the token or on a wake. Where it
+// names none, the Secret itself is the catalog, so the key is the digest of
+// the Secret's resourceVersion and any edit to it re-lists. A resourceVersion
+// rather than the data: hashing the values would put a digest of every stored
+// password onto session status.
+func browserCatalogFingerprint(tokenKey string, data map[string][]byte, resourceVersion string) string {
+	if tokenKey != "" {
+		return SecretTokenHash(data[tokenKey])
+	}
+	return SecretTokenHash([]byte("resourceVersion:" + resourceVersion))
+}
+
+// holdPriorCatalog returns a running session's prior catalog unchanged while
+// its identity cannot be verified (see resolveBrowserCatalog): the browser
+// keeps the hosts it was already granted and gains none. Logged every pass so
+// the hold is visible for as long as it lasts.
+func (r *Reconciler) holdPriorCatalog(
+	ctx context.Context,
+	sess *spiceboxv1alpha1.AgentSession,
+	prior *spiceboxv1alpha1.ResolvedBrowserToolbox,
+	why string,
+) ([]spiceboxv1alpha1.BrowserLoginRef, string, string, []directcred.Host, error) {
+	log.FromContext(ctx).Info("browser identity unavailable mid-session; keeping the prior login catalog and granting no new hosts until it verifies again",
+		"session", sess.Namespace+"/"+sess.Name, "browser", prior.Ref, "identity", prior.IdentityName, "reason", why)
+	return prior.Catalog, prior.CatalogFingerprint, prior.IdentityName, browserLoginHosts(prior.Catalog), nil
+}
+
 // readDirectCredSecret reads a directCredentials backing Secret's data
-// verbatim. When the SecretReader guard is wired it adopts the Secret first,
+// verbatim, with its resourceVersion. When the SecretReader guard is wired it adopts the Secret first,
 // and only when it is not adopted already (adoptCredentialSecret: this runs on
 // every reconcile, and the identity's own controller normally adopted it), then
 // reads through the guard's LIVE reader -- a just-adopted label is not yet in
 // the filtered cache -- mirroring materializeSidecarSecret. A missing Secret surfaces as the read error, which
 // the caller fails closed on.
-func (r *Reconciler) readDirectCredSecret(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ns, name string) (map[string][]byte, error) {
+func (r *Reconciler) readDirectCredSecret(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ns, name string) (map[string][]byte, string, error) {
 	var reader client.Reader = r.Client
 	if r.SecretReader != nil {
 		credRef := types.NamespacedName{Namespace: ns, Name: name}
 		ownerRef := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}
 		if aErr := r.adoptCredentialSecret(ctx, credRef, ownerRef); aErr != nil && !errors.IsNotFound(aErr) {
-			return nil, fmt.Errorf("adopt: %w", aErr)
+			return nil, "", fmt.Errorf("adopt: %w", aErr)
 		}
 		reader = r.SecretReader.Reader
 	}
 	var sec corev1.Secret
 	if gErr := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &sec); gErr != nil {
-		return nil, gErr
+		return nil, "", gErr
 	}
-	return sec.Data, nil
+	return sec.Data, sec.ResourceVersion, nil
 }
 
 // findResolvedBrowser returns the prior resolved entry for ref, or nil. Used by
@@ -593,6 +747,63 @@ func BuildBrowserPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 	return pod, nil
 }
 
+// errBrowserObjectOwnedElsewhere marks a per-session browser object (gate token
+// Secret, policy ConfigMap, NetworkPolicy, pod) that already exists under this
+// session's deterministic name but belongs to a different, live session. The
+// names are plain concatenations ("<session>-browser-<ref>"), so two sessions
+// in one namespace can be crafted to collide; adopting the other session's
+// object would hand this session's runner its token and its Chrome. It is
+// terminal: the collision does not go away by retrying.
+var errBrowserObjectOwnedElsewhere = stderrors.New("belongs to another session")
+
+// errBrowserObjectAwaitingGC marks a per-session browser object still owned by
+// a deleted session of the same name (a session recreated before garbage
+// collection reaped the old one's dependents). It clears on its own, so the
+// reconcile retries instead of failing the session.
+var errBrowserObjectAwaitingGC = stderrors.New("awaiting garbage collection")
+
+// checkBrowserObjectOwner refuses to adopt obj unless sess is its controller.
+// An object controlled by a deleted session of the same name is reported as
+// errBrowserObjectAwaitingGC; anything else (another live session, an
+// unowned or differently-owned object) as errBrowserObjectOwnedElsewhere.
+func (r *Reconciler) checkBrowserObjectOwner(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, obj metav1.Object, kind string) error {
+	if controllerOwnedBySession(obj, sess) {
+		return nil
+	}
+	owner := metav1.GetControllerOf(obj)
+	if owner != nil && owner.Kind == "AgentSession" {
+		var prev spiceboxv1alpha1.AgentSession
+		err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: owner.Name}, &prev)
+		switch {
+		case errors.IsNotFound(err) || (err == nil && prev.UID != owner.UID):
+			return fmt.Errorf("%s %q is still owned by deleted session %q (uid %s): %w",
+				kind, obj.GetName(), owner.Name, owner.UID, errBrowserObjectAwaitingGC)
+		case err != nil:
+			return fmt.Errorf("get owning session %q of %s %q: %w", owner.Name, kind, obj.GetName(), err)
+		}
+		return fmt.Errorf("%s %q %w %q, not %q", kind, obj.GetName(), errBrowserObjectOwnedElsewhere, owner.Name, sess.Name)
+	}
+	return fmt.Errorf("%s %q is not controlled by session %q and %w", kind, obj.GetName(), sess.Name, errBrowserObjectOwnedElsewhere)
+}
+
+// browserReconcileFailed decides what a failed browser step does to the
+// session. A name collision with another live session is terminal. A
+// leftover awaiting garbage collection, or any error once a runner has
+// started, is returned so controller-runtime retries with backoff: an
+// apiserver blip must not end a session that is already serving. Before the
+// runner exists nothing else can relay the failure, so it fails the session
+// with the cause, as it always has.
+func (r *Reconciler) browserReconcileFailed(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ref, step string, err error) (ctrl.Result, error) {
+	msg := fmt.Sprintf("browser %q: %s: %v", ref, step, err)
+	if !stderrors.Is(err, errBrowserObjectOwnedElsewhere) &&
+		(stderrors.Is(err, errBrowserObjectAwaitingGC) || podAlreadyStarted(sess)) {
+		log.FromContext(ctx).Info("browser reconcile step failed; retrying",
+			"session", sess.Namespace+"/"+sess.Name, "browser", ref, "step", step, "err", err.Error())
+		return ctrl.Result{}, fmt.Errorf("browser %q: %s: %w", ref, step, err)
+	}
+	return r.markBootFailed(ctx, sess, spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed, msg)
+}
+
 // browserPodState is what one reconcile pass observed about a per-session
 // browser pod. Mirrors sidecarPodState, minus the token-rotation Replacing case:
 // the gate token is read-before-mint (mintBrowserToken), so it never rotates and
@@ -618,7 +829,10 @@ func (r *Reconciler) mintBrowserToken(ctx context.Context, sess *spiceboxv1alpha
 	sec, err := r.getSecret(ctx, key)
 	switch {
 	case err == nil:
-		// Existing token — reuse it unchanged.
+		// Existing token — reuse it unchanged, but only if it is this session's.
+		if oerr := r.checkBrowserObjectOwner(ctx, sess, sec, "browser gate-token Secret"); oerr != nil {
+			return oerr
+		}
 	case errors.IsNotFound(err):
 		tok, genErr := generateToken()
 		if genErr != nil {
@@ -648,6 +862,9 @@ func (r *Reconciler) mintBrowserToken(ctx context.Context, sess *spiceboxv1alpha
 			reread, getErr := r.getSecret(ctx, key)
 			if getErr != nil {
 				return fmt.Errorf("get browser gate-token Secret %q after create race: %w", name, getErr)
+			}
+			if oerr := r.checkBrowserObjectOwner(ctx, sess, reread, "browser gate-token Secret"); oerr != nil {
+				return oerr
 			}
 			sec = reread
 		}
@@ -720,6 +937,15 @@ func (r *Reconciler) ensureBrowserNetworkPolicy(ctx context.Context, sess *spice
 	if np == nil {
 		return nil
 	}
+	var existing networkingv1.NetworkPolicy
+	switch err := r.Client.Get(ctx, client.ObjectKeyFromObject(np), &existing); {
+	case err == nil:
+		if oerr := r.checkBrowserObjectOwner(ctx, sess, &existing, "browser NetworkPolicy"); oerr != nil {
+			return oerr
+		}
+	case !errors.IsNotFound(err):
+		return fmt.Errorf("get browser NetworkPolicy %q: %w", np.Name, err)
+	}
 	if err := r.Client.Patch(ctx, np,
 		client.Apply, client.ForceOwnership, client.FieldOwner(netpolFieldOwner),
 	); err != nil {
@@ -759,6 +985,9 @@ func (r *Reconciler) ensureBrowserPolicyConfigMap(ctx context.Context, sess *spi
 		if getErr != nil {
 			return fmt.Errorf("get browser policy ConfigMap %q: %w", name, getErr)
 		}
+		if oerr := r.checkBrowserObjectOwner(ctx, sess, existing, "browser policy ConfigMap"); oerr != nil {
+			return oerr
+		}
 		// Write-if-different: an unchanged document is left exactly as is.
 		if existing.Data[browserPolicyConfigMapKey] == string(raw) {
 			return nil
@@ -793,6 +1022,9 @@ func (r *Reconciler) reconcileBrowserPod(ctx context.Context, sess *spiceboxv1al
 			return browserPodState{}, nil
 		}
 		return browserPodState{}, fmt.Errorf("get browser pod %q: %w", desired.Name, err)
+	}
+	if oerr := r.checkBrowserObjectOwner(ctx, sess, &live, "browser pod"); oerr != nil {
+		return browserPodState{}, oerr
 	}
 	if podReady(&live) && live.Status.PodIP != "" {
 		return browserPodState{PodIP: live.Status.PodIP}, nil

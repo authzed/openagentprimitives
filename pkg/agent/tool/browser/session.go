@@ -51,11 +51,12 @@ type Session struct {
 	// review records the acting calls reviewed before they run (review.go).
 	review reviewState
 
-	// pressHosts records, per press call's arguments, the hosts NamedArgs
-	// read when those presses were authorized, most recent last. A press takes
-	// the most recent one when it lands. Guarded by pressMu.
-	pressMu    sync.Mutex
-	pressHosts map[string][]string
+	// authorizedHosts records, per call (op + arguments), the hosts NamedArgs
+	// read when those calls were authorized, most recent last. A call with no
+	// element tying it to a page (press, a human's code) takes the most recent
+	// one when it lands. Guarded by pressMu.
+	pressMu         sync.Mutex
+	authorizedHosts map[string][]string
 
 	// newAllocator creates the chromedp allocator for parent. Overridable only
 	// for tests; production always dials the gate's /json/version with the token.
@@ -111,11 +112,15 @@ type Session struct {
 	// logName is the LLM-facing toolbox name, used only as structured log context
 	// for best-effort capture/inject failures.
 	logName string
-	// injectAttempted guards the once-per-boot inject on first attach. Guarded by
-	// mu (set inside do(), which holds mu), so a concurrent first tool call injects
-	// exactly once. An inject is ATTEMPTED once even if it fails, so a persistently
-	// bad blob cannot wedge every subsequent call behind a retry.
+	// injectAttempted guards the once-per-boot cookie inject on first attach.
+	// seedAttempted guards the localStorage seed script, which is per TARGET: it
+	// is cleared whenever the target is torn down (Close), so the next connection
+	// registers it again. Both are guarded by mu (set inside do(), which holds
+	// mu), so a concurrent first tool call injects exactly once. Each is
+	// ATTEMPTED once even if it fails, so a persistently bad blob cannot wedge
+	// every subsequent call behind a retry.
 	injectAttempted bool
+	seedAttempted   bool
 }
 
 // heldCred is one Fetched credential kept briefly in the §5.3 hold so repeated
@@ -191,8 +196,16 @@ func (s *Session) liveCurrentHost() string {
 // retry. It must be called with s.mu held. Every failure is returned with
 // context; nothing is swallowed.
 func (s *Session) ensureConnected() error {
-	if s.connected {
+	if s.connected && s.browseCtx != nil && s.browseCtx.Err() == nil {
 		return nil
+	}
+	if s.connected {
+		// The connection was lost underneath us: chromedp cancels the browser
+		// context when the websocket to the gate drops (a Chrome or gate
+		// container restart keeps the pod IP, so nothing re-synthesizes these
+		// tools). Drop the dead handles and reconnect rather than failing every
+		// later call with "context canceled".
+		s.teardownLocked()
 	}
 	if s.rootCtx == nil {
 		// Parent on a session-scoped context, NOT a single call's context: the
@@ -260,18 +273,21 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 	return fn(runCtx)
 }
 
-// maybeInject performs the once-per-boot state injection on first attach. It is
-// called with s.mu held (from do, right after ensureConnected) and runs directly
-// on s.browseCtx — NOT through s.do, which would re-lock mu. A nil store disables
-// it; an empty blob (first boot) injects nothing. Failures are LOGGED with origin
-// context and swallowed (repo rule: never crash the turn on a best-effort restore
-// — the login simply isn't present and the model re-logs-in, spec §5.5). The
-// attempt flag is set unconditionally so a bad blob cannot wedge every later call.
+// maybeInject restores persisted state into the connection. It is called with
+// s.mu held (from do, right after ensureConnected) and runs directly on
+// s.browseCtx — NOT through s.do, which would re-lock mu. The cookie jar is
+// browser-wide and injected once per boot; the localStorage seed script belongs
+// to the target and is registered once per connection (Close clears
+// seedAttempted). A nil store disables it; an empty blob (first boot) injects
+// nothing. Failures are LOGGED with context and swallowed (repo rule: never
+// crash the turn on a best-effort restore — the login simply isn't present and
+// the model re-logs-in, spec §5.5).
 func (s *Session) maybeInject(ctx context.Context) {
-	if s.store == nil || s.injectAttempted {
+	if s.store == nil || (s.injectAttempted && s.seedAttempted) {
 		return
 	}
-	s.injectAttempted = true
+	cookies := !s.injectAttempted
+	s.injectAttempted, s.seedAttempted = true, true
 	data, err := s.store.Load(ctx)
 	if err != nil {
 		slog.Warn("browser: load persisted state failed; starting with a clean session",
@@ -289,8 +305,14 @@ func (s *Session) maybeInject(ctx context.Context) {
 	}
 	ictx, cancel := context.WithTimeout(s.browseCtx, shortTimeout)
 	defer cancel()
-	if err := injectFrom(ictx, blob); err != nil {
-		slog.Warn("browser: inject persisted state failed; the model may need to log in again",
+	if cookies {
+		if err := injectCookies(ictx, blob); err != nil {
+			slog.Warn("browser: inject persisted cookies failed; the model may need to log in again",
+				"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+		}
+	}
+	if err := registerLocalStorageSeed(ictx, blob); err != nil {
+		slog.Warn("browser: restore persisted localStorage failed; the model may need to log in again",
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
 	}
 }
@@ -323,9 +345,13 @@ func (s *Session) captureAndPersist(ctx context.Context) error {
 			"toolbox", s.logName, "err", err.Error())
 		priorBlob = stateBlob{}
 	}
-	data, err := marshalBlob(mergeBlob(priorBlob, captured))
+	data, dropped, err := boundBlob(mergeBlob(priorBlob, captured), maxStateBlobBytes)
 	if err != nil {
-		return fmt.Errorf("marshal browser state: %w", err)
+		return fmt.Errorf("bound browser state for toolbox %s: %w", s.logName, err)
+	}
+	if len(dropped) > 0 {
+		slog.Info("browser: persisted state is over its size limit; dropped the least recently captured sites' localStorage",
+			"toolbox", s.logName, "dropped", dropped, "limit", maxStateBlobBytes)
 	}
 	if err := s.store.Save(ctx, data); err != nil {
 		return fmt.Errorf("persist browser state: %w", err)
@@ -535,6 +561,12 @@ func (s *Session) snapValues() snapValues {
 func (s *Session) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.teardownLocked()
+}
+
+// teardownLocked cancels every context the connection holds and marks the
+// session disconnected. Must be called with s.mu held.
+func (s *Session) teardownLocked() {
 	if s.browseCl != nil {
 		s.browseCl()
 		s.browseCl = nil
@@ -548,7 +580,11 @@ func (s *Session) Close() {
 		s.rootStop = nil
 	}
 	s.rootCtx = nil
+	s.browseCtx = nil
 	s.connected = false
+	// The localStorage seed script went with the target; the next connection
+	// registers it again. Cookies are browser-wide and stay injected.
+	s.seedAttempted = false
 
 	// Drop every held credential and the blanked set: a closed session must
 	// leave no plaintext secret in memory. credMu is taken after mu here; no
@@ -559,37 +595,39 @@ func (s *Session) Close() {
 	s.credMu.Unlock()
 }
 
-// maxNotedPresses bounds the hosts remembered per press arguments.
-const maxNotedPresses = 16
+// maxNotedHosts bounds the hosts remembered per call arguments.
+const maxNotedHosts = 16
 
-func (s *Session) notePressHost(key, host string) {
+func (s *Session) noteAuthorizedHost(key, host string) {
 	s.pressMu.Lock()
 	defer s.pressMu.Unlock()
-	if s.pressHosts == nil {
-		s.pressHosts = map[string][]string{}
+	if s.authorizedHosts == nil {
+		s.authorizedHosts = map[string][]string{}
 	}
-	hs := append(s.pressHosts[key], host)
-	if len(hs) > maxNotedPresses {
-		hs = hs[len(hs)-maxNotedPresses:]
+	hs := append(s.authorizedHosts[key], host)
+	if len(hs) > maxNotedHosts {
+		hs = hs[len(hs)-maxNotedHosts:]
 	}
-	s.pressHosts[key] = hs
+	s.authorizedHosts[key] = hs
 }
 
-// takePressHost returns and forgets the most recent host noted for key.
-// noted=false means the call was never authorized through NamedArgs (a direct
-// Execute, as in tests); production dispatch always authorizes through it.
-func (s *Session) takePressHost(key string) (host string, noted bool) {
+// takeAuthorizedHost returns and forgets the most recent host noted for key.
+// noted=false means the call was never authorized through NamedArgs: a direct
+// Execute, as in tests, or a class whose tool authorization is disabled, where
+// no host was ever checked to pin to. With authorization on, dispatch always
+// runs NamedArgs first, on the same envelope-reduced arguments Execute keys by.
+func (s *Session) takeAuthorizedHost(key string) (host string, noted bool) {
 	s.pressMu.Lock()
 	defer s.pressMu.Unlock()
-	hs := s.pressHosts[key]
+	hs := s.authorizedHosts[key]
 	if len(hs) == 0 {
 		return "", false
 	}
 	host = hs[len(hs)-1]
 	if len(hs) == 1 {
-		delete(s.pressHosts, key)
+		delete(s.authorizedHosts, key)
 	} else {
-		s.pressHosts[key] = hs[:len(hs)-1]
+		s.authorizedHosts[key] = hs[:len(hs)-1]
 	}
 	return host, true
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/spicedb/toolcheck"
 	"github.com/authzed/openagentprimitives/pkg/tools/browserschema"
@@ -252,4 +253,44 @@ func TestPressLandsOnlyOnTheHostItWasAuthorizedFor(t *testing.T) {
 	require.True(t, ok)
 	pressed := run(t, press, map[string]any{"key": "a"})
 	assert.False(t, pressed.IsError, "a press authorized for this page lands: %s", pressed.Content)
+}
+
+// TestPressEnvelopedStillLandsOnlyOnTheAuthorizedHost: the authorization hook
+// hands NamedArgs the envelope's inner map. Execute must key the noted host by
+// that same map; keying by the whole raw object made an enveloped press find no
+// note and skip the host comparison, so the key landed on whatever site a
+// redirect had moved to.
+func TestPressEnvelopedStillLandsOnlyOnTheAuthorizedHost(t *testing.T) {
+	fx := startFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<!doctype html><html><body>` +
+			`<script>document.addEventListener('keydown',function(e){document.getElementById('out').textContent='key:'+e.key});</script>` +
+			`<p id="out">idle</p></body></html>`))
+	}))
+	fx.rt.Spec.Interaction = "act"
+	tools := fx.synthTools(t, false)
+	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": fx.siteBase + "/"}).IsError)
+	press := toolBy(t, tools, "press")
+	bt := press.(*browserTool)
+
+	cases := []struct {
+		name string
+		raw  map[string]any
+	}{
+		{name: "key outside an empty envelope: refused, no keystroke", raw: map[string]any{"key": "a", "operation_id": "x", "args": map[string]any{}}},
+		{name: "key inside the envelope: refused by the host check, no keystroke", raw: map[string]any{"operation_id": "x", "args": map[string]any{"key": "a"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			live := bt.sess.currentHost
+			bt.sess.currentHost = func() string { return "elsewhere.test" }
+			_, ok := bt.NamedArgs(agenttool.UnwrapArgsEnvelope(tc.raw))
+			require.True(t, ok)
+			bt.sess.currentHost = live
+
+			refused := run(t, press, tc.raw)
+			assert.True(t, refused.IsError, "an enveloped press authorized for another host must not land: %s", refused.Content)
+			after := run(t, toolBy(t, tools, "read"), map[string]any{})
+			assert.Contains(t, after.Content, "idle", "no keystroke reached the page")
+		})
+	}
 }

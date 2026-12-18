@@ -188,6 +188,15 @@ const (
 	// carries the verify error (which names vaults/counts, never the token).
 	ReasonAgentIdentityDirectCredentialInvalid = "DirectCredentialInvalid"
 
+	// ReasonAgentIdentityDirectCredentialUnusable: the directcred backend
+	// could not build a client from a type=directCredentials credential's
+	// token. The token is revoked or malformed, or the backend could not be
+	// reached to say which, and the backend's error cannot tell those apart.
+	// Valid=False so nothing lists or fills with a token that may be dead, and
+	// the identity is re-verified on a timer rather than waiting for an edit,
+	// so a network blip clears by itself.
+	ReasonAgentIdentityDirectCredentialUnusable = "DirectCredentialUnusable"
+
 	// PlatformLinked reasons. ReasonPlatformLinkFailed is TRANSIENT (SpiceDB
 	// unreachable, schema not composed yet) and keeps being retried. The two
 	// Unrepresentable* reasons are PERMANENT: a Kubernetes name may contain
@@ -327,13 +336,18 @@ const (
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and any pinned members it names keep working.
 	AgentClassConditionSubagentSelectorEffective = "SubagentSelectorEffective"
-	// AgentClassConditionSubagentsPinned is True when settings do not require
-	// digest-pinned delegation (the question does not apply) OR every class
-	// named in spec.subagents carries a pin. False when they do require it
-	// and at least one named entry has none: every delegation to that member
-	// is refused, while it is still published on status.resolvedSubagents
-	// and listed for the agent, because the entry is the author's own and is
-	// fixed by adding a pin, not by hiding it. Purely diagnostic, same as
+	// AgentClassConditionSubagentsPinned is True when the digest pin check
+	// would refuse no class named in spec.subagents. False when it would
+	// refuse at least one, with the message saying which and why: the entry
+	// has no pin and settings require digest-pinned delegation, the class is
+	// named more than once with different pins, or the entry is pinned and
+	// the class's installed digest is unrecorded or different. Every
+	// delegation to such a member is refused; the answer comes from
+	// AgentClassSpec.CheckSubagentPin, the check delegation itself enforces. Lacking a pin does not hide the member from
+	// status.resolvedSubagents the way it hides a selector match, because the
+	// entry is the author's own and is fixed by adding a pin; a member that is
+	// left off for another reason (identityMode ask or dynamic, or the class
+	// being invalid) is still named in the message. Purely diagnostic, same as
 	// SubagentsCapabilityGranted: does NOT block readiness, since the class
 	// and its pinned members keep working.
 	AgentClassConditionSubagentsPinned = "SubagentsPinned"
@@ -347,13 +361,31 @@ const (
 	// diagnostic, same as SubagentsCapabilityGranted: does NOT block readiness,
 	// because committing a session to one instance is a legitimate choice.
 	AgentClassConditionSlotOccupancyFits = "SlotOccupancyFits"
+	// AgentClassConditionAgentIdentityInUse is True when spec.agentIdentity is
+	// empty, names an AgentIdentity with no credentials, or something the
+	// class offers draws on it (AgentClassSpec.ConsumesAgentIdentity: a
+	// SidecarToolbox, or, outside identityMode userPassthrough, an MCPServer
+	// or a ToolBundle without its own agentIdentity). False when the class
+	// names an AgentIdentity that carries credentials but no tool consumes
+	// them — usually a tool ref dropped from the class while the identity
+	// stayed bound. Purely diagnostic, same as CapabilitiesValid: does NOT
+	// block readiness. The monitoring watcher posts the False transition to
+	// role=monitoring Channels.
+	AgentClassConditionAgentIdentityInUse = "AgentIdentityInUse"
 )
 
 // AgentClass reasons.
 const (
-	ReasonConfigMapMissing            = "ConfigMapMissing"
-	ReasonConfigMapKeyMissing         = "ConfigMapKeyMissing"
-	ReasonToolspecMissing             = "ToolspecMissing"
+	ReasonConfigMapMissing    = "ConfigMapMissing"
+	ReasonConfigMapKeyMissing = "ConfigMapKeyMissing"
+	ReasonToolspecMissing     = "ToolspecMissing"
+	// ReasonAgentIdentityMissing: an AgentIdentity a spec names does not
+	// exist. On an AgentClass's Valid condition, one its spec or a ToolBundle
+	// names. Also on an AgentSession's AgentIdentityResolved=False while the
+	// identity the runner would read (the session's own spec.agentIdentity,
+	// else its class's) is missing; the operator keeps requeueing, so that
+	// session starts once the identity is created, and the message names the
+	// identity and which spec named it.
 	ReasonAgentIdentityMissing        = "AgentIdentityMissing"
 	ReasonAgentIdentityBindingMissing = "AgentIdentityBindingMissing"
 	// ReasonAgentIdentityInvalid fires when the AgentClass's bound
@@ -483,6 +515,11 @@ const (
 	// reports CapabilitySingleUser but informationLeakage.singleUserBypass
 	// is false.
 	ReasonSingleUserBypassDisabled = "SingleUserBypassDisabled"
+	// ReasonUserlessAudienceUnresolvable is set when a role=output Channel's
+	// kind reports CapabilitySingleUser (its audience IS the session's
+	// starter) but the AgentClass has an input no human starts. Such a session
+	// has no starter, so under mode=enforcing every reply would be denied.
+	ReasonUserlessAudienceUnresolvable = "UserlessAudienceUnresolvable"
 
 	// ReasonCapabilitiesValid is the Reason on
 	// AgentClassConditionCapabilitiesValid when status=True.
@@ -528,6 +565,35 @@ const (
 	// single-occupancy on a resource type that declares typicalOccupancy
 	// multi.
 	ReasonSlotOccupancySingleOnMultiResource = "SlotOccupancySingleOnMultiResource"
+	// ReasonSubagentPinsConflicting is set when spec.subagents names a class
+	// more than once with different digest pins. A contradictory roster pins
+	// nothing, so delegation to that class is refused whether or not settings
+	// require pins.
+	ReasonSubagentPinsConflicting = "SubagentPinsConflicting"
+	// ReasonSubagentDigestsUnrecorded is set when spec.subagents pins a class
+	// that has no recorded install digest, so there is nothing to compare the
+	// pin with and delegation to it is refused.
+	ReasonSubagentDigestsUnrecorded = "SubagentDigestsUnrecorded"
+	// ReasonSubagentDigestsMismatched is set when spec.subagents pins a class
+	// whose installed digest is not the pinned one.
+	ReasonSubagentDigestsMismatched = "SubagentDigestsMismatched"
+	// ReasonSubagentPinsRefused is set when the named classes the digest pin
+	// check refuses have more than one kind of problem between them, or when
+	// the only problem is a pinned class that does not exist; the message
+	// says which class has which. (The second case is not reached today: a
+	// named class that does not exist marks the class invalid first.)
+	ReasonSubagentPinsRefused = "SubagentPinsRefused"
+
+	// ReasonAgentIdentityInUse is the Reason on
+	// AgentClassConditionAgentIdentityInUse when status=True.
+	ReasonAgentIdentityInUse = "AgentIdentityInUse"
+	// ReasonAgentIdentityUnused is set when the class names an AgentIdentity
+	// carrying credentials but offers no tool that consumes any of them.
+	ReasonAgentIdentityUnused = "AgentIdentityUnused"
+
+	// ReasonAgentIdentityResolved is the Reason on an AgentSession's
+	// AgentIdentityResolved=True once an identity it waited on exists.
+	ReasonAgentIdentityResolved = "AgentIdentityResolved"
 )
 
 // AgentSession condition types.
@@ -577,6 +643,18 @@ const (
 	// taint or a volume-affinity conflict too) with the scheduler's raw text:
 	// this one is the policy decision layered on the capacity-shaped subset.
 	AgentSessionConditionCapacityHold = "CapacityHold"
+	// AgentSessionConditionAgentIdentityResolved is False
+	// (ReasonAgentIdentityMissing) while the AgentIdentity the runner would
+	// read — the session's own spec.agentIdentity, else its class's — does not
+	// exist, so the operator holds the session before building its runner's
+	// Role and keeps requeueing; True (ReasonAgentIdentityResolved) once it
+	// exists again. Absent for a session that never waited on one.
+	//
+	// A condition of its own, not RunnerReady: RunnerReady's presence is read
+	// as "a runner was already started" (podAlreadyStarted), which would let a
+	// session that waited here skip the start gates — fatal settings, image
+	// pins — that bind every session not yet started.
+	AgentSessionConditionAgentIdentityResolved = "AgentIdentityResolved"
 )
 
 // AgentSessionConditionCapacityHold reasons.
@@ -941,6 +1019,13 @@ const (
 	// annotation (AnnotationStartApprovalRequestRef), not this condition, to
 	// withhold the runner.
 	AgentSessionConditionStartApprovalPending = "StartApprovalPending"
+	// AgentSessionConditionCreatorStalled is True when a session has carried
+	// the operator's start hold (AnnotationOperatorStartHold) for longer than
+	// the operator allows its creator to finish setting the session up, and
+	// False once the hold is released. The runner stays withheld either way;
+	// the condition is what makes a hold that is not progressing visible
+	// instead of a session that silently never starts.
+	AgentSessionConditionCreatorStalled = "CreatorStalled"
 	// The three *ApprovalPending conditions are channelsd-owned observable
 	// surfaces for an outstanding decision of each category. All are written by
 	// the generic park handler (registry-driven via
@@ -1036,6 +1121,12 @@ const (
 	// goal session: a continuation would run with no occurrence, consent or
 	// bounds behind it, so goal runs are never forked or continued.
 	ReasonGoalExecutionNoRestart = "GoalExecutionNoRestart"
+
+	// ReasonRestartTargetConflict is the reason for RestartDenied=True when the
+	// name the continuation's child must have is already held by a session that
+	// is not a fork of this one. That session is never adopted as the child:
+	// the restart is refused and the person can ask again.
+	ReasonRestartTargetConflict = "RestartTargetConflict"
 
 	// ReasonRestartAttemptPending is the reason for
 	// AgentSessionConditionRestartDenied=False: the operator has picked up a new
@@ -1353,6 +1444,20 @@ const (
 	ReasonAgentSessionMCPConstraintCompileError = "MCPConstraintCompileError"
 )
 
+// ReasonAgentSessionBundleIdentityResolutionFailed is set on the AgentSession
+// Failed condition when the runner cannot read the AgentIdentity a ToolBundle
+// resolves its credentials from (AgentClassSpec.BundleAgentIdentity): the
+// identity does not exist, or the runner is not allowed to read it. Fatal at
+// start, like MCPAuthResolutionFailed, so the session reports why instead of
+// its runner pod restarting on the same error.
+const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
+
+// ReasonAgentSessionNameReused is set on the AgentSession Failed condition when
+// a deleted session under the same name had a conversation. Memory is keyed by
+// name and the transcript outlives the session, so starting would resume the
+// old conversation. Set once, on the session's first reconcile.
+const ReasonAgentSessionNameReused = "NameReused"
+
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token
 // grants (a credential value that won't resolve, or a SpiceDB write failure). It
@@ -1435,6 +1540,19 @@ const (
 	// it would render as literal source). Distinct from RendererError so a bad
 	// input is greppable separately from an internal renderer fault.
 	ReasonArtifactRenderMalformedInput = "MalformedInput"
+	// ReasonArtifactRenderPayloadRefOutOfScope: spec.payloadRef does not
+	// name an input stored for this render by its owning AgentSession, the render
+	// does not have exactly one AgentSession owner to scope it to, or that
+	// owner's UID is not the live session's. A refusal, not a
+	// fault: the operator will not read another session's artifacts on a
+	// render's behalf.
+	ReasonArtifactRenderPayloadRefOutOfScope = "PayloadRefOutOfScope"
+	// ReasonArtifactRenderPayloadRefVerified: PayloadRefInScope=True. The
+	// render's sole AgentSession owner matched the live session by UID and
+	// spec.payloadRef names one of that session's render inputs.
+	ReasonArtifactRenderPayloadRefVerified = "PayloadRefVerified"
+	// ReasonArtifactRenderWidgetReplaced: Replaced=True.
+	ReasonArtifactRenderWidgetReplaced = "WidgetReplaced"
 )
 
 // IdentitiesNamespace is the fixed namespace that holds cluster-scoped
@@ -1615,6 +1733,44 @@ const AnnotationStartedByCanonicalID = "agentprimitives.authzed.com/started-by-c
 // close. The operator withholds the runner (and owner resolution) while it is
 // present; the approve handler removes it to unpark.
 const AnnotationStartApprovalRequestRef = "agentprimitives.authzed.com/start-approval-request-ref"
+
+// AnnotationOperatorStartHold withholds a session's runner while the operator
+// finishes writing what the runner reads once at startup. The operator stamps
+// it ON THE CREATE of a session it builds from another object (a delegated
+// child, a restart, continuation or takeover child), then writes the child's
+// memory (the plan-gate root, the copied transcript and lineage) and sweeps
+// its stale tuples, and only then removes it. Those writes come after the
+// create so that they land only in a session the operator has proven is the
+// one it created: a write made before the create could land in an unrelated
+// session that took the name in between, and the memory kinds involved are
+// append-only.
+//
+// The value names the creator (OperatorStartHoldFor), so the creator can
+// tell its own held child from any other. Only the operator may set, change
+// or remove it (config/admission/agentsession-start-hold-policy.yaml): a
+// session cannot be pre-held by its creator or released by anyone the
+// operator did not finish for.
+//
+// The operator withholds the runner while it is present through the same gate
+// as AnnotationStartApprovalRequestRef, and flags a hold that outlives its
+// bound with AgentSessionConditionCreatorStalled.
+const AnnotationOperatorStartHold = "agentprimitives.authzed.com/operator-start-hold"
+
+// AnnotationOperatorCreatedBy records which object the operator created a
+// session for, with the same value as the start hold it was created under
+// (OperatorStartHoldFor: the creator's kind and UID). Stamped on the same
+// create as AnnotationOperatorStartHold and, unlike the hold, never removed.
+//
+// It is the durable proof that a session is a given creator's child. Every
+// step that confers something on a child or links it to its creator (the
+// restart tail's permission copy and the parent's supersededBy, a delegation's
+// lineage, data slots and childRef) acts only on a session carrying its
+// creator's value here. The fields that used to stand in for that proof,
+// spec.forkedFrom and the controller owner reference, are written by whoever
+// creates the session, so a session made by anyone else could carry them.
+// Only the operator may set, change or remove this annotation
+// (config/admission/agentsession-start-hold-policy.yaml).
+const AnnotationOperatorCreatedBy = "agentprimitives.authzed.com/operator-created-by"
 
 // AnnotationAuthzServiceSubject records the fully-qualified, non-human SpiceDB
 // subject ("service:<id>") an AgentSession acts as when its inbound carried no

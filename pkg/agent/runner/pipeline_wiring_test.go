@@ -288,3 +288,49 @@ func TestBuildPipelineRegistry_BrowserActionReview_WaitsTheApprovalTimeout(t *te
 	assert.Equal(t, 2*time.Minute, found.Timeout)
 	assert.Equal(t, l.resolvedApprovalTimeout(), found.Timeout)
 }
+
+// untrustedFakeTool is a fakeTool that declares itself an untrusted source, as
+// a browser tool does.
+type untrustedFakeTool struct{ fakeTool }
+
+func (untrustedFakeTool) UntrustedSource() bool { return true }
+
+// TestInfoLeakReadDeps_UntrustedSourceAsksTheToolFirst pins the integrity
+// axis's two inputs: a tool that is untrusted by construction answers for
+// itself (a browser tool has no CRD declaration to read it from), and every
+// other tool falls through to the MCPServer/SidecarToolbox declaration lookup.
+func TestInfoLeakReadDeps_UntrustedSourceAsksTheToolFirst(t *testing.T) {
+	declared := map[string]bool{"mcp_declared_untrusted": true}
+	l := &Loop{
+		SessionKey: memory.NamespacedName{Namespace: "ns1", Name: "sess1"},
+		Tools: []tool.Tool{
+			untrustedFakeTool{fakeTool{"web_read", authz.Passthrough}},
+			fakeTool{"mcp_declared_untrusted", authz.Readonly},
+			fakeTool{"mcp_plain", authz.Readonly},
+		},
+		LookupToolUntrustedSource: func(name string) bool { return declared[name] },
+	}
+	src := l.infoLeakReadDeps().UntrustedSource
+	require.NotNil(t, src)
+
+	cases := []struct {
+		name string
+		tool string
+		want bool
+	}{
+		{name: "browser-shaped tool: untrusted by its own declaration", tool: "web_read", want: true},
+		{name: "MCP tool with an untrustedPublic declaration: untrusted via the lookup", tool: "mcp_declared_untrusted", want: true},
+		{name: "MCP tool with no declaration: not untrusted", tool: "mcp_plain", want: false},
+		{name: "unknown tool: not untrusted", tool: "nope", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, src(tc.tool))
+		})
+	}
+
+	// No declaration lookup wired: the tool's own answer still holds.
+	l.LookupToolUntrustedSource = nil
+	assert.True(t, l.infoLeakReadDeps().UntrustedSource("web_read"))
+	assert.False(t, l.infoLeakReadDeps().UntrustedSource("mcp_declared_untrusted"))
+}

@@ -35,6 +35,16 @@ func TestReadShowsOnlyValuesTheAgentTyped(t *testing.T) {
 
 	notes := refByName(t, tools, "Notes")
 	require.False(t, run(t, toolBy(t, tools, "type"), map[string]any{"ref": notes, "text": "AGENT-TYPED-NOTE"}).IsError)
+	// Typing into a field that already holds a value the agent did not type
+	// REPLACES that value: the field then holds only the agent's text, so
+	// showing it back does not show the restored value along with it.
+	for _, field := range []struct{ name, text string }{
+		{"Restored", "AGENT-TYPED-OVER-RESTORED"},
+		{"Draft", "AGENT-TYPED-OVER-DRAFT"},
+	} {
+		ref := refByName(t, tools, field.name)
+		require.False(t, run(t, toolBy(t, tools, "type"), map[string]any{"ref": ref, "text": field.text}).IsError)
+	}
 
 	page := run(t, toolBy(t, tools, "read"), map[string]any{})
 	require.False(t, page.IsError, page.Content)
@@ -42,6 +52,8 @@ func TestReadShowsOnlyValuesTheAgentTyped(t *testing.T) {
 		assert.NotContains(t, page.Content, hidden, "a free-text value the agent did not type must not reach the model")
 	}
 	assert.Contains(t, page.Content, "AGENT-TYPED-NOTE", "what the agent typed itself is shown")
+	assert.Contains(t, page.Content, "AGENT-TYPED-OVER-RESTORED", "what the agent typed over a restored value is shown")
+	assert.Contains(t, page.Content, "AGENT-TYPED-OVER-DRAFT", "what the agent typed over a textarea's text is shown")
 	assert.Contains(t, page.Content, `"Restored"`, "the field itself still appears")
 	assert.Contains(t, page.Content, "PRESELECTED-PLAN", "a select the page preselected shows its option")
 	assert.Contains(t, page.Content, "SAVED-STATE-REGION", "a select set from saved state shows its option")

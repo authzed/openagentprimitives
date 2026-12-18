@@ -570,41 +570,7 @@ func run(ctx context.Context, cfg *config) error {
 		fmt.Fprintln(os.Stderr, "webd: SpiceDB is not configured; the conversation routes cannot mount (see the SpiceDB warning above)")
 	}
 
-	// beginLogin redirects a cookie-less browser GET on an AuthLoginIfNecessary
-	// route to identityd's generic /oidc/login with the signed deep-link (d+sig)
-	// and a `next` that returns to the originally-requested page. A signed
-	// artifact-view link (d+sig present) is used verbatim. When neither d nor sig
-	// is present, a session-less login link is minted on the fly for the three
-	// flows that need one — the /admin console, the platform-admin artifact
-	// viewer opened with unsigned artifactId params, and the /sessions dashboard
-	// — so the browser still gets an interactive login instead of a dead-end
-	// 401. See needsSessionlessLogin's own doc comment for exactly which paths
-	// qualify.
-	beginLogin := func(r *http.Request) (string, bool) {
-		q := r.URL.Query()
-		d, sig := q.Get("d"), q.Get("sig")
-		if d == "" || sig == "" {
-			if needsSessionlessLogin(r.URL.Path, q.Get("artifactId")) {
-				// Mint a session-less login link so the browser gets a login flow
-				// even without a pre-signed link. The link only establishes an IdP
-				// identity; CheckView / view_audit still gate what the subject sees.
-				var err error
-				d, sig, err = adminui.LoginLink(base.linkSigner)
-				if err != nil {
-					logger.Error(err, "webd: minting session-less login link failed")
-					return "", false
-				}
-			} else {
-				return "", false
-			}
-		}
-		b := strings.TrimRight(trustedURL.Get(), "/")
-		// next is a same-origin RELATIVE path: identityd is hosted on this
-		// same listener, and its redirectNextOrLink only honors relative
-		// next values (open-redirect defense). RequestURI is "/path?query".
-		next := r.URL.RequestURI()
-		return b + "/oidc/login?d=" + url.QueryEscape(d) + "&sig=" + url.QueryEscape(sig) + "&next=" + url.QueryEscape(next), true
-	}
+	beginLogin := newBeginLogin(cookieSigner, trustedURL.Get, logger)
 
 	// channelwebhook is NOT self-registering (unlike every other built-in
 	// WebUI in the registry.All() list below): its two dependencies — the k8s
@@ -655,36 +621,38 @@ func run(ctx context.Context, cfg *config) error {
 	return srv.Run(ctrllog.IntoContext(ctx, logger), cfg.addr)
 }
 
-// needsSessionlessLogin reports whether a cookie-less GET on an
-// AuthLoginIfNecessary route (with no pre-signed d+sig link) should get a
-// session-less login link minted on the fly rather than a hard 401. Three
-// flows qualify today: the /admin console, the platform-admin artifact viewer
-// opened with unsigned artifactId params, and the /sessions dashboard. Each
-// needs only an authenticated IdP identity; the link grants no authorization
-// — CheckView / view_audit / LookupInteractableSessions still gate what the
-// subject sees.
+// newBeginLogin builds the framework's beginLogin: it redirects a cookie-less
+// browser GET on an AuthLoginIfNecessary route to identityd's generic
+// /oidc/login with the signed deep-link (d+sig) and a `next` that returns to
+// the originally-requested page. A signed artifact-view link (d+sig present) is
+// used verbatim. Any other request gets a session-less login link minted on the
+// fly, so the browser still gets an interactive login instead of a dead-end 401.
 //
-// Without /sessions here, a cookie-less first visit to the session dashboard
-// hard-errors: it is an AuthLoginIfNecessary Page but would have no way to
-// reach the password login, the exact bug this function's own history
-// records for /chat before its Page route was removed (see below).
-//
-// The built-in web chat's own Page route (/chat, AuthLoginIfNecessary) is
-// gone — pkg/web/webui/chat now serves only session-scoped, AuthAuthorized API
-// routes under /sessions/api/{ns}/{name}/..., none of which reach this
-// decision (their Authorize closure answers 401/403/503 itself; there is no
-// cookie-less login flow to offer on an API route). pkg/web/webui/sessions' own
-// /sessions/api/sessions and /sessions/api/start are AuthAuthenticated, not
-// AuthLoginIfNecessary, for the same reason — they don't reach this decision
-// either; only the GET /sessions page itself does.
-func needsSessionlessLogin(path, artifactID string) bool {
-	if path == "/admin" || strings.HasPrefix(path, "/admin/") {
-		return true
+// Which pages offer sign-in is the route's Auth level and nothing else: the
+// framework calls this only for an AuthLoginIfNecessary route, so there is no
+// list of paths here for a new page to be missing from.
+func newBeginLogin(signer *passthroughlink.Signer, trustedURL func() string, logger logr.Logger) func(*http.Request) (string, bool) {
+	return func(r *http.Request) (string, bool) {
+		q := r.URL.Query()
+		d, sig := q.Get("d"), q.Get("sig")
+		if d == "" || sig == "" {
+			// Mint a session-less login link so the browser gets a login flow
+			// even without a pre-signed link. The link only establishes an IdP
+			// identity; each page's own check still gates what the subject sees.
+			var err error
+			d, sig, err = adminui.LoginLink(signer)
+			if err != nil {
+				logger.Error(err, "webd: minting session-less login link failed")
+				return "", false
+			}
+		}
+		b := strings.TrimRight(trustedURL(), "/")
+		// next is a same-origin RELATIVE path: identityd is hosted on this
+		// same listener, and its redirectNextOrLink only honors relative
+		// next values (open-redirect defense). RequestURI is "/path?query".
+		next := r.URL.RequestURI()
+		return b + "/oidc/login?d=" + url.QueryEscape(d) + "&sig=" + url.QueryEscape(sig) + "&next=" + url.QueryEscape(next), true
 	}
-	if path == "/sessions" {
-		return true
-	}
-	return path == "/artifact-view" && artifactID != ""
 }
 
 // webdDeps is the identity-only umbrella: it satisfies identityd.WebDeps (the
@@ -1910,9 +1878,48 @@ func (d *artifactViewDeps) ActiveWidgets(ctx context.Context, ns, sess string) (
 	}
 	out := make([]sessionview.WidgetRef, 0, len(cur.Status.ActiveWidgets))
 	for _, w := range cur.Status.ActiveWidgets {
-		out = append(out, sessionview.WidgetRef{ArtifactID: w.ArtifactID, Tool: w.Tool, RendererKind: w.RendererKind})
+		ref := sessionview.WidgetRef{ArtifactID: w.ArtifactID, Tool: w.Tool, RendererKind: w.RendererKind, Key: w.Key, LeadPage: w.LeadPage}
+		if w.RecordedAt != nil {
+			ref.RecordedAt = w.RecordedAt.Time
+		}
+		out = append(out, ref)
 	}
 	return out, nil
+}
+
+// WaitingCause implements sessionview.Deps from the session's status.
+func (d *artifactViewDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	var cur spiceboxv1alpha1.AgentSession
+	if err := d.K8s().Get(ctx, client.ObjectKey{Namespace: ns, Name: sess}, &cur); err != nil {
+		return "", err
+	}
+	return waitingCause(&cur), nil
+}
+
+// waitingCause narrows derivePause to the pauses that need a person. Two of its
+// answers are not that: Succeeded, and Idle, which it reports as awaiting_reply
+// although the agent has finished rather than asked (channelevents.PauseCauseIdle).
+// A question the agent did ask leaves the phase at Running and is recorded in
+// status.awaitingUserInputSince instead.
+func waitingCause(s *spiceboxv1alpha1.AgentSession) string {
+	switch _, cause := derivePause(s); cause {
+	case "", channelevents.PauseCauseReply, channelevents.PauseCauseComplete:
+	default:
+		return cause
+	}
+	switch s.Status.Phase {
+	case spiceboxv1alpha1.AgentSessionPhaseAwaitingIdentityChoice:
+		return channelevents.PauseCauseIdentityChoice
+	case spiceboxv1alpha1.AgentSessionPhaseAwaitingApproval,
+		spiceboxv1alpha1.AgentSessionPhaseAwaitingDecision,
+		spiceboxv1alpha1.AgentSessionPhaseAwaitingStartApproval:
+		return channelevents.PauseCauseApproval
+	case spiceboxv1alpha1.AgentSessionPhaseRunning:
+		if s.Status.AwaitingUserInputSince != nil {
+			return channelevents.PauseCauseReply
+		}
+	}
+	return ""
 }
 
 // WidgetOriginOf implements interact.Deps: reads the MCPServer origin the
@@ -2318,10 +2325,11 @@ func fetchBundleBytes(ctx context.Context, base, token, ns, sess, render string)
 }
 
 // fetchOperatorArtifactBytes is the shared HTTP mechanics behind
-// fetchRenderBytes and fetchBundleBytes: GET u bearing token, cap the read
-// at 8 MiB (comfortably covers any plausible html artifact or its bundled
-// ZIP), and return the body + Content-Type. Non-200 responses and transport
-// errors are propagated to the caller; the body is always closed.
+// fetchRenderBytes and fetchBundleBytes: GET u bearing token and return the
+// body + Content-Type. A body over channelassets.MaxArtifactBytes is an error,
+// never a truncated result: cut-off HTML still displays, and a cut-off ZIP is
+// corrupt. Non-200 responses and transport errors are propagated to the caller;
+// the body is always closed.
 func fetchOperatorArtifactBytes(ctx context.Context, u, token string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -2338,10 +2346,7 @@ func fetchOperatorArtifactBytes(ctx context.Context, u, token string) ([]byte, s
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, "", fmt.Errorf("webd: artifact endpoint status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	// Cap the read: the operator is trusted, but an unbounded ReadAll of a
-	// multi-MB render on every iframe load is needless memory pressure. 8 MiB
-	// comfortably covers any plausible HTML artifact.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := channelassets.ReadAtMost(resp.Body, channelassets.MaxArtifactBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("webd: read artifact body: %w", err)
 	}

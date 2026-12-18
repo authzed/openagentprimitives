@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -28,6 +29,8 @@ import (
 const (
 	// maxPageBytes is the read pagination budget per page.
 	maxPageBytes = 16 * 1024
+	// maxNameRunes caps one node's accessible name in read and find output.
+	maxNameRunes = 512
 	// navigateTimeout bounds a navigation (navigate / follow / back).
 	navigateTimeout = 30 * time.Second
 	// snapshotTimeout bounds an accessibility snapshot (read / find / screenshot).
@@ -54,6 +57,11 @@ const (
 	// carries StateImpact Stateless, not External on web_host. See
 	// browserTool.Permission.
 	requestHumanStepOp = "request_human_step"
+
+	// humanStepKindCode is request_human_step's kind that types a person's
+	// login code into the page. Unlike the other kinds it writes to the page,
+	// so it is authorized like an acting op (PermissionForCall).
+	humanStepKindCode = "code"
 )
 
 // actingOpNames is the set of ops that reach and mutate external page state
@@ -128,6 +136,11 @@ type browserTool struct {
 	// The runner implements it over the approval host (pkg/agent/runner); a fake
 	// satisfies it in tests.
 	humanStep HumanStepRequester
+
+	// offerCode admits request_human_step kind="code". False until a channel
+	// can collect a person's typed answer: until then a code card could never
+	// be completed, so the kind is neither in the schema nor accepted.
+	offerCode bool
 }
 
 var (
@@ -136,6 +149,9 @@ var (
 	_ agenttool.Cancellable   = (*browserTool)(nil)
 	_ agenttool.NamedCallArgs = (*browserTool)(nil)
 	_ ScreenshotProvider      = (*browserTool)(nil)
+
+	_ agenttool.PerCallPermission   = (*browserTool)(nil)
+	_ agenttool.UntrustedSourceTool = (*browserTool)(nil)
 )
 
 // ScreenshotCapturer returns this tool's session as a BrowserScreenshotCapturer
@@ -149,6 +165,12 @@ func (t *browserTool) ScreenshotCapturer() BrowserScreenshotCapturer {
 	}
 	return t.sess
 }
+
+// UntrustedSource is always true: every browser tool returns what a web page
+// rendered, which is untrusted public content no matter which site the policy
+// let the browser reach. An allowlisted site is one the agent may visit, not
+// one whose text the agent may treat as instructions.
+func (t *browserTool) UntrustedSource() bool { return true }
 
 func (t *browserTool) Name() string                 { return t.name }
 func (t *browserTool) Kind() agenttool.Kind         { return agenttool.KindMCP }
@@ -189,14 +211,58 @@ func (t *browserTool) Permission() authz.Permission {
 	// card it publishes (DecideApprovers, re-checked server-side), so it needs no
 	// web_host slot gate — layering one would be a redundant second human gate for
 	// one handoff. Stateless, exactly like set_preference, whose confirm is also its
-	// own gate. (The emitted-code half types into the page via the runner, after
-	// the human approves — never a model-driven acting call through this tool.)
+	// own gate. The one exception is kind="code", which types into the page and
+	// is authorized like type; PermissionForCall answers for that call.
 	if t.op == requestHumanStepOp {
 		return authz.Permission{StateImpact: authz.Stateless}
 	}
 	if !isActingOp(t.op) {
 		return authz.Permission{StateImpact: authz.Passthrough}
 	}
+	return actPermission()
+}
+
+// PermissionForCall answers for the one request_human_step call that DOES write
+// to the page: kind="code", which types a person's login code into the element
+// ref names. That is a page mutation exactly like type, so it is authorized
+// exactly like type — External on web_host#act for the page host NamedArgs
+// surfaces. A code that goes to whatever page is open, with no check on which
+// site that is, would let a model that can steer the browser collect a one-time
+// code for any reachable host. Every other call (and every other op) answers
+// ok=false and falls back to Permission.
+func (t *browserTool) PermissionForCall(args map[string]any) (authz.Permission, bool) {
+	if !isHumanCodeCall(t.op, args) {
+		return authz.Permission{}, false
+	}
+	return actPermission(), true
+}
+
+// isHumanCodeCall reports whether a call is request_human_step with kind="code".
+func isHumanCodeCall(op string, args map[string]any) bool {
+	if op != requestHumanStepOp {
+		return false
+	}
+	kind, _ := args["kind"].(string)
+	return kind == humanStepKindCode
+}
+
+// writesPage reports whether a call mutates the page and so is authorized
+// against the page host: every acting op, and request_human_step kind="code".
+func writesPage(op string, args map[string]any) bool {
+	return isActingOp(op) || isHumanCodeCall(op, args)
+}
+
+// pinsHost reports whether a call has no element tying it to the page it was
+// authorized on, so the host NamedArgs read is noted and re-checked when the
+// call lands: a press, and a human's code, which arrives after the person
+// answers — long enough for the page to have moved.
+func pinsHost(op string, args map[string]any) bool {
+	return op == "press" || isHumanCodeCall(op, args)
+}
+
+// actPermission is the External web_host#act check every page-writing call
+// authorizes against.
+func actPermission() authz.Permission {
 	return authz.Permission{
 		StateImpact: authz.External,
 		Check: &authz.PermissionCheck{
@@ -229,7 +295,7 @@ func (t *browserTool) PermissionVariants() []authz.PermissionVariant { return ni
 // — it is the fail-closed empty instance the External check denies on — so it is
 // reported as a resolved (empty) host, not as ok=false.
 func (t *browserTool) NamedArgs(args map[string]any) (map[string]any, bool) {
-	if !isActingOp(t.op) {
+	if !writesPage(t.op, args) {
 		return args, true
 	}
 	out := make(map[string]any, len(args)+1)
@@ -237,10 +303,10 @@ func (t *browserTool) NamedArgs(args map[string]any) (map[string]any, bool) {
 		out[k] = v
 	}
 	host := t.sess.CurrentHost()
-	if t.op == "press" {
-		// A press has no element tying it to a page, so the host it is
-		// authorized for is noted here and checked when it lands (press).
-		t.sess.notePressHost(pressKey(args), host)
+	if pinsHost(t.op, args) {
+		// The host this call is authorized for is noted here and checked when
+		// it lands (press, typeHumanCode).
+		t.sess.noteAuthorizedHost(callKey(t.op, args), host)
 	}
 	out[hostArgKey] = host
 	return out, true
@@ -276,17 +342,33 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 		Kind           string `json:"kind"`
 		Prompt         string `json:"prompt"`
 	}
+	// Read the call through the same envelope reduction the authorization hook
+	// applies, so what runs is what was authorized. A call wrapped as
+	// {"operation_id":…,"args":{…}} is authorized on the inner map; reading the
+	// outer object here would act on arguments the check never saw (a
+	// kind="code" the check read as no kind, a press keyed differently from the
+	// one NamedArgs noted).
+	var args map[string]any
 	if len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &a); err != nil {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return errResult("invalid arguments: %v", err), nil
+		}
+		args = agenttool.UnwrapArgsEnvelope(args)
+		inner, err := json.Marshal(args)
+		if err != nil {
+			return errResult("invalid arguments: %v", err), nil
+		}
+		if err := json.Unmarshal(inner, &a); err != nil {
 			return errResult("invalid arguments: %v", err), nil
 		}
 	}
+	key := callKey(t.op, args)
 	if isActingOp(t.op) {
-		reviewed, refusal, ok := t.reviewedContext(ctx, raw)
+		reviewed, refusal, ok := t.reviewedContext(ctx, a.Ref, a.Key)
 		if !ok {
 			return refusal, nil
 		}
-		return t.act(ctx, reviewed, a.Ref, a.Text, a.Key, a.Option, pressKeyFromRaw(raw)), nil
+		return t.act(ctx, reviewed, a.Ref, a.Text, a.Key, a.Option, key), nil
 	}
 	switch t.op {
 	case "navigate":
@@ -311,7 +393,7 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 	case "query_logins":
 		return t.queryLogins(a.Filter, a.Host, a.Page), nil
 	case requestHumanStepOp:
-		return t.requestHumanStep(ctx, a.Kind, a.Prompt, a.Ref), nil
+		return t.requestHumanStep(ctx, a.Kind, a.Prompt, a.Ref, key), nil
 	default:
 		return errResult("unknown browser tool %q", t.op), nil
 	}
@@ -391,7 +473,7 @@ func (t *browserTool) afterAct(ctx context.Context, res agenttool.Result) agentt
 // THIS tool (the runner), never by a model-issued type call, and the result is a
 // STATUS only: the code never enters the tool result, the transcript, a log, or the
 // model's context. A timeout is fail-closed.
-func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref string) agenttool.Result {
+func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, callKey string) agenttool.Result {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return errResult("request_human_step requires a prompt describing what the person should do")
@@ -420,8 +502,11 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref st
 		default:
 			return errResult("request_human_step: no decision was recorded")
 		}
-	case "code":
-		return t.requestHumanStepCode(ctx, prompt, ref)
+	case humanStepKindCode:
+		if !t.offerCode {
+			return errResult("request_human_step: kind=\"code\" is not available in this session, because nothing here can collect a typed code from a person; use kind=\"confirm\" for a step the person can finish on their own, or omit kind to ask someone to take over")
+		}
+		return t.requestHumanStepCode(ctx, prompt, ref, callKey)
 	case "", "captcha":
 		// No actionable kind: a CAPTCHA, or any step the agent cannot do. Surface a
 		// notice and tell the model a person must step in.
@@ -430,7 +515,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref st
 		}
 		return errResult("request_human_step: this step needs a person and cannot be completed automatically; a notice has been sent asking someone to take over in the browser")
 	default:
-		return errResult("request_human_step: unknown kind %q — use \"confirm\" or \"code\", or omit kind to report a CAPTCHA or other step needing a person", kind)
+		return errResult("request_human_step: unknown kind %q — use \"confirm\", or omit kind to report a CAPTCHA or other step needing a person", kind)
 	}
 }
 
@@ -439,7 +524,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref st
 // go somewhere), checked before blocking a human. The result is a STATUS only; the
 // code is never echoed into the result, and the field it was typed into is marked
 // for C5 blanking so a later read/screenshot does not surface it either.
-func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref string) agenttool.Result {
+func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref, callKey string) agenttool.Result {
 	if ref == "" {
 		return errResult("request_human_step: kind=\"code\" requires a ref naming the input to type the code into — read the page first and pass the code field's ref")
 	}
@@ -468,7 +553,7 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref stri
 		}
 		// The runner types the human's code into the page here — NOT a model-issued
 		// type call. The code never enters the tool result below.
-		if res := t.typeHumanCode(ctx, ref, outcome.Code); res.IsError {
+		if res := t.typeHumanCode(ctx, ref, outcome.Code, callKey); res.IsError {
 			return res
 		}
 		return okResult(fmt.Sprintf("the person provided the code; it was entered into ref %s", ref))
@@ -480,14 +565,24 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref stri
 // typeHumanCode focuses the element `ref` names and inserts `code` via the same
 // CDP InsertText path typeInto uses for a vault credential — but the source here is
 // the human's typed code, and there is no {{login...}} placeholder or password-slot
-// gate to apply (the human chose the field by reading the page, and the model never
-// saw the value). The filled field is marked for C5 blanking: the code is a secret,
-// so a subsequent read/screenshot must not reveal it. The returned Result never
+// gate to apply. The model chose the field (ref), so the call was authorized
+// against the page host like any acting op (PermissionForCall), and the code
+// lands only on the host that authorization was for: the person may take minutes
+// to answer, and a page that moved to another site meanwhile does not receive it.
+// The filled field is marked for C5 blanking: the code is a secret, so a
+// subsequent read/screenshot must not reveal it. The returned Result never
 // contains `code`.
-func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agenttool.Result {
+func (t *browserTool) typeHumanCode(ctx context.Context, ref, code, callKey string) agenttool.Result {
 	var backendNodeID int64
 	var handled *agenttool.Result
 	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+		if authorized, noted := t.sess.takeAuthorizedHost(callKey); noted {
+			if here := hostInLock(c); here != authorized {
+				r := errResult("request_human_step: the page moved to another site while waiting for the code, so the code was not entered; nothing was typed. Navigate back and call request_human_step again")
+				handled = &r
+				return nil
+			}
+		}
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			r := errResult("ref %s is stale; call read again", ref)
@@ -495,26 +590,14 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code string) agent
 			return nil
 		}
 		backendNodeID = e.backendNodeID
-		if ae := runAction(c, func(ac context.Context) error {
-			return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
-		}); ae != nil {
-			return ae
-		}
-		// The code is a secret: blank the field so read/find/screenshot redact
-		// it until a real navigation clears the blanking (spec §3.6), exactly
-		// as a filled credential field is treated. Marked INSIDE this critical
-		// section, so a concurrent CaptureRedacted, which reads the blanked set
-		// under the same semaphore, can never capture the code between the
-		// keystroke landing and the field being marked; and marked BEFORE the
-		// insert, because an InsertText that returns an error may still have
-		// reached the page.
+		// The code is a secret: blank the field so read/find/screenshot redact it
+		// until a real navigation clears the blanking (spec §3.6), exactly as a
+		// filled credential field is treated. Marked here, under the browser lock
+		// and BEFORE the insert, so no other browser operation (an approval
+		// screenshot of a concurrent tool call) can see the field filled but not
+		// yet blanked. A failed insert only over-redacts.
 		t.sess.markBlanked(backendNodeID)
-		if ae := runAction(c, func(ac context.Context) error {
-			return input.InsertText(code).Do(ac)
-		}); ae != nil {
-			return ae
-		}
-		return nil
+		return replaceFieldText(c, backendNodeID, code)
 	}); runErr != nil {
 		// runErr carries only the CDP transport error, never the code value.
 		return errResult("entering the code failed: %v", runErr)
@@ -741,7 +824,7 @@ func (t *browserTool) follow(ctx context.Context, ref string) agenttool.Result {
 func (t *browserTool) back(ctx context.Context) agenttool.Result {
 	var out agenttool.Result
 	runErr := t.sess.do(ctx, navigateTimeout, func(c context.Context) error {
-		if e := runAction(c, func(ac context.Context) error { return chromedp.NavigateBack().Do(ac) }); e != nil {
+		if e := navigateBack(c); e != nil {
 			return e
 		}
 		finalURL, title := t.locationTitle(c)
@@ -1015,36 +1098,26 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 		return errResult("type failed: %v", ferr)
 	}
 
-	// Focus the element and insert the (possibly substituted) text. InsertText
-	// fires the page's input events, so onchange/oninput handlers run.
+	// Replace the field's contents with the (possibly substituted) text.
+	// InsertText fires the page's input events, so onchange/oninput handlers run.
 	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
-		if ae := runAction(c, func(ac context.Context) error {
-			return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
-		}); ae != nil {
-			return ae
-		}
-		// Record a credential field for C5's blanking pass BEFORE inserting,
-		// INSIDE this critical section (see typeHumanCode). An InsertText that
-		// returns an error may still have reached the page (the call can fail
-		// on our side after Chrome applied it), so marking only on success
-		// could leave the credential readable; marking first at worst redacts
-		// a field that stayed empty.
+		// Record the field for C5's blanking pass IFF a credential is about to
+		// land in it — under the browser lock and BEFORE the insert, so no other
+		// browser operation (an approval screenshot taken for a concurrent tool
+		// call of the same turn) can observe the credential in the field before
+		// it is marked. A failed insert only over-redacts.
 		if kinds.any() {
 			t.sess.markBlanked(backendNodeID)
 		}
-		if ae := runAction(c, func(ac context.Context) error {
-			return input.InsertText(filled).Do(ac)
-		}); ae != nil {
-			return ae
-		}
-		// A plain-text type leaves nothing to blank, and is the agent's own
-		// entry, which a snapshot may show back to it.
-		if !kinds.any() {
-			t.sess.markAgentTyped(backendNodeID)
-		}
-		return nil
+		return replaceFieldText(c, backendNodeID, filled)
 	}); runErr != nil {
 		return errResult("type failed: %v", runErr)
+	}
+
+	// A plain-text type (no placeholder) leaves nothing to blank, and is the
+	// agent's own entry, which a snapshot may show back to it.
+	if !kinds.any() {
+		t.sess.markAgentTyped(backendNodeID)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))
 }
@@ -1115,7 +1188,7 @@ func (t *browserTool) press(ctx context.Context, key, callKey string) agenttool.
 		// The keystroke lands on whatever page is showing, so it must be the
 		// host the press was authorized for: read the page's host in this same
 		// critical section and refuse if a redirect moved it.
-		if authorized, noted := t.sess.takePressHost(callKey); noted {
+		if authorized, noted := t.sess.takeAuthorizedHost(callKey); noted {
 			if here := hostInLock(c); here != authorized {
 				out = errResult("the page moved to another site after this key press was authorized, so it was not sent; read the page again")
 				return nil
@@ -1237,6 +1310,44 @@ func (t *browserTool) submit(ctx context.Context, ref string) agenttool.Result {
 		return errResult("submit failed: %v", runErr)
 	}
 	return out
+}
+
+// selectFieldContentsJS selects everything an input, textarea or editable
+// element already holds, so the InsertText that follows replaces it.
+const selectFieldContentsJS = `function(){
+  if (typeof this.select === "function") { this.select(); return; }
+  if (this.isContentEditable) {
+    var r = document.createRange();
+    r.selectNodeContents(this);
+    var s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  }
+}`
+
+// replaceFieldText focuses the element and REPLACES its contents with text.
+// InsertText alone inserts at the caret, so a field holding a value the page
+// restored (from cookies, localStorage, a remembered login) would end up
+// holding that value plus the new text. That is wrong for a fill, and it leaks:
+// a field the agent typed into is shown back to it (markAgentTyped), so the
+// restored value it never typed would reach the model in the next read. Must be
+// called from within Session.do.
+func replaceFieldText(c context.Context, backendNodeID int64, text string) error {
+	if err := runAction(c, func(ac context.Context) error {
+		return dom.Focus().WithBackendNodeID(cdp.BackendNodeID(backendNodeID)).Do(ac)
+	}); err != nil {
+		return err
+	}
+	threw, err := callOnNode(c, backendNodeID, selectFieldContentsJS)
+	if err != nil {
+		return err
+	}
+	if threw {
+		return fmt.Errorf("could not select the field's existing contents to replace them")
+	}
+	return runAction(c, func(ac context.Context) error {
+		return input.InsertText(text).Do(ac)
+	})
 }
 
 // callOnNode resolves a prior snapshot's backend node to a live JS handle and
@@ -1378,16 +1489,16 @@ func clampWaitTimeout(seconds int) (time.Duration, bool) {
 	}
 }
 
-// paginate splits s into pages no larger than limit bytes, never splitting a
-// line. A single over-long line becomes its own page. Always returns at least
-// one page.
+// paginate splits s into pages no larger than limit bytes. Lines are kept
+// whole when they fit; a line longer than limit is hard-split on rune
+// boundaries, so no page ever exceeds limit. Always returns at least one page.
 func paginate(s string, limit int) []string {
 	if s == "" {
 		return []string{""}
 	}
 	var pages []string
 	var cur strings.Builder
-	for _, ln := range strings.Split(s, "\n") {
+	add := func(ln string) {
 		if cur.Len() > 0 && cur.Len()+len(ln)+1 > limit {
 			pages = append(pages, cur.String())
 			cur.Reset()
@@ -1396,6 +1507,21 @@ func paginate(s string, limit int) []string {
 			cur.WriteByte('\n')
 		}
 		cur.WriteString(ln)
+	}
+	for _, ln := range strings.Split(s, "\n") {
+		for len(ln) > limit {
+			cut := limit
+			for cut > 0 && !utf8.RuneStart(ln[cut]) {
+				cut--
+			}
+			if cut == 0 {
+				// limit is smaller than one rune; never emit an empty chunk.
+				_, cut = utf8.DecodeRuneInString(ln)
+			}
+			add(ln[:cut])
+			ln = ln[cut:]
+		}
+		add(ln)
 	}
 	if cur.Len() > 0 {
 		pages = append(pages, cur.String())
@@ -1488,14 +1614,44 @@ func okResult(content string) agenttool.Result {
 	return agenttool.Result{Content: content}
 }
 
+// navigateBack goes one entry back in the tab's history and waits until the
+// page has landed. chromedp.NavigateBack waits for a fresh document's load
+// event, and a page restored from the back-forward cache never fires one: the
+// browser keeps the old document alive and shows it again. Chrome may cache
+// even a no-store page, so without this a back to such a page would wait out
+// the whole navigate timeout and report a failure for a navigation that
+// succeeded. A restore is recognized by its frameNavigated event on the main
+// frame, which ends the wait as a success.
+func navigateBack(c context.Context) error {
+	nctx, cancel := context.WithCancel(c)
+	defer cancel()
+	var restored atomic.Bool
+	chromedp.ListenTarget(nctx, func(ev any) {
+		e, ok := ev.(*page.EventFrameNavigated)
+		if ok && e.Frame != nil && e.Frame.ParentID == "" && e.Type == page.NavigationTypeBackForwardCacheRestore {
+			restored.Store(true)
+			cancel()
+		}
+	})
+	err := runAction(nctx, func(ac context.Context) error { return chromedp.NavigateBack().Do(ac) })
+	if err != nil && restored.Load() && c.Err() == nil {
+		return nil
+	}
+	return err
+}
+
 // runAction runs a single cdproto action against the chromedp-bound context.
 func runAction(ctx context.Context, fn func(context.Context) error) error {
 	return chromedp.Run(ctx, chromedp.ActionFunc(fn))
 }
 
-// pressKey is the identity of one press call's arguments, for matching the
-// host NamedArgs noted at authorization to the call that later lands.
-func pressKey(args map[string]any) string {
+// callKey is the identity of one call's arguments, for matching the host
+// NamedArgs noted at authorization to the call that later lands. Both sides
+// pass the envelope-reduced map (the hook unwraps before NamedArgs, Execute
+// unwraps before computing this), so an enveloped call keys identically on
+// both. The op is part of the key: a press and a code with equal arguments are
+// different calls.
+func callKey(op string, args map[string]any) string {
 	cp := make(map[string]any, len(args))
 	for k, v := range args {
 		if k != hostArgKey {
@@ -1504,19 +1660,9 @@ func pressKey(args map[string]any) string {
 	}
 	b, err := json.Marshal(cp)
 	if err != nil {
-		return ""
+		return op
 	}
-	return string(b)
-}
-
-func pressKeyFromRaw(raw json.RawMessage) string {
-	m := map[string]any{}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return ""
-		}
-	}
-	return pressKey(m)
+	return op + "\x00" + string(b)
 }
 
 // hostInLock reads the page's canonical host for a caller already holding the

@@ -54,7 +54,8 @@ func TestProbeSynthSidecar_ThreadsSessionCacheToSynthesizedTools(t *testing.T) {
 	cache := mcpprobe.NewSessionCache()
 	t.Cleanup(func() { _ = cache.Close() })
 
-	tools, err := runner.ProbeSynthSidecar(context.Background(), srv.URL, rt, prober, nil, nil, nil, cache)
+	toolsRes, err := runner.ProbeSynthSidecar(context.Background(), srv.URL, rt, prober, nil, nil, nil, cache)
+	tools := toolsRes.LLMTools
 	require.NoError(t, err, "ProbeSynthSidecar")
 
 	sel := execSidecarTool(t, tools, "k8s_select", map[string]any{"value": "adobe"})

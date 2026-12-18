@@ -52,8 +52,10 @@ func (*Source) Verify(_ context.Context, cfg directcred.Config) (directcred.Pin,
 }
 
 // List returns one Ref per host found in cfg.SecretData, sorted by ID
-// (the canonical host). Ref.Hosts always carries exactly one non-exact
-// Host, matching the secret backend's per-host (not per-subdomain) grant.
+// (the canonical host). Ref.Hosts always carries exactly one Exact Host:
+// each Secret key unlocks that literal host and no other, so a login stored
+// under "example.com" neither widens the allowlist to, nor is offered on,
+// "www.example.com" -- store a key per host the login is meant for.
 func (*Source) List(_ context.Context, cfg directcred.Config) ([]directcred.Ref, error) {
 	entries, err := entriesByCanonicalHost(cfg.SecretData)
 	if err != nil {
@@ -65,7 +67,7 @@ func (*Source) List(_ context.Context, cfg directcred.Config) ([]directcred.Ref,
 		refs = append(refs, directcred.Ref{
 			ID:    host,
 			Label: host,
-			Hosts: []directcred.Host{{Name: host, Exact: false}},
+			Hosts: []directcred.Host{{Name: host, Exact: true}},
 		})
 	}
 	sort.Slice(refs, func(i, j int) bool { return refs[i].ID < refs[j].ID })
@@ -166,6 +168,10 @@ func parseEntries(data map[string][]byte) (map[string]*hostEntry, error) {
 // its keys: with more than one faulting host, the first-returned error must
 // be deterministic across repeated calls, not whichever host Go's map
 // iteration happened to visit first.
+//
+// A host directcred.CheckLoginHost refuses (a public suffix such as "com", or
+// an IP literal) is an error too: a login's host can widen the browser
+// allowlist, so it must name a site, not a registry.
 func entriesByCanonicalHost(data map[string][]byte) (map[string]*hostEntry, error) {
 	raw, err := parseEntries(data)
 	if err != nil {
@@ -203,6 +209,12 @@ func entriesByCanonicalHost(data map[string][]byte) (map[string]*hostEntry, erro
 			return nil, fmt.Errorf(
 				"secretsource: host key %q is not canonical (canonical form is %q): fix the key, it will not be normalized silently",
 				host, canon)
+		}
+
+		if err := directcred.CheckLoginHost(canon); err != nil {
+			// Refused rather than dropped, like a non-canonical key: the
+			// operator typed it and should fix it.
+			return nil, fmt.Errorf("secretsource: host key %q: %w", host, err)
 		}
 
 		out[canon] = e

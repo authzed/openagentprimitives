@@ -40,7 +40,7 @@ func TestRespond_SaysSoWhenTheDeliveryCannotBeRecorded(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ar-orphan", Namespace: "default",
 			OwnerReferences: []metav1.OwnerReference{{
-				Kind: "AgentSession", Name: "sess-no-state", UID: sessUID,
+				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess-no-state", UID: sessUID,
 			}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{

@@ -3,6 +3,7 @@ package oap
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -202,6 +203,100 @@ func TestAppVisibilityMeansTheSameThingToTheLintAndTheRuntime(t *testing.T) {
 			assert.Equal(t, tc.wantApp, runtimeSaysApp, "runtime verdict")
 			assert.Equal(t, lintSaysApp, runtimeSaysApp, "the lint and the runtime must agree with EACH OTHER, not just with wantApp")
 		})
+	}
+}
+
+// A SidecarToolbox is an origin like an MCPServer is, held to the same checks.
+func TestLintAgentUIs_SidecarToolboxOrigin(t *testing.T) {
+	asToolbox := func(y string) string {
+		y = strings.Replace(y, "kind: MCPServer", "kind: SidecarToolbox", 1)
+		return strings.Replace(y, "  mcpServers:", "  sidecarToolboxes:", 1)
+	}
+	clean := asToolbox(string(visibilityFixtureManifests("visibility: [app]")))
+	cases := []struct {
+		name      string
+		manifests string
+		want      string // "" means no findings at all
+	}{
+		{name: "app-visible and opted in: no findings", manifests: clean},
+		{name: "not opted in: reported against the toolbox", manifests: strings.Replace(clean, "enabled: true", "enabled: false", 1),
+			want: "SidecarToolbox/demo-crm has not opted into spec.mcpUiAppTools.enabled"},
+		{name: "visible to the model: reported", manifests: asToolbox(string(visibilityFixtureManifests(""))),
+			want: "is not app-visible on SidecarToolbox/demo-crm"},
+		{name: "toolbox not bundled, an MCPServer of that name is: not mistaken for it",
+			manifests: strings.Replace(clean, "kind: SidecarToolbox", "kind: MCPServer", 1),
+			want:      "(SidecarToolbox/demo-crm), which is not carried by this bundle"},
+		{name: "one prefix for an MCPServer and a toolbox: reported",
+			manifests: strings.Replace(clean, "  sidecarToolboxes:", "  mcpServers:\n    - name: demo\n      ref: demo-crm\n  sidecarToolboxes:", 1),
+			want:      `MCPServer/demo-crm and SidecarToolbox/demo-crm are both referenced as "demo"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := LintAgentUIs(&Bundle{Manifests: []byte(tc.manifests)})
+			require.NoError(t, err)
+			if tc.want == "" {
+				assert.Empty(t, findings)
+				return
+			}
+			assert.Equal(t, 1, countContaining(findings, tc.want), "findings: %v", findings)
+		})
+	}
+}
+
+// Two classes can share an AgentUI. A runner serves one of them, so a reference
+// on one class must not change what the lint says about the other.
+func TestLintAgentUIs_TwoClassesShareAnAgentUI(t *testing.T) {
+	docs := strings.Split(string(visibilityFixtureManifests("visibility: [app]")), "---\n")
+	require.Len(t, docs, 3)
+	server, serverClass, ui := docs[0], docs[1], docs[2]
+	toolbox := strings.Replace(server, "kind: MCPServer", "kind: SidecarToolbox", 1)
+	hiddenToolbox := strings.Replace(toolbox, "visibility: [app]", "", 1)
+	toolboxClass := strings.NewReplacer("  name: demo-console\n", "  name: demo-console-two\n",
+		"  mcpServers:", "  sidecarToolboxes:").Replace(serverClass)
+	// The second class's toolbox offers another tool, and it grants only that.
+	otherUI := strings.Replace(ui, "tools: [demo_list_rows]", "tools: [demo_list_rows, demo_list_cols]", 1)
+	otherToolbox := strings.Replace(toolbox, "list_rows", "list_cols", 1)
+	otherClass := strings.Replace(toolboxClass, "demo_list_rows", "demo_list_cols", 1)
+
+	cases := []struct {
+		name    string
+		origins []string
+		classes [2]string
+		ui      string
+		want    string // "" means no findings at all
+	}{
+		{name: "one prefix, a different kind of origin in each class: no clash",
+			origins: []string{server, toolbox}, classes: [2]string{serverClass, toolboxClass}, ui: ui},
+		{name: "only the toolbox's tool is hidden: reported against the toolbox",
+			origins: []string{server, hiddenToolbox}, classes: [2]string{serverClass, toolboxClass}, ui: ui,
+			want: "is not app-visible on SidecarToolbox/demo-crm"},
+		{name: "each class grants only its own origin's tool: no findings",
+			origins: []string{server, otherToolbox}, classes: [2]string{serverClass, otherClass}, ui: otherUI},
+		{name: "both classes have the same fault: reported once",
+			origins: []string{hiddenToolbox},
+			classes: [2]string{toolboxClass, strings.Replace(toolboxClass, "demo-console-two", "demo-console-three", 1)}, ui: ui,
+			want: "is not app-visible on SidecarToolbox/demo-crm"},
+	}
+	for _, tc := range cases {
+		for _, order := range []struct {
+			name          string
+			first, second string
+		}{
+			{"in one order", tc.classes[0], tc.classes[1]},
+			{"in the other", tc.classes[1], tc.classes[0]},
+		} {
+			t.Run(tc.name+", "+order.name, func(t *testing.T) {
+				manifests := strings.Join(append(slices.Clone(tc.origins), order.first, order.second, tc.ui), "---\n")
+				findings, err := LintAgentUIs(&Bundle{Manifests: []byte(manifests)})
+				require.NoError(t, err)
+				if tc.want == "" {
+					assert.Empty(t, findings)
+					return
+				}
+				require.Len(t, findings, 1)
+				assert.Contains(t, findings[0].String(), tc.want)
+			})
+		}
 	}
 }
 

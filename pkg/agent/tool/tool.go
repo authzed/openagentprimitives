@@ -84,6 +84,18 @@ type OriginTool interface {
 	Origin() string
 }
 
+// UntrustedSourceTool is implemented by a Tool whose results are untrusted
+// public content by construction, whatever any CRD declares about it: a
+// browser tool returns whatever the page it reached chose to render. The
+// runner reads it as the INTEGRITY axis of the provenance tag the read gate
+// mints for the call (pkg/authz/hooks InfoLeakReadDeps.UntrustedSource),
+// alongside the SEP-1913 `returnMetadata.source` declarations MCPServer and
+// SidecarToolbox tools carry. A tool that does not implement it is judged on
+// those declarations alone.
+type UntrustedSourceTool interface {
+	UntrustedSource() bool
+}
+
 // Result is what Execute returns to the runner.
 type Result struct {
 	// Content is the tool_result block fed back to the LLM.
@@ -261,6 +273,9 @@ type UIResourceSpec struct {
 	Origin string
 	// Tool is the LLM-facing name of the tool that returned the resource.
 	Tool string
+	// LeadPage is mcpUiWidgets.leadPage from the server's CR. Unlike Meta, it is
+	// the operator's choice and not the server's.
+	LeadPage bool
 }
 
 // AgentResult mirrors v1alpha1.AgentResult but is import-cycle-safe.

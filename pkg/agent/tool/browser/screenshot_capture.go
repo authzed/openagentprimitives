@@ -39,6 +39,9 @@ type ScreenshotProvider interface {
 // (blanked) field. It is FAIL-CLOSED: if any blanked field's box cannot be
 // resolved it returns an error and NO bytes, so the caller ships no screenshot
 // rather than one that might reveal a typed secret.
+//
+// It is safe beside a concurrent credential type on the same session: see the
+// blanked-set read below.
 func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
 	var shot []byte
 	var boxes []image.Rectangle
@@ -106,15 +109,19 @@ func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
 	return redactPNG(shot, boxes)
 }
 
-// boxFromModelScaled converts a CDP content-quad box to an axis-aligned
-// rectangle in screenshot pixels. The content quad is [x1,y1,x2,y2,x3,y3,x4,y4];
-// we take the bounding rect and scale by the device pixel ratio.
+// boxFromModelScaled converts a CDP box model to an axis-aligned rectangle in
+// screenshot pixels covering the element's BORDER quad
+// [x1,y1,x2,y2,x3,y3,x4,y4]: we take its bounding rect and scale by the device
+// pixel ratio. The border quad, not the content quad: a text control clips its
+// inner editor to the padding box, so a large font in a short field draws the
+// typed glyphs into the padding band, outside the content box.
 func boxFromModelScaled(b *dom.BoxModel, dpr float64) image.Rectangle {
-	if b == nil || len(b.Content) < 8 {
+	if b == nil || len(b.Border) < 8 {
 		return image.Rectangle{}
 	}
-	xs := []float64{b.Content[0], b.Content[2], b.Content[4], b.Content[6]}
-	ys := []float64{b.Content[1], b.Content[3], b.Content[5], b.Content[7]}
+	q := b.Border
+	xs := []float64{q[0], q[2], q[4], q[6]}
+	ys := []float64{q[1], q[3], q[5], q[7]}
 	minX, maxX, minY, maxY := xs[0], xs[0], ys[0], ys[0]
 	for _, x := range xs {
 		if x < minX {

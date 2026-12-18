@@ -45,15 +45,28 @@ func TestRedactPNG_RejectsBadInput(t *testing.T) {
 // alongside it.)
 func TestBoxFromModelScaled_AppliesDPR(t *testing.T) {
 	// A CSS box at (10,20)-(30,50); at dpr=2 the screenshot rect is doubled.
-	b := &dom.BoxModel{Content: []float64{10, 20, 30, 20, 30, 50, 10, 50}}
+	b := &dom.BoxModel{Border: []float64{10, 20, 30, 20, 30, 50, 10, 50}}
 	got := boxFromModelScaled(b, 2)
 	assert.Equal(t, image.Rect(20, 40, 60, 100), got)
 	// dpr=1 is identity.
 	assert.Equal(t, image.Rect(10, 20, 30, 50), boxFromModelScaled(b, 1))
 	// A fractional box must round OUTWARD (floor mins, ceil maxs) so the rect
 	// fully encloses the field — never one pixel short on a scaled edge.
-	frac := &dom.BoxModel{Content: []float64{5.4, 7.2, 10.6, 7.2, 10.6, 12.8, 5.4, 12.8}}
+	frac := &dom.BoxModel{Border: []float64{5.4, 7.2, 10.6, 7.2, 10.6, 12.8, 5.4, 12.8}}
 	assert.Equal(t, image.Rect(5, 7, 11, 13), boxFromModelScaled(frac, 1))
 	// A degenerate box (too few quad points) is empty → caller fails closed.
 	assert.True(t, boxFromModelScaled(&dom.BoxModel{}, 1).Empty())
+}
+
+// A text control's glyphs can spill from the content box into its padding,
+// so the redaction rect is the border quad, never the smaller content quad.
+func TestBoxFromModelScaled_UsesBorderQuad(t *testing.T) {
+	b := &dom.BoxModel{
+		Content: []float64{50, 70, 350, 70, 350, 88, 50, 88},
+		Padding: []float64{40, 60, 360, 60, 360, 98, 40, 98},
+		Border:  []float64{38, 58, 362, 58, 362, 100, 38, 100},
+	}
+	assert.Equal(t, image.Rect(38, 58, 362, 100), boxFromModelScaled(b, 1))
+	// Only a content quad (no border quad) is unplaceable: the caller fails closed.
+	assert.True(t, boxFromModelScaled(&dom.BoxModel{Content: b.Content}, 1).Empty())
 }

@@ -11,6 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"path"
+	"strings"
+	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 	"github.com/google/uuid"
@@ -95,6 +97,50 @@ func InteractionScreenshotKey(ns, session, id string) string {
 	return path.Join(ns, session, "interaction-screenshot", id, InteractionScreenshotFilename)
 }
 
+// InteractionScreenshotPrefix is the artifact-store prefix every stored
+// screenshot of the session lives under, with a trailing slash.
+func InteractionScreenshotPrefix(ns, session string) string {
+	return path.Join(ns, session, "interaction-screenshot") + "/"
+}
+
+// RequireInteractionScreenshotInput returns nil only when cr is shaped as the
+// screenshot render of its session's request and ref names a screenshot
+// stored under that session's prefix: the render carries the request
+// annotation, its name is the one InteractionScreenshotRenderName gives that
+// (session, request), and the key is "<prefix><id>/page.png". It is the
+// interaction-screenshot counterpart of artifactstore.RequireRenderInput, for
+// the artifactrender controller's payloadRef scope check.
+//
+// The key carries a random id rather than the render's name (two concurrent
+// stores of one request must not delete each other's bytes), so the binding
+// is to the session's screenshot prefix, not to one stored object. A render
+// that passes reads or deletes a screenshot of its own session and no other.
+func RequireInteractionScreenshotInput(store artifactstore.Store, cr *spiceboxv1alpha1.ArtifactRender, session string, ref artifactstore.Ref) error {
+	if store == nil {
+		return errors.New("no artifact store configured, so a stored screenshot cannot be recognized")
+	}
+	requestRef := cr.Annotations[AnnotationInteractionScreenshotRequest]
+	if requestRef == "" {
+		return fmt.Errorf("render %s/%s is not an interaction screenshot", cr.Namespace, cr.Name)
+	}
+	if want := InteractionScreenshotRenderName(session, requestRef); cr.Name != want {
+		return fmt.Errorf("render %s/%s is not named as the screenshot of its request (want %s)", cr.Namespace, cr.Name, want)
+	}
+	key, err := store.Key(ref)
+	if err != nil {
+		return fmt.Errorf("artifact ref %q does not resolve in this artifact store: %w", ref, err)
+	}
+	id, ok := strings.CutPrefix(key, InteractionScreenshotPrefix(cr.Namespace, session))
+	if !ok {
+		return fmt.Errorf("artifact %q is not a screenshot stored for session %s/%s", ref, cr.Namespace, session)
+	}
+	id, ok = strings.CutSuffix(id, "/"+InteractionScreenshotFilename)
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return fmt.Errorf("artifact %q is not a screenshot stored for session %s/%s", ref, cr.Namespace, session)
+	}
+	return nil
+}
+
 // NewInteractionScreenshotRender builds the ArtifactRender for a screenshot
 // already stored at payloadRef: owned by the session (by UID), marked as the
 // screenshot of requestRef, holding the reference and no bytes.
@@ -151,18 +197,31 @@ func StoreInteractionScreenshot(ctx context.Context, c client.Client, store arti
 	}
 	cr := NewInteractionScreenshotRender(ns, session, as.UID, requestRef, uuid.NewString(), string(ref))
 	if err := c.Create(ctx, cr); err != nil {
-		if derr := store.Delete(ctx, ref); derr != nil {
-			return fmt.Errorf("create render: %w (and deleting the unowned bytes at %s failed: %v)", err, ref, derr)
+		// The cleanup must not share ctx: a request cancelled between the
+		// upload and the create fails the create with that cancellation, and
+		// a delete on the same ctx would fail with it too, leaving the bytes
+		// with no render and no owner to remove them.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unownedBytesCleanupTimeout)
+		derr := store.Delete(dctx, ref)
+		cancel()
+		var cleanupErr error
+		if derr != nil {
+			cleanupErr = fmt.Errorf("deleting the unowned bytes at %s failed: %w", ref, derr)
 		}
 		// The render's name is fixed per request, so a concurrent store of the
 		// same request that got there first shows up here.
 		if apierrors.IsAlreadyExists(err) {
-			return ErrInteractionScreenshotExists
+			return errors.Join(ErrInteractionScreenshotExists, cleanupErr)
 		}
-		return fmt.Errorf("create render: %w", err)
+		return errors.Join(fmt.Errorf("create render: %w", err), cleanupErr)
 	}
 	return nil
 }
+
+// unownedBytesCleanupTimeout bounds the delete of bytes whose render could not
+// be recorded. It runs detached from the request's cancellation, so it needs
+// its own bound.
+const unownedBytesCleanupTimeout = 10 * time.Second
 
 // InteractionScreenshotRenderName is the one render name a request's
 // screenshot can have: fixed per (session, request), so two stores of the same

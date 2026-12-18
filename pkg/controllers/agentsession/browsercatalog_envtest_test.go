@@ -69,6 +69,26 @@ func browserLoginIdentity(name, loginSecret string) *spiceboxv1alpha1.AgentIdent
 	}
 }
 
+// markIdentityVerified stamps the status the AgentIdentity reconciler writes
+// once it has verified the identity -- Valid=True for the current generation,
+// plus pins when given -- since this suite runs no identity reconciler and the
+// session lists only against a verified identity.
+func markIdentityVerified(t *testing.T, env *testenv.Env, name string, pins ...spiceboxv1alpha1.PinnedVault) {
+	t.Helper()
+	ctx := context.Background()
+	var id spiceboxv1alpha1.AgentIdentity
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: name}, &id), "get AgentIdentity to mark verified")
+	id.Status.ObservedGeneration = id.Generation
+	meta.SetStatusCondition(&id.Status.Conditions, metav1.Condition{
+		Type: spiceboxv1alpha1.AgentIdentityConditionValid, Status: metav1.ConditionTrue,
+		Reason: spiceboxv1alpha1.ReasonAllReferencesResolve, ObservedGeneration: id.Generation,
+	})
+	if len(pins) > 0 {
+		id.Status.PinnedVaults = pins
+	}
+	require.NoError(t, env.Client.Status().Update(ctx, &id), "mark AgentIdentity verified")
+}
+
 // browserLoginSecret builds a host-keyed login Secret (the `secret` backend's
 // layout: "<host>.username" / "<host>.password") for one host, with the given
 // password.
@@ -125,6 +145,7 @@ func TestBrowserCatalogAndIdentitySitesLand(t *testing.T) {
 
 	id := browserLoginIdentity("btb-cat-id", "btb-cat-logins")
 	require.NoError(t, env.Client.Create(ctx, id), "create AgentIdentity")
+	markIdentityVerified(t, env, "btb-cat-id")
 
 	tb := browserToolboxBoundTo("btb-cat", "btb-cat-id", "explicit.example.org")
 	require.NoError(t, env.Client.Create(ctx, tb), "create BrowserToolbox")
@@ -150,13 +171,13 @@ func TestBrowserCatalogAndIdentitySitesLand(t *testing.T) {
 	assert.Equal(t, "alpha.example.com", rt.Catalog[0].Label, "secret backend labels by host")
 	require.Len(t, rt.Catalog[0].Hosts, 1)
 	assert.Equal(t, "alpha.example.com", rt.Catalog[0].Hosts[0].Host)
-	assert.False(t, rt.Catalog[0].Hosts[0].Exact, "secret backend grants per-host (non-exact)")
+	assert.True(t, rt.Catalog[0].Hosts[0].Exact, "secret backend grants the literal host only (exact)")
 
 	// effectiveSites = explicit (first) ∪ identity (appended), canonical, Source set.
 	require.Len(t, rt.EffectiveSites, 3, "one explicit + two identity hosts")
 	assert.Equal(t, spiceboxv1alpha1.BrowserEffectiveSite{Host: "explicit.example.org", Source: "explicit"}, rt.EffectiveSites[0])
-	assert.Equal(t, spiceboxv1alpha1.BrowserEffectiveSite{Host: "alpha.example.com", Source: "identity"}, rt.EffectiveSites[1])
-	assert.Equal(t, spiceboxv1alpha1.BrowserEffectiveSite{Host: "zeta.example.com", Source: "identity"}, rt.EffectiveSites[2])
+	assert.Equal(t, spiceboxv1alpha1.BrowserEffectiveSite{Host: "alpha.example.com", Exact: true, Source: "identity"}, rt.EffectiveSites[1])
+	assert.Equal(t, spiceboxv1alpha1.BrowserEffectiveSite{Host: "zeta.example.com", Exact: true, Source: "identity"}, rt.EffectiveSites[2])
 
 	// The gate policy ConfigMap carries the identity hosts too (what §5.2 SSO
 	// reachability depends on).
@@ -185,6 +206,7 @@ func TestBrowserStatusCarriesNoCredentialValue(t *testing.T) {
 
 	require.NoError(t, env.Client.Create(ctx, browserLoginSecret("btb-leak-logins", "login.example.com", browserPassSentinel)), "create login Secret")
 	require.NoError(t, env.Client.Create(ctx, browserLoginIdentity("btb-leak-id", "btb-leak-logins")), "create AgentIdentity")
+	markIdentityVerified(t, env, "btb-leak-id")
 	require.NoError(t, env.Client.Create(ctx, browserToolboxBoundTo("btb-leak", "btb-leak-id")), "create BrowserToolbox")
 
 	ac := classWithBrowsers("ac-browser-leak",
@@ -222,6 +244,7 @@ func TestBrowserCatalogCarryForwardAndWakeRelist(t *testing.T) {
 	loginKey := types.NamespacedName{Namespace: "default", Name: "btb-cf-logins"}
 	require.NoError(t, env.Client.Create(ctx, browserLoginSecret("btb-cf-logins", "app1.example.com", browserPassSentinel)), "create login Secret")
 	require.NoError(t, env.Client.Create(ctx, browserLoginIdentity("btb-cf-id", "btb-cf-logins")), "create AgentIdentity")
+	markIdentityVerified(t, env, "btb-cf-id")
 	require.NoError(t, env.Client.Create(ctx, browserToolboxBoundTo("btb-cf", "btb-cf-id")), "create BrowserToolbox")
 
 	ac := classWithBrowsers("ac-browser-cf",
@@ -265,8 +288,8 @@ func TestBrowserCatalogCarryForwardAndWakeRelist(t *testing.T) {
 	assert.Equal(t, rt.Catalog, after.Catalog, "catalog carried forward unchanged (no re-list)")
 
 	// Replace the login Secret with a DIFFERENT host, no wake. The secret
-	// backend has no token key, so the catalog fingerprint is unchanged and the
-	// Source is NOT re-listed — the catalog must still name app1.
+	// backend's Secret IS its catalog, so the fingerprint follows the Secret's
+	// resourceVersion and the edit alone re-lists — the catalog now names app2.
 	var liveSec corev1.Secret
 	require.NoError(t, env.Client.Get(ctx, loginKey, &liveSec), "get login Secret to replace")
 	liveSec.Data = map[string][]byte{
@@ -277,12 +300,12 @@ func TestBrowserCatalogCarryForwardAndWakeRelist(t *testing.T) {
 	reconcileToWork(t, ctx, r, "s-browser-cf")
 	noWake := firstBrowser(t, ctx, env, "s-browser-cf")
 	require.Len(t, noWake.Catalog, 1)
-	assert.Equal(t, "app1.example.com", noWake.Catalog[0].ID,
-		"a changed login Secret WITHOUT a wake must not trigger a re-list (carry-forward)")
+	assert.Equal(t, "app2.example.com", noWake.Catalog[0].ID,
+		"a changed login Secret re-lists without a wake")
 
 	// Drive to the reap path (archive-swept Succeeded), reaping the browser pod
-	// but keeping both Secrets, then wake: the wake re-lists against the new
-	// Secret and the catalog now names app2.
+	// but keeping both Secrets, edit the Secret while parked, then wake: the
+	// wake re-lists against the current Secret and the catalog names app3.
 	var drive spiceboxv1alpha1.AgentSession
 	require.NoError(t, env.Client.Get(ctx, key, &drive), "get session to drive to Succeeded")
 	drive.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseSucceeded
@@ -296,6 +319,13 @@ func TestBrowserCatalogCarryForwardAndWakeRelist(t *testing.T) {
 	require.NoError(t, env.Client.Status().Update(ctx, &drive), "mark session archive-swept Succeeded")
 	reconcileToWork(t, ctx, r, "s-browser-cf")
 
+	require.NoError(t, env.Client.Get(ctx, loginKey, &liveSec), "get login Secret to replace while parked")
+	liveSec.Data = map[string][]byte{
+		"app3.example.com.username": []byte("alice@example.com"),
+		"app3.example.com.password": []byte("rotated-again"),
+	}
+	require.NoError(t, env.Client.Update(ctx, &liveSec), "replace login Secret data while parked")
+
 	var waking spiceboxv1alpha1.AgentSession
 	require.NoError(t, env.Client.Get(ctx, key, &waking), "get session to wake")
 	if waking.Annotations == nil {
@@ -307,7 +337,7 @@ func TestBrowserCatalogCarryForwardAndWakeRelist(t *testing.T) {
 
 	woke := firstBrowser(t, ctx, env, "s-browser-cf")
 	require.Len(t, woke.Catalog, 1)
-	assert.Equal(t, "app2.example.com", woke.Catalog[0].ID, "a wake re-lists against the current Secret (app2)")
+	assert.Equal(t, "app3.example.com", woke.Catalog[0].ID, "a wake re-lists against the current Secret (app3)")
 }
 
 // TestBrowserWakeWithDeletedIdentityFailsClosed proves the fail-closed contract:
@@ -321,6 +351,7 @@ func TestBrowserWakeWithDeletedIdentityFailsClosed(t *testing.T) {
 	require.NoError(t, env.Client.Create(ctx, browserLoginSecret("btb-del-logins", "app.example.com", browserPassSentinel)), "create login Secret")
 	id := browserLoginIdentity("btb-del-id", "btb-del-logins")
 	require.NoError(t, env.Client.Create(ctx, id), "create AgentIdentity")
+	markIdentityVerified(t, env, "btb-del-id")
 	require.NoError(t, env.Client.Create(ctx, browserToolboxBoundTo("btb-del", "btb-del-id")), "create BrowserToolbox")
 
 	ac := classWithBrowsers("ac-browser-del",

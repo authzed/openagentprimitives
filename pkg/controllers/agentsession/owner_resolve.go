@@ -42,8 +42,12 @@ func (r *Reconciler) ResolveAndWriteOwners(ctx context.Context, sess *spiceboxv1
 	// that goal, not by its Channel: none of the channel-policy sources below
 	// is consulted for it. Asked before them so a Channel policy can never
 	// hand a group run's approvals to anyone but the goal's managers.
-	if sess.Spec.GoalExecution != nil && r.GoalValidator != nil {
-		owners, err := r.GoalValidator.GoalSessionOwners(ctx, sess)
+	run, err := r.goalRunFor(ctx, sess)
+	if err != nil {
+		return err
+	}
+	if run != nil && r.GoalValidator != nil {
+		owners, err := r.GoalValidator.GoalSessionOwners(ctx, run)
 		if err != nil {
 			return fmt.Errorf("goal run owners: %w", err)
 		}
@@ -87,6 +91,41 @@ func (r *Reconciler) ResolveAndWriteOwners(ctx context.Context, sess *spiceboxv1
 	}
 	r.writeInteractorTuples(ctx, sess, ac)
 	return nil
+}
+
+// goalRunFor returns the goal run whose owners own sess: sess itself when it is
+// a goal run, or the root of its delegation tree when sess is a child with no
+// starter of its own and that root is a goal run. A run's child works inside
+// the run's approved plan, so the approvals it asks for go to the same people
+// as the run's own. A child that has a starter keeps the ordinary precedence
+// (its starter owns it), and nil means sess is no goal run's.
+//
+// When the root cannot be read, only a child the SubagentRequest controller
+// marked as a goal run's (AnnotationGoalRunChild) fails closed: its approvals
+// belong to the goal's managers, and falling through could write another
+// owner meanwhile. Any other starterless child (a cron or service session's)
+// is logged and goes on to the ordinary owner sources, as it did before goal
+// runs could delegate.
+func (r *Reconciler) goalRunFor(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (*spiceboxv1alpha1.AgentSession, error) {
+	if sess.Spec.GoalExecution != nil {
+		return sess, nil
+	}
+	if sess.Spec.Parent == nil || !spiceboxv1alpha1.StartedBySubject(sess).Empty() || r.Client == nil {
+		return nil, nil
+	}
+	root, err := spiceboxv1alpha1.ResolveRoot(ctx, r.Client, sess)
+	if err != nil {
+		if run, marked := sess.Annotations[spiceboxv1alpha1.AnnotationGoalRunChild]; marked {
+			return nil, fmt.Errorf("resolve the delegation root for goal run %q's child's owner: %w", run, err)
+		}
+		log.FromContext(ctx).Info("could not resolve the delegation root of a starterless child; it is not marked as a goal run's, so its owner comes from the ordinary sources",
+			"session", sess.Namespace+"/"+sess.Name, "parent", sess.Spec.Parent.Namespace+"/"+sess.Spec.Parent.Name, "err", err.Error())
+		return nil, nil
+	}
+	if root.Spec.GoalExecution == nil {
+		return nil, nil
+	}
+	return root, nil
 }
 
 // writeGoalRunOwners writes a goal run's owner (resolved against the class's

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
@@ -100,16 +101,34 @@ type reviewArgs struct {
 	Option string `json:"option"`
 }
 
+// decodeReviewArgs reads an acting call's arguments through the same envelope
+// reduction Execute and the authorization hook apply, so a call wrapped as
+// {"operation_id":…,"args":{…}} is reviewed on the arguments it runs with.
+func decodeReviewArgs(raw json.RawMessage) (reviewArgs, error) {
+	var a reviewArgs
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return a, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return a, err
+	}
+	inner, err := json.Marshal(agenttool.UnwrapArgsEnvelope(m))
+	if err != nil {
+		return a, err
+	}
+	err = json.Unmarshal(inner, &a)
+	return a, err
+}
+
 // ReviewFacts implements ReviewableAction.
 func (t *browserTool) ReviewFacts(ctx context.Context, raw json.RawMessage) (ActionFacts, bool, error) {
 	if !isActingOp(t.op) {
 		return ActionFacts{}, false, nil
 	}
-	var a reviewArgs
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &a); err != nil {
-			return ActionFacts{}, true, fmt.Errorf("invalid arguments: %w", err)
-		}
+	a, err := decodeReviewArgs(raw)
+	if err != nil {
+		return ActionFacts{}, true, fmt.Errorf("invalid arguments: %w", err)
 	}
 	f, err := t.sess.ActionFacts(ctx, t.op, a.Ref, a.Key)
 	if err != nil {
@@ -145,9 +164,10 @@ var errNotReviewed = errors.New("this action was not reviewed before it ran, so 
 
 // reviewedContext returns the context an acting call runs its operation with:
 // one whose every critical section first re-reads the target's facts and
-// refuses if they no longer match what was reviewed. ok=false is a refusal,
-// already formatted as the call's result.
-func (t *browserTool) reviewedContext(ctx context.Context, raw json.RawMessage) (context.Context, agenttool.Result, bool) {
+// refuses if they no longer match what was reviewed. ref and key are the
+// call's arguments as Execute decoded them (envelope reduced). ok=false is a
+// refusal, already formatted as the call's result.
+func (t *browserTool) reviewedContext(ctx context.Context, ref, key string) (context.Context, agenttool.Result, bool) {
 	expected, found, required := t.sess.review.take(agenttool.CallIDFrom(ctx))
 	if !required {
 		return ctx, agenttool.Result{}, true
@@ -155,15 +175,9 @@ func (t *browserTool) reviewedContext(ctx context.Context, raw json.RawMessage) 
 	if !found {
 		return ctx, errResult("%v", errNotReviewed), false
 	}
-	var a reviewArgs
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &a); err != nil {
-			return ctx, errResult("invalid arguments: %v", err), false
-		}
-	}
 	op := t.op
 	return withActionCheck(ctx, func(c context.Context) error {
-		current, err := t.sess.actionFactsLocked(c, op, a.Ref, a.Key)
+		current, err := t.sess.actionFactsLocked(c, op, ref, key)
 		if err != nil {
 			return fmt.Errorf("%w (%v)", errPageChanged, err)
 		}

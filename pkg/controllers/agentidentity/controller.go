@@ -73,6 +73,12 @@ import (
 // `kubectl create secret` is the case being optimized for.
 const secretArrivalRequeue = 30 * time.Second
 
+// directCredentialUnusableRequeue is how soon an identity whose directcred
+// backend could not build a client from its token is verified again. The
+// failure may be a network blip that clears by itself, and nothing else would
+// trigger a reconcile for it.
+const directCredentialUnusableRequeue = time.Minute
+
 // PlatformLinker is the reconciler's narrow view of SpiceDB: the single write
 // that links an AgentIdentity to the singleton platform object. Satisfied by
 // *spicedb.Client.
@@ -111,7 +117,17 @@ type Reconciler struct {
 	// credential revocations on the unified ap.revocation bus. Optional:
 	// when nil, revocations are skipped (no-NATS local-dev flows).
 	RevokePublisher *RevokePublisher
+	// DirectCredentialVerifyTimeout bounds one directcred Source.Verify call.
+	// Zero means DefaultDirectCredentialVerifyTimeout. The call reaches an
+	// external backend whose SDK sets no deadline of its own, and it runs on
+	// this controller's worker, so an unbounded stall would hold up every
+	// identity's reconcile.
+	DirectCredentialVerifyTimeout time.Duration
 }
+
+// DefaultDirectCredentialVerifyTimeout is the Verify bound used when
+// Reconciler.DirectCredentialVerifyTimeout is zero.
+const DefaultDirectCredentialVerifyTimeout = 30 * time.Second
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mapSecretToAgents := func(ctx context.Context, o client.Object) []reconcile.Request {
@@ -279,8 +295,22 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, a *spiceboxv1alpha1.Ag
 				// early return never reaches), so an existing pin is PRESERVED
 				// rather than erased when a rotated token stops verifying.
 				return r.setInvalid(ctx, a, prior, spiceboxv1alpha1.ReasonAgentIdentityDirectCredentialInvalid, fmt.Sprintf("credentials[%s]: %v", c.Name, err))
+			case errors.Is(err, directcred.ErrCredentialUnusable):
+				// The backend could not build a client from the token: revoked,
+				// malformed, or unreachable, and it cannot say which. Valid=False
+				// so no session lists or fills with it, plus a timed re-check so
+				// a blip clears without an edit. Checked before the transient
+				// default, which the same error also matches. The prior pin is
+				// left in place (step 4 is not reached), as for a verdict.
+				return r.setInvalidAndRetry(ctx, a, prior, spiceboxv1alpha1.ReasonAgentIdentityDirectCredentialUnusable,
+					fmt.Sprintf("credentials[%s]: the %s backend could not use this credential's token (revoked, malformed, or unreachable); retrying: %v",
+						c.Name, c.DirectCredentials.Source, err), directCredentialUnusableRequeue)
 			default:
-				return ctrl.Result{}, err // transient (API error) — requeue
+				// Transient: an API error, or a directcred backend that did not
+				// answer (directcred.ErrBackendUnavailable, including a Verify
+				// that hit its deadline). Returned so controller-runtime requeues
+				// with backoff; the status, and any pin, is left as it was.
+				return ctrl.Result{}, err
 			}
 		}
 		resolved[c.Name] = true
@@ -475,13 +505,21 @@ func (r *Reconciler) checkCredentialSecret(ctx context.Context, ns string, owner
 // vault its backing token resolves to, returning the PinnedVault to record.
 //
 //   - A non-directCredentials credential returns (nil, nil): nothing to verify.
-//   - The pin is SET ONCE per token: an unchanged TokenFingerprint carries
-//     priorPin forward WITHOUT calling the backend, so a steady-state reconcile
-//     makes no external call and writes nothing new.
-//   - On a changed/first token it calls the source's Verify. A verify error maps
-//     to errDirectCredentialInvalid (its text names vaults/counts, never the
-//     token — every directcred source scrubs it). A source with no vault concept
-//     (secret) returns a zero Pin and pins nothing.
+//   - The pin is SET ONCE per (token, declared vault): an unchanged
+//     TokenFingerprint whose pinned VaultName still equals the declared vault
+//     carries priorPin forward WITHOUT calling the backend, so a steady-state
+//     reconcile makes no external call and writes nothing new. An edit of
+//     directCredentials.vault under the same token re-verifies: carrying the
+//     old pin would leave sessions listing the old vault while the spec names
+//     another.
+//   - Otherwise it calls the source's Verify, bounded by
+//     DirectCredentialVerifyTimeout. A verify error that is the backend's
+//     answer maps to errDirectCredentialInvalid (its text names vaults/counts,
+//     never the token — every directcred source scrubs it). One where the
+//     backend never answered (directcred.ErrBackendUnavailable, or the
+//     deadline) is returned unwrapped so the caller requeues instead of
+//     recording a verdict. A source with no vault concept (secret) returns a
+//     zero Pin and pins nothing.
 //   - An UNREGISTERED source FAILS CLOSED, mirroring credkindregistry.Get: the
 //     identity must not report Valid=True while the vault-pin gate silently
 //     cannot run — the pin is the whole defense against a rotated token
@@ -509,13 +547,29 @@ func (r *Reconciler) verifyDirectCredential(ctx context.Context, cred spiceboxv1
 	// with ("token" for onepassword; "" for secret, which has no single token
 	// and never pins). The fingerprint is a digest, never the value.
 	fprint := tokenFingerprint(secretData[ref.Key])
-	if priorPin != nil && priorPin.TokenFingerprint == fprint {
+	if priorPin != nil && priorPin.TokenFingerprint == fprint && priorPin.VaultName == dc.Vault {
 		carried := *priorPin
 		return &carried, nil
 	}
 
-	pin, err := src.Verify(ctx, directcred.Config{SecretData: secretData, Vault: dc.Vault})
+	timeout := r.DirectCredentialVerifyTimeout
+	if timeout <= 0 {
+		timeout = DefaultDirectCredentialVerifyTimeout
+	}
+	vctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	pin, err := src.Verify(vctx, directcred.Config{SecretData: secretData, Vault: dc.Vault})
 	if err != nil {
+		// The deadline is checked on the context, not only on err: an SDK
+		// error after cancellation need not wrap context.DeadlineExceeded.
+		if ctxErr := vctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("credential %q: verify against the %s backend did not finish within %s, will retry: %w: %w",
+				cred.Name, dc.Source, timeout, ctxErr, err)
+		}
+		if errors.Is(err, directcred.ErrBackendUnavailable) {
+			return nil, fmt.Errorf("credential %q: verify against the %s backend did not complete, will retry: %w",
+				cred.Name, dc.Source, err)
+		}
 		return nil, fmt.Errorf("%w: %v", errDirectCredentialInvalid, err)
 	}
 	if pin.VaultID == "" {
