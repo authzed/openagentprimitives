@@ -1,0 +1,102 @@
+export const meta = {
+  title: 'Identity: who is acting',
+  section: 'Security',
+  group: 'Layers',
+  order: 310,
+  description:
+    'Each session resolves to one identity mode, acting as the agent or as the person who started it, and each tool gets only the named credentials it declares; a sidecar’s credential always comes from an AgentIdentity.',
+}
+
+# Identity: who is acting
+
+<div className="doc-lede">
+  An agent that authenticates with whatever secrets its process inherits holds the whole keyring, and nothing
+  records whose name its actions carry. In OAP every session resolves to one identity mode, acting as the agent
+  or as the person who started it, and a token broker resolves <strong>named credentials by need</strong> for
+  the tool that asks for them.
+</div>
+
+## The threat
+
+Most agent setups put API keys and tokens in environment variables and let every tool inherit them. A prompt
+injection that steers one tool call can then use any credential the process holds, not only the one that call
+needed. "Acting as the user" usually means sharing a service token and labelling the result with a name, so
+the downstream system cannot tell the user from the agent. And the question of whose identity to use is often
+never asked at all: it falls out of whichever secret happened to be configured.
+
+## How OAP answers it
+
+### People sign in through an identity provider
+
+A person signs in through an OIDC provider configured as a `ClusterIdentityProvider`, or with a local admin
+password on a single-operator install. The verified identity becomes the `user:` subject that every later
+request is checked against, in the same SpiceDB graph the agents use.
+
+### Every session resolves to one of two identities
+
+An AgentClass's `identityMode` takes one of four values. `agent` and `userPassthrough` are the answer
+directly. `ask` and `dynamic` park the session in `AwaitingIdentityChoice` and put a card to the person who
+started it, who is the only one allowed to answer. With `dynamic`, a separate recommender model highlights one
+option, but its reasoning is shown as inert text and a human still clicks. **The resolved answer, always
+`agent` or `userPassthrough`, lands on the session's `status.effectiveIdentityMode`.** The confirmation is
+recorded in the session's signed lifecycle log with who made it. Cancelling, or letting the choice time out
+(30 minutes by default), fails the session.
+
+A `userPassthrough` session narrows the person's own credential catalog to the names this agent needs. If one
+is missing, the session waits in `AwaitingCredentials` for them to link it, and fails after
+`credentialLinkTimeout`. Sandbox tools and MCP servers then resolve only against the person's credentials,
+never falling back to the agent's. SidecarToolboxes are the exception: their credential always comes from an
+AgentIdentity.
+
+### Credentials are resolved by name, for the tool that needs them
+
+Tools and MCP servers declare the credentials they need by name. OAP looks each name up in the resolved identity
+and produces a descriptor: where the credential lives and where to inject it, never the token bytes. In `agent`
+mode a tool bundle may name its own AgentIdentity instead of the class's. A name the identity does not hold is an
+error, and nothing falls back. **For a sandbox tool, the runner stamps only that tool's descriptors onto the
+ToolCall, and the operator has the token broker resolve them for that one call.** Before resolving, the operator
+re-checks that every source sits in the ToolCall's namespace and that no per-session passthrough Secret belongs to
+a different session. It then checks in SpiceDB that this session may still use the credential, and injects the
+value as environment variables into that exec. An MCP server's credential is resolved once at session start and
+sent as an HTTP header.
+
+### Credential types are a closed set
+
+**A credential is one of four types: `static`, `oauth`, `federated` or `githubApp`.** The CRD enum rejects
+anything else, and a test fails if a registered type is missing from the enum. `oauth` tokens are refreshed
+before they expire. `federated` stores no token at all: it mints a short-lived one from the person's
+enterprise identity at use time, and is valid only for a user. `githubApp` is its mirror for the agent's own
+identity, minting a short-lived installation token from a stored App key.
+
+### Sidecars get a per-session Secret
+
+A SidecarToolbox is a long-running container, so it cannot receive a credential per call. The operator
+resolves its upstream credential from an AgentIdentity (the session's override, else the class's) whatever the
+`identityMode`, checks once that the session may use it, and writes it into a per-session
+Secret that the sidecar loads as environment variables. Only that one credential goes into the Secret.
+
+<Diagram name="security-identity-resolution" />
+
+## What it doesn't cover
+
+- **Sidecar credentials are frozen at pod creation**, so refresh and revocation wait for the pod to be
+  recreated; see [Known gaps](/docs/security-limits#sidecar-credentials).
+- **Sidecars act as the agent, even in a `userPassthrough` session**, so what one does downstream carries the
+  agent's name.
+- **Revocation is delivered at most once**; a running session that misses the message keeps its cached
+  credential. See [ASI03](/docs/owasp-top10#asi03).
+- **Tool calls in one session share a sandbox**, so one call can read a credential another was given while that
+  call runs; see [Known gaps](/docs/security-limits#shared-sandbox).
+- **Credentials rest in Kubernetes Secrets.** Encryption at rest and who may `get` those Secrets are the
+  cluster operator's to set. See [What the cluster operator owns](/docs/security-limits#operator).
+- **An injected credential is in the tool's process.** OAP decides which credentials a call receives; what the
+  tool then does with them is up to the tool.
+
+## Go deeper
+
+- [Identity modes](/docs/identity-modes) — the four modes, and static vs. resolved.
+- [User-passthrough vs. agent-identity](/docs/passthrough-vs-agent) — whose name is on what the agent does.
+- [Choosing identity per session](/docs/choosing-identity) — how `ask` and `dynamic` present the choice.
+- [Giving an agent credentials](/docs/giving-credentials) — AgentIdentity, credential types and setup flows.
+- [Enterprise managed auth](/docs/enterprise-auth) — minting tokens from an enterprise IdP with ID-JAG.
+- [Identity providers & sign-in](/docs/idp-signin) — how a person becomes a subject.

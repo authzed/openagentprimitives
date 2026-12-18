@@ -1,0 +1,186 @@
+page: security/security-audit-response
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: append-only-put
+    claim:
+      "An append-only Put whose (scope, kind, id) already exists returns the
+      stored entry when the content is equivalent and ErrAppendOnlyConflict
+      otherwise."
+    file: pkg/memory/facade.go
+    lines: 332-341
+  - id: append-only-delete
+    claim: "Delete of an append-only kind is refused before any other check."
+    symbol: pkg/memory/facade.go#Local.Delete
+  - id: delete-scope-keeps-audit
+    claim:
+      "DeleteScope removes only mutable kinds; append-only entries survive every
+      scope deletion."
+    symbol: pkg/memory/facade.go#Local.DeleteScope
+  - id: transcript-holds-tool-calls
+    claim:
+      "Transcript turns carry tool_use and tool_result blocks, so every tool
+      call the model makes is in the transcript."
+    file: pkg/memory/memory.go
+    lines: 69-84
+  - id: meta-tools-skip-pipeline
+    claim:
+      "Meta tools with a Stateless or Passthrough permission bypass the authz
+      pipeline."
+    file: pkg/agent/runner/loop_dispatch.go
+    lines: 946-972
+  - id: entry-digest
+    claim:
+      "The signed digest covers scope, kind, id, createdAt, tags, links,
+      content, publisher, keyID, seq and prevHash."
+    symbol: pkg/memory/provenance/digest.go#EntryDigest
+  - id: signer-chain
+    claim:
+      "Sign sets seq to the previous seq plus one and prevHash to the previous
+      entry's digest for that scope, then signs the digest with Ed25519."
+    symbol: pkg/memory/provenance/signer.go#Signer.Sign
+  - id: verify-chain
+    claim:
+      "VerifyChain reports duplicate seqs and prevHash mismatches as forks,
+      missing seqs as gaps, unknown keys, bad signatures, and a stored tail
+      short of the anchor as truncation."
+    symbol: pkg/memory/provenance/verifier.go#Verifier.VerifyChain
+  - id: chain-heads-at-completion
+    claim:
+      "Once a session reaches a terminal phase, the reconciler computes each
+      publisher's last seq and digest from the stored entries and writes them to
+      status.auditChainHeads."
+    symbol: pkg/controllers/agentsession/controller.go#Reconciler.recordAuditChainHeads
+  - id: chain-heads-from-store
+    claim:
+      "Chain heads are the highest-seq entry per publisher in the store at the
+      time they are computed."
+    symbol: pkg/memory/provenance/chainheads.go#ComputeChainHeads
+  - id: session-key-mint
+    claim:
+      "The reconciler mints the audit seed into the per-session Secret and
+      writes the public key and key ID to status, re-deriving status from the
+      Secret when they disagree."
+    file: pkg/controllers/agentsession/controller.go
+    lines: 2289-2322
+  - id: runner-mounts-seed
+    claim:
+      "The runner pod mounts the audit-signing-key seed from the session Secret."
+    file: pkg/controllers/agentsession/podspec.go
+    lines: 360-360
+  - id: status-pinned
+    claim:
+      "auditPublicKey, auditKeyID and auditChainHeads are pinned status fields a
+      session runner may not write."
+    file: pkg/controllers/webhooks/agentsession/webhook.go
+    lines: 366-384
+  - id: component-keys-minted
+    claim: "channelsd mints its memory signing key in process at startup."
+    file: internal/cmd/channelsd/main.go
+    lines: 521-550
+  - id: operator-key-minted
+    claim:
+      "The operator mints its own signing key at startup, registers it, and
+      installs the write verifier over session and component keys."
+    file: internal/cmd/operator/main.go
+    lines: 2017-2047
+  - id: key-registry-add
+    claim:
+      "A component key is accepted only when its keyID is the key's content
+      address, and a registered (publisher, keyID) is never rebound."
+    symbol: pkg/memory/publisherkeys/registry.go#Registry.Add
+  - id: component-key-endpoint
+    claim:
+      "Any holder of the channelsd or authzd system token may register a key for
+      that component; session tokens are refused."
+    symbol: pkg/memory/httpsrv/httpsrv.go#handler.handlePublisherKey
+  - id: write-verifier
+    claim:
+      "An append-only write must carry provenance, a session token may author
+      only as its own session, and the signature must verify under a registered
+      key; chain position is not checked."
+    symbol: pkg/memory/provenance/writeverify.go#WriteVerifier.VerifyEntry
+  - id: no-verifier-logs
+    claim:
+      "With no provenance verifier configured the facade logs the append-only
+      write and allows it."
+    file: pkg/memory/facade.go
+    lines: 342-353
+  - id: verify-reads-cluster
+    claim:
+      "oap audit verify reads the scope through the operator's admin audit route
+      with the operator debug token over a port-forward."
+    symbol: cmd/oap/internal/memclient/memclient.go#ConnectAudit
+  - id: verify-keys
+    claim:
+      "The verifier trusts the session key from status and the component keys
+      from the publisher-keys ConfigMap."
+    symbol: cmd/oap/internal/auditcmd/verify.go#buildKeySet
+  - id: verify-exit
+    claim:
+      "Verification fails on any hard finding or an undecodable chain head;
+      unsigned entries are not hard findings."
+    symbol: cmd/oap/internal/auditcmd/verify.go#auditExitError
+  - id: verify-complete-read
+    claim: "A partial or truncated read of the scope fails verification."
+    symbol: cmd/oap/internal/auditcmd/verify.go#requireCompleteAuditRead
+  - id: authz-decision-best-effort
+    claim:
+      "A failed authorization-decision write is logged and the call is not
+      stopped."
+    file: pkg/agent/runner/pipeline_wiring.go
+    lines: 567-570
+  - id: revocation-subscriber
+    claim:
+      "Each runner subscribes once to the revocation subject, filters by
+      namespace, dispatches to the registered invalidator, records success
+      through a hook, and never retries."
+    symbol: pkg/authz/revocation/subscriber.go#RegisterSubscriber
+  - id: credential-invalidate
+    claim:
+      "A credential revocation drops the credential from every registered
+      holder, so the next use re-reads the Secret."
+    symbol: pkg/authz/revocation/kinds/credential/credential.go#Invalidator.Invalidate
+  - id: credential-revoke-trigger
+    claim:
+      "An AgentIdentity credential removed or replaced emits a credential
+      revocation."
+    file: pkg/controllers/agentidentity/revoke_publisher.go
+    lines: 1-16
+  - id: settings-revoke-trigger
+    claim:
+      "An MCP server or toolkit removed from a settings allowlist emits a
+      tool-origin revocation."
+    file: pkg/controllers/settings/revoke_publisher.go
+    lines: 1-31
+  - id: origin-guard
+    claim:
+      "The PreToolCall revocation guard denies a call whose tool origin is in
+      the revoked set."
+    symbol: pkg/authz/hooks/revocation_guard.go#RevocationGuard.Eval
+  - id: mcpserver-delete-revoke
+    claim:
+      "An MCPServer delete emits a tool-origin revoke with in-process retries
+      only; there is no durable record to retry from."
+    symbol: pkg/controllers/mcpserver/revoke.go#EmitDeleteRevoke
+  - id: sidecartoolbox-delete-revoke
+    claim:
+      "A SidecarToolbox delete emits one tool-origin revoke; a failure is
+      logged."
+    file: pkg/controllers/sidecartoolbox/controller.go
+    lines: 505-520
+  - id: session-hold-cancel
+    claim:
+      "A session-hold revocation cancels the runner's root context for the named
+      session."
+    symbol: pkg/authz/revocation/kinds/sessionhold/sessionhold.go#Kind.Invalidate
+  - id: session-hold-reap
+    claim:
+      "The hold reconcile publishes the fast-path revoke best-effort and parks
+      the session and reaps its pods regardless."
+    symbol: pkg/controllers/agentsession/hold.go#Reconciler.reconcileHold
+  - id: revoked-recorded
+    claim:
+      "An applied revocation is appended as a signed lifecycle Revoked event,
+      and recorded revocations are re-applied when the runner restarts."
+    file: pkg/agent/runner/sequencer.go
+    lines: 228-245

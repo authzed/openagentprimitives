@@ -631,3 +631,81 @@ body:has(.doc-app) {
     grid-template-columns: 1fr;
   }
 }
+
+/* Inline-SVG diagrams (components/diagrams). Colors come only from the --doc-*
+   tokens, which docs.css redefines per theme, so a drawing reads in both. */
+.doc-diagram {
+  margin: 1.75rem 0;
+}
+.doc-diagram svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.doc-diagram figcaption {
+  margin-top: 10px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--doc-muted);
+}
+/* On phones a drawing scaled to the column would shrink its 13px text below
+   legible, so it keeps a floor width and scrolls inside the figure instead of
+   the page, like a wide table. */
+@media (max-width: 720px) {
+  .doc-diagram {
+    overflow-x: auto;
+  }
+  .doc-diagram svg {
+    min-width: 600px;
+  }
+}
+.dg-box {
+  fill: var(--doc-panel);
+  stroke: var(--doc-border);
+  stroke-width: 1.5;
+}
+.dg-box--outline {
+  fill: none;
+  stroke-dasharray: 6 4;
+}
+.dg-box--accent {
+  fill: var(--doc-accent-soft);
+  stroke: var(--doc-accent);
+}
+.dg-box--ok {
+  fill: var(--doc-panel);
+  stroke: var(--doc-ok);
+}
+.dg-box--bad {
+  fill: var(--doc-panel);
+  stroke: var(--doc-bad);
+}
+.dg-text {
+  fill: var(--doc-text);
+  font-family: var(--doc-font);
+  font-size: 13px;
+}
+.dg-text--muted {
+  fill: var(--doc-muted);
+}
+.dg-text--strong {
+  fill: var(--doc-heading);
+  font-size: 15px;
+  font-weight: 700;
+}
+.dg-edge {
+  fill: none;
+  stroke: var(--doc-muted);
+  stroke-width: 2;
+}
+.dg-edge--deny {
+  stroke: var(--doc-bad);
+  stroke-dasharray: 5 4;
+}
+.dg-edge--dashed {
+  stroke-dasharray: 6 4;
+}
+.dg-arrowhead {
+  fill: var(--doc-muted);
+  stroke: none;
+}
