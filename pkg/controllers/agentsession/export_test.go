@@ -9,6 +9,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/cosidecar"
@@ -119,4 +121,11 @@ const SidecarReadyDeadlineForTest = sidecarReadyDeadline
 // the detector pod) without an envtest apiserver. Test-only.
 func (r *Reconciler) EnsureDetectorPodForTest(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, spec cosidecar.Spec, pod *corev1.Pod) error {
 	return r.ensureDetectorPod(ctx, sess, spec, pod)
+}
+
+// WatchedObjectRequestsForTest exposes the unexported watch mapping so an
+// envtest can assert that a watched-object edit re-enqueues the session it
+// must reach, without running a manager. Test-only.
+func (r *Reconciler) WatchedObjectRequestsForTest(ctx context.Context, o client.Object) []reconcile.Request {
+	return r.watchedObjectRequests(ctx, o)
 }

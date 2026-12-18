@@ -51,6 +51,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/auditkey"
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
 	"github.com/authzed/openagentprimitives/pkg/memory/tokens"
+	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credkind"
 	credkindregistry "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/registry"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credresolve"
@@ -99,6 +100,13 @@ import (
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions/finalizers,verbs=update
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentclasses,verbs=get;list;watch
+// BrowserToolbox: `get` resolves each referenced CR at session start to snapshot
+// its spec into status.resolvedBrowserToolboxes and derive the per-session
+// browser pod/policy/token; `list;watch` back the Owns/Watches cache. Read-only —
+// the AgentSession reconciler never writes a BrowserToolbox. (The per-session
+// pod/secret/configmap/networkpolicy verbs are already granted above for the
+// sidecar path.)
+// +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=browsertoolboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=channels,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=channels/status,verbs=update;patch
 // Skill bundles: opted-in Skills are read for their bundle digests, and
@@ -895,6 +903,20 @@ type Reconciler struct {
 	// omitted entirely, never sent as "".
 	TrustedImageRegistry string
 
+	// BrowserImageRef is the first-party browser-toolbox image (chromium +
+	// apbrowsergate, images/browser/Dockerfile) the per-session browser pod runs.
+	// Resolved by the operator the same way RunnerImage/SandboxImage are — a flag
+	// defaulting to apimage.Browser.LocalRef() that `oap install` registry-
+	// qualifies — and passed to BuildBrowserPod. Empty fails the pod build with a
+	// clear error rather than creating a pod with no image.
+	BrowserImageRef string
+
+	// BrowserSandbox is the resolved cloud kind's answer to whether the browser
+	// pod may rely on Chrome's own seccomp/userns sandbox (Sandboxed) instead of
+	// --no-sandbox. Phase A: every kind returns Sandboxed=false with a non-empty
+	// Reason, logged once at operator startup. Threaded into BuildBrowserPod.
+	BrowserSandbox cloud.BrowserChromeSandbox
+
 	// MonitoringPublish publishes framework MonitoringEvents onto the fixed
 	// monitoring subject, which channelsd fans out to role=monitoring Channels.
 	// Nil when NATS is unconfigured; capacity/scheduling events are then skipped,
@@ -1132,6 +1154,38 @@ func (r *Reconciler) watchedObjectRequests(ctx context.Context, o client.Object)
 		}
 		return sessionsForAgentClassChange(list.Items, obj.Namespace, obj.Name)
 
+	// A BrowserToolbox edit must reach every session whose class references
+	// it: Reconcile rebuilds the gate's per-session policy ConfigMap and the
+	// browser NetworkPolicy from spec.access, so without this an operator's
+	// mid-session block would not apply until some unrelated event.
+	case *spiceboxv1alpha1.BrowserToolbox:
+		var classes spiceboxv1alpha1.AgentClassList
+		if err := r.Client.List(ctx, &classes, client.InNamespace(obj.Namespace)); err != nil {
+			log.FromContext(ctx).Info("list AgentClasses for BrowserToolbox watch failed; dropping re-enqueue (sessions keep the previous site policy until the next resync)",
+				"browsertoolbox", obj.Name, "namespace", obj.Namespace, "err", err.Error())
+			return nil
+		}
+		var referencing []string
+		for i := range classes.Items {
+			if classReferencesBrowserToolbox(&classes.Items[i], obj.Name) {
+				referencing = append(referencing, classes.Items[i].Name)
+			}
+		}
+		if len(referencing) == 0 {
+			return nil
+		}
+		var list spiceboxv1alpha1.AgentSessionList
+		if err := r.Client.List(ctx, &list, client.InNamespace(obj.Namespace)); err != nil {
+			log.FromContext(ctx).Info("list AgentSessions for BrowserToolbox watch failed; dropping re-enqueue (sessions keep the previous site policy until the next resync)",
+				"browsertoolbox", obj.Name, "namespace", obj.Namespace, "err", err.Error())
+			return nil
+		}
+		var out []reconcile.Request
+		for _, class := range referencing {
+			out = append(out, sessionsForAgentClassChange(list.Items, obj.Namespace, class)...)
+		}
+		return out
+
 	case *spiceboxv1alpha1.CredentialUpdateRequest:
 		return mapCredentialUpdateRequestToSession(ctx, obj)
 	}
@@ -1174,6 +1228,17 @@ func sessionsForAgentClassChange(items []spiceboxv1alpha1.AgentSession, acNs, ac
 	return out
 }
 
+// classReferencesBrowserToolbox reports whether ac names the BrowserToolbox
+// called name in any of its browserToolboxes entries.
+func classReferencesBrowserToolbox(ac *spiceboxv1alpha1.AgentClass, name string) bool {
+	for _, ref := range ac.Spec.BrowserToolboxes {
+		if ref.Ref == name {
+			return true
+		}
+	}
+	return false
+}
+
 // SetupWithManager registers the reconciler with the controller manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	enqueue := handler.EnqueueRequestsFromMapFunc(r.watchedObjectRequests)
@@ -1193,6 +1258,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&spiceboxv1alpha1.AgentSettings{}, enqueue).
 		Watches(&spiceboxv1alpha1.AgentIdentity{}, enqueue).
 		Watches(&spiceboxv1alpha1.AgentClass{}, enqueue).
+		Watches(&spiceboxv1alpha1.BrowserToolbox{}, enqueue).
 		Watches(&spiceboxv1alpha1.CredentialUpdateRequest{}, enqueue).
 		Watches(&spiceboxv1alpha1.SessionHold{}, handler.EnqueueRequestsFromMapFunc(mapSessionHoldToSession)).
 		Complete(r)
@@ -2918,6 +2984,135 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	// 4d'. Browser toolboxes: resolve each referenced BrowserToolbox CR, mint its
+	// per-session gate token (read-before-mint keeps it byte-stable across
+	// re-reconciles and wakes), stamp its NetworkPolicy and policy ConfigMap
+	// BEFORE the pod exists, create the per-session browser pod, and reflect
+	// readiness into status. Mirrors the separate-pod sidecar branch above, minus
+	// the secret-output gate (a browser depends on nothing the runner produces)
+	// and minus token rotation (the token is read, not re-minted). A browser pod
+	// that is still starting sets browserPodNotReady, which joins the sidecar
+	// requeue decision below — so runner-pod creation is held until every browser
+	// pod is Ready, exactly as a satisfied-but-not-ready sidecar holds it. One
+	// that has terminally failed under a live runner holds nothing.
+	resolvedBrowsers := make([]spiceboxv1alpha1.ResolvedBrowserToolbox, 0, len(ac.Spec.BrowserToolboxes))
+	// browserPodNotReady marks a browser pod that exists but has not reported a
+	// Ready PodIP yet, so the reconcile requeues to reflect the IP on a later pass
+	// — and, until then, holds runner-pod creation. NOT a boot failure.
+	browserPodNotReady := false
+	// browserTerminalFailure marks a browser pod wedged unrecoverably after the
+	// runner has started. Like a terminally failed sidecar it must not gate
+	// anything — waiting on a pod that will not recover would strand the session
+	// — so it only sets a relaxed requeue while the runner surfaces the failure.
+	browserTerminalFailure := false
+	if len(ac.Spec.BrowserToolboxes) > 0 {
+		for _, ref := range ac.Spec.BrowserToolboxes {
+			var tb spiceboxv1alpha1.BrowserToolbox
+			if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: ref.Ref}, &tb); err != nil {
+				if errors.IsNotFound(err) {
+					// A dangling ref is a terminal session-setup failure. The
+					// AgentClass validation (Task 4) makes this unreachable in steady
+					// state, but fail closed anyway — this Get is the only gate at
+					// session time.
+					return r.markBootFailed(ctx, &sess,
+						spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
+						fmt.Sprintf("BrowserToolbox %q missing in namespace %q", ref.Ref, sess.Namespace))
+				}
+				return ctrl.Result{}, fmt.Errorf("get BrowserToolbox %q: %w", ref.Ref, err)
+			}
+			// DeepCopy before freezing: tb.Spec's inner slices alias the informer
+			// cache, and the resolved snapshot is mutated/read downstream.
+			tbSpec := *tb.Spec.DeepCopy()
+			rt := spiceboxv1alpha1.ResolvedBrowserToolbox{
+				Name:           ref.Name,
+				Ref:            ref.Ref,
+				Spec:           tbSpec,
+				EffectiveSites: DeriveBrowserEffectiveSites(tbSpec),
+				GatePort:       browserGatePort,
+			}
+			// Read-before-mint: reuse an existing gate token so TokenHash — and the
+			// token the gate pod is injected from — stays byte-stable across
+			// re-reconciles and reap/wake.
+			if err := r.mintBrowserToken(ctx, &sess, &rt); err != nil {
+				return r.browserReconcileFailed(ctx, &sess, ref.Ref, "mint gate token", err)
+			}
+			rt.BrowserPodName = BrowserPodName(&sess, rt.Ref)
+			// Stamp the NetworkPolicy BEFORE the pod exists (an enforcing CNI must
+			// never see an unconstrained browser pod), then the policy ConfigMap the
+			// gate mounts, then create the pod — same ordering the sidecar path uses.
+			if err := r.ensureBrowserNetworkPolicy(ctx, &sess, rt); err != nil {
+				if stderrors.Is(err, errBrowserObjectOwnedElsewhere) {
+					return r.browserReconcileFailed(ctx, &sess, ref.Ref, "apply NetworkPolicy", err)
+				}
+				return ctrl.Result{}, err
+			}
+			if err := r.ensureBrowserPolicyConfigMap(ctx, &sess, rt); err != nil {
+				if stderrors.Is(err, errBrowserObjectOwnedElsewhere) {
+					return r.browserReconcileFailed(ctx, &sess, ref.Ref, "write policy ConfigMap", err)
+				}
+				return ctrl.Result{}, err
+			}
+			podState, podErr := r.reconcileBrowserPod(ctx, &sess, rt)
+			if podErr != nil {
+				return r.browserReconcileFailed(ctx, &sess, ref.Ref, "reconcile pod", podErr)
+			}
+			rt.PodFailure = podState.Failure
+			if podState.Failure != nil {
+				detail := podState.Failure.Reason
+				if podState.Failure.Message != "" {
+					detail += " — " + podState.Failure.Message
+				}
+				// Before the runner exists nothing can relay the failure, so the
+				// terminal phase (which channelsd relays) is the only way a human
+				// learns why the session is stuck. Once a runner has run there is an
+				// agent to tell, so the session keeps serving: the record stays on
+				// status, this pass holds nothing, and the runner reports it to the
+				// agent and the user off this record, whether it was already live or
+				// boots afterwards on a wake.
+				if !podAlreadyStarted(&sess) {
+					return r.markBootFailed(ctx, &sess,
+						spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
+						fmt.Sprintf("browser %q pod %q failed to start: %s", rt.Ref, rt.BrowserPodName, detail))
+				}
+				browserTerminalFailure = true
+				log.FromContext(ctx).Info("browser pod terminally failed; recorded for the runner to surface",
+					"session", sess.Namespace+"/"+sess.Name, "browser", rt.Ref, "pod", rt.BrowserPodName, "detail", detail)
+			} else if podState.PodIP == "" {
+				// Created but not Ready yet; requeue and reflect the PodIP on a later
+				// pass. Holds the runner until then.
+				browserPodNotReady = true
+				log.FromContext(ctx).Info("browser pod not Ready yet; awaiting PodIP",
+					"session", sess.Namespace+"/"+sess.Name, "browser", rt.Ref, "pod", rt.BrowserPodName)
+			} else {
+				rt.BrowserPodIP = podState.PodIP
+			}
+			resolvedBrowsers = append(resolvedBrowsers, rt)
+		}
+	}
+	// Assigned outside the block so a class that dropped its last browser ref
+	// clears the stale entries too; otherwise a woken runner would still try to
+	// reach a reaped pod with a token it can no longer read.
+	if len(resolvedBrowsers) == 0 {
+		sess.Status.ResolvedBrowserToolboxes = nil
+	} else {
+		sess.Status.ResolvedBrowserToolboxes = resolvedBrowsers
+	}
+
+	// Reap browser pods whose toolbox ref has left the resolved set — a browser
+	// toolbox removed from the AgentClass mid-session. Runs unconditionally (even
+	// at zero browsers); passing the current set keeps live ones. reapSessionPods
+	// passes nil to orphan them all.
+	{
+		currentBrowserRefs := make(map[string]bool, len(resolvedBrowsers))
+		for _, rt := range resolvedBrowsers {
+			currentBrowserRefs[rt.Ref] = true
+		}
+		if cleanupErr := r.cleanupOrphanedBrowserPods(ctx, &sess, currentBrowserRefs); cleanupErr != nil {
+			// A failed delete is worth retrying; the helper has already logged.
+			return ctrl.Result{}, cleanupErr
+		}
+	}
+
 	// A separate-pod sidecar awaiting its secret-output must NOT hold the runner:
 	// the gating secret is produced BY the runner, so returning here would
 	// DEADLOCK the session in Pending — the secret cannot appear without a
@@ -2943,7 +3138,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// either. FALL THROUGH, so the wake is consumed and the runner is (re)created;
 	// just re-check the pod at a relaxed cadence. The shorter AwaitingSecret
 	// interval set above wins when both apply.
-	if sidecarTerminalFailure && sidecarRequeue == 0 {
+	//
+	// A terminally failed browser pod is the same case and takes the same exit.
+	if (sidecarTerminalFailure || browserTerminalFailure) && sidecarRequeue == 0 {
 		sidecarRequeue = sidecarTerminalRequeue
 	}
 	// A satisfied separate-pod sidecar whose pod is still starting, or whose
@@ -2955,7 +3152,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// classified as terminally failed above. It does NOT hold a pending wake:
 	// consuming the wake (whose pass ends early anyway) only moves the session
 	// from Idle to Pending, and the next pass waits here.
-	if sidecarPodNotReady && !shouldWake(&sess) {
+	//
+	// A per-session browser pod that exists but is still starting joins this
+	// same decision (browserPodNotReady): the runner must not start until every
+	// browser pod it will drive is Ready, exactly like a satisfied-but-not-ready
+	// sidecar, and for the same reason it never holds a pending wake.
+	if (sidecarPodNotReady || browserPodNotReady) && !shouldWake(&sess) {
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, r.applyStatus(ctx, &sess)
 	}
 
@@ -3605,6 +3807,14 @@ func (r *Reconciler) reapSessionPods(ctx context.Context, sess *spiceboxv1alpha1
 		logger.Info("reap: cleanup detector/cosidecar pods failed; will retry",
 			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
 		return ctrl.Result{}, fmt.Errorf("reap detector/cosidecar pods: %w", err)
+	}
+	// 4. Browser pods. Same shape, own label: nil orphans every browser pod and
+	// reaps its NetworkPolicy + policy ConfigMap, while deliberately KEEPING the
+	// gate-token Secret so a wake recreates the pod with the same token.
+	if err := r.cleanupOrphanedBrowserPods(ctx, sess, nil); err != nil {
+		logger.Info("reap: cleanup browser pods failed; will retry",
+			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+		return ctrl.Result{}, fmt.Errorf("reap browser pods: %w", err)
 	}
 	// The session's credential adoptions go with its pods: a reaped session
 	// reads no credential until a wake, which adopts again first.
