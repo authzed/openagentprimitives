@@ -169,8 +169,17 @@ type AgentClassSpec struct {
 
 	// BrowserToolboxes references BrowserToolbox CRs in the same namespace
 	// whose per-session browser each session gets. Each ref's Name is the
-	// LLM-facing prefix; pattern [a-z0-9_-]{1,32}.
+	// LLM-facing prefix; pattern [a-z0-9_-]{1,32}. Both Name and Ref must be
+	// unique within the list: a repeated Name would give two browsers the
+	// same tool prefix, and a repeated Ref would give one session two
+	// browser pods for the same toolbox. The API server refuses a repeated
+	// Name (the list is keyed by it); a repeated Ref is refused by the
+	// AgentClass controller, which parks the class Valid=False. A CEL rule
+	// for Ref is not used: a pairwise check over an unbounded list exceeds
+	// the apiserver's rule-cost budget.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	BrowserToolboxes []AgentClassBrowserToolboxRef `json:"browserToolboxes,omitempty"`
 
 	// WorkspaceSource optionally binds a single WorkspaceSource whose

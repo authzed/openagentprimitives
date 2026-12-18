@@ -1946,12 +1946,34 @@ func validateSidecarToolboxes(
 // arrive in Phase B), and the CRD's field-level markers mean the API server
 // already refuses a structurally-invalid BrowserToolbox -- so unlike
 // validateSidecarToolboxes, this never reads the referenced object's status.
+//
+// A repeated Name or Ref is refused before any lookup: a repeated Name gives
+// two browsers one tool prefix, and a repeated Ref gives a session two browser
+// pods for one toolbox. This is the only check on Ref; the CRD schema refuses a
+// repeated Name (listMapKey=name) but has no rule for Ref, because a pairwise
+// CEL check over the unbounded list exceeds the apiserver's rule-cost budget.
+// Name is checked here as well for an object stored before the list was keyed.
 func validateBrowserToolboxes(
 	ctx context.Context,
 	reader client.Reader,
 	namespace string,
 	refs []spiceboxv1alpha1.AgentClassBrowserToolboxRef,
 ) (string, string) {
+	seenNames := make(map[string]struct{}, len(refs))
+	seenRefs := make(map[string]string, len(refs))
+	for _, ref := range refs {
+		if _, dup := seenNames[ref.Name]; dup {
+			return spiceboxv1alpha1.ReasonAgentClassBrowserToolboxInvalid,
+				fmt.Sprintf("browserToolboxes[%q]: name is used by more than one entry", ref.Name)
+		}
+		seenNames[ref.Name] = struct{}{}
+		if first, dup := seenRefs[ref.Ref]; dup {
+			return spiceboxv1alpha1.ReasonAgentClassBrowserToolboxInvalid,
+				fmt.Sprintf("browserToolboxes[%q]: BrowserToolbox/%s is already referenced by browserToolboxes[%q]",
+					ref.Name, ref.Ref, first)
+		}
+		seenRefs[ref.Ref] = ref.Name
+	}
 	for _, ref := range refs {
 		var btb spiceboxv1alpha1.BrowserToolbox
 		err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Ref}, &btb)
