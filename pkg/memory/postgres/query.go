@@ -13,6 +13,26 @@ import (
 // kind, entry_id, created_at, tags, content, links, provenance).
 const selectEntryColumns = "SELECT scope_kind, scope_id, kind, entry_id, created_at, tags, content, links, provenance"
 
+// selectColumns is selectEntryColumns with the keys omit names removed from
+// content (jsonb - text[]), for Query.OmitContentKeys. It is called after
+// every other parameter is numbered so the rest of the statement reads the
+// same with or without a projection. A key that is not a plain identifier is
+// skipped, which reads more than was asked and never less; Local.Query
+// refuses one before it gets here.
+func (b *builtQuery) selectColumns(omit []string) string {
+	var keys []string
+	for _, k := range omit {
+		if memory.ValidContentKey(k) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return selectEntryColumns
+	}
+	return "SELECT scope_kind, scope_id, kind, entry_id, created_at, tags, content - " +
+		b.nextParam(keys) + "::text[], links, provenance"
+}
+
 type builtQuery struct {
 	sql    string
 	args   []interface{}
@@ -114,7 +134,7 @@ func buildQuery(q memory.Query) (string, []interface{}, []string) {
 		where = append(where, sub)
 	}
 
-	sql := selectEntryColumns + " FROM memory_entry WHERE " + strings.Join(where, " AND ")
+	sql := " FROM memory_entry WHERE " + strings.Join(where, " AND ")
 
 	switch {
 	case q.OrderBy.Field == "createdAt" && q.OrderBy.Desc:
@@ -133,6 +153,7 @@ func buildQuery(q memory.Query) (string, []interface{}, []string) {
 	if q.Limit > 0 {
 		sql += fmt.Sprintf(" LIMIT %s", b.nextParam(q.Limit))
 	}
+	sql = b.selectColumns(q.OmitContentKeys) + sql
 
 	return sql, b.args, dropped
 }
@@ -151,10 +172,10 @@ func buildCrossScopeQuery(q memory.CrossScopeQuery) (string, []interface{}) {
 		where = append(where, fmt.Sprintf("created_at < %s", b.nextParam(q.Until.UTC())))
 	}
 	// The column list MUST match buildQuery's SELECT verbatim, because
-	// scanEntryFromRows decodes both. Reuse selectEntryColumns rather than
+	// scanEntryFromRows decodes both. Reuse selectColumns rather than
 	// hand-listing: when the columns change, scanEntry changes with them and
 	// this stays correct.
-	sql := selectEntryColumns + " FROM memory_entry WHERE " +
+	sql := " FROM memory_entry WHERE " +
 		strings.Join(where, " AND ")
 	// Deterministic total order so pagination never duplicates/skips.
 	if q.OrderDesc {
@@ -168,5 +189,5 @@ func buildCrossScopeQuery(q memory.CrossScopeQuery) (string, []interface{}) {
 	if q.Offset > 0 {
 		sql += fmt.Sprintf(" OFFSET %s", b.nextParam(q.Offset))
 	}
-	return sql, b.args
+	return b.selectColumns(q.OmitContentKeys) + sql, b.args
 }
