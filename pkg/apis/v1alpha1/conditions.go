@@ -1404,6 +1404,12 @@ const (
 // its runner pod restarting on the same error.
 const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
 
+// ReasonAgentSessionNameReused is set on the AgentSession Failed condition when
+// a deleted session under the same name had a conversation. Memory is keyed by
+// name and the transcript outlives the session, so starting would resume the
+// old conversation. Set once, on the session's first reconcile.
+const ReasonAgentSessionNameReused = "NameReused"
+
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token
 // grants (a credential value that won't resolve, or a SpiceDB write failure). It

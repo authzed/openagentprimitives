@@ -2,6 +2,7 @@ package agentcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -129,25 +130,9 @@ func runAgentRun(
 	}
 
 	// 4. Wait for the runner-pod-name to populate; then fetch the memory token.
-	var memToken string
-	err = wait.Until(ctx, 1*time.Second, 60*time.Second, func(ctx context.Context) (bool, error) {
-		var fresh spiceboxv1alpha1.AgentSession
-		if err := b.Controller.Get(ctx, client.ObjectKey{Namespace: b.Namespace, Name: sessionName}, &fresh); err != nil {
-			return false, err
-		}
-		if fresh.Status.RunnerPodName == "" {
-			return false, nil
-		}
-		// Fetch the per-session memory-token Secret.
-		var sec corev1.Secret
-		if err := b.Controller.Get(ctx, client.ObjectKey{Namespace: b.Namespace, Name: sessionName + "-memory-token"}, &sec); err != nil {
-			return false, nil // may not exist yet
-		}
-		memToken = string(sec.Data["token"])
-		return memToken != "", nil
-	})
+	memToken, err := waitForRunner(ctx, b.Controller, b.Namespace, sessionName, runnerStartTimeout)
 	if err != nil {
-		return fmt.Errorf("waiting for runner pod / memory token: %w", err)
+		return err
 	}
 
 	// 5. Port-forward to spicebox-operator:8082.
@@ -230,6 +215,53 @@ terminal:
 		return fmt.Errorf("AgentSession Failed: %s", final.Status.FailureReason)
 	}
 	return nil
+}
+
+// runnerStartTimeout is how long `oap agent run` waits for the session's runner
+// to come up before it streams.
+const runnerStartTimeout = 60 * time.Second
+
+// waitForRunner waits until the session's runner pod is named and its memory
+// token Secret holds a token, and returns the token. A session that fails
+// first, which the operator does before starting a runner when it refuses one,
+// ends the wait at once with the reason, instead of after the timeout.
+func waitForRunner(ctx context.Context, c client.Client, ns, name string, timeout time.Duration) (string, error) {
+	var memToken string
+	err := wait.Until(ctx, 1*time.Second, timeout, func(ctx context.Context) (bool, error) {
+		var fresh spiceboxv1alpha1.AgentSession
+		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &fresh); err != nil {
+			return false, err
+		}
+		if fresh.Status.Phase == spiceboxv1alpha1.AgentSessionPhaseFailed {
+			reason, message := apcmd.SessionFailureDetail(&fresh)
+			return false, &sessionFailedError{ref: ns + "/" + name, reason: reason, message: message}
+		}
+		if fresh.Status.RunnerPodName == "" {
+			return false, nil
+		}
+		// Fetch the per-session memory-token Secret.
+		var sec corev1.Secret
+		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name + "-memory-token"}, &sec); err != nil {
+			return false, nil // may not exist yet
+		}
+		memToken = string(sec.Data["token"])
+		return memToken != "", nil
+	})
+	var failed *sessionFailedError
+	if err != nil && !errors.As(err, &failed) {
+		return "", fmt.Errorf("waiting for runner pod / memory token: %w", err)
+	}
+	return memToken, err
+}
+
+// sessionFailedError is a session that failed before its runner started.
+type sessionFailedError struct{ ref, reason, message string }
+
+func (e *sessionFailedError) Error() string {
+	if e.message == "" {
+		return fmt.Sprintf("AgentSession %s failed before its runner started: %s", e.ref, e.reason)
+	}
+	return fmt.Sprintf("AgentSession %s failed before its runner started: %s: %s", e.ref, e.reason, e.message)
 }
 
 func readPrompt(inline, file string) (string, error) {
