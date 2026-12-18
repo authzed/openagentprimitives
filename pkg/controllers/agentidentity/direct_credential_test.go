@@ -22,8 +22,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -51,6 +53,9 @@ type fakeOnePasswordSource struct {
 	mu       sync.Mutex
 	calls    int
 	verifyFn func(cfg directcred.Config) (directcred.Pin, error)
+	// verifyCtxFn, when set, wins over verifyFn and sees the call's context,
+	// so a test can block until the reconciler's deadline fires.
+	verifyCtxFn func(ctx context.Context, cfg directcred.Config) (directcred.Pin, error)
 }
 
 var fakeOP = &fakeOnePasswordSource{}
@@ -59,14 +64,20 @@ func init() { directcred.Register(fakeOP) }
 
 func (f *fakeOnePasswordSource) Kind() string { return directcred.SourceOnePassword }
 
-func (f *fakeOnePasswordSource) Verify(_ context.Context, cfg directcred.Config) (directcred.Pin, error) {
+func (f *fakeOnePasswordSource) Verify(ctx context.Context, cfg directcred.Config) (directcred.Pin, error) {
+	// The lock covers only the bookkeeping: a verifyCtxFn may block, and the
+	// test reads the call counter while it does.
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls++
-	if f.verifyFn == nil {
+	fn, ctxFn := f.verifyFn, f.verifyCtxFn
+	f.mu.Unlock()
+	if ctxFn != nil {
+		return ctxFn(ctx, cfg)
+	}
+	if fn == nil {
 		return directcred.Pin{}, errors.New("fakeOnePasswordSource: no verifyFn configured")
 	}
-	return f.verifyFn(cfg)
+	return fn(cfg)
 }
 
 // List/Fetch are unused by Task 5 (vault pinning is Verify-only).
@@ -92,6 +103,16 @@ func configureFake(t *testing.T, fn func(cfg directcred.Config) (directcred.Pin,
 	defer fakeOP.mu.Unlock()
 	fakeOP.calls = 0
 	fakeOP.verifyFn = fn
+	fakeOP.verifyCtxFn = nil
+}
+
+// configureFakeCtx is configureFake for a Verify that needs its context.
+func configureFakeCtx(t *testing.T, fn func(ctx context.Context, cfg directcred.Config) (directcred.Pin, error)) {
+	t.Helper()
+	configureFake(t, nil)
+	fakeOP.mu.Lock()
+	defer fakeOP.mu.Unlock()
+	fakeOP.verifyCtxFn = fn
 }
 
 func fakeVerifyCalls() int {
@@ -360,4 +381,177 @@ func TestDirectCredential_VerifyError(t *testing.T) {
 	assert.Contains(t, cond.Message, verifyErr, "the condition must carry the verify error text")
 	assert.NotContains(t, cond.Message, token, "the token bytes must NEVER appear in a condition message")
 	assert.Empty(t, got.Status.PinnedVaults, "a failed first-sight verify pins nothing")
+}
+
+// pinnedVault returns the identity's single pinned vault, failing the test when
+// there is not exactly one.
+func pinnedVault(t *testing.T, env *testenv.Env, name string) spiceboxv1alpha1.PinnedVault {
+	t.Helper()
+	var got spiceboxv1alpha1.AgentIdentity
+	require.NoError(t, env.Client.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: name}, &got))
+	require.Len(t, got.Status.PinnedVaults, 1)
+	return got.Status.PinnedVaults[0]
+}
+
+// TestDirectCredential_VaultEditReverifies: editing directCredentials.vault
+// with the token unchanged must re-verify. The pin is keyed on the token AND
+// the declared vault; carrying a vault-A pin under a spec naming vault B would
+// keep the identity Valid while sessions list the vault the spec no longer
+// names.
+func TestDirectCredential_VaultEditReverifies(t *testing.T) {
+	env := testenv.Shared(t)
+	r, ctx := directCredReconciler(env)
+	// The fake resolves to whichever vault it is asked about, as a token that
+	// could see either would.
+	configureFake(t, func(cfg directcred.Config) (directcred.Pin, error) {
+		return directcred.Pin{VaultID: "id-" + cfg.Vault, VaultName: cfg.Vault}, nil
+	})
+
+	require.NoError(t, env.Client.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "op-token-vaultedit", Namespace: "default"},
+		Data:       map[string][]byte{"token": []byte("ops-token-vaultedit")},
+	}))
+	require.NoError(t, env.Client.Create(ctx, directCredAI("id-vaultedit", "op-token-vaultedit", "vault-a")))
+	key := types.NamespacedName{Namespace: "default", Name: "id-vaultedit"}
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err, "first reconcile")
+	require.Equal(t, "vault-a", pinnedVault(t, env, "id-vaultedit").VaultName, "pinned to the declared vault")
+	require.Equal(t, 1, fakeVerifyCalls())
+
+	var ai spiceboxv1alpha1.AgentIdentity
+	require.NoError(t, env.Client.Get(ctx, key, &ai))
+	ai.Spec.Credentials[0].DirectCredentials.Vault = "vault-b"
+	require.NoError(t, env.Client.Update(ctx, &ai), "edit the declared vault; token unchanged")
+
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err, "reconcile after the vault edit")
+	assert.Equal(t, 2, fakeVerifyCalls(), "a changed declared vault must re-verify even with the same token")
+	pin := pinnedVault(t, env, "id-vaultedit")
+	assert.Equal(t, "vault-b", pin.VaultName, "the pin follows the declared vault")
+	assert.Equal(t, "id-vault-b", pin.VaultID)
+}
+
+// TestDirectCredential_BackendUnavailableRequeues: a Verify failure where the
+// backend never answered (directcred.ErrBackendUnavailable, or the reconciler's
+// own deadline) is not a verdict on the credential. Reconcile returns an error
+// so controller-runtime requeues with backoff, and a previously Valid=True
+// identity keeps its condition and pin instead of going
+// DirectCredentialInvalid with no requeue.
+func TestDirectCredential_BackendUnavailableRequeues(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout time.Duration
+		verify  func(ctx context.Context, cfg directcred.Config) (directcred.Pin, error)
+	}{
+		{
+			name: "backend unavailable: Reconcile errors, Valid stays True, pin kept",
+			verify: func(context.Context, directcred.Config) (directcred.Pin, error) {
+				return directcred.Pin{}, fmt.Errorf("onepassword: listing vaults: %w", directcred.ErrBackendUnavailable)
+			},
+		},
+		{
+			name:    "verify blocks past the deadline: Reconcile returns within the bound and errors, Valid stays True",
+			timeout: 200 * time.Millisecond,
+			verify: func(ctx context.Context, _ directcred.Config) (directcred.Pin, error) {
+				<-ctx.Done()
+				return directcred.Pin{}, errors.New("sdk: call aborted") // deliberately does not wrap ctx.Err()
+			},
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testenv.Shared(t)
+			r, ctx := directCredReconciler(env)
+			r.DirectCredentialVerifyTimeout = tc.timeout
+			idName := "id-unavail-" + string(rune('a'+i))
+			secName := "op-token-unavail-" + string(rune('a'+i))
+			key := types.NamespacedName{Namespace: "default", Name: idName}
+
+			configureFake(t, func(directcred.Config) (directcred.Pin, error) {
+				return directcred.Pin{VaultID: "vault-abc", VaultName: "demo-vault"}, nil
+			})
+			require.NoError(t, env.Client.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: secName, Namespace: "default"},
+				Data:       map[string][]byte{"token": []byte("ops-token-v1")},
+			}))
+			require.NoError(t, env.Client.Create(ctx, directCredAI(idName, secName, "demo-vault")))
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err, "first reconcile")
+			require.Equal(t, metav1.ConditionTrue, validCond(t, env, idName).Status)
+
+			// Rotate so the next reconcile must reach the backend.
+			configureFakeCtx(t, tc.verify)
+			var sec corev1.Secret
+			require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: secName}, &sec))
+			sec.Data["token"] = []byte("ops-token-v2")
+			require.NoError(t, env.Client.Update(ctx, &sec))
+
+			start := time.Now()
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			elapsed := time.Since(start)
+			require.Error(t, err, "an unanswered verify must be returned so controller-runtime requeues")
+			assert.Equal(t, 1, fakeVerifyCalls())
+			assert.Less(t, elapsed, 10*time.Second, "Reconcile must not outlive the verify deadline by much")
+
+			cond := validCond(t, env, idName)
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status, "a blip must not flip a verified identity to Valid=False")
+			assert.Equal(t, spiceboxv1alpha1.ReasonAllReferencesResolve, cond.Reason)
+			assert.Equal(t, fp("ops-token-v1"), pinFP(t, env, idName), "the prior pin is kept")
+		})
+	}
+}
+
+// TestDirectCredential_UnusableTokenInvalidatesAndRetries: when the backend
+// cannot build a client from the token (revoked, malformed, or unreachable,
+// and it cannot say which), the identity goes Valid=False with
+// DirectCredentialUnusable, so no session lists or fills with it, and the
+// reconcile asks to run again on a timer rather than waiting for an edit. The
+// prior pin is kept, and a later successful verify restores Valid=True.
+func TestDirectCredential_UnusableTokenInvalidatesAndRetries(t *testing.T) {
+	env := testenv.Shared(t)
+	r, ctx := directCredReconciler(env)
+	key := types.NamespacedName{Namespace: "default", Name: "id-unusable"}
+
+	configureFake(t, func(directcred.Config) (directcred.Pin, error) {
+		return directcred.Pin{VaultID: "vault-abc", VaultName: "demo-vault"}, nil
+	})
+	require.NoError(t, env.Client.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "op-token-unusable", Namespace: "default"},
+		Data:       map[string][]byte{"token": []byte("ops-token-v1")},
+	}))
+	require.NoError(t, env.Client.Create(ctx, directCredAI("id-unusable", "op-token-unusable", "demo-vault")))
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err, "first reconcile")
+	require.Equal(t, metav1.ConditionTrue, validCond(t, env, "id-unusable").Status)
+
+	// Rotate to a token the backend cannot build a client from.
+	configureFake(t, func(directcred.Config) (directcred.Pin, error) {
+		return directcred.Pin{}, fmt.Errorf("onepassword: creating client: invalid token: %w: %w",
+			directcred.ErrCredentialUnusable, directcred.ErrBackendUnavailable)
+	})
+	var sec corev1.Secret
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "op-token-unusable"}, &sec))
+	sec.Data["token"] = []byte("ops-token-revoked")
+	require.NoError(t, env.Client.Update(ctx, &sec))
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err, "the verdict is recorded, not returned")
+	assert.Positive(t, res.RequeueAfter, "the identity is re-verified on a timer")
+	cond := validCond(t, env, "id-unusable")
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status, "an unusable token makes the identity invalid")
+	assert.Equal(t, spiceboxv1alpha1.ReasonAgentIdentityDirectCredentialUnusable, cond.Reason)
+	assert.Contains(t, cond.Message, "could not use this credential's token")
+	assert.NotContains(t, cond.Message, "ops-token-revoked", "the token never reaches the condition")
+	assert.Equal(t, fp("ops-token-v1"), pinFP(t, env, "id-unusable"), "the prior pin is kept")
+
+	// The backend answers again: the retry restores Valid=True.
+	configureFake(t, func(directcred.Config) (directcred.Pin, error) {
+		return directcred.Pin{VaultID: "vault-abc", VaultName: "demo-vault"}, nil
+	})
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	assert.Equal(t, metav1.ConditionTrue, validCond(t, env, "id-unusable").Status)
+	assert.Equal(t, fp("ops-token-revoked"), pinFP(t, env, "id-unusable"), "the pin moves to the token that now verifies")
 }

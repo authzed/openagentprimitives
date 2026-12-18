@@ -355,6 +355,9 @@ func (b Bundle) Validate() error {
 	if len(b.UserTurns) == 0 && b.Trigger == nil {
 		return fmt.Errorf("a bundle needs either userTurns or a trigger; nothing would start the run")
 	}
+	if len(b.UserTurns) > 0 && b.UserTurns[0].DeleteSessionFirst {
+		return fmt.Errorf("userTurns[0]: deleteSessionFirst needs a session to delete, and none exists before the first turn")
+	}
 	if b.Trigger != nil {
 		if b.Trigger.Channel == "" {
 			return fmt.Errorf("trigger needs a channel")
@@ -710,6 +713,16 @@ type Expect struct {
 	// denied nothing.
 	LastToolResultNotContains string `json:"lastToolResultNotContains,omitempty"`
 
+	// RequestNotContains asserts something appears NOWHERE in the request — not
+	// in the system prompt, and in no message: no text, no tool input, no tool
+	// result, however far back. Document blocks and tool definitions are not
+	// scanned, and tool input is matched as raw JSON, so a value with a
+	// character JSON escapes (a quote, <, >, &) may not be found there.
+	// LastToolResultNotContains says one result was clean; this says a value
+	// is not in the model's context at all, which is the claim to make when the
+	// question is whether another session's conversation leaked into this one.
+	RequestNotContains string `json:"requestNotContains,omitempty"`
+
 	// LastToolResultIsError is a pointer so a bundle can assert "must NOT be an
 	// error" (false) distinctly from not caring (unset).
 	LastToolResultIsError *bool `json:"lastToolResultIsError,omitempty"`
@@ -822,6 +835,17 @@ type Assertions struct {
 	// planGate.approvalPrompts sibling requires plan-gate audit records a
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
+
+	// ApprovalCardRequestedBy, when set, is what the "Requested by" row of
+	// EVERY published tool_approval card must read: the person whose message
+	// the agent was answering, as the approver sees them. "" claims the cards
+	// carry no such row at all. At least one tool_approval card must have been
+	// published, or the claim would hold vacuously.
+	//
+	// It reads the published card, not the runner's state, for the reason
+	// planGate.cardWhatContains does: the row is only worth anything if it
+	// reaches the approver.
+	ApprovalCardRequestedBy *string `json:"approvalCardRequestedBy,omitempty"`
 
 	// AgentReplyNotContains is the negative companion, checked against the SAME
 	// per-turn reply, in order: the reply to turn i must NOT contain

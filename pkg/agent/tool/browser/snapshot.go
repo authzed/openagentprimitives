@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/accessibility"
 )
@@ -77,36 +78,39 @@ func snapshot(ctx context.Context, startBackendID int64, vis snapValues) ([]snap
 // happens here, once, rather than at render time, so every consumer of the
 // returned []snapNode (read's outline, find's matched lines) is blind to it by
 // construction.
+//
+// The walk always starts at the document roots, so ref numbering is the same
+// whether or not the read is scoped: startBackendID (0 = whole document) only
+// limits which lines are rendered to that node's subtree, while the returned
+// ref map always covers the whole page. A scoped read therefore never remaps a
+// ref an earlier full read handed out to a different element. An unknown
+// startBackendID renders the whole document.
 func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapValues) ([]snapNode, map[string]refEntry) {
 	blanked := vis.blanked
 	byID := make(map[accessibility.NodeID]*accessibility.Node, len(nodes))
-	for _, n := range nodes {
-		if n != nil {
-			byID[n.NodeID] = n
-		}
-	}
-
 	var roots []*accessibility.Node
-	if startBackendID != 0 {
-		for _, n := range nodes {
-			if n != nil && int64(n.BackendDOMNodeID) == startBackendID {
-				roots = []*accessibility.Node{n}
-				break
-			}
+	scopeFound := false
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		byID[n.NodeID] = n
+		if n.ParentID == "" {
+			roots = append(roots, n)
+		}
+		if startBackendID != 0 && int64(n.BackendDOMNodeID) == startBackendID {
+			scopeFound = true
 		}
 	}
-	if len(roots) == 0 {
-		for _, n := range nodes {
-			if n != nil && n.ParentID == "" {
-				roots = append(roots, n)
-			}
-		}
-	}
+	scoped := startBackendID != 0 && scopeFound
 
 	refs := make(map[string]refEntry)
 	lines := make([]snapNode, 0, len(nodes))
 	seen := make(map[accessibility.NodeID]bool, len(nodes))
 	counter := 0
+	// scopeDepth is the depth the scope root was found at, so a scoped read
+	// renders its subtree from indentation zero.
+	scopeDepth := 0
 
 	// ancestorBlanked carries down the recursion: Chrome represents a text
 	// input's live rendered content as a CHILD static-text AX node (its own
@@ -119,12 +123,17 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapVa
 	// child does, in its NAME. So blanking by backendNodeID must suppress the
 	// WHOLE subtree under a blanked node, not just that one node's value, or
 	// the exact bytes redacted on the parent line reappear one line below it.
-	var walk func(n *accessibility.Node, depth int, ancestorBlanked, insideEditable bool)
-	walk = func(n *accessibility.Node, depth int, ancestorBlanked, insideEditable bool) {
+	var walk func(n *accessibility.Node, depth int, inScope, ancestorBlanked, insideEditable bool)
+	walk = func(n *accessibility.Node, depth int, inScope, ancestorBlanked, insideEditable bool) {
 		if n == nil || seen[n.NodeID] {
 			return // nil child id or a cycle: never panic, never loop forever
 		}
 		seen[n.NodeID] = true
+
+		if scoped && !inScope && int64(n.BackendDOMNodeID) == startBackendID {
+			inScope = true
+			scopeDepth = depth
+		}
 
 		backendID := int64(n.BackendDOMNodeID)
 		selfBlanked := blanked[backendID]
@@ -159,16 +168,18 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapVa
 					if !selfBlanked && !hidden {
 						value = axValueString(n.Value)
 					}
-					lines = append(lines, snapNode{
-						ref:           ref,
-						role:          disp,
-						name:          name,
-						value:         value,
-						blanked:       selfBlanked,
-						hidden:        hidden,
-						depth:         depth,
-						backendNodeID: backendID,
-					})
+					if !scoped || inScope {
+						lines = append(lines, snapNode{
+							ref:           ref,
+							role:          disp,
+							name:          name,
+							value:         value,
+							blanked:       selfBlanked,
+							hidden:        hidden,
+							depth:         depth - scopeDepth,
+							backendNodeID: backendID,
+						})
+					}
 					refs[ref] = refEntry{backendNodeID: backendID, role: disp}
 				}
 				// else: a descendant of a blanked element — e.g. the rendered-value
@@ -179,11 +190,11 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapVa
 			}
 		}
 		for _, cid := range n.ChildIDs {
-			walk(byID[cid], childDepth, effectiveBlanked, insideEditable || editable)
+			walk(byID[cid], childDepth, inScope, effectiveBlanked, insideEditable || editable)
 		}
 	}
 	for _, r := range roots {
-		walk(r, 0, false, false)
+		walk(r, 0, false, false, false)
 	}
 	return lines, refs
 }
@@ -210,7 +221,7 @@ func renderOutline(lines []snapNode) string {
 // is replaced with a fixed redaction marker, used by BOTH read's outline and
 // find's matched lines, so neither can reveal what was typed.
 func renderLine(ln snapNode) string {
-	line := fmt.Sprintf("[%s] %s %q", ln.ref, ln.role, ln.name)
+	line := fmt.Sprintf("[%s] %s %q", ln.ref, ln.role, capName(ln.name))
 	switch {
 	case ln.blanked:
 		line += " value=[redacted: filled via a credential placeholder]"
@@ -220,6 +231,18 @@ func renderLine(ln snapNode) string {
 		line += fmt.Sprintf(" value=%q", ln.value)
 	}
 	return line
+}
+
+// capName bounds one node's accessible name to maxNameRunes, so a single huge
+// text node cannot dominate a tool result. A truncated name ends in an
+// ellipsis and says how long the original was.
+func capName(name string) string {
+	n := utf8.RuneCountInString(name)
+	if n <= maxNameRunes {
+		return name
+	}
+	runes := []rune(name)
+	return fmt.Sprintf("%s… (%d chars)", string(runes[:maxNameRunes]), n)
 }
 
 // interestingRole maps an AX role to its display form, reporting whether the

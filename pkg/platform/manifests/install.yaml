@@ -1454,7 +1454,14 @@ spec:
                 description: |-
                   BrowserToolboxes references BrowserToolbox CRs in the same namespace
                   whose per-session browser each session gets. Each ref's Name is the
-                  LLM-facing prefix; pattern [a-z0-9_-]{1,32}.
+                  LLM-facing prefix; pattern [a-z0-9_-]{1,32}. Both Name and Ref must be
+                  unique within the list: a repeated Name would give two browsers the
+                  same tool prefix, and a repeated Ref would give one session two
+                  browser pods for the same toolbox. The API server refuses a repeated
+                  Name (the list is keyed by it); a repeated Ref is refused by the
+                  AgentClass controller, which parks the class Valid=False. A CEL rule
+                  for Ref is not used: a pairwise check over an unbounded list exceeds
+                  the apiserver's rule-cost budget.
                 items:
                   description: AgentClassBrowserToolboxRef references a BrowserToolbox
                     CR in the same namespace.
@@ -1471,6 +1478,9 @@ spec:
                   - ref
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               budget:
                 description: |-
                   Budget is optional: when omitted, the class inherits the resolved tier
@@ -1730,6 +1740,23 @@ spec:
                   (channel thread messages, approver prompts, audit logs). When
                   unset, callers fall back to the AgentClass's metadata.name.
                   Examples: "MarketingBot", "HubSpot Companies Agent".
+                type: string
+              docs:
+                description: |-
+                  Docs is a link to documentation on how to use this agent. It is shown
+                  to users where the agent is presented (the Slack Home tab) and given to
+                  the agent itself, so it can share the link when asked how to use it.
+
+                  The link must be safe to follow as a plain GET: https only, a dotted DNS
+                  hostname with an optional port (an IP-address literal or a bare name
+                  like "localhost" is refused; a dotted name that resolves to a private
+                  address is not, so internal docs sites work), an optional path and
+                  #fragment — and no query string, no user:password@ portion. Path and
+                  fragment are plain URL characters; anything else must be
+                  percent-encoded. See ValidateAgentClassDocs, which enforces the same
+                  shape wherever the value is read.
+                maxLength: 2048
+                pattern: ^https://([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?(#([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?$
                 type: string
               harness:
                 description: |-
@@ -2142,8 +2169,14 @@ spec:
                   anything else stays part of the literal name (and the pattern below refuses it).
 
                   When settings require pinned delegation, delegation to an entry without
-                  a pin is refused. The entry stays on status.resolvedSubagents, and the
-                  class reports SubagentsPinned=False naming the unpinned entries.
+                  a pin is refused. So, with or without that requirement, is delegation to
+                  a class named with two different pins, and to a pinned class whose
+                  recorded install digest is missing or different. The class reports
+                  SubagentsPinned=False naming each such entry and why. Unlike a selector
+                  match, the entry is not hidden from status.resolvedSubagents: it is
+                  published whenever it is otherwise eligible, with its refusal recorded
+                  beside it, and the agent is told it was unavailable when its session
+                  started.
                 items:
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$
                   type: string
@@ -4343,8 +4376,10 @@ spec:
                   runner renders into the delegating agent's prompt so it knows whom it
                   may delegate to. Members that can never be delegated to are omitted:
                   identityMode ask or dynamic, and, when settings require digest-pinned
-                  delegation, any member reached only through the selector. Delegation
-                  itself never trusts this list:
+                  delegation, any member reached only through the selector. A member
+                  named in spec.subagents that the digest pin check refuses is NOT
+                  omitted; it carries the refusal. Delegation itself never trusts this
+                  list:
                   the SubagentRequest controller re-resolves the roster live.
                 items:
                   description: |-
@@ -4371,6 +4406,19 @@ spec:
                     name:
                       description: Name is the member AgentClass's name, the value
                         the delegate tool takes.
+                      type: string
+                    refusal:
+                      description: |-
+                        Refusal says the digest pin check currently refuses every delegation to
+                        this member, and why: DigestPinRequired (no pin, and settings require
+                        one), DigestPinConflict (named with different pins), DigestUnrecorded
+                        (pinned, but the member has no recorded install digest) or
+                        DigestPinMismatch (installed at a different digest than the pin). Empty
+                        when the check passes. The delegating agent's instructions mark such a
+                        member as unavailable when its session started, so it does not pick the
+                        member on its own; delegation is still checked live, so the agent may
+                        try it if someone says it has been fixed.
+                        Only a member named in spec.subagents can carry one.
                       type: string
                   required:
                   - modes
@@ -5167,6 +5215,13 @@ spec:
               only at create (BuildChildSession). A field-level rule cannot express this —
               it never runs when the field is absent on either side — hence the spec-level
               transition rule comparing presence as well as value.
+
+              agentIdentity is pinned the same way. Every writer sets it only at create
+              (channelsd from the Channel, the fork path from the parent), and the runner
+              reads it once at start while the operator re-derives the runner's Role, its
+              token grants and its bundles' identity from it on every reconcile. Changing
+              it mid-run would split the two: the runner keeps the identity it already
+              read while its grants move to another.
             properties:
               agentIdentity:
                 description: |-
@@ -5469,6 +5524,10 @@ spec:
                 or changed after create'
               rule: has(self.forkedFrom) == has(oldSelf.forkedFrom) && (!has(self.forkedFrom)
                 || self.forkedFrom == oldSelf.forkedFrom)
+            - message: 'spec.agentIdentity is immutable: it cannot be added, removed
+                or changed after create'
+              rule: has(self.agentIdentity) == has(oldSelf.agentIdentity) && (!has(self.agentIdentity)
+                || self.agentIdentity == oldSelf.agentIdentity)
             - message: openingSummary requires inline instructions
               rule: '!has(self.openingSummary) || size(self.openingSummary) == 0 ||
                 (has(self.prompt.inline) && size(self.prompt.inline) > 0)'
@@ -5493,6 +5552,20 @@ spec:
                         finalized under — the durable handle the browser session-view page
                         fetches by.
                       type: string
+                    key:
+                      description: |-
+                        Key identifies a widget its server updates in place: a later widget with
+                        the same key takes this entry's position instead of being added after it.
+                        It is a digest of the server's origin and the ui:// address, so one server
+                        can never replace another's widget. Empty (the default) means the widget
+                        did not ask for that, and it is kept alongside every other.
+                      type: string
+                    leadPage:
+                      description: |-
+                        LeadPage puts this widget above the conversation in the session view. The
+                        runner sets it only together with Key, and only when the server's CR sets
+                        mcpUiWidgets.leadPage.
+                      type: boolean
                     origin:
                       description: |-
                         Origin is the MCPServer CR name whose ui:// resource produced this
@@ -5508,6 +5581,13 @@ spec:
                         Empty on a widget persisted before this field existed, which the pin
                         reads as "unknown origin" and therefore leaves unpinned — the same
                         posture those widgets already had.
+                      type: string
+                    recordedAt:
+                      description: |-
+                        RecordedAt is when this entry was written. The operator deletes a
+                        replaced widget's render some time after this, not at once, so a page
+                        that was opening it still can. Set only together with Key.
+                      format: date-time
                       type: string
                     rendererKind:
                       description: |-
@@ -5805,6 +5885,65 @@ spec:
                   - origin
                   type: object
                 type: array
+              delegatedUsage:
+                description: |-
+                  DelegatedUsage is what this goal run's finished children spent, one
+                  entry per SubagentRequest, written by the SubagentRequest controller
+                  when the child finishes (whether or not the run was still waiting on
+                  it). The runner counts the sum against the run's approved limits on
+                  every budget check; status.progress stays the run's own usage. Keyed
+                  by request, so writing a charge again is a no-op rather than a second
+                  charge. Empty for an ordinary session.
+                items:
+                  description: |-
+                    DelegatedUsageCharge is one finished child's usage, charged to the goal
+                    run that delegated to it.
+                  properties:
+                    request:
+                      description: Request is the SubagentRequest that started the
+                        child.
+                      type: string
+                    usage:
+                      description: Usage is the child's turns and tokens when it finished.
+                      properties:
+                        cacheCreationTokens:
+                          description: CacheCreationTokens is cumulative cache-write
+                            tokens (priced ~1.25x input).
+                          format: int64
+                          type: integer
+                        cacheReadTokens:
+                          description: CacheReadTokens is cumulative cache-read tokens
+                            (priced ~0.1x input).
+                          format: int64
+                          type: integer
+                        inputTokens:
+                          description: InputTokens is cumulative prompt tokens sent
+                            to the provider.
+                          format: int64
+                          type: integer
+                        outputTokens:
+                          description: OutputTokens is cumulative completion tokens
+                            returned by the provider.
+                          format: int64
+                          type: integer
+                        toolCallCount:
+                          description: ToolCallCount is how many tool calls the agent
+                            has issued.
+                          format: int32
+                          type: integer
+                        turnCount:
+                          description: TurnCount is how many agent turns have completed.
+                          format: int32
+                          type: integer
+                      type: object
+                  required:
+                  - request
+                  - usage
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - request
+                x-kubernetes-list-type: map
               effectiveIdentityMode:
                 description: |-
                   EffectiveIdentityMode is the RESOLVED identity mode (agent|userPassthrough).
@@ -7558,6 +7697,85 @@ spec:
                   - pin
                   type: object
                 type: array
+              outstandingAllotments:
+                description: |-
+                  OutstandingAllotments are the budgets this goal run's children were
+                  started with and have not yet been charged for, one entry per
+                  SubagentRequest. Written only by the SubagentRequest controller: an
+                  entry is added when a child is admitted and removed in the same write
+                  that adds its delegatedUsage charge, so a child is always counted as
+                  exactly one of outstanding or charged. The runner counts both against
+                  the run's approved limits on every budget check, so a child still
+                  running after the run stopped waiting for it holds its share. Empty
+                  for an ordinary session.
+                items:
+                  description: |-
+                    OutstandingAllotment is the budget a goal run's child was started with,
+                    held against the run until the child's actual usage is charged.
+                  properties:
+                    budget:
+                      description: Budget is what the child was allotted.
+                      properties:
+                        maxDelegatedAgents:
+                          description: |-
+                            MaxDelegatedAgents bounds the TOTAL number of sessions in one delegation
+                            tree, counting the root. It is a property of the tree rather than of any
+                            one session: every other dimension here caps a single session's spend,
+                            and a tree of N sessions each individually within budget still spends
+                            N times it.
+
+                            Resolved from the ROOT session's effective settings and enforced by the
+                            SubagentRequest controller before a child is created.
+
+                            Zero means UNSET, not unlimited. A consumer must apply its own built-in
+                            bound rather than reading zero as "no cap" — that reading is right for a
+                            DURATION (as MaxDuration uses it) and wrong for a COUNT, where it would
+                            license exactly the runaway fan-out this field exists to prevent.
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        maxDuration:
+                          description: |-
+                            MaxDuration is the cumulative ACTIVE RUN-TIME budget (e.g. "30m") — the
+                            wall time the agent actually spent working, excluding time parked waiting
+                            on a human (the next user message or a tool-call approval). It persists
+                            across sleep/resume via status.runDuration; it is NOT wall-clock since
+                            session start. For a wall-clock lifetime cap, use SessionExpiration.
+                            Zero = no run-time cap.
+                          type: string
+                        maxTokens:
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        maxTurns:
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        sessionExpiration:
+                          description: |-
+                            SessionExpiration is a hard wall-clock lifetime cap measured from
+                            status.startedAt (e.g. "24h"), regardless of how much the agent ran.
+                            The operator fails the session once exceeded, even while it is idle or
+                            asleep. Zero = never expires (no default). Distinct from MaxDuration,
+                            which counts only active run-time.
+                          type: string
+                      required:
+                      - maxDuration
+                      - maxTokens
+                      - maxTurns
+                      type: object
+                    request:
+                      description: Request is the SubagentRequest that started the
+                        child.
+                      type: string
+                  required:
+                  - budget
+                  - request
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - request
+                x-kubernetes-list-type: map
               parentExchange:
                 description: |-
                   ParentExchange is a delegated child's side of the conversation with the
@@ -8005,7 +8223,8 @@ spec:
                         listed once per session start and again on wake and carried forward in
                         between (CatalogFingerprint gates a re-list on a rotated backing token).
                         Each entry carries only {id, label, hosts} -- never a username, password,
-                        or OTP. Empty when the toolbox binds no identity.
+                        or OTP. Empty when the toolbox binds no identity. Capped to match
+                        agentsession.MaxBrowserCatalogLogins; a larger listing fails the session.
                       items:
                         description: |-
                           BrowserLoginRef is one login the bound identity's directcred source lists,
@@ -8016,8 +8235,9 @@ spec:
                           what lets the whole status be logged and shown in a UI.
                         properties:
                           hosts:
-                            description: Hosts is the set of hostname patterns this
-                              login applies to.
+                            description: |-
+                              Hosts is the set of hostname patterns this login applies to. Capped to
+                              match agentsession.MaxBrowserLoginHosts.
                             items:
                               description: |-
                                 BrowserLoginHost is one hostname pattern a BrowserLoginRef is scoped to --
@@ -8038,6 +8258,7 @@ spec:
                               required:
                               - host
                               type: object
+                            maxItems: 16
                             type: array
                           id:
                             description: |-
@@ -8051,6 +8272,7 @@ spec:
                         required:
                         - id
                         type: object
+                      maxItems: 500
                       type: array
                     catalogFingerprint:
                       description: |-
@@ -8534,16 +8756,15 @@ spec:
                           type: string
                         mcpUiAppTools:
                           description: |-
-                            MCPUIAppTools is ACCEPTED BUT NOT CONSUMED: setting enabled: true changes
-                            nothing, and no error, log, or condition says so. It is typed identically
-                            to MCPServer's stanza so a toolbox can declare the intent to be an MCP-UI
-                            app-tool origin, but nothing reads it, so no sidecar tool is
-                            browser-callable. Recorded, not enforced — the same posture as this CRD's
-                            effectiveAllowedHosts.
+                            MCPUIAppTools opts this toolbox into MCP-UI "app"-visible tool calls,
+                            exactly as MCPServer's stanza of the same name does: a tool whose
+                            visibility is ["app"] is kept from the model and may be called by a widget
+                            this toolbox served, subject to the AgentUI and AgentClass grant. A widget
+                            cannot call another server's tools, nor another server's widget these.
 
-                            A toolbox tool named in AgentUI.spec.tools is therefore denied by the
-                            three-way grant's origin condition: the right fail-closed answer for an
-                            unwired origin, just not the one this field's name suggests.
+                            The tools a widget may call are decided when the runner starts. A
+                            separate-pod toolbox that first becomes ready later has none until the
+                            runner next starts.
 
                             Absent ⇒ disabled: the permanent, fail-closed default.
                           properties:
@@ -8553,17 +8774,33 @@ spec:
                               type: boolean
                             maxCallsPerMin:
                               description: |-
-                                MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                                MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                                viewing a session. Unset means 120; there is no unlimited value, so set a
+                                high number for a page that needs more.
                                 Enforced by a DEDICATED per-origin limiter on the app-tool call path
                                 (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                                 deliberately NOT a toolguard rule, which would also gate this
-                                MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                                unlimited.
+                                MCPServer's LLM-visible tools and strip its circuit breaker.
                               format: int32
                               minimum: 1
                               type: integer
                           required:
                           - enabled
+                          type: object
+                        mcpUiWidgets:
+                          description: |-
+                            MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                            toolbox's tools return. Absent: they appear in the conversation.
+                          properties:
+                            leadPage:
+                              description: |-
+                                LeadPage puts a widget this server updates in place at the top of the
+                                session view, with the conversation closed below it. Meant for a dashboard.
+                                A widget counts as updated in place when the server sets
+                                "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                                other widgets stay in the conversation. A change applies to widgets shown
+                                by runs that start after it.
+                              type: boolean
                           type: object
                         name:
                           description: Name is the toolbox's toolspec-level name.
@@ -10165,11 +10402,12 @@ spec:
             type: object
         type: object
         x-kubernetes-validations:
-        - message: 'metadata.name must be at most 63 characters: a session''s name
-            is stamped as a label on its pods, claims and network policies, and a
-            label value cannot be longer'
+        - message: 'metadata.name must be at most 54 characters: a session''s name
+            is stamped as a label on its pods, claims and network policies, and its
+            workspace Jobs are named ws-sync-<name> and ws-apply-<name>, all of which
+            must fit in 63'
           optionalOldSelf: true
-          rule: oldSelf.hasValue() || self.metadata.name.size() <= 63
+          rule: oldSelf.hasValue() || self.metadata.name.size() <= 54
         - message: 'metadata.name must not contain a dot: a session''s name is one
             token of its message subjects and part of its authorization object id,
             and neither admits one'
@@ -11997,14 +12235,16 @@ spec:
                 type: string
               payload:
                 description: |-
-                  Payload is the raw input bytes. Exactly one of Payload (inline,
-                  ≤256 KiB) or PayloadRef (artifactstore) MUST be set.
+                  Payload is the raw input bytes, inline. Exactly one of Payload or
+                  PayloadRef MUST be set. Runners inline up to 256 KiB and upload anything
+                  larger; the API server refuses an object over about 1.5 MiB.
                 format: byte
                 type: string
               payloadRef:
                 description: |-
                   PayloadRef is an artifactstore.Ref the controller fetches the input bytes
-                  from, for payloads too large to inline. Deleted with the CR.
+                  from, for payloads too large to inline. It must name an input the operator
+                  stored for this render; any other ref is refused. Deleted with the CR.
                 type: string
               timeoutSeconds:
                 default: 30
@@ -12021,7 +12261,10 @@ spec:
           status:
             properties:
               conditions:
-                description: Conditions carries Ready; see ArtifactRenderConditionReady.
+                description: |-
+                  Conditions carries Ready and, for a render with spec.payloadRef,
+                  PayloadRefInScope; see ArtifactRenderConditionReady and
+                  ArtifactRenderConditionPayloadRefInScope.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -12209,6 +12452,19 @@ spec:
           its runner built when the browser pod came up, namely which tools are
           offered (spec.interaction) and the site list a tool checks before it asks
           the gate. Those follow an edit the next time the pod is created.
+
+          What the site policy protects against: the hostname allowlist/blocklist is
+          enforced by the gate, the proxy Chrome is configured to send all of its
+          traffic through. It holds against a misbehaving agent (one that navigates,
+          or is prompted into navigating, somewhere it should not), not against a
+          compromised Chrome renderer. Chrome shares the gate's network namespace,
+          and the browser pod's NetworkPolicy allows TCP 80/443 to public IPs, so
+          code that takes over the renderer can dial a public host directly without
+          going through the gate. On a cluster whose CNI does not enforce
+          NetworkPolicy (kindnet, Docker Desktop), the gate is the only egress
+          barrier, private and link-local ranges included. An egress proxy outside
+          the pod, which would make the allowlist hold at the network layer, is
+          planned.
 
           Phase A deliberately ships a narrow field subset: Access covers only an
           explicit allowlist/blocklist of sites (Task 1's pkg/tools/browserpolicy
@@ -15740,17 +15996,33 @@ spec:
                     type: boolean
                   maxCallsPerMin:
                     description: |-
-                      MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                      MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                      viewing a session. Unset means 120; there is no unlimited value, so set a
+                      high number for a page that needs more.
                       Enforced by a DEDICATED per-origin limiter on the app-tool call path
                       (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                       deliberately NOT a toolguard rule, which would also gate this
-                      MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                      unlimited.
+                      MCPServer's LLM-visible tools and strip its circuit breaker.
                     format: int32
                     minimum: 1
                     type: integer
                 required:
                 - enabled
+                type: object
+              mcpUiWidgets:
+                description: |-
+                  MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                  server's tools return. Absent: they appear in the conversation.
+                properties:
+                  leadPage:
+                    description: |-
+                      LeadPage puts a widget this server updates in place at the top of the
+                      session view, with the conversation closed below it. Meant for a dashboard.
+                      A widget counts as updated in place when the server sets
+                      "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                      other widgets stay in the conversation. A change applies to widgets shown
+                      by runs that start after it.
+                    type: boolean
                 type: object
               name:
                 description: Name is the toolspec-level server name; tool names are
@@ -18198,16 +18470,15 @@ spec:
                 type: string
               mcpUiAppTools:
                 description: |-
-                  MCPUIAppTools is ACCEPTED BUT NOT CONSUMED: setting enabled: true changes
-                  nothing, and no error, log, or condition says so. It is typed identically
-                  to MCPServer's stanza so a toolbox can declare the intent to be an MCP-UI
-                  app-tool origin, but nothing reads it, so no sidecar tool is
-                  browser-callable. Recorded, not enforced — the same posture as this CRD's
-                  effectiveAllowedHosts.
+                  MCPUIAppTools opts this toolbox into MCP-UI "app"-visible tool calls,
+                  exactly as MCPServer's stanza of the same name does: a tool whose
+                  visibility is ["app"] is kept from the model and may be called by a widget
+                  this toolbox served, subject to the AgentUI and AgentClass grant. A widget
+                  cannot call another server's tools, nor another server's widget these.
 
-                  A toolbox tool named in AgentUI.spec.tools is therefore denied by the
-                  three-way grant's origin condition: the right fail-closed answer for an
-                  unwired origin, just not the one this field's name suggests.
+                  The tools a widget may call are decided when the runner starts. A
+                  separate-pod toolbox that first becomes ready later has none until the
+                  runner next starts.
 
                   Absent ⇒ disabled: the permanent, fail-closed default.
                 properties:
@@ -18217,17 +18488,33 @@ spec:
                     type: boolean
                   maxCallsPerMin:
                     description: |-
-                      MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                      MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                      viewing a session. Unset means 120; there is no unlimited value, so set a
+                      high number for a page that needs more.
                       Enforced by a DEDICATED per-origin limiter on the app-tool call path
                       (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                       deliberately NOT a toolguard rule, which would also gate this
-                      MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                      unlimited.
+                      MCPServer's LLM-visible tools and strip its circuit breaker.
                     format: int32
                     minimum: 1
                     type: integer
                 required:
                 - enabled
+                type: object
+              mcpUiWidgets:
+                description: |-
+                  MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                  toolbox's tools return. Absent: they appear in the conversation.
+                properties:
+                  leadPage:
+                    description: |-
+                      LeadPage puts a widget this server updates in place at the top of the
+                      session view, with the conversation closed below it. Meant for a dashboard.
+                      A widget counts as updated in place when the server sets
+                      "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                      other widgets stay in the conversation. A change applies to widgets shown
+                      by runs that start after it.
+                    type: boolean
                 type: object
               name:
                 description: Name is the toolbox's toolspec-level name.
@@ -24509,6 +24796,61 @@ spec:
             type: object
           status:
             properties:
+              allottedBudget:
+                description: |-
+                  AllottedBudget is the budget a goal run's child was started with: what
+                  the run had left of its approved limits when it delegated, less what its
+                  other children still running were holding. Recorded so a later sibling
+                  is not handed the same remainder. Empty for an ordinary session's child.
+                properties:
+                  maxDelegatedAgents:
+                    description: |-
+                      MaxDelegatedAgents bounds the TOTAL number of sessions in one delegation
+                      tree, counting the root. It is a property of the tree rather than of any
+                      one session: every other dimension here caps a single session's spend,
+                      and a tree of N sessions each individually within budget still spends
+                      N times it.
+
+                      Resolved from the ROOT session's effective settings and enforced by the
+                      SubagentRequest controller before a child is created.
+
+                      Zero means UNSET, not unlimited. A consumer must apply its own built-in
+                      bound rather than reading zero as "no cap" — that reading is right for a
+                      DURATION (as MaxDuration uses it) and wrong for a COUNT, where it would
+                      license exactly the runaway fan-out this field exists to prevent.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxDuration:
+                    description: |-
+                      MaxDuration is the cumulative ACTIVE RUN-TIME budget (e.g. "30m") — the
+                      wall time the agent actually spent working, excluding time parked waiting
+                      on a human (the next user message or a tool-call approval). It persists
+                      across sleep/resume via status.runDuration; it is NOT wall-clock since
+                      session start. For a wall-clock lifetime cap, use SessionExpiration.
+                      Zero = no run-time cap.
+                    type: string
+                  maxTokens:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxTurns:
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  sessionExpiration:
+                    description: |-
+                      SessionExpiration is a hard wall-clock lifetime cap measured from
+                      status.startedAt (e.g. "24h"), regardless of how much the agent ran.
+                      The operator fails the session once exceeded, even while it is idle or
+                      asleep. Zero = never expires (no default). Distinct from MaxDuration,
+                      which counts only active run-time.
+                    type: string
+                required:
+                - maxDuration
+                - maxTokens
+                - maxTurns
+                type: object
               approvedDataSlots:
                 description: |-
                   ApprovedDataSlots are the slots a human cleared for disclosure to THIS
@@ -24646,6 +24988,13 @@ spec:
                   - tagID
                   type: object
                 type: array
+              chargedToParent:
+                description: |-
+                  ChargedToParent is set once the child's usage has been charged to the
+                  goal run that delegated it (an entry in the run's
+                  status.delegatedUsage). Set once and never cleared; false for an
+                  ordinary session's child, which is never charged.
+                type: boolean
               childRef:
                 description: ChildRef names the created child session, empty until
                   it exists.
@@ -24659,6 +25008,43 @@ spec:
                 required:
                 - name
                 - namespace
+                type: object
+              childUsage:
+                description: |-
+                  ChildUsage is what the child had used (turns and tokens) when the request
+                  resolved, copied from its status.progress. For a goal run's child the
+                  controller charges it to the run (ChargedToParent); for an ordinary
+                  session it is a record.
+                properties:
+                  cacheCreationTokens:
+                    description: CacheCreationTokens is cumulative cache-write tokens
+                      (priced ~1.25x input).
+                    format: int64
+                    type: integer
+                  cacheReadTokens:
+                    description: CacheReadTokens is cumulative cache-read tokens (priced
+                      ~0.1x input).
+                    format: int64
+                    type: integer
+                  inputTokens:
+                    description: InputTokens is cumulative prompt tokens sent to the
+                      provider.
+                    format: int64
+                    type: integer
+                  outputTokens:
+                    description: OutputTokens is cumulative completion tokens returned
+                      by the provider.
+                    format: int64
+                    type: integer
+                  toolCallCount:
+                    description: ToolCallCount is how many tool calls the agent has
+                      issued.
+                    format: int32
+                    type: integer
+                  turnCount:
+                    description: TurnCount is how many agent turns have completed.
+                    format: int32
+                    type: integer
                 type: object
               completionTime:
                 description: |-
@@ -27422,6 +27808,7 @@ rules:
   - agentidentities
   - agentsessions
   - agentuis
+  - artifactrenders
   - channels
   - clusterskills
   - mcpservers
@@ -27465,17 +27852,6 @@ rules:
   verbs:
   - get
   - list
-  - watch
-- apiGroups:
-  - agentprimitives.authzed.com
-  resources:
-  - artifactrenders
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - agentprimitives.authzed.com
@@ -32582,11 +32958,52 @@ spec:
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConditions:
+  - expression: '[''agentprimitives.authzed.com/operator-start-hold'', ''agentprimitives.authzed.com/operator-created-by''].exists(k,
+      request.operation == ''CREATE'' ? (has(object.metadata.annotations) && k in
+      object.metadata.annotations) : ((has(object.metadata.annotations) && k in object.metadata.annotations)
+      != (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations)
+      || (has(object.metadata.annotations) && k in object.metadata.annotations &&
+      object.metadata.annotations[k] != oldObject.metadata.annotations[k])))'
+    name: touches-operator-start-hold-or-creator-mark
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - agentprimitives.authzed.com
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - agentsessions
+  validations:
+  - expression: request.userInfo.username == 'system:serviceaccount:agentprimitives-system:spicebox-operator'
+    messageExpression: '''only the agentprimitives operator may set, change or remove
+      the agentprimitives.authzed.com/operator-start-hold and agentprimitives.authzed.com/operator-created-by
+      annotations; '' + request.userInfo.username + '' may not.'''
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentsession-finalizer.agentprimitives.authzed.com
 spec:
   policyName: agentsession-finalizer.agentprimitives.authzed.com
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-start-hold.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-start-hold.agentprimitives.authzed.com
   validationActions:
   - Deny
 ---
@@ -33547,5 +33964,32 @@ webhooks:
     - UPDATE
     resources:
     - toolcalls
+    scope: Namespaced
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    caBundle: ""
+    service:
+      name: spicebox-webhook
+      namespace: agentprimitives-system
+      path: /validate-artifactrender
+      port: 443
+  failurePolicy: Fail
+  matchConditions:
+  - expression: request.userInfo.username.startsWith('system:serviceaccount:') &&
+      request.userInfo.username.endsWith('-runner-sa')
+    name: only-session-runner-serviceaccounts
+  name: artifactrender.agentprimitives.authzed.com
+  rules:
+  - apiGroups:
+    - agentprimitives.authzed.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - artifactrenders
     scope: Namespaced
   sideEffects: None

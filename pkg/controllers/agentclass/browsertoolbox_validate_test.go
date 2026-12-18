@@ -140,3 +140,31 @@ func TestAgentClassBrowserToolbox_NotValid(t *testing.T) {
 	assert.Contains(t, cond.Message, spiceboxv1alpha1.ReasonBrowserToolboxIdentityMissing,
 		"message should fold in the toolbox's own condition reason")
 }
+
+// TestAgentClassBrowserToolboxDuplicates: a repeated name is refused at
+// admission (the list is keyed by name); a repeated ref is admitted and then
+// parked Valid=False by the controller, which is the only check on ref.
+func TestAgentClassBrowserToolboxDuplicates(t *testing.T) {
+	env := testenv.Shared(t)
+	ctx := context.Background()
+	r := &agentclass.Reconciler{Client: env.Client, APIReader: env.Client}
+
+	dupName := newClass("ac-btb-dup-name")
+	dupName.Spec.BrowserToolboxes = []spiceboxv1alpha1.AgentClassBrowserToolboxRef{{Name: "web", Ref: "a"}, {Name: "web", Ref: "b"}}
+	err := env.Client.Create(ctx, dupName)
+	require.Error(t, err, "the API server must refuse a repeated name")
+	assert.Contains(t, err.Error(), "Duplicate value")
+
+	dupRef := newClass("ac-btb-dup-ref")
+	dupRef.Spec.BrowserToolboxes = []spiceboxv1alpha1.AgentClassBrowserToolboxRef{{Name: "web", Ref: "a"}, {Name: "docs", Ref: "a"}}
+	require.NoError(t, env.Client.Create(ctx, dupRef), "a repeated ref is admitted; the controller refuses it")
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "ac-btb-dup-ref"}})
+	require.NoError(t, err, "Reconcile")
+	var got spiceboxv1alpha1.AgentClass
+	require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "ac-btb-dup-ref"}, &got))
+	cond := findCondition(got.Status.Conditions, spiceboxv1alpha1.AgentClassConditionValid)
+	require.NotNil(t, cond, "Valid condition")
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, spiceboxv1alpha1.ReasonAgentClassBrowserToolboxInvalid, cond.Reason)
+	assert.Contains(t, cond.Message, "already referenced")
+}

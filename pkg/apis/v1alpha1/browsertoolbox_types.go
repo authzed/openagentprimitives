@@ -25,6 +25,19 @@ import (
 // offered (spec.interaction) and the site list a tool checks before it asks
 // the gate. Those follow an edit the next time the pod is created.
 //
+// What the site policy protects against: the hostname allowlist/blocklist is
+// enforced by the gate, the proxy Chrome is configured to send all of its
+// traffic through. It holds against a misbehaving agent (one that navigates,
+// or is prompted into navigating, somewhere it should not), not against a
+// compromised Chrome renderer. Chrome shares the gate's network namespace,
+// and the browser pod's NetworkPolicy allows TCP 80/443 to public IPs, so
+// code that takes over the renderer can dial a public host directly without
+// going through the gate. On a cluster whose CNI does not enforce
+// NetworkPolicy (kindnet, Docker Desktop), the gate is the only egress
+// barrier, private and link-local ranges included. An egress proxy outside
+// the pod, which would make the allowlist hold at the network layer, is
+// planned.
+//
 // Phase A deliberately ships a narrow field subset: Access covers only an
 // explicit allowlist/blocklist of sites (Task 1's pkg/tools/browserpolicy
 // decides admission from it), Interaction is act/readonly, and State is

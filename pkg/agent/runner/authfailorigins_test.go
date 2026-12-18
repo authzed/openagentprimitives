@@ -175,7 +175,8 @@ func TestAuthFailureOriginKeysMatchToolOrigins(t *testing.T) {
 				Tools:        []spiceboxv1alpha1.MCPServerTool{{Name: "ping"}},
 			},
 		}
-		built, err := sidecartoolboxsynth.Synthesize(rt, []mcpprobe.Tool{{Name: "ping"}}, nil)
+		builtRes, err := sidecartoolboxsynth.Synthesize(rt, []mcpprobe.Tool{{Name: "ping"}}, nil)
+		built := builtRes.LLMTools
 		require.NoError(t, err)
 		require.NotEmpty(t, built, "precondition: the allowlisted tool synthesized")
 

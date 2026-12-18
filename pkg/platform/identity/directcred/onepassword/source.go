@@ -154,11 +154,18 @@ func (*Source) Kind() string { return directcred.SourceOnePassword }
 func (s *Source) Verify(ctx context.Context, cfg directcred.Config) (directcred.Pin, error) {
 	c, token, err := s.clientFor(ctx, cfg)
 	if err != nil {
+		if token != "" {
+			// The token was present, so the failure was building the client,
+			// which authenticates against the backend: a revoked or malformed
+			// token and a network failure look the same here. Marked both
+			// unavailable (retry) and unusable (do not use it meanwhile).
+			err = unusable(err)
+		}
 		return directcred.Pin{}, err
 	}
 	vaults, err := c.ListVaults(ctx)
 	if err != nil {
-		return directcred.Pin{}, scrubToken(wrapErr("listing vaults", err), token)
+		return directcred.Pin{}, unavailable(scrubToken(wrapErr("listing vaults", err), token))
 	}
 	if len(vaults) != 1 {
 		// Coupling note: pkg/platform/identity/setup/builtins/onepassword_service_account/flow.go's
@@ -303,8 +310,10 @@ func (s *Source) resolveVaultID(ctx context.Context, c client, cfg directcred.Co
 // AnywhereOnWebsite -> suffix (non-exact) host, ExactDomain -> exact host,
 // anything else (Never, or an unknown behavior) -> dropped. Each website
 // value is treated as possibly a URL, so the hostname is parsed out first and
-// then canonicalized; a host browserpolicy rejects is dropped. Input order is
-// preserved.
+// then canonicalized; a host browserpolicy rejects is dropped, and so is one
+// directcred.CheckLoginHost refuses (a public suffix such as "com", or an IP
+// literal), since an item's websites can widen the browser allowlist. Input
+// order is preserved.
 func mapWebsites(sites []website) []directcred.Host {
 	var hosts []directcred.Host
 	for _, w := range sites {
@@ -320,6 +329,9 @@ func mapWebsites(sites []website) []directcred.Host {
 		canon, err := browserpolicy.CanonicalHost(hostFromWebsiteValue(w.URL))
 		if err != nil {
 			continue // a host the policy rejects is dropped.
+		}
+		if directcred.CheckLoginHost(canon) != nil {
+			continue // a public suffix or IP literal is too broad to be a login's host.
 		}
 		hosts = append(hosts, directcred.Host{Name: canon, Exact: exact})
 	}
@@ -380,6 +392,29 @@ func vaultTitles(vaults []vault) []string {
 	}
 	return titles
 }
+
+// unavailableErr marks err as directcred.ErrBackendUnavailable while keeping
+// its text byte-identical: the setup flow classifies Verify failures by that
+// text (see the coupling notes in Verify and clientFor), so the mark must not
+// change it.
+type unavailableErr struct{ err error }
+
+func (e unavailableErr) Error() string   { return e.err.Error() }
+func (e unavailableErr) Unwrap() []error { return []error{directcred.ErrBackendUnavailable, e.err} }
+
+func unavailable(err error) error { return unavailableErr{err: err} }
+
+// unusableErr marks err as both directcred.ErrBackendUnavailable and
+// directcred.ErrCredentialUnusable, keeping its text byte-identical for the
+// same reason unavailableErr does.
+type unusableErr struct{ err error }
+
+func (e unusableErr) Error() string { return e.err.Error() }
+func (e unusableErr) Unwrap() []error {
+	return []error{directcred.ErrCredentialUnusable, directcred.ErrBackendUnavailable, e.err}
+}
+
+func unusable(err error) error { return unusableErr{err: err} }
 
 // wrapErr adds operation context to an error without introducing the token.
 func wrapErr(op string, err error) error {

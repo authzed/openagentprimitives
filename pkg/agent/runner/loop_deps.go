@@ -9,6 +9,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	"github.com/authzed/openagentprimitives/pkg/agent/modality"
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/approval/summarizer"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/identityadvisor"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/userprofilegate"
@@ -86,7 +87,7 @@ type Loop struct {
 	// for agents with no opted-in app-tools. See
 	// pkg/agent/tool/mcp.SynthesizeResult.AppTools.
 	AppTools map[string]tool.Tool
-	// AppToolRateLimiter caps autonomous app-tool calls per MCPServer origin
+	// AppToolRateLimiter caps autonomous app-tool calls per origin
 	// (mcpUiAppTools.maxCallsPerMin); app-tool path only, not toolguard. Nil
 	// means unlimited (no configured origin, or a caller/test that doesn't
 	// wire one).
@@ -187,8 +188,15 @@ type Loop struct {
 	// — racing ToolRefresher's mid-turn reassignment (l.Tools =
 	// applyToolRefresh(...)) on the Run goroutine. Every other l.Tools reader runs
 	// on the loop goroutine, sequential with ToolRefresher, so only lookupTool
-	// RLocks. l.AppTools is unguarded: read-only after setup.
+	// RLocks. It guards the l.AppTools field the same way: a refresh replaces the
+	// map, never edits it, and readers go through appToolRegistry.
 	toolsMu sync.RWMutex
+
+	// widgetsMu serializes recording a widget in status.activeWidgets between
+	// the loop goroutine and saveWidgetRefresh. widgetSaves holds the
+	// refreshed pages being saved or waiting to be.
+	widgetsMu   sync.Mutex
+	widgetSaves widgetSaves
 
 	// PublishTurnActivity, when non-nil, publishes a planless KindTurnActivity
 	// envelope at active⇄paused transitions so channelsd's silence watchdog can
@@ -404,6 +412,14 @@ type Loop struct {
 	// can cancel all of it at once. Zero value is ready to use; guarded by its
 	// own mutex (see interruptRegistry), so it needs no additional lock here.
 	interrupts interruptRegistry
+
+	// DelegatedUsage reads what this session's finished children have been
+	// charged to it (status.delegatedUsage, written by the SubagentRequest
+	// controller). Set only on a goal run (GoalRunDelegatedUsage); nil
+	// elsewhere, where children are not charged to their parent.
+	DelegatedUsage func(ctx context.Context) (spiceboxv1alpha1.AgentSessionProgress, error)
+	// delegated caches the last DelegatedUsage total. See delegated_usage.go.
+	delegated delegatedUsage
 
 	// budgetStatefulDrain overrides the package BudgetStatefulDrain when
 	// positive. Tests only (see SetBudgetStatefulDrainForTest).
@@ -628,10 +644,12 @@ type Loop struct {
 	// stamps every later message. Empty when the kind supplied none.
 	StarterMention string
 
-	// ChannelKind / LastInboundExternalID feed the Requester field of the
-	// ToolApprovalRequestPayload. Empty values flow through as empty strings
-	// (channelsd's sender tolerates that for kubectl-driven approval prompts,
-	// where there is no inbound channel user).
+	// ChannelKind is the Kind on the tool-approval card's Requester. Empty
+	// values flow through as empty strings (channelsd's sender tolerates that
+	// for kubectl-driven approval prompts, where there is no inbound channel
+	// user). LastInboundExternalID feeds the identity_choice card's
+	// InitiatingUser; internal/cmd/runner never sets it, and the tool-approval
+	// card's Requester deliberately does not read it (llmPathRequester).
 	//
 	// LastInboundExternalID has no paired "last inbound email" field — fine for
 	// tool_call approvals (DecideApprovers resolves standing via SpiceDB owner
@@ -891,6 +909,9 @@ type Loop struct {
 	// anchor.
 	Client    k8sclient.Client
 	Artifacts *artifacts.Service
+	// RenderInputs uploads a widget page too large to sit inside its CR. Same
+	// value as capability.RunnerEnv.RenderInputs; nil leaves the page inline.
+	RenderInputs renderinput.Uploader
 
 	// ArtifactReader fetches stored attachment bytes for the hydration pass
 	// (hydrateAttachments, attachments.go). May be nil (kubectl-driven sessions
@@ -1140,7 +1161,26 @@ type Loop struct {
 	// currentRequester/both, so under startedBy mode (or with authz disabled) it
 	// is frozen at the initiator or empty. Attribution for display must not
 	// inherit an authorization mode's gating.
+	//
+	// An authorless drained turn (a notice: subagent-ended, Workshop, a
+	// restart notice) leaves it at the previous human, so its fail-closed readers
+	// (CurrentSpeakerCanInteract, the speaker profile) keep their meaning;
+	// lastInboundAuthorless records that the newest batch had no Author instead.
+	//
+	// Survives a restart: Run seeds it from the transcript (lastInboundSpeaker)
+	// before the first call, so after a resume those readers see the speaker
+	// whose turn was already placed rather than failing closed on nobody.
 	lastInboundAuthor identity.Subject
+
+	// lastInboundAuthorless is true when the most recently drained inbound
+	// batch carried no authored turn at all — "nobody is speaking right now,
+	// though someone did earlier". Display only: llmPathRequester reads it so a
+	// notice-driven call's approval card names nobody rather than the last
+	// human. Written by drainInbox and Run's resume seed (lastInboundSpeaker),
+	// under the same Run-goroutine ordering as lastInboundAuthor. The turn-0
+	// placement leaves it at the seed's false: a session's first turn is never
+	// a notice.
+	lastInboundAuthorless bool
 
 	// turnRef is the channelsd InboundRef of the inbound that started the
 	// current turn (see TurnRef). Atomic because the goals client reads it

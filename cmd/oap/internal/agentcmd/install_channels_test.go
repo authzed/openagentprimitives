@@ -516,6 +516,79 @@ func TestWireChannels_NonInteractiveSkipsAndNamesTheCommands(t *testing.T) {
 	assert.Empty(t, dyn.Actions(), "an install that cannot prompt creates no Channel")
 }
 
+// TestWireChannels_UnattendedRunAsksNothingItDidNotCheckFor: bento drops its
+// optional owner question when nobody is there, so a schedule with every other
+// answer needs nobody. The run that follows must drop it too. Otherwise it reads
+// an answer from a stdin nobody is writing to.
+func TestWireChannels_UnattendedRunAsksNothingItDidNotCheckFor(t *testing.T) {
+	ctx := context.Background()
+	w, dyn := wiringForTest(t)
+	in := &countingReader{}
+	w = installChannelWiring(w.kube, in, w.out, nil, nil)
+	plan := planFor(questionsKind, "demo-agent-trigger")
+	plan.Seeded[wizardkeys.KeyAuthzSubject] = "service:demo-bot"
+	plan.Seeded["interval"] = "1h"
+	plan.Seeded["mapping"] = `root.prompt = "go"`
+
+	rep, err := wireChannels(ctx, w, []channelplan.ChannelPlan{plan})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"demo-agent-trigger"}, rep.Wired())
+	assert.Zero(t, in.reads, "an unattended run must not read an answer from stdin")
+
+	got, err := dyn.Resource(channelGVR).Namespace("default").Get(ctx, "demo-agent-trigger", metav1.GetOptions{})
+	require.NoError(t, err)
+	_, declared, err := unstructured.NestedMap(got.Object, "spec", "owner")
+	require.NoError(t, err)
+	assert.False(t, declared, "nobody named an owner, so it is left to the output Channel")
+}
+
+// countingReader is an empty stdin that records being asked.
+type countingReader struct{ reads int }
+
+func (r *countingReader) Read([]byte) (int, error) { r.reads++; return 0, io.EOF }
+
+// TestPrepareAndWire_UnattendedCreatesAChannelTheBundleAnswersInFull: a bundle
+// declaring `{kind: browser, role: output}` has said everything there is to say,
+// so an install nobody is watching creates it. The schedule beside it still asks
+// for its own settings, and is still skipped.
+//
+// It goes through prepare as well as wire, because that is the route an install
+// takes, and it checks the Secret reference: the graph renames a channel's
+// Secret, and a name written onto a Channel that has none would leave it
+// Valid=False.
+func TestPrepareAndWire_UnattendedCreatesAChannelTheBundleAnswersInFull(t *testing.T) {
+	ctx := context.Background()
+	w, dyn := wiringForTest(t)
+	// As the command builds it when stdin is not a terminal: no driver AND no
+	// theme.
+	w = installChannelWiring(w.kube, w.in, w.out, nil, nil)
+	b := &oap.Bundle{Manifest: &oap.Manifest{Requires: oap.Requires{Channels: []oap.RequiredChannel{
+		{Kind: questionsKind, Name: "demo-agent-trigger", Role: spiceboxv1alpha1.ChannelRoleInput},
+		{Kind: "browser", Name: "demo-agent-view", Role: spiceboxv1alpha1.ChannelRoleOutput},
+	}}}}
+	names := instance.NameMap{}
+	for _, n := range []string{"demo-agent-trigger", "demo-agent-view"} {
+		names["Channel/"+n], names["Secret/"+n+"-creds"] = n, n+"-creds"
+	}
+
+	pass, err := w.prepareDeclaredChannels(ctx, b, fixtureAgentClass, "", names, "", nil, false)
+	require.NoError(t, err)
+	require.NoError(t, pass.resolve(ctx))
+	require.NoError(t, pass.apply(ctx))
+
+	_, err = dyn.Resource(channelGVR).Namespace("default").Get(ctx, "demo-agent-trigger", metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "a schedule nobody chose must not be created; err=%v", err)
+
+	got, err := dyn.Resource(channelGVR).Namespace("default").Get(ctx, "demo-agent-view", metav1.GetOptions{})
+	require.NoError(t, err)
+	spec, _, err := unstructured.NestedMap(got.Object, "spec")
+	require.NoError(t, err)
+	assert.Equal(t, "browser", spec["kind"])
+	assert.Equal(t, spiceboxv1alpha1.ChannelRoleOutput, spec["role"])
+	assert.Equal(t, fixtureAgentClass, spec["agentClass"])
+	assert.Equal(t, map[string]any{"secretName": ""}, spec["credentialsRef"], "the field is required by the CRD, and names no Secret")
+}
+
 // TestWireChannels_CannotPromptSwallowsNothingElse: "nobody is at this
 // terminal" is a reason to skip a channel this run would otherwise have set
 // up. It is NOT a blanket over verdicts that have nothing to do with
@@ -618,12 +691,13 @@ func TestWireChannels_ASeededKeyTheKindNeverAsksForIsNotRefused(t *testing.T) {
 	// The key nothing in bento's flow asks for — seeded by every plan.
 	plan.Seeded[wizardkeys.KeyExternalBaseURL] = "https://ap.demo.test"
 	plan.SeededFrom[wizardkeys.KeyExternalBaseURL] = "ConfigMap spicebox-webd-external-url"
-	// bento's remaining three questions, so the run needs no terminal. In
+	// bento's remaining four questions, so the run needs no terminal. In
 	// production these are asked; here they stand in for what an operator
 	// would have typed.
 	plan.Seeded[wizardkeys.KeyAuthzSubject] = "service:demo-agent-bot"
 	plan.Seeded["interval"] = "@every 168h"
 	plan.Seeded["mapping"] = `root = "demo"`
+	plan.Seeded["owner"] = "group:demo-leads#member"
 
 	rep, err := wireChannels(ctx, w, []channelplan.ChannelPlan{plan})
 
@@ -822,7 +896,8 @@ func TestWireChannels_RefusesWithoutACluster(t *testing.T) {
 // input channel with no role=output sibling, since the Channel controller
 // resolves an input channel's delivery target at reconcile time and matches
 // role=output alone. A bento-only bundle describes an agent that is woken on a
-// schedule and can answer nowhere.
+// schedule and can answer nowhere. Both are kinds with something to ask, because
+// one the bundle answers in full is created even with nobody at the terminal.
 //
 // Package-local rather than built on the shared oaptest fixture for the same
 // reason capacityBundleDir is: that fixture's manifest carries required
@@ -843,7 +918,7 @@ requires:
       role: input
       name: demo-agent-trigger
       purpose: "Starts one session on a schedule."
-    - kind: fake
+    - kind: slack
       role: output
       name: demo-agent-out
       purpose: "Where this agent's work is delivered."
@@ -983,7 +1058,7 @@ func TestAgentInstall_ScriptedInstallOfAChannelBundleExitsZero(t *testing.T) {
 	assert.Contains(t, out,
 		"oap channel create --kind bento --name demo-agent-trigger --namespace "+kb.Namespace+" --role input")
 	assert.Contains(t, out,
-		"oap channel create --kind fake --name demo-agent-out --namespace "+kb.Namespace+" --role output",
+		"oap channel create --kind slack --name demo-agent-out --namespace "+kb.Namespace+" --role output",
 		"the delivery channel is skipped too, and its role is the half that cannot be guessed")
 	assert.NotContains(t, out, "--answer",
 		"an install must never tell its operator to pass a flag it does not have")

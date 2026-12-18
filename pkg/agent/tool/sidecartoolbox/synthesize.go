@@ -55,7 +55,11 @@ func EndpointPath(rt spiceboxv1alpha1.ResolvedSidecarToolbox) string {
 // The synthesized MCPServer carries metadata.Name=rt.Name so that the
 // MCP synthesizer's prefix-derivation produces the LLM-facing prefix the
 // AgentClass author chose (rt.Name = AgentClassSidecarToolboxRef.Name).
-func Synthesize(rt spiceboxv1alpha1.ResolvedSidecarToolbox, live []probe.Tool, sessionCache *probe.SessionCache) ([]agenttool.Tool, error) {
+//
+// The result is split exactly as an MCPServer's is: AppTools holds the tools
+// only a widget may call, and is empty unless the toolbox sets
+// spec.mcpUiAppTools.enabled.
+func Synthesize(rt spiceboxv1alpha1.ResolvedSidecarToolbox, live []probe.Tool, sessionCache *probe.SessionCache) (mcptool.SynthesizeResult, error) {
 	var url string
 	if rt.RunMode == "separate-pod" {
 		url = fmt.Sprintf("http://%s:%d%s", rt.SidecarPodIP, rt.Port, EndpointPath(rt))
@@ -67,10 +71,6 @@ func Synthesize(rt spiceboxv1alpha1.ResolvedSidecarToolbox, live []probe.Tool, s
 	// IP, never an LLM-supplied URL, so the safehttp SSRF guard must not apply —
 	// inject a plain client for both reach paths.
 	//
-	// synth.Spec.MCPUIAppTools stays unset, so an app-only tool
-	// (Visibility=["app"]) is rejected by default and absent from both result
-	// lists: sidecar toolboxes do not opt into the MCP-UI app-tool split.
-	//
 	// The session cache is threaded in AT synthesis time, not set afterwards:
 	// every tool below is wrapped in *originTool, so a caller holding the
 	// returned tools can no longer reach the underlying *MCPTool.
@@ -78,17 +78,23 @@ func Synthesize(rt spiceboxv1alpha1.ResolvedSidecarToolbox, live []probe.Tool, s
 		mcptool.WithHTTPClient(http.DefaultClient),
 		mcptool.WithSessionCache(sessionCache))
 	if err != nil {
-		return nil, fmt.Errorf("sidecartoolbox %q: %w", rt.Ref, err)
+		return mcptool.SynthesizeResult{}, fmt.Errorf("sidecartoolbox %q: %w", rt.Ref, err)
 	}
-	tools := res.LLMTools
 	// Tag every synthesized tool with the sidecar origin so toolguard's
 	// origin-level circuit breaker treats all tools of one sidecar as
 	// sharing health (replaces the former per-tracker degrade.go logic).
+	return mcptool.SynthesizeResult{
+		LLMTools: withOrigin(res.LLMTools, rt.Ref),
+		AppTools: withOrigin(res.AppTools, rt.Ref),
+	}, nil
+}
+
+func withOrigin(tools []agenttool.Tool, ref string) []agenttool.Tool {
 	wrapped := make([]agenttool.Tool, len(tools))
 	for i, t := range tools {
-		wrapped[i] = &originTool{inner: t, sidecarRef: rt.Ref}
+		wrapped[i] = &originTool{inner: t, sidecarRef: ref}
 	}
-	return wrapped, nil
+	return wrapped
 }
 
 // synthCR builds the MCPServer a sidecar's tools are synthesized through.
@@ -102,9 +108,11 @@ func synthCR(rt spiceboxv1alpha1.ResolvedSidecarToolbox, url string) *spiceboxv1
 	return &spiceboxv1alpha1.MCPServer{
 		ObjectMeta: metav1.ObjectMeta{Name: rt.Name},
 		Spec: spiceboxv1alpha1.MCPServerSpec{
-			Name:   rt.Spec.Name,
-			Server: spiceboxv1alpha1.MCPServerServer{URL: url, Transport: "streamable-http"},
-			Tools:  rt.Spec.Tools,
+			Name:          rt.Spec.Name,
+			Server:        spiceboxv1alpha1.MCPServerServer{URL: url, Transport: "streamable-http"},
+			Tools:         rt.Spec.Tools,
+			MCPUIAppTools: rt.Spec.MCPUIAppTools,
+			MCPUIWidgets:  rt.Spec.MCPUIWidgets,
 		},
 	}
 }
