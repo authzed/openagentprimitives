@@ -829,7 +829,21 @@ func buildInteractionRequestBlocks(p channelevents.InteractionRequestPayload, se
 	if !ok {
 		cat = channelinteractions.Category{Tone: channelinteractions.ToneRoutine}
 	}
-	return buildInteractionBlocks(p, cat, sessRef)
+	blocks := buildInteractionBlocks(p, cat, sessRef)
+	// The page screenshot, as a LINK: this prompt goes privately to the people
+	// it is addressed to, and the link opens only for one of them who could
+	// decide the request. Never an uploaded file and never an image block: an
+	// upload is a copy in Slack's own storage, outside the request's
+	// retention and its check, and an image block makes Slack fetch the URL
+	// itself, which the check correctly refuses. The public note and the
+	// resolved card are built without the request payload, so they cannot
+	// carry it.
+	if link := channelinteractions.PrivateScreenshotLink(p); link != "" {
+		blocks = append(blocks, slackapi.NewContextBlock("interaction_screenshot",
+			slackapi.NewTextBlockObject(slackapi.MarkdownType,
+				"<"+link+"|View the page screenshot> (opens for people who can decide this request)", false, false)))
+	}
+	return blocks
 }
 
 // interactionTierMarker returns the terse mrkdwn prefix that carries a

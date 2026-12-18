@@ -19,6 +19,10 @@ import (
 // decisionURL maps a decision/link_mint action ID to its hosted decision-page
 // URL. Nil renders those actions as plain labels plus a pointer to respond
 // from a connected surface.
+//
+// A request's screenshot link is appended on its own line when the category
+// allows it on this rendering (PrivateScreenshotLink). This floor is used to
+// render a prompt to the people it is addressed to, never a public post.
 func RenderText(p channelevents.InteractionRequestPayload, decisionURL func(actionID string) string) string {
 	var b strings.Builder
 
@@ -57,6 +61,10 @@ func RenderText(p channelevents.InteractionRequestPayload, decisionURL func(acti
 		innerText := inner.String()
 		fence := inertFence(innerText)
 		fmt.Fprintf(&b, "%s\n%s\n%s\n", fence, innerText, fence)
+	}
+
+	if link := PrivateScreenshotLink(p); link != "" {
+		fmt.Fprintf(&b, "\nPage screenshot (people who can decide this request): %s\n", link)
 	}
 
 	if len(p.Actions) > 0 {

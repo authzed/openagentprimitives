@@ -9,6 +9,7 @@ import type {
   ToolSessionDeltaPayload,
   ToolSessionEventPayload,
   InteractionRequestPayload,
+  InteractionScreenshotPayload,
   InterruptAppliedPayload,
   LiveViewOfferPayload,
   MsgAttachment,
@@ -91,9 +92,14 @@ function mergeReplayedInteractions(
     if (line.role !== "interaction" || !line.interactionRequest) return line;
     const current = liveCards.get(line.id);
     liveCards.delete(line.id);
+    const request = current?.interactionRequest ?? line.interactionRequest;
     return {
       ...line,
-      interactionRequest: current?.interactionRequest ?? line.interactionRequest,
+      // The screenshot link is per viewer and may have arrived on either path.
+      interactionRequest: {
+        ...request,
+        screenshotUrl: current?.interactionRequest?.screenshotUrl || line.interactionRequest.screenshotUrl,
+      },
       interactionApplied: outcomes.get(line.interactionRequest.requestRef) ?? current?.interactionApplied ?? line.interactionApplied,
     };
   });
@@ -278,6 +284,9 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
   // current draft synchronously without nesting one setState inside another's
   // updater (which React discourages). setStreaming keeps the two in lockstep.
   const interactionOutcomes = useRef(new Map<string, InteractionAppliedPayload["payload"]>());
+  // Screenshot links this viewer was offered (interaction_screenshot frames),
+  // by requestRef, so a re-published request keeps its link.
+  const interactionScreenshots = useRef(new Map<string, string>());
   const streamingRef = useRef("");
   const setStreaming = useCallback((updater: (cur: string) => string) => {
     const next = updater(streamingRef.current);
@@ -435,6 +444,7 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
     openRef.current = `${ns}/${name}`;
     setLines([]);
     interactionOutcomes.current.clear();
+    interactionScreenshots.current.clear();
     setEndedLive(false);
     resetLiveTurn();
     setPendingInterrupt(null);
@@ -703,7 +713,9 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
           // plan_update above — so a re-published (regenerated/resurfaced)
           // request for the same requestRef refreshes the existing card
           // rather than duplicating it.
-          const inner = (f.payload as InteractionRequestPayload).payload;
+          const received = (f.payload as InteractionRequestPayload).payload;
+          const offered = interactionScreenshots.current.get(received.requestRef);
+          const inner = offered ? { ...received, screenshotUrl: offered } : received;
           const cardId = `interaction:${inner.requestRef}`;
           setLines((prev) => {
             const idx = prev.findIndex((l) => l.role === "interaction" && l.id === cardId);
@@ -714,6 +726,22 @@ export function ChatView({ ns, name, readOnly, onUserSend, onSessionEnded }: Cha
             }
             return [...prev, { id: cardId, role: "interaction", text: "", interactionRequest: inner, interactionApplied: interactionOutcomes.current.get(inner.requestRef) }];
           });
+          break;
+        }
+        case "interaction_screenshot": {
+          // This viewer may see the request's screenshot: the server checked
+          // their standing before sending it to this tab alone.
+          const shot = f.payload as InteractionScreenshotPayload;
+          if (!shot?.requestRef || !shot.url) break;
+          interactionScreenshots.current.set(shot.requestRef, shot.url);
+          const cardId = `interaction:${shot.requestRef}`;
+          setLines((prev) =>
+            prev.map((l) =>
+              l.id === cardId && l.interactionRequest
+                ? { ...l, interactionRequest: { ...l.interactionRequest, screenshotUrl: shot.url } }
+                : l,
+            ),
+          );
           break;
         }
         case "interaction_applied": {

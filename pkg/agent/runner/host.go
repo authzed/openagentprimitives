@@ -92,6 +92,16 @@ type runnerHost struct {
 	// containParams.approvalEvent and never mutated after — fixed for the host's
 	// lifetime, like proxyExec above.
 	approvalEvent func(approvalObservation)
+
+	// captureScreenshot, when non-nil, captures a redacted screenshot of the
+	// live browser page, stores it as the screenshot of the given request, and
+	// returns that request's screenshot link for the payload's ScreenshotURL
+	// (or "" on ANY failure — best-effort, never blocks the approval). Set once
+	// in executeToolContained ONLY when the dispatched tool implements
+	// browser.ScreenshotProvider with a non-nil capturer (D-R3) — so it is nil
+	// for every non-browser tool call, which is the browser-only gate. Never
+	// mutated after being set, like approvalEvent above.
+	captureScreenshot func(ctx context.Context, requestRef string) (link, unavailable string)
 }
 
 // setColdStartPlacement records the SessionStart hook's turn-0 placement

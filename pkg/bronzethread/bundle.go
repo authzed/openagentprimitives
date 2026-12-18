@@ -836,6 +836,17 @@ type Assertions struct {
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
 
+	// ApprovalScreenshotAttached asserts that at least one published
+	// interaction approval prompt carries a screenshot link
+	// (InteractionRequestPayload.ScreenshotURL) naming its own request, and
+	// that the runner stored the redacted page screenshot for exactly that
+	// request — what a browser acting-approval or human-step card offers to
+	// the people who can decide it. False (the default) means "do not check";
+	// a scripted reply says the same words whether or not the screenshot was
+	// taken, so this reads the recorded payload and the stored render, not the
+	// transcript.
+	ApprovalScreenshotAttached bool `json:"approvalScreenshotAttached,omitempty"`
+
 	// ApprovalCardRequestedBy, when set, is what the "Requested by" row of
 	// EVERY published tool_approval card must read: the person whose message
 	// the agent was answering, as the approver sees them. "" claims the cards

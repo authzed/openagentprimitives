@@ -144,7 +144,40 @@ MCP servers, validated against a toolspec.
   that state is deleted with the session. Observation shows a text field's value
   only when the agent typed it as plain text (or chose its option); any other
   value — restored by the page from that state, remembered, or typed by a person
-  — is hidden. Trust model, by design:
+  — is hidden. Phase D offers a **redacted** page screenshot on the browser asks
+  someone decides — the acting-approval (`web_host#act`) plan-gate ask and
+  `request_human_step`'s confirm/code prompts (the CAPTCHA notice, which nobody
+  decides, carries none): credential-filled fields are painted opaque black
+  (`pkg/agent/tool/browser/screenshot_capture.go` resolves each filled field's
+  box via `dom.GetBoxModel` and fails closed on any unresolved box;
+  `pkg/agent/tool/browser/screenshot_redact.go` does the pixel paint-over)
+  before the PNG is stored, and it is never placed in the model's context. The
+  screenshot is private detail: the request carries only a LINK
+  (`InteractionRequestPayload.ScreenshotURL`) naming the session and request —
+  no artifact id, render name or token — to webd's `/interaction-screenshot`
+  (`pkg/web/webui/interactionscreenshot`). Every fetch is checked when it is
+  made, against the request's durable record, with the decision pipe's own
+  standing rule (`pkg/channels/channelinteractions/standing`): only someone who
+  could decide that request sees it, before and after resolution, while the
+  session is retained; every refusal — not signed in, a link preview, a
+  participant who cannot decide, a stranger, a check that could not be answered
+  — is the same uncacheable 404 as a request that never existed. Where the link
+  may appear is the category's call
+  (`channelinteractions.PrivateScreenshotLink`), applied once in the channelsd
+  relay: never on a notice, a broadcast to all participants, a public note, or a
+  card edited to its verdict. Nothing is uploaded into Slack. The web chat,
+  whose frames and history every viewer of a session shares, never sends the
+  link on a shared frame or history card: it checks each viewer with the same
+  rule and sends the link only to the tabs whose viewer could decide. Storage:
+  the image bytes live only in the artifact store, never in a cluster object.
+  The runner hands them to the operator's write-only
+  `/interaction-screenshot/{ns}/{sess}` route (`pkg/memory/httpsrv`), which
+  accepts only that session's own token, picks the key under the session's
+  prefix, and records an ArtifactRender holding a reference
+  (`artifacts.StoreInteractionScreenshot`); the runner holds no store credential
+  and cannot read back what it stored. Without a store the ask goes out with a
+  note that no screenshot is available. The render is owned by the AgentSession,
+  and its finalizer deletes the stored bytes with it. Trust model, by design:
   - a compromised runner can read the bound identities' website logins: its Role
     grants `get` on exactly those credential Secrets, by name, and nothing
     wider;

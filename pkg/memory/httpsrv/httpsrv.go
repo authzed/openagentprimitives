@@ -358,6 +358,9 @@ func NewHandler(mem memory.Memory, reg *tokens.Registry, opts ...HandlerOption) 
 	if h.k8sClient != nil && h.artifactStore != nil {
 		mux.HandleFunc("/artifact/", h.serveArtifact)
 		mux.HandleFunc("/artifact-bundle/", h.serveBundle)
+		// The write-only screenshot route needs both: it stores the bytes and
+		// creates the render that references them.
+		mux.HandleFunc(InteractionScreenshotPath, h.serveInteractionScreenshot)
 	}
 	if h.artifactStore != nil {
 		// /inbound-asset needs only the artifactstore (no ArtifactRender CR

@@ -129,6 +129,11 @@ type Relay struct {
 	// delivLocks serializes each Channel's Deliverable write (see
 	// lockDeliveryChannel); guarded by delivMu.
 	delivLocks map[string]*semaphore.Weighted
+
+	// WebdBaseURL returns webd's external address, live. An interaction
+	// request's screenshot link is kept only when it points there; nil or ""
+	// removes every link (placePrivateDetail).
+	WebdBaseURL func() string
 }
 
 // defaultStreamDeclineTTL is how long a stream-delta decline is remembered when
@@ -523,6 +528,13 @@ func (r *Relay) handle(ctx context.Context, msg *nats.Msg) {
 	}
 	if !env.Kind.Implemented() {
 		logger.Info("outbound relay: drop, reserved kind not yet implemented", "kind", string(env.Kind))
+		return
+	}
+	// Private detail the request's category does not let it show is taken off
+	// here, first, before anything records or delivers it: the parked-prompt
+	// record a re-surface replays verbatim, the expired-in-transit record, the
+	// interaction history and every sender all see the envelope as placed.
+	if env = placePrivateDetail(env, r.WebdBaseURL, logger); env.Kind == "" {
 		return
 	}
 

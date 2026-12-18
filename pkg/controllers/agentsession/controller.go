@@ -51,6 +51,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/auditkey"
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
 	"github.com/authzed/openagentprimitives/pkg/memory/tokens"
+	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 	"github.com/authzed/openagentprimitives/pkg/platform/cloud"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credkind"
 	credkindregistry "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/registry"
@@ -839,6 +840,12 @@ type Reconciler struct {
 	// controller Puts into the same store. Postgres-backed when POSTGRES_URI is
 	// set, else in-memory. Nil disables skill-bundle staging.
 	BundleStore skillbundle.Store
+
+	// ArtifactStore is the operator's artifact store. The finalizer sweeps the
+	// session's stored interaction screenshots from it (best-effort), so bytes
+	// a crash left without a render to delete them do not outlive the session.
+	// Nil skips the sweep, logged.
+	ArtifactStore artifactstore.Store
 
 	// Netpol configures per-session NetworkPolicy stamping. Zero value
 	// disables stamping (test/e2e harness default); the operator wires
@@ -3834,6 +3841,10 @@ func (r *Reconciler) finalize(ctx context.Context, sess *spiceboxv1alpha1.AgentS
 		log.FromContext(ctx).Info("SpiceDBDeleter not configured; skipping SpiceDB relationship cleanup",
 			"session", sess.Namespace+"/"+sess.Name)
 	}
+	// Best-effort and never blocking, like the RBAC reaps above: a render's own
+	// finalizer deletes the screenshot it references, and this catches bytes
+	// stored without a render ever recording them.
+	r.sweepInteractionScreenshots(ctx, sess)
 	// Owner-ref GC handles SA/Role/RoleBinding/Secret/Pod.
 	controllerutil.RemoveFinalizer(sess, spiceboxv1alpha1.FinalizerAgentSession)
 	if err := r.Client.Update(ctx, sess); err != nil {
