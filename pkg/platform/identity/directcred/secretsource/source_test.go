@@ -34,12 +34,12 @@ func TestSecretSourceList(t *testing.T) {
 				{
 					ID:    "a.example.com",
 					Label: "a.example.com",
-					Hosts: []directcred.Host{{Name: "a.example.com", Exact: false}},
+					Hosts: []directcred.Host{{Name: "a.example.com", Exact: true}},
 				},
 				{
 					ID:    "b.example.com",
 					Label: "b.example.com",
-					Hosts: []directcred.Host{{Name: "b.example.com", Exact: false}},
+					Hosts: []directcred.Host{{Name: "b.example.com", Exact: true}},
 				},
 			},
 		},
@@ -124,7 +124,7 @@ func TestSecretSourceList(t *testing.T) {
 			wantRefs: []directcred.Ref{{
 				ID:    "a.b.example.co.uk",
 				Label: "a.b.example.co.uk",
-				Hosts: []directcred.Host{{Name: "a.b.example.co.uk", Exact: false}},
+				Hosts: []directcred.Host{{Name: "a.b.example.co.uk", Exact: true}},
 			}},
 		},
 	}

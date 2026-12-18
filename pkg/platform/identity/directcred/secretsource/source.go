@@ -52,8 +52,10 @@ func (*Source) Verify(_ context.Context, cfg directcred.Config) (directcred.Pin,
 }
 
 // List returns one Ref per host found in cfg.SecretData, sorted by ID
-// (the canonical host). Ref.Hosts always carries exactly one non-exact
-// Host, matching the secret backend's per-host (not per-subdomain) grant.
+// (the canonical host). Ref.Hosts always carries exactly one Exact Host:
+// each Secret key unlocks that literal host and no other, so a login stored
+// under "example.com" neither widens the allowlist to, nor is offered on,
+// "www.example.com" -- store a key per host the login is meant for.
 func (*Source) List(_ context.Context, cfg directcred.Config) ([]directcred.Ref, error) {
 	entries, err := entriesByCanonicalHost(cfg.SecretData)
 	if err != nil {
@@ -65,7 +67,7 @@ func (*Source) List(_ context.Context, cfg directcred.Config) ([]directcred.Ref,
 		refs = append(refs, directcred.Ref{
 			ID:    host,
 			Label: host,
-			Hosts: []directcred.Host{{Name: host, Exact: false}},
+			Hosts: []directcred.Host{{Name: host, Exact: true}},
 		})
 	}
 	sort.Slice(refs, func(i, j int) bool { return refs[i].ID < refs[j].ID })
