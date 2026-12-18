@@ -154,3 +154,32 @@ func TestResolve_AuthzProvenance(t *testing.T) {
 	assert.Equal(t, "namespace", got.Provenance["authz.scopeMaxLlmLatencyMs"])
 	assert.Equal(t, int32(2500), got.Authz.ScopeMaxLLMLatencyMs)
 }
+
+// TestResolve_BrowserActionReviewModel: the operator default for the browser
+// action review model folds namespace over cluster, records its tier, and
+// reaches the status copy the runner reads.
+func TestResolve_BrowserActionReviewModel(t *testing.T) {
+	tier := func(model string) *v1.SettingsSpec {
+		return &v1.SettingsSpec{Defaults: &v1.SettingsDefaults{Authz: &v1.DefaultAuthz{BrowserActionReviewModel: model}}}
+	}
+	cases := []struct {
+		name      string
+		cluster   *v1.SettingsSpec
+		namespace *v1.SettingsSpec
+		want      string
+		wantTier  string
+	}{
+		{name: "no tier sets it: empty, no provenance", want: ""},
+		{name: "cluster sets it: the cluster's", cluster: tier("cluster-model"), want: "cluster-model", wantTier: "cluster"},
+		{name: "namespace sets it too: the namespace's", cluster: tier("cluster-model"), namespace: tier("ns-model"), want: "ns-model", wantTier: "namespace"},
+		{name: "namespace only: the namespace's", namespace: tier("ns-model"), want: "ns-model", wantTier: "namespace"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := Resolve(Inputs{Cluster: tc.cluster, Namespace: tc.namespace})
+			assert.Equal(t, tc.want, got.Authz.BrowserActionReviewModel)
+			assert.Equal(t, tc.wantTier, got.Provenance["authz.browserActionReviewModel"])
+			assert.Equal(t, tc.want, got.ToStatus().Authz.BrowserActionReviewModel)
+		})
+	}
+}

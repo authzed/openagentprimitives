@@ -931,6 +931,16 @@ func resolveAuthz(in Inputs, prov map[string]string) (EffectiveAuthz, []Violatio
 	out.PlanGate = resolvePlanGate(in)
 	out.Metaagent = resolveMetaagent(in)
 
+	// BrowserActionReviewModel: an operator default only (a BrowserToolbox
+	// carries its own override), namespace over cluster.
+	if d := defAuthz(in.Namespace); d != nil && d.BrowserActionReviewModel != "" {
+		out.BrowserActionReviewModel = d.BrowserActionReviewModel
+		prov["authz.browserActionReviewModel"] = "namespace"
+	} else if d := defAuthz(in.Cluster); d != nil && d.BrowserActionReviewModel != "" {
+		out.BrowserActionReviewModel = d.BrowserActionReviewModel
+		prov["authz.browserActionReviewModel"] = "cluster"
+	}
+
 	windows := []struct {
 		name string
 		w    authzWindow

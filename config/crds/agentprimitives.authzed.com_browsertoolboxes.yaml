@@ -244,7 +244,11 @@ spec:
                   model:
                     description: |-
                       Model is the model id that reviews actions, from the session's own model
-                      provider. Unset means that provider's fast model.
+                      provider. Unset means the operator's default
+                      (settings defaults.authz.browserActionReviewModel), else that provider's
+                      fast model. When none of the three resolves, every action the
+                      deterministic review does not clear is put to a person, and the
+                      toolbox's ReviewModelResolved condition says so.
                     minLength: 1
                     type: string
                 type: object
@@ -300,7 +304,10 @@ spec:
               validity is purely a function of its spec.
             properties:
               conditions:
-                description: Conditions carries this BrowserToolbox's Valid condition.
+                description: |-
+                  Conditions carries this BrowserToolbox's Valid condition, and the
+                  diagnostic ReviewModelResolved condition: whether every AgentClass that
+                  uses the toolbox resolves a model to review its browser actions.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

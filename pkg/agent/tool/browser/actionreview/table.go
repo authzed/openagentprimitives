@@ -18,17 +18,22 @@ import (
 type Table struct {
 	provider     llm.Provider
 	providerName string
+	// defaultModel is the operator's default review model
+	// (EffectiveAuthz.BrowserActionReviewModel); "" for none.
+	defaultModel string
 
 	mu      sync.RWMutex
 	targets map[string]Target
 }
 
 // NewTable returns a Table whose judges ask provider, the session's own model
-// provider (providerName is its registry name, for the default model). A nil
-// provider means no model is available: every action the deterministic judge
-// does not clear is put to a person.
-func NewTable(provider llm.Provider, providerName string) *Table {
-	return &Table{provider: provider, providerName: providerName, targets: map[string]Target{}}
+// provider (providerName is its registry name, for its fast model).
+// defaultModel is the operator's default review model from the session's
+// effective settings, used when a toolbox names none. A nil provider means no
+// model is available: every action the deterministic judge does not clear is
+// put to a person.
+func NewTable(provider llm.Provider, providerName, defaultModel string) *Table {
+	return &Table{provider: provider, providerName: providerName, defaultModel: defaultModel, targets: map[string]Target{}}
 }
 
 // Add registers a toolbox's tools. Every reviewable one is made to require
@@ -59,22 +64,20 @@ func (t *Table) Lookup(name string) (Target, bool) {
 func (t *Table) Hook() *Hook { return &Hook{Lookup: t.Lookup} }
 
 // judgeFor resolves the reviewing model: the toolbox's own setting, else the
-// provider's fast model. No provider or no model means no judge (a nil
-// interface, so the hook asks a person).
+// operator's default, else the provider's fast model (models.Resolve, the same
+// resolution the BrowserToolbox controller reports on). No provider or no model
+// means no judge (a nil interface, so the hook asks a person).
 func (t *Table) judgeFor(review *spiceboxv1alpha1.BrowserActionReview) Judge {
 	if t.provider == nil {
 		return nil
 	}
-	model := ""
+	own := ""
 	if review != nil {
-		model = review.Model
+		own = review.Model
 	}
-	if model == "" {
-		m, ok := models.DefaultModel(t.providerName, models.TierFast)
-		if !ok {
-			return nil
-		}
-		model = m
+	model, ok := models.Resolve(own, t.defaultModel, t.providerName, models.TierFast)
+	if !ok {
+		return nil
 	}
 	return judge.LLM{Provider: t.provider, Model: model}
 }

@@ -229,6 +229,19 @@ type Tier string
 // question asked often, such as whether a browser action needs approval.
 const TierFast Tier = "fast"
 
+// Resolve picks the model a task runs on: its own setting, else an operator's
+// default, else provider's model for tier (DefaultModel). ok is false when
+// none of the three names one.
+func Resolve(own, operatorDefault, provider string, tier Tier) (string, bool) {
+	if own != "" {
+		return own, true
+	}
+	if operatorDefault != "" {
+		return operatorDefault, true
+	}
+	return DefaultModel(provider, tier)
+}
+
 // DefaultModel returns provider's model for tier. ok is false for a provider
 // with no built-in table or no model of that tier; the caller decides what
 // that means, and a gate fails closed.

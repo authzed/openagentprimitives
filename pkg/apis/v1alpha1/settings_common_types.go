@@ -400,6 +400,17 @@ type DefaultAuthz struct {
 	// need a SettingsLimits floor, which does not exist for this yet.
 	// +optional
 	Metaagent *MetaagentConfig `json:"metaagent,omitempty"`
+
+	// BrowserActionReviewModel is the model id that reviews browser actions
+	// when a BrowserToolbox names none (spec.actionReview.model), asked of the
+	// session's own model provider. A toolbox's own setting overrides it, and
+	// with neither the provider's fast model is used. Set it where the
+	// provider has no fast model (OpenRouter): with no review model at all,
+	// every browser action the deterministic review does not clear is put to
+	// a person. The namespace tier overrides the cluster tier.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	BrowserActionReviewModel string `json:"browserActionReviewModel,omitempty"`
 }
 
 // SettingsStatus is the shared status for both settings CRDs.

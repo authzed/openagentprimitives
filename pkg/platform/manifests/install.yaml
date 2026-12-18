@@ -2767,6 +2767,12 @@ spec:
                           ApprovalTimeout is how long a decision may wait for a human before the
                           gate's timeout policy fires.
                         type: string
+                      browserActionReviewModel:
+                        description: |-
+                          BrowserActionReviewModel is the resolved operator default for the model
+                          that reviews browser actions (DefaultAuthz.BrowserActionReviewModel,
+                          namespace over cluster). "" when no tier sets one.
+                        type: string
                       informationLeakageApprovalTTL:
                         description: |-
                           InformationLeakageApprovalTTL is how long an approved share may be reused
@@ -6008,6 +6014,12 @@ spec:
                           ApprovalTimeout is how long a decision may wait for a human before the
                           gate's timeout policy fires.
                         type: string
+                      browserActionReviewModel:
+                        description: |-
+                          BrowserActionReviewModel is the resolved operator default for the model
+                          that reviews browser actions (DefaultAuthz.BrowserActionReviewModel,
+                          namespace over cluster). "" when no tier sets one.
+                        type: string
                       informationLeakageApprovalTTL:
                         description: |-
                           InformationLeakageApprovalTTL is how long an approved share may be reused
@@ -8495,7 +8507,11 @@ spec:
                             model:
                               description: |-
                                 Model is the model id that reviews actions, from the session's own model
-                                provider. Unset means that provider's fast model.
+                                provider. Unset means the operator's default
+                                (settings defaults.authz.browserActionReviewModel), else that provider's
+                                fast model. When none of the three resolves, every action the
+                                deterministic review does not clear is put to a person, and the
+                                toolbox's ReviewModelResolved condition says so.
                               minLength: 1
                               type: string
                           type: object
@@ -10548,6 +10564,17 @@ spec:
                     properties:
                       approvalTimeout:
                         description: ApprovalTimeout defaults AuthzBlock.ApprovalTimeout.
+                        type: string
+                      browserActionReviewModel:
+                        description: |-
+                          BrowserActionReviewModel is the model id that reviews browser actions
+                          when a BrowserToolbox names none (spec.actionReview.model), asked of the
+                          session's own model provider. A toolbox's own setting overrides it, and
+                          with neither the provider's fast model is used. Set it where the
+                          provider has no fast model (OpenRouter): with no review model at all,
+                          every browser action the deterministic review does not clear is put to
+                          a person. The namespace tier overrides the cluster tier.
+                        minLength: 1
                         type: string
                       informationLeakageApprovalTTL:
                         description: InformationLeakageApprovalTTL defaults InformationLeakagePolicy.ApprovalTTL.
@@ -12679,7 +12706,11 @@ spec:
                   model:
                     description: |-
                       Model is the model id that reviews actions, from the session's own model
-                      provider. Unset means that provider's fast model.
+                      provider. Unset means the operator's default
+                      (settings defaults.authz.browserActionReviewModel), else that provider's
+                      fast model. When none of the three resolves, every action the
+                      deterministic review does not clear is put to a person, and the
+                      toolbox's ReviewModelResolved condition says so.
                     minLength: 1
                     type: string
                 type: object
@@ -12735,7 +12766,10 @@ spec:
               validity is purely a function of its spec.
             properties:
               conditions:
-                description: Conditions carries this BrowserToolbox's Valid condition.
+                description: |-
+                  Conditions carries this BrowserToolbox's Valid condition, and the
+                  diagnostic ReviewModelResolved condition: whether every AgentClass that
+                  uses the toolbox resolves a model to review its browser actions.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -13526,6 +13560,17 @@ spec:
                     properties:
                       approvalTimeout:
                         description: ApprovalTimeout defaults AuthzBlock.ApprovalTimeout.
+                        type: string
+                      browserActionReviewModel:
+                        description: |-
+                          BrowserActionReviewModel is the model id that reviews browser actions
+                          when a BrowserToolbox names none (spec.actionReview.model), asked of the
+                          session's own model provider. A toolbox's own setting overrides it, and
+                          with neither the provider's fast model is used. Set it where the
+                          provider has no fast model (OpenRouter): with no review model at all,
+                          every browser action the deterministic review does not clear is put to
+                          a person. The namespace tier overrides the cluster tier.
+                        minLength: 1
                         type: string
                       informationLeakageApprovalTTL:
                         description: InformationLeakageApprovalTTL defaults InformationLeakagePolicy.ApprovalTTL.

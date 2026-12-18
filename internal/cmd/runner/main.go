@@ -1552,7 +1552,8 @@ func run(cfg *config) error {
 	// its actions (pkg/agent/tool/browser/actionreview), through the session's
 	// own provider. Tools from a pod recreated mid-session are added the same
 	// way, so none can act unreviewed.
-	browserReview := actionreview.NewTable(provider, sess.Status.EffectiveSettings.Model.Provider)
+	browserReview := actionreview.NewTable(provider, sess.Status.EffectiveSettings.Model.Provider,
+		sess.Status.EffectiveSettings.Authz.BrowserActionReviewModel)
 	var browserReviewHook *actionreview.Hook
 	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
 		browserReviewHook = browserReview.Hook()
@@ -1593,8 +1594,16 @@ func run(cfg *config) error {
 			return nil, serr
 		}
 		browserReview.Add(rt.Spec.ActionReview, built)
-		slog.Info("browser actions are reviewed before they run",
-			"browser", rt.Name, "reviewModel", browserReview.ModelFor(rt.Spec.ActionReview))
+		if m := browserReview.ModelFor(rt.Spec.ActionReview); m != "" {
+			slog.Info("browser actions are reviewed before they run",
+				"session", ns+"/"+sess.Name, "browser", rt.Name, "reviewModel", m)
+		} else {
+			// Not silent: with no review model, every browser action the
+			// deterministic review does not clear is put to a person. The
+			// BrowserToolbox's ReviewModelResolved condition says the same.
+			slog.Info("browser actions have no review model; every action the deterministic review does not clear will ask a person (set the toolbox's actionReview.model or the settings default browserActionReviewModel)",
+				"session", ns+"/"+sess.Name, "browser", rt.Name, "provider", sess.Status.EffectiveSettings.Model.Provider)
+		}
 		// Publish this toolbox's state capturer for the SIGTERM handler (one per
 		// toolbox; every tool of a toolbox shares one Session, so the first built
 		// tool is enough). Keyed by toolbox so a pod recreated mid-session

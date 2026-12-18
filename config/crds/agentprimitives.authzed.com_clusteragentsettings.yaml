@@ -101,6 +101,17 @@ spec:
                       approvalTimeout:
                         description: ApprovalTimeout defaults AuthzBlock.ApprovalTimeout.
                         type: string
+                      browserActionReviewModel:
+                        description: |-
+                          BrowserActionReviewModel is the model id that reviews browser actions
+                          when a BrowserToolbox names none (spec.actionReview.model), asked of the
+                          session's own model provider. A toolbox's own setting overrides it, and
+                          with neither the provider's fast model is used. Set it where the
+                          provider has no fast model (OpenRouter): with no review model at all,
+                          every browser action the deterministic review does not clear is put to
+                          a person. The namespace tier overrides the cluster tier.
+                        minLength: 1
+                        type: string
                       informationLeakageApprovalTTL:
                         description: InformationLeakageApprovalTTL defaults InformationLeakagePolicy.ApprovalTTL.
                         type: string

@@ -124,6 +124,12 @@ type EffectiveAuthz struct {
 	// reader has to interpret.
 	// +optional
 	Metaagent *MetaagentConfig `json:"metaagent,omitempty"`
+
+	// BrowserActionReviewModel is the resolved operator default for the model
+	// that reviews browser actions (DefaultAuthz.BrowserActionReviewModel,
+	// namespace over cluster). "" when no tier sets one.
+	// +optional
+	BrowserActionReviewModel string `json:"browserActionReviewModel,omitempty"`
 }
 
 // planGateModeDisabled is the one mode in PlanGateConfig.Mode's enum that turns

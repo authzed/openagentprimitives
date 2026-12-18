@@ -21,6 +21,7 @@ func (e EffectiveSettings) ToStatus() v1.EffectiveSettings {
 			ScopeMaxLLMLatencyMs:          e.Authz.ScopeMaxLLMLatencyMs,
 			PlanGate:                      e.Authz.PlanGate,
 			Metaagent:                     e.Authz.Metaagent,
+			BrowserActionReviewModel:      e.Authz.BrowserActionReviewModel,
 		},
 		AllowedToolkits:           e.AllowedToolkits,
 		AllowedMCP:                e.AllowedMCP,

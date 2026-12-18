@@ -1266,7 +1266,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	browserLoopFn := func() *runner.Loop { return loop }
 	// The browser action review, as production wires it (internal/cmd/runner):
 	// one table of reviewed tools, added to by the boot pass and the refresher.
-	browserReview := actionreview.NewTable(f.BrowserReviewProvider, "anthropic")
+	browserReview := actionreview.NewTable(f.BrowserReviewProvider, "anthropic", "")
 	var browserReviewHook *actionreview.Hook
 	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
 		browserReviewHook = browserReview.Hook()
