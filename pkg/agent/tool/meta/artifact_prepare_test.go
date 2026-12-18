@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -256,13 +257,61 @@ func TestArtifactPrepare_PerKindPayloadCap(t *testing.T) {
 	assert.Contains(t, res.Content, "PayloadTooLarge")
 }
 
-// TestArtifactPrepare_InlineSourceNeverSetsPayloadRef guards against
-// PayloadRef regaining a runner-writable path: artifact_prepare must always
-// build the CR with inline Payload bytes, leaving PayloadRef (operator-only,
-// in v1 always empty) untouched. A model-supplied store_ref source was
-// removed rather than kept, since there is no session-ownership check on a
-// model-supplied ref.
-func TestArtifactPrepare_InlineSourceNeverSetsPayloadRef(t *testing.T) {
+// issuingUploader is a renderinput.Uploader standing in for the operator.
+type issuingUploader struct{ issued []string }
+
+func (u *issuingUploader) UploadRenderInput(_ context.Context, ns, sess, render string, _ []byte) (string, error) {
+	ref := "mem://_render-input/" + ns + "/" + sess + "/" + render
+	u.issued = append(u.issued, ref)
+	return ref, nil
+}
+
+// The operator reads and deletes spec.payloadRef with its own store, so the
+// model must have no way to choose one. A payload that looks like a ref is
+// content; the only ref that can reach the CR is the one the operator issued
+// for this render, and only when the content is too large to inline.
+func TestArtifactPrepare_PayloadRefIsOnlyEverOperatorIssued(t *testing.T) {
+	cases := []struct {
+		name       string
+		payload    string
+		wantUpload bool
+	}{
+		{name: "small payload that is itself a store ref: inlined as content", payload: "mem://ns1/victim/secret"},
+		{name: "large payload that starts with a store ref: uploaded, CR names the issued ref", payload: "mem://ns1/victim/secret" + strings.Repeat(" ", renderinput.InlineMax), wantUpload: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(newPrepareArtifactScheme(t)).
+				WithInterceptorFuncs(readyOnCreate("uid-ref")).Build()
+			up := &issuingUploader{}
+			tl := meta.NewArtifactPrepare(meta.ArtifactPrepareConfig{
+				Client: c, Artifacts: newPrepareSvc(), AvailableKinds: []string{"html"},
+				MaxInputBytes: 1 << 20, PollInterval: time.Millisecond, RenderInputs: up,
+			})
+			args, err := json.Marshal(map[string]any{"kind": "html", "payload": tc.payload})
+			require.NoError(t, err)
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			res, err := tl.Execute(ctx, args, &tool.SessionContext{Namespace: "default", Name: "sess1"})
+			require.NoError(t, err)
+			require.False(t, res.IsError, "want success, got: %s", res.Content)
+
+			var list spiceboxv1alpha1.ArtifactRenderList
+			require.NoError(t, c.List(ctx, &list))
+			require.Len(t, list.Items, 1)
+			spec := list.Items[0].Spec
+			if !tc.wantUpload {
+				assert.Empty(t, spec.PayloadRef)
+				assert.Equal(t, tc.payload, string(spec.Payload))
+				assert.Empty(t, up.issued)
+				return
+			}
+			assert.Equal(t, []string{spec.PayloadRef}, up.issued)
+			assert.Empty(t, spec.Payload)
+		})
+	}
+}
+
+func TestArtifactPrepare_InlineSourceStaysInline(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(newPrepareArtifactScheme(t)).
 		WithInterceptorFuncs(readyOnCreate("uid-source")).Build()
 	svc := newPrepareSvc()
@@ -280,7 +329,7 @@ func TestArtifactPrepare_InlineSourceNeverSetsPayloadRef(t *testing.T) {
 	require.NoError(t, c.List(memory.WithSystemApproval(context.Background(), "test"), &list), "list ArtifactRenders")
 	require.Len(t, list.Items, 1, "exactly one ArtifactRender must have been created")
 	cr := list.Items[0]
-	assert.Empty(t, cr.Spec.PayloadRef, "PayloadRef must stay empty; artifact_prepare has no store_ref source")
+	assert.Empty(t, cr.Spec.PayloadRef, "a small payload must not be uploaded")
 	assert.Equal(t, "<h1>hi</h1>", string(cr.Spec.Payload), "inline Payload")
 }
 
@@ -369,7 +418,7 @@ func TestArtifactPrepare_ContainerFileDownloadErrorIsError(t *testing.T) {
 	assert.Contains(t, res.Content, "boom")
 }
 
-func TestArtifactPrepare_ContainerFileExceedsInlineCapIsError(t *testing.T) {
+func TestArtifactPrepare_ContainerFileExceedsCapIsError(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(newPrepareArtifactScheme(t)).Build()
 	downloader := &fakeFileDownloader{data: []byte(strings.Repeat("x", 11))}
 	tl := meta.NewArtifactPrepare(meta.ArtifactPrepareConfig{
@@ -379,9 +428,8 @@ func TestArtifactPrepare_ContainerFileExceedsInlineCapIsError(t *testing.T) {
 	require.NoError(t, err, "marshal args")
 	res, err := tl.Execute(memory.WithSystemApproval(context.Background(), "test"), args, &tool.SessionContext{Namespace: "default", Name: "sess1"})
 	require.NoError(t, err, "Execute must not return a Go error")
-	assert.True(t, res.IsError, "downloaded bytes over the inline cap must produce IsError")
-	assert.Contains(t, res.Content, "10", "error must mention the byte limit")
-	assert.Contains(t, res.Content, "not yet implemented", "error must point to the deferred large-file follow-up")
+	assert.True(t, res.IsError, "downloaded bytes over the kind's cap must produce IsError")
+	assert.Contains(t, res.Content, `exceeds the 10-byte limit for kind "html"`)
 }
 
 // newOwnedToolCall builds a ToolCall CR owned by the given AgentSession

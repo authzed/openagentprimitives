@@ -1,6 +1,7 @@
 package apcmd
 
 import (
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -50,4 +51,20 @@ func AgentClassIsValid(ac *spiceboxv1alpha1.AgentClass) bool {
 		}
 	}
 	return false
+}
+
+// SessionFailureDetail extracts the operator-facing failure reason and
+// message from a Failed AgentSession. It prefers the Failed condition's
+// Reason+Message (which carries the human-readable "what" — e.g.
+// "runner restarted 5 times") and falls back to Status.FailureReason
+// when no condition is present.
+func SessionFailureDetail(s *spiceboxv1alpha1.AgentSession) (reason, message string) {
+	reason = s.Status.FailureReason
+	if c := meta.FindStatusCondition(s.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionFailed); c != nil {
+		if c.Reason != "" {
+			reason = c.Reason
+		}
+		message = c.Message
+	}
+	return reason, message
 }

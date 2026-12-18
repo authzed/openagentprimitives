@@ -18,10 +18,11 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/adoptguard"
-	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/bento"  // register bento kind: role=input, no starting user
-	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"   // register fake kind for ValidateSpec/RequiredSecretKeys
-	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github" // register github kind: role=input, UserAttributable=false
-	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack"  // register slack kind for ValidateSpec/RequiredSecretKeys
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/bento"   // register bento kind: role=input, no starting user
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/browser" // register browser kind: the session view as a role=output Channel
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"    // register fake kind for ValidateSpec/RequiredSecretKeys
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"  // register github kind: role=input, UserAttributable=false
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack"   // register slack kind for ValidateSpec/RequiredSecretKeys
 	"github.com/authzed/openagentprimitives/pkg/controllers/channel"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testfixtures"
 )

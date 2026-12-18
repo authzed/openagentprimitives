@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -83,6 +84,11 @@ const (
 // SidecarPodName's plain concatenation: the pod NAME is left whole (a pod may
 // be named with up to 253 bytes) and BuildBrowserPod gives a long-named pod a
 // hostname that fits a DNS label through podspec.ApplyHostname.
+//
+// The concatenation is ambiguous across sessions ("a" + ref "b-browser-c" and
+// "a-browser-b" + ref "c" collide), so every object under these names is
+// checked for this session's controller reference before it is adopted; see
+// checkBrowserObjectOwner.
 func BrowserPodName(sess *spiceboxv1alpha1.AgentSession, ref string) string {
 	return sess.Name + "-browser-" + ref
 }
@@ -664,6 +670,63 @@ func BuildBrowserPod(sess *spiceboxv1alpha1.AgentSession, rt spiceboxv1alpha1.Re
 	return pod, nil
 }
 
+// errBrowserObjectOwnedElsewhere marks a per-session browser object (gate token
+// Secret, policy ConfigMap, NetworkPolicy, pod) that already exists under this
+// session's deterministic name but belongs to a different, live session. The
+// names are plain concatenations ("<session>-browser-<ref>"), so two sessions
+// in one namespace can be crafted to collide; adopting the other session's
+// object would hand this session's runner its token and its Chrome. It is
+// terminal: the collision does not go away by retrying.
+var errBrowserObjectOwnedElsewhere = stderrors.New("belongs to another session")
+
+// errBrowserObjectAwaitingGC marks a per-session browser object still owned by
+// a deleted session of the same name (a session recreated before garbage
+// collection reaped the old one's dependents). It clears on its own, so the
+// reconcile retries instead of failing the session.
+var errBrowserObjectAwaitingGC = stderrors.New("awaiting garbage collection")
+
+// checkBrowserObjectOwner refuses to adopt obj unless sess is its controller.
+// An object controlled by a deleted session of the same name is reported as
+// errBrowserObjectAwaitingGC; anything else (another live session, an
+// unowned or differently-owned object) as errBrowserObjectOwnedElsewhere.
+func (r *Reconciler) checkBrowserObjectOwner(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, obj metav1.Object, kind string) error {
+	if controllerOwnedBySession(obj, sess) {
+		return nil
+	}
+	owner := metav1.GetControllerOf(obj)
+	if owner != nil && owner.Kind == "AgentSession" {
+		var prev spiceboxv1alpha1.AgentSession
+		err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: owner.Name}, &prev)
+		switch {
+		case errors.IsNotFound(err) || (err == nil && prev.UID != owner.UID):
+			return fmt.Errorf("%s %q is still owned by deleted session %q (uid %s): %w",
+				kind, obj.GetName(), owner.Name, owner.UID, errBrowserObjectAwaitingGC)
+		case err != nil:
+			return fmt.Errorf("get owning session %q of %s %q: %w", owner.Name, kind, obj.GetName(), err)
+		}
+		return fmt.Errorf("%s %q %w %q, not %q", kind, obj.GetName(), errBrowserObjectOwnedElsewhere, owner.Name, sess.Name)
+	}
+	return fmt.Errorf("%s %q is not controlled by session %q and %w", kind, obj.GetName(), sess.Name, errBrowserObjectOwnedElsewhere)
+}
+
+// browserReconcileFailed decides what a failed browser step does to the
+// session. A name collision with another live session is terminal. A
+// leftover awaiting garbage collection, or any error once a runner has
+// started, is returned so controller-runtime retries with backoff: an
+// apiserver blip must not end a session that is already serving. Before the
+// runner exists nothing else can relay the failure, so it fails the session
+// with the cause, as it always has.
+func (r *Reconciler) browserReconcileFailed(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, ref, step string, err error) (ctrl.Result, error) {
+	msg := fmt.Sprintf("browser %q: %s: %v", ref, step, err)
+	if !stderrors.Is(err, errBrowserObjectOwnedElsewhere) &&
+		(stderrors.Is(err, errBrowserObjectAwaitingGC) || podAlreadyStarted(sess)) {
+		log.FromContext(ctx).Info("browser reconcile step failed; retrying",
+			"session", sess.Namespace+"/"+sess.Name, "browser", ref, "step", step, "err", err.Error())
+		return ctrl.Result{}, fmt.Errorf("browser %q: %s: %w", ref, step, err)
+	}
+	return r.markBootFailed(ctx, sess, spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed, msg)
+}
+
 // browserPodState is what one reconcile pass observed about a per-session
 // browser pod. Mirrors sidecarPodState, minus the token-rotation Replacing case:
 // the gate token is read-before-mint (mintBrowserToken), so it never rotates and
@@ -689,7 +752,10 @@ func (r *Reconciler) mintBrowserToken(ctx context.Context, sess *spiceboxv1alpha
 	sec, err := r.getSecret(ctx, key)
 	switch {
 	case err == nil:
-		// Existing token — reuse it unchanged.
+		// Existing token — reuse it unchanged, but only if it is this session's.
+		if oerr := r.checkBrowserObjectOwner(ctx, sess, sec, "browser gate-token Secret"); oerr != nil {
+			return oerr
+		}
 	case errors.IsNotFound(err):
 		tok, genErr := generateToken()
 		if genErr != nil {
@@ -720,6 +786,9 @@ func (r *Reconciler) mintBrowserToken(ctx context.Context, sess *spiceboxv1alpha
 			if getErr != nil {
 				return fmt.Errorf("get browser gate-token Secret %q after create race: %w", name, getErr)
 			}
+			if oerr := r.checkBrowserObjectOwner(ctx, sess, reread, "browser gate-token Secret"); oerr != nil {
+				return oerr
+			}
 			sec = reread
 		}
 	default:
@@ -738,6 +807,15 @@ func (r *Reconciler) ensureBrowserNetworkPolicy(ctx context.Context, sess *spice
 	np := BuildBrowserNetworkPolicy(sess, rt, r.Netpol)
 	if np == nil {
 		return nil
+	}
+	var existing networkingv1.NetworkPolicy
+	switch err := r.Client.Get(ctx, client.ObjectKeyFromObject(np), &existing); {
+	case err == nil:
+		if oerr := r.checkBrowserObjectOwner(ctx, sess, &existing, "browser NetworkPolicy"); oerr != nil {
+			return oerr
+		}
+	case !errors.IsNotFound(err):
+		return fmt.Errorf("get browser NetworkPolicy %q: %w", np.Name, err)
 	}
 	if err := r.Client.Patch(ctx, np,
 		client.Apply, client.ForceOwnership, client.FieldOwner(netpolFieldOwner),
@@ -778,6 +856,9 @@ func (r *Reconciler) ensureBrowserPolicyConfigMap(ctx context.Context, sess *spi
 		if getErr != nil {
 			return fmt.Errorf("get browser policy ConfigMap %q: %w", name, getErr)
 		}
+		if oerr := r.checkBrowserObjectOwner(ctx, sess, existing, "browser policy ConfigMap"); oerr != nil {
+			return oerr
+		}
 		// Write-if-different: an unchanged document is left exactly as is.
 		if existing.Data[browserPolicyConfigMapKey] == string(raw) {
 			return nil
@@ -812,6 +893,9 @@ func (r *Reconciler) reconcileBrowserPod(ctx context.Context, sess *spiceboxv1al
 			return browserPodState{}, nil
 		}
 		return browserPodState{}, fmt.Errorf("get browser pod %q: %w", desired.Name, err)
+	}
+	if oerr := r.checkBrowserObjectOwner(ctx, sess, &live, "browser pod"); oerr != nil {
+		return browserPodState{}, oerr
 	}
 	if podReady(&live) && live.Status.PodIP != "" {
 		return browserPodState{PodIP: live.Status.PodIP}, nil

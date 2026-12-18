@@ -128,7 +128,6 @@ import (
 	goalweb "github.com/authzed/openagentprimitives/pkg/web/goals"
 	"github.com/authzed/openagentprimitives/pkg/web/secretoutsrv"
 	eventweb "github.com/authzed/openagentprimitives/pkg/web/sessionevents"
-	"github.com/authzed/openagentprimitives/pkg/web/uigrant"
 	"github.com/authzed/openagentprimitives/pkg/web/uiview"
 	"github.com/authzed/openagentprimitives/toolkits"
 )
@@ -185,6 +184,9 @@ type InProcessRunnerFactory struct {
 	// pointer at the call site; never assign a typed-nil pointer here
 	// (see AGENTS.md "Nil interfaces").
 	LLM llm.Provider
+
+	// RecordDeliveredReplies is Options.RecordDeliveredReplies.
+	RecordDeliveredReplies bool
 
 	// K8s is optional. When set, the runner's StatusPatcher patches
 	// AgentSession.status against this client (envtest scenarios see the
@@ -292,6 +294,16 @@ type InProcessRunnerFactory struct {
 	// gateURL from status (http://<BrowserPodIP>:<GatePort>) + the token read
 	// from the per-session Secret agentsession.BrowserTokenSecretName names.
 	BrowserConnect func(rt spiceboxv1alpha1.ResolvedBrowserToolbox) (gateURL, token string)
+
+	// stampedBrowsers holds the browser toolboxes Harness.MarkBrowserReady
+	// declared ready, per session. A bundle's class deliberately does not
+	// reference its BrowserToolbox (envtest has no kubelet to make a browser
+	// pod Ready), and the AgentSession reconciler clears
+	// status.resolvedBrowserToolboxes for a class with no browser refs, so a
+	// status stamp alone would be wiped by the next reconcile. The browser
+	// refresher reads these alongside status.
+	stampedMu       sync.Mutex
+	stampedBrowsers map[types.NamespacedName][]spiceboxv1alpha1.ResolvedBrowserToolbox
 
 	// ExtraTools, when non-empty, are appended to every spawned runner.Loop's
 	// tool set. Test seam for scenarios that need a tool the CRD-driven
@@ -1011,6 +1023,9 @@ func (f *InProcessRunnerFactory) ensurePrefsServer() bool {
 		if f.OpSigned != nil {
 			opts = append(opts, httpsrv.WithPreferenceAudit(f.OpSigned))
 		}
+		if f.ArtifactStore != nil {
+			opts = append(opts, httpsrv.WithArtifact(f.K8s, f.ArtifactStore))
+		}
 		mux := http.NewServeMux()
 		mux.Handle("/", httpsrv.NewHandler(f.MemStore, f.prefsTokens, opts...))
 		if f.GoalServer != nil {
@@ -1156,7 +1171,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// (MCPStub in tests) over HTTP, then mcpdispatch.Synthesize builds dispatch
 	// closures the runner invokes via Tool.Execute. Failures surface as a
 	// runner-startup error rather than a runner silently missing the MCP tools.
-	mcpTools, mcpAppTools, mcpAppOrigins, err := f.buildMCPTools(sess, class, labelStore, status, authFailureByOrigin)
+	// appSources collects both kinds of origin, as internal/cmd/runner/main.go does.
+	var appSources runner.AppToolSources
+	mcpTools, err := f.buildMCPTools(sess, class, labelStore, status, authFailureByOrigin, &appSources)
 	if err != nil {
 		return nil, err
 	}
@@ -1182,7 +1199,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// the reconciler computes it and passes it on the same call, so it's the
 	// authoritative source (vs. re-reading sess.Status, which may lag the
 	// informer cache).
-	sidecarTools, err := f.buildSidecarTools(resolvedSidecars, sessionCache, authFailureByOrigin)
+	sidecarTools, err := f.buildSidecarTools(resolvedSidecars, sessionCache, authFailureByOrigin, &appSources)
 	if err != nil {
 		return nil, err
 	}
@@ -1437,8 +1454,17 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		}
 	}
 
+	// Filled in once memSigned exists, below; the closure reads the variable at
+	// call time.
+	var appendSystemNote, recordDelivered func(context.Context, map[string]any) error
+	if f.RecordDeliveredReplies {
+		recordDelivered = func(ctx context.Context, content map[string]any) error {
+			return appendSystemNote(ctx, content)
+		}
+	}
 	env := capability.RunnerEnv{
-		NATSPublish: publish,
+		NATSPublish:      publish,
+		AppendSystemNote: recordDelivered,
 		// EnvelopeSigner signs every envelope a meta tool publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field. Set here (not backfilled after Assemble) because
@@ -1753,6 +1779,12 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 			artifacts.WithRenderNameMinter(f.NewRenderName),
 			artifacts.WithRevisionIDMinter(f.NewRevisionID))
 		env.ArtifactReader = files.StoreReader{Store: f.ArtifactStore}
+		// The REAL upload route, over the same store the render controller
+		// reads, as internal/cmd/runner reaches it. Assigned only when non-nil:
+		// the field is an interface.
+		if cl := f.preferencesClientFor(sess); cl != nil {
+			env.RenderInputs = cl
+		}
 	}
 
 	// Assemble the complete tool list through the capability registry — the SAME
@@ -1844,6 +1876,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		runner.WithPlanningNotes(runner.PlanningNotesOf(class)),
 		runner.WithUserProfileActive(profileActive),
 		runner.WithSelfMention(runner.SelfMentionOf(chregistry.Get, bindingOrNil)),
+		runner.WithDocsURL(runner.DocsURLOf(slog.Default(), class)),
 	}
 	if runner.PlanGateRequirePlan(sess.Status.EffectiveSettings) {
 		composeOpts = append(composeOpts, runner.WithRequirePlan())
@@ -1881,6 +1914,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	// through memSigned; non-append-only Puts pass through unchanged.
 	signer := provenance.NewSigner(pk, provenance.SessionPublisher(sess.Namespace, sess.Name))
 	memSigned := provenance.NewSigningMemory(memStore, signer)
+	appendSystemNote = runner.AppendSystemNoteFunc(turn.NewAppender(memSigned, memory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}))
 
 	// Backfill SetMemory onto every MCP and sandbox tool built above —
 	// buildMCPTools/buildSandboxTools run before memSigned exists (same
@@ -1957,6 +1991,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		Provider: f.LLM,
 		Memory:   runner.LocalMemoryAdapter(memSigned, memKey),
 		Status:   status,
+		// Mirrors internal/cmd/runner: a goal run reads what its children
+		// were charged before every budget check.
+		DelegatedUsage: runner.GoalRunDelegatedUsage(sess, status),
 		// EnvelopeSigner signs every envelope this Loop publishes with the
 		// harness identity minted above, mirroring internal/cmd/runner/main.go's
 		// identical field.
@@ -1973,14 +2010,15 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// buildToolDefs structurally never offers these to the LLM. Populated
 		// but inert (no transport) in this phase. Runs through the exact same
 		// runner.MaterializeAppTools choke point as internal/cmd/runner/main.go (the
-		// fail-closed three-way grant: agentUIRequestedTools, mcpAppOrigins,
+		// fail-closed three-way grant: agentUIRequestedTools, appSources.Origins,
 		// class.Spec.AgentUI) so this harness's enforcement cannot silently
 		// drift from production's — see internal/cmd/runner/main.go:~1478.
 		AppTools: appToolsByName(runner.MaterializeAppTools(slog.Default(), runner.AppToolsLogContext{
 			Session:    sess.Namespace + "/" + sess.Name,
 			AgentClass: sess.Namespace + "/" + sess.Spec.Class,
 			AgentUI:    agentUIKey,
-		}, agentUIRequestedTools, mcpAppOrigins, class.Spec.AgentUI, mcpAppTools)),
+		}, agentUIRequestedTools, appSources.Origins, class.Spec.AgentUI, appSources.Tools)),
+		AppToolRateLimiter: runner.NewAppToolRateLimiter(appSources.CallsPerMin, time.Now),
 
 		// Plan gate. Slice 1 synthesizes one phase over the whole surface, so
 		// the ceiling equals today's and the gate cannot change behavior.
@@ -1991,7 +2029,7 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// from every e2e scenario — including the delegation ones that exist to
 		// prove the ceiling is enforced.
 		PlanGateMode:               planGateMode,
-		PlanGatePlan:               plangate.SessionPlan(planGateSurface),
+		PlanGatePlan:               runner.SeedPlan(tools),
 		PlanGateSurface:            planGateSurface,
 		PlanGateSlotTypes:          class.Spec.SlotResourceTypes(),
 		PlanGateSlotPermissions:    class.Spec.SlotPermissions(),
@@ -2219,10 +2257,9 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	if stateOps == nil {
 		stateOps = operations.New(nil, f.NewOperationID)
 	}
-	stateScope := memory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}
 	sctx.State = state.NewRegistry(state.Deps{
 		Operations:       stateOps,
-		AppendSystemNote: runner.AppendSystemNoteFunc(turn.NewAppender(memSigned, stateScope)),
+		AppendSystemNote: appendSystemNote,
 	})
 	loop.SessionContext = sctx
 
@@ -2889,12 +2926,10 @@ func (f *InProcessRunnerFactory) newSlotBoundChecker(sess *spiceboxv1alpha1.Agen
 // status is threaded through so a wired UseTokenGate (TokenAuthz=true) can
 // fail the session closed on an indeterminate use_token check, mirroring
 // internal/cmd/runner/main.go's statusPatcher.WriteFailed FailSession closure.
-// buildMCPTools returns three values, mirroring internal/cmd/runner/main.go's split:
-// the LLM-visible tools (offered to the model), MCP-UI app-visible-only
-// tools (mcpdispatch.SynthesizeResult.AppTools), and the per-origin
-// uigrant.Origin data condition (2) of the three-way browser-tool grant
-// needs (runner.AppToolOrigin) — the caller runs both app-tool sets through
-// runner.MaterializeAppTools before wiring Loop.AppTools, never Tools/
+//
+// It returns the LLM-visible tools. The app-visible-only ones
+// (mcpdispatch.SynthesizeResult.AppTools) go to apps, which the caller runs
+// through runner.MaterializeAppTools into Loop.AppTools, never Tools/
 // NonMetaTools.
 //
 // It also records each MCP origin's auth-failure shape into authFailureByOrigin
@@ -2902,22 +2937,17 @@ func (f *InProcessRunnerFactory) newSlotBoundChecker(sess *spiceboxv1alpha1.Agen
 // classifies against. It is passed IN rather than returned because all three
 // tool builders (MCP, sandbox, sidecar) contribute origins to the one map, as
 // internal/cmd/runner/main.go's three boot loops do.
-func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass, labelStore *runner.LabelStore, status *runner.StatusPatcher, authFailureByOrigin runner.AuthFailureOrigins) ([]tool.Tool, []tool.Tool, []uigrant.Origin, error) {
+func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass, labelStore *runner.LabelStore, status *runner.StatusPatcher, authFailureByOrigin runner.AuthFailureOrigins, apps *runner.AppToolSources) ([]tool.Tool, error) {
 	if len(class.Spec.MCPServers) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil
 	}
 	if f.K8s == nil {
-		return nil, nil, nil, fmt.Errorf("buildMCPTools: K8s client is nil but AgentClass references %d MCPServer(s)",
+		return nil, fmt.Errorf("buildMCPTools: K8s client is nil but AgentClass references %d MCPServer(s)",
 			len(class.Spec.MCPServers))
 	}
 	ctx := context.Background()
 
 	var out []tool.Tool
-	var outApp []tool.Tool
-	// outOrigins captures, per MCPServer processed below, condition (2) of
-	// the three-way browser-tool grant (runner.AppToolOrigin) — mirrors
-	// internal/cmd/runner/main.go's mcpAppOrigins accumulation.
-	var outOrigins []uigrant.Origin
 	// relWriter is shared across every synthesized tool — its
 	// SpiceDB-backed Writer issues a single batched WriteRelationships
 	// RPC per Execute, so per-tool instances would not buy anything.
@@ -2953,7 +2983,7 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 	if f.TokenAuthz && f.SpiceDB != nil {
 		k, kerr := f.mcpArgsHashKey(ctx, sess)
 		if kerr != nil {
-			return nil, nil, nil, fmt.Errorf("buildMCPTools: %w", kerr)
+			return nil, fmt.Errorf("buildMCPTools: %w", kerr)
 		}
 		useTokenHMACKey = k
 	}
@@ -2979,14 +3009,19 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 	case spiceboxv1alpha1.IdentityModeUserPassthrough:
 		var suid spiceboxv1alpha1.SessionUserIdentity
 		if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: sess.Name}, &suid); err != nil {
-			return nil, nil, nil, fmt.Errorf("buildMCPTools: get SessionUserIdentity %s/%s: %w", sess.Namespace, sess.Name, err)
+			return nil, fmt.Errorf("buildMCPTools: get SessionUserIdentity %s/%s: %w", sess.Namespace, sess.Name, err)
 		}
 		runtimeIdentity = runner.RuntimeIdentityFromSessionUserIdentity(&suid)
 	default: // identityMode=agent (or unset)
+		// Read exactly the identity the production runner reads
+		// (AgentClassSpec.RunnerAgentIdentity: the session's own, else the
+		// class's, and none when no tool resolves credentials runner-side),
+		// which is also the one the per-session Role grants. Reading another
+		// here would let the harness pass where production fails.
 		var agentIdentity spiceboxv1alpha1.AgentIdentity
-		if class.Spec.AgentIdentity != "" {
-			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: class.Spec.AgentIdentity}, &agentIdentity); err != nil {
-				return nil, nil, nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", class.Spec.AgentIdentity, err)
+		if identityName := class.Spec.RunnerAgentIdentity(sess, spiceboxv1alpha1.IdentityModeAgent); identityName != "" {
+			if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: identityName}, &agentIdentity); err != nil {
+				return nil, fmt.Errorf("buildMCPTools: get AgentIdentity %q: %w", identityName, err)
 			}
 			runtimeIdentity = runner.RuntimeIdentityFromAgentIdentity(&agentIdentity)
 		}
@@ -3003,7 +3038,7 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 	for _, ref := range class.Spec.MCPServers {
 		var cr spiceboxv1alpha1.MCPServer
 		if err := f.K8s.Get(ctx, client.ObjectKey{Namespace: sess.Namespace, Name: ref.Ref}, &cr); err != nil {
-			return nil, nil, nil, fmt.Errorf("buildMCPTools: get MCPServer %q: %w", ref.Ref, err)
+			return nil, fmt.Errorf("buildMCPTools: get MCPServer %q: %w", ref.Ref, err)
 		}
 		// Insist on Valid=True so a misconfigured MCPServer doesn't
 		// silently produce zero tools (which would manifest later as
@@ -3016,7 +3051,7 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 				msg = fmt.Sprintf("MCPServer/%s: Valid=%s reason=%s message=%s",
 					ref.Ref, cond.Status, cond.Reason, cond.Message)
 			}
-			return nil, nil, nil, fmt.Errorf("buildMCPTools: %s", msg)
+			return nil, fmt.Errorf("buildMCPTools: %s", msg)
 		}
 
 		// Resolve the credential for this MCP server through the real
@@ -3027,13 +3062,13 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 		authFailureByOrigin.RecordRequirements(originfmt.ForMCPServer(cr.Name), mcpReqs)
 		descs, derr := credresolve.Descriptors(mcpReqs, runtimeIdentity, ref.CredentialRemap)
 		if derr != nil {
-			return nil, nil, nil, fmt.Errorf("buildMCPTools: credential descriptor for MCPServer/%s: %w", ref.Ref, derr)
+			return nil, fmt.Errorf("buildMCPTools: credential descriptor for MCPServer/%s: %w", ref.Ref, derr)
 		}
 		var authHeader, authValue string
 		if len(descs) > 0 {
 			res, rerr := mcpBroker.Resolve(ctx, broker.Request{Credentials: descs})
 			if rerr != nil {
-				return nil, nil, nil, fmt.Errorf("buildMCPTools: resolve credential for MCPServer/%s: %w", ref.Ref, rerr)
+				return nil, fmt.Errorf("buildMCPTools: resolve credential for MCPServer/%s: %w", ref.Ref, rerr)
 			}
 			for h, v := range res.HTTPHeaders {
 				authHeader, authValue = h, v
@@ -3062,7 +3097,7 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 		live, perr := (&mcpprobe.Client{HTTP: http.DefaultClient, URL: cr.Spec.Server.URL}).ListTools(probeCtx, authHeader, authValue)
 		cancel()
 		if perr != nil {
-			return nil, nil, nil, fmt.Errorf("buildMCPTools: probe MCPServer/%s at %s: %w",
+			return nil, fmt.Errorf("buildMCPTools: probe MCPServer/%s at %s: %w",
 				ref.Ref, cr.Spec.Server.URL, perr)
 		}
 
@@ -3081,7 +3116,7 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 			mcpdispatch.WithHTTPClient(http.DefaultClient),
 			mcpdispatch.WithOriginName(cr.Name))
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("buildMCPTools: synthesize %q: %w", ref.Ref, err)
+			return nil, fmt.Errorf("buildMCPTools: synthesize %q: %w", ref.Ref, err)
 		}
 		// built is the LLM-visible set; res.AppTools (MCP-UI app-visible-only)
 		// gets NO auth/use_token/reauth wiring below — mirrors
@@ -3122,11 +3157,9 @@ func (f *InProcessRunnerFactory) buildMCPTools(sess *spiceboxv1alpha1.AgentSessi
 			}
 		}
 		out = append(out, built...)
-		outApp = append(outApp, res.AppTools...)
-		ui := cr.Spec.MCPUIAppTools
-		outOrigins = append(outOrigins, runner.AppToolOrigin(cr.Name, ui != nil && ui.Enabled, res.AppTools))
+		apps.AddMCPServer(&cr, res.AppTools)
 	}
-	return out, outApp, outOrigins, nil
+	return out, nil
 }
 
 // appToolsByName indexes MCP-UI app-visible-only tools by name for
@@ -3196,7 +3229,7 @@ func (f *InProcessRunnerFactory) mcpArgsHashKey(ctx context.Context, sess *spice
 //
 // Like buildMCPTools, a probe/synthesis failure surfaces as a buildLoop
 // error rather than a runner that silently runs without the sidecar tools.
-func (f *InProcessRunnerFactory) buildSidecarTools(resolved []spiceboxv1alpha1.ResolvedSidecarToolbox, sessionCache *mcpprobe.SessionCache, authFailureByOrigin runner.AuthFailureOrigins) ([]tool.Tool, error) {
+func (f *InProcessRunnerFactory) buildSidecarTools(resolved []spiceboxv1alpha1.ResolvedSidecarToolbox, sessionCache *mcpprobe.SessionCache, authFailureByOrigin runner.AuthFailureOrigins, apps *runner.AppToolSources) ([]tool.Tool, error) {
 	if len(resolved) == 0 {
 		return nil, nil
 	}
@@ -3236,7 +3269,8 @@ func (f *InProcessRunnerFactory) buildSidecarTools(resolved []spiceboxv1alpha1.R
 		if err != nil {
 			return nil, fmt.Errorf("buildSidecarTools: sidecar %q: %w", rt.Ref, err)
 		}
-		out = append(out, built...)
+		out = append(out, built.LLMTools...)
+		apps.AddSidecar(rt, built.AppTools)
 	}
 	return out, nil
 }
@@ -3372,7 +3406,7 @@ func (f *InProcessRunnerFactory) newBrowserToolRefresher(sessKey types.Namespace
 			return runner.ToolRefreshResult{}, fmt.Errorf("inprocess browser refresh: get AgentSession: %w", err)
 		}
 		var added []tool.Tool
-		for _, rt := range sess.Status.ResolvedBrowserToolboxes {
+		for _, rt := range f.browsersFor(sessKey, sess.Status.ResolvedBrowserToolboxes) {
 			if rt.BrowserPodIP == "" {
 				continue // not Ready yet (operator/MarkBrowserReady hasn't stamped the IP).
 			}
@@ -3388,6 +3422,47 @@ func (f *InProcessRunnerFactory) newBrowserToolRefresher(sessKey types.Namespace
 		}
 		return runner.ToolRefreshResult{Added: added}, nil
 	}
+}
+
+// stampBrowser records rt as ready for the session at key, replacing any
+// earlier entry with the same Ref. See stampedBrowsers.
+func (f *InProcessRunnerFactory) stampBrowser(key types.NamespacedName, rt spiceboxv1alpha1.ResolvedBrowserToolbox) {
+	f.stampedMu.Lock()
+	defer f.stampedMu.Unlock()
+	if f.stampedBrowsers == nil {
+		f.stampedBrowsers = map[types.NamespacedName][]spiceboxv1alpha1.ResolvedBrowserToolbox{}
+	}
+	list := f.stampedBrowsers[key]
+	for i := range list {
+		if list[i].Ref == rt.Ref {
+			list[i] = rt
+			return
+		}
+	}
+	f.stampedBrowsers[key] = append(list, rt)
+}
+
+// browsersFor merges the session's resolved browser toolboxes with the ones
+// stamped for it, a stamped entry winning over a status entry of the same
+// Name.
+func (f *InProcessRunnerFactory) browsersFor(key types.NamespacedName, fromStatus []spiceboxv1alpha1.ResolvedBrowserToolbox) []spiceboxv1alpha1.ResolvedBrowserToolbox {
+	f.stampedMu.Lock()
+	stamped := append([]spiceboxv1alpha1.ResolvedBrowserToolbox(nil), f.stampedBrowsers[key]...)
+	f.stampedMu.Unlock()
+	if len(stamped) == 0 {
+		return fromStatus
+	}
+	out := append([]spiceboxv1alpha1.ResolvedBrowserToolbox(nil), stamped...)
+	seen := map[string]bool{}
+	for _, rt := range stamped {
+		seen[rt.Name] = true
+	}
+	for _, rt := range fromStatus {
+		if !seen[rt.Name] {
+			out = append(out, rt)
+		}
+	}
+	return out
 }
 
 // newSidecarToolRefresher builds the in-process equivalent of
@@ -3442,7 +3517,7 @@ func (f *InProcessRunnerFactory) newSidecarToolRefresher(sessKey types.Namespace
 			secretExists = true
 		}
 
-		var added []tool.Tool
+		var added, appTools []tool.Tool
 		for _, rt := range sess.Status.ResolvedSidecarToolboxes {
 			if rt.RunMode != agentsession.RunModeSeparatePod {
 				continue
@@ -3472,9 +3547,10 @@ func (f *InProcessRunnerFactory) newSidecarToolRefresher(sessKey types.Namespace
 				return runner.ToolRefreshResult{Added: added}, fmt.Errorf("inprocess sidecar refresh: %w", err)
 			}
 			synthed[rt.Name] = rt.SidecarPodIP
-			added = append(added, built...)
+			added = append(added, built.LLMTools...)
+			appTools = append(appTools, built.AppTools...)
 		}
-		return runner.ToolRefreshResult{Added: added}, nil
+		return runner.ToolRefreshResult{Added: added, AppTools: appTools}, nil
 	}
 }
 
@@ -3598,13 +3674,13 @@ func (f *InProcessRunnerFactory) buildSandboxTools(
 		// Resolve the per-bundle RuntimeIdentity through the SAME shared helper
 		// internal/cmd/runner/main.go uses, so the harness exercises the real
 		// credential-source decision (passthrough → session-ns projected Secret;
-		// agent → bundle/class AgentIdentity) rather than a hardcoded
+		// agent → bundle/session/class AgentIdentity) rather than a hardcoded
 		// agent-identity path.
 		// Pass the RESOLVED effective mode (Task 10): a userPassthrough re-spawn of
 		// an ask|dynamic class must resolve per-bundle credentials from the
 		// SessionUserIdentity, not the class AgentIdentity. Static classes are
 		// unaffected (effMode == class.Spec.IdentityMode for them).
-		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, class, bundleCfg, effMode)
+		bundleRuntimeIdentity, err := runner.BundleRuntimeIdentity(ctx, f.K8s, sess.Namespace, sessionRuntimeIdentity, sess, class, bundleCfg, effMode)
 		if err != nil {
 			return nil, nil, fmt.Errorf("buildSandboxTools: %w", err)
 		}

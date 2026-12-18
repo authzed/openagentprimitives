@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/dom"
@@ -21,6 +22,8 @@ import (
 const (
 	// maxPageBytes is the read pagination budget per page.
 	maxPageBytes = 16 * 1024
+	// maxNameRunes caps one node's accessible name in read and find output.
+	maxNameRunes = 512
 	// navigateTimeout bounds a navigation (navigate / follow / back).
 	navigateTimeout = 30 * time.Second
 	// snapshotTimeout bounds an accessibility snapshot (read / find / screenshot).
@@ -54,7 +57,15 @@ var (
 	_ agenttool.Tool        = (*browserTool)(nil)
 	_ agenttool.OriginTool  = (*browserTool)(nil)
 	_ agenttool.Cancellable = (*browserTool)(nil)
+
+	_ agenttool.UntrustedSourceTool = (*browserTool)(nil)
 )
+
+// UntrustedSource is always true: every browser tool returns what a web page
+// rendered, which is untrusted public content no matter which site the policy
+// let the browser reach. An allowlisted site is one the agent may visit, not
+// one whose text the agent may treat as instructions.
+func (t *browserTool) UntrustedSource() bool { return true }
 
 func (t *browserTool) Name() string                 { return t.name }
 func (t *browserTool) Kind() agenttool.Kind         { return agenttool.KindMCP }
@@ -268,7 +279,7 @@ func (t *browserTool) find(ctx context.Context, text string) agenttool.Result {
 		matched := make([]string, 0, 50)
 		for _, ln := range lines {
 			if strings.Contains(strings.ToLower(ln.name), needle) {
-				matched = append(matched, fmt.Sprintf("[%s] %s %q", ln.ref, ln.role, ln.name))
+				matched = append(matched, fmt.Sprintf("[%s] %s %q", ln.ref, ln.role, capName(ln.name)))
 				if len(matched) >= 50 {
 					break
 				}
@@ -530,16 +541,16 @@ func clampWaitTimeout(seconds int) (time.Duration, bool) {
 	}
 }
 
-// paginate splits s into pages no larger than limit bytes, never splitting a
-// line. A single over-long line becomes its own page. Always returns at least
-// one page.
+// paginate splits s into pages no larger than limit bytes. Lines are kept
+// whole when they fit; a line longer than limit is hard-split on rune
+// boundaries, so no page ever exceeds limit. Always returns at least one page.
 func paginate(s string, limit int) []string {
 	if s == "" {
 		return []string{""}
 	}
 	var pages []string
 	var cur strings.Builder
-	for _, ln := range strings.Split(s, "\n") {
+	add := func(ln string) {
 		if cur.Len() > 0 && cur.Len()+len(ln)+1 > limit {
 			pages = append(pages, cur.String())
 			cur.Reset()
@@ -548,6 +559,21 @@ func paginate(s string, limit int) []string {
 			cur.WriteByte('\n')
 		}
 		cur.WriteString(ln)
+	}
+	for _, ln := range strings.Split(s, "\n") {
+		for len(ln) > limit {
+			cut := limit
+			for cut > 0 && !utf8.RuneStart(ln[cut]) {
+				cut--
+			}
+			if cut == 0 {
+				// limit is smaller than one rune; never emit an empty chunk.
+				_, cut = utf8.DecodeRuneInString(ln)
+			}
+			add(ln[:cut])
+			ln = ln[cut:]
+		}
+		add(ln)
 	}
 	if cur.Len() > 0 {
 		pages = append(pages, cur.String())

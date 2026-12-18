@@ -804,6 +804,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	tierSettings, _ := settings.Resolve(settings.Inputs{Cluster: clusterTier, Namespace: namespaceTier})
 	requirePins := tierSettings.RequireSubagentDigestPins
 	var resolvedSubagents []spiceboxv1alpha1.ResolvedSubagent
+	// What the digest pin check answers for each class spec.subagents names,
+	// for the published roster and the SubagentsPinned condition below. Asked here because this block
+	// already holds the namespace's classes, whose install digests it reads.
+	var pinVerdicts map[string]spiceboxv1alpha1.SubagentPinVerdict
 	if ac.Spec.DelegatesAtAll() {
 		var classes spiceboxv1alpha1.AgentClassList
 		if err := r.Client.List(ctx, &classes, client.InNamespace(ac.Namespace)); err != nil {
@@ -818,7 +822,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := ValidateRoster(ac.Name, rosters, r.MaxDelegationDepth); err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
-		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items, requirePins)
+		pinVerdicts, err = namedSubagentPinVerdicts(&ac, classesByName(classes.Items), requirePins)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("check subagent digest pins: %w", err)
+		}
+		resolvedSubagents, err = resolveSubagents(&ac, roster, classes.Items, requirePins, pinVerdicts)
 		if err != nil {
 			return r.setInvalid(ctx, &ac, spiceboxv1alpha1.ReasonRosterInvalid, err.Error())
 		}
@@ -1320,7 +1328,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Information-leakage binding validation: ensure each bound channel's
 	// kind satisfies the capability level required by the policy.
-	r.reconcileInfoLeakageCondition(ctx, &ac)
+	r.reconcileInfoLeakageCondition(ctx, &ac, outputChannels)
 
 	// Validate the effective model after settings resolution. The explicit
 	// spec.model (when set) is checked for the test-provider guard first
@@ -1454,19 +1462,41 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			"agentclass", ac.Namespace+"/"+ac.Name)
 	}
 
-	// A named member that pinned delegation will refuse: settings require a
-	// digest pin and the spec.subagents entry carries none. Unlike a selector
-	// match, the member stays on status.resolvedSubagents: the author wrote
-	// the entry and fixes it by adding a pin, so the gap is said out loud
-	// here, not hidden. Purely diagnostic, same posture as the two above.
-	if reason, msg := subagentsPinnedProblem(&ac, requirePins); reason == "" {
+	// A named member the digest pin check will refuse: settings require a pin
+	// and the spec.subagents entry carries none, the class is named with pins
+	// that contradict each other, or its installed digest is unrecorded or
+	// not the pinned one. Unlike a selector
+	// match, the member is not dropped from status.resolvedSubagents for
+	// lacking a pin: the author wrote the entry and fixes it by adding one,
+	// so the gap is said out loud here, not hidden. Purely diagnostic, same
+	// posture as the two above.
+	if reason, msg, refused := subagentsPinnedProblem(pinVerdicts); reason == "" {
 		conditions.SetTrue(&ac, &ac.Status.Conditions,
 			spiceboxv1alpha1.AgentClassConditionSubagentsPinned, spiceboxv1alpha1.ReasonSubagentsPinned)
 	} else {
 		conditions.SetFalse(&ac, &ac.Status.Conditions,
 			spiceboxv1alpha1.AgentClassConditionSubagentsPinned, reason, msg)
-		log.FromContext(ctx).Info("agentclass names subagents without a digest pin while settings require digest-pinned delegation; delegation to them is refused (graceful, not blocking readiness)",
-			"agentclass", ac.Namespace+"/"+ac.Name, "subagents", ac.Spec.Subagents)
+		// The refused names only, not spec.subagents: the whole roster with
+		// its digests does not say which entries are the problem.
+		log.FromContext(ctx).Info("agentclass names subagents the digest pin check refuses; delegation to them is refused (graceful, not blocking readiness)",
+			"agentclass", ac.Namespace+"/"+ac.Name, "reason", reason, "refusedSubagents", refused)
+	}
+
+	// An AgentIdentity carrying credentials that no tool consumes. Purely
+	// diagnostic, same posture as CapabilitiesValid; the monitoring watcher
+	// posts the False transition to role=monitoring Channels. A lookup error
+	// leaves the condition as it was — a guess either way would flap.
+	if reason, msg, err := agentIdentityUnusedProblem(ctx, reader, &ac); err != nil {
+		log.FromContext(ctx).Info("agentclass: AgentIdentityInUse check failed; condition left unchanged",
+			"agentclass", ac.Namespace+"/"+ac.Name, "agentIdentity", ac.Spec.AgentIdentity, "err", err.Error())
+	} else if reason == "" {
+		conditions.SetTrue(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionAgentIdentityInUse, spiceboxv1alpha1.ReasonAgentIdentityInUse)
+	} else {
+		conditions.SetFalse(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionAgentIdentityInUse, reason, msg)
+		log.FromContext(ctx).Info("agentclass binds an AgentIdentity no tool consumes (graceful, not blocking readiness)",
+			"agentclass", ac.Namespace+"/"+ac.Name, "agentIdentity", ac.Spec.AgentIdentity)
 	}
 
 	// All references resolve.
@@ -1684,12 +1714,15 @@ func userLessChannelMissingAuthz(
 // Rules (only when mode=enforcing):
 //   - CapabilityUnsupported + onUnsupportedChannel=blockBinding → False/ChannelKindLacksAudienceResolver
 //   - CapabilitySingleUser + singleUserBypass=false → False/SingleUserBypassDisabled
+//   - CapabilitySingleUser role=output channel + status.userlessInput →
+//     False/UserlessAudienceUnresolvable: the audience is the session's starter,
+//     and these sessions have none
 //   - All other capability/policy combinations → True
 //
 // When mode=logging, the condition is always True; a warning log line is
 // emitted for any channel that would block under enforcing (per AGENTS.md
 // "Never silently drop errors"). When mode=disabled, always True, no log.
-func (r *Reconciler) reconcileInfoLeakageCondition(ctx context.Context, ac *spiceboxv1alpha1.AgentClass) {
+func (r *Reconciler) reconcileInfoLeakageCondition(ctx context.Context, ac *spiceboxv1alpha1.AgentClass, outputChannels []*spiceboxv1alpha1.Channel) {
 	logger := log.FromContext(ctx).WithValues("agentclass", ac.Name)
 	policy := ac.Spec.GetAuthz().InformationLeakage
 	mode := policy.ResolvedMode()
@@ -1711,8 +1744,12 @@ func (r *Reconciler) reconcileInfoLeakageCondition(ctx context.Context, ac *spic
 				}
 			}
 
+			isOutput := slices.ContainsFunc(outputChannels, func(ch *spiceboxv1alpha1.Channel) bool { return ch.Name == bc.Name })
 			var blockReason, blockMsg string
 			switch {
+			case cap == channelkinds.CapabilitySingleUser && isOutput && ac.Status.UserlessInput:
+				blockReason = spiceboxv1alpha1.ReasonUserlessAudienceUnresolvable
+				blockMsg = fmt.Sprintf("channel %q is single-user, so its audience is whoever started the session, but this class has an input no human starts: informationLeakage.mode=enforcing would deny every reply of such a session", bc.Name)
 			case cap == channelkinds.CapabilityUnsupported && onUnsup == "blockBinding":
 				blockReason = spiceboxv1alpha1.ReasonChannelKindLacksAudienceResolver
 				blockMsg = fmt.Sprintf("channel %q kind %q has no AudienceResolver; required by informationLeakage.mode=enforcing", bc.Name, bc.Kind)
@@ -1769,6 +1806,11 @@ func oapInstallEqual(a, b *spiceboxv1alpha1.OapInstallStatus) bool {
 // that just stopped matching (label removed) looks identical to one that never
 // did, and its parent must still drop it from status.resolvedSubagents.
 // Selector bearers are front doors, so few per namespace.
+//
+// The watch this serves has no predicate, so it also fires when the changed
+// class's STATUS moves. That is what brings a parent back when a member it
+// pins has its install digest recorded or replaced, which the parent's
+// SubagentsPinned condition and published roster both read.
 func dependentClasses(classes []spiceboxv1alpha1.AgentClass, changed string) []reconcile.Request {
 	var out []reconcile.Request
 	for i := range classes {
@@ -1907,12 +1949,34 @@ func validateSidecarToolboxes(
 // pkg/controllers/browsertoolbox.Reconciler now cross-checks
 // spec.access.identity, so a class whose toolbox names a missing or unusable
 // identity must surface that here too, not just a missing CR.
+//
+// A repeated Name or Ref is refused before any lookup: a repeated Name gives
+// two browsers one tool prefix, and a repeated Ref gives a session two browser
+// pods for one toolbox. This is the only check on Ref; the CRD schema refuses a
+// repeated Name (listMapKey=name) but has no rule for Ref, because a pairwise
+// CEL check over the unbounded list exceeds the apiserver's rule-cost budget.
+// Name is checked here as well for an object stored before the list was keyed.
 func validateBrowserToolboxes(
 	ctx context.Context,
 	reader client.Reader,
 	namespace string,
 	refs []spiceboxv1alpha1.AgentClassBrowserToolboxRef,
 ) (string, string) {
+	seenNames := make(map[string]struct{}, len(refs))
+	seenRefs := make(map[string]string, len(refs))
+	for _, ref := range refs {
+		if _, dup := seenNames[ref.Name]; dup {
+			return spiceboxv1alpha1.ReasonAgentClassBrowserToolboxInvalid,
+				fmt.Sprintf("browserToolboxes[%q]: name is used by more than one entry", ref.Name)
+		}
+		seenNames[ref.Name] = struct{}{}
+		if first, dup := seenRefs[ref.Ref]; dup {
+			return spiceboxv1alpha1.ReasonAgentClassBrowserToolboxInvalid,
+				fmt.Sprintf("browserToolboxes[%q]: BrowserToolbox/%s is already referenced by browserToolboxes[%q]",
+					ref.Name, ref.Ref, first)
+		}
+		seenRefs[ref.Ref] = ref.Name
+	}
 	for _, ref := range refs {
 		var btb spiceboxv1alpha1.BrowserToolbox
 		err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Ref}, &btb)

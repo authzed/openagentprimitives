@@ -60,6 +60,23 @@ type AgentClassSpec struct {
 	// +optional
 	Description string `json:"description,omitempty"`
 
+	// Docs is a link to documentation on how to use this agent. It is shown
+	// to users where the agent is presented (the Slack Home tab) and given to
+	// the agent itself, so it can share the link when asked how to use it.
+	//
+	// The link must be safe to follow as a plain GET: https only, a dotted DNS
+	// hostname with an optional port (an IP-address literal or a bare name
+	// like "localhost" is refused; a dotted name that resolves to a private
+	// address is not, so internal docs sites work), an optional path and
+	// #fragment — and no query string, no user:password@ portion. Path and
+	// fragment are plain URL characters; anything else must be
+	// percent-encoded. See ValidateAgentClassDocs, which enforces the same
+	// shape wherever the value is read.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https://([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?(#([A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?$`
+	Docs string `json:"docs,omitempty"`
+
 	// Model is optional: when omitted, the class inherits the resolved tier
 	// default model (see status.effectiveSettings.model). At least one of the
 	// class or a settings tier must supply a model before a session runs.
@@ -152,8 +169,17 @@ type AgentClassSpec struct {
 
 	// BrowserToolboxes references BrowserToolbox CRs in the same namespace
 	// whose per-session browser each session gets. Each ref's Name is the
-	// LLM-facing prefix; pattern [a-z0-9_-]{1,32}.
+	// LLM-facing prefix; pattern [a-z0-9_-]{1,32}. Both Name and Ref must be
+	// unique within the list: a repeated Name would give two browsers the
+	// same tool prefix, and a repeated Ref would give one session two
+	// browser pods for the same toolbox. The API server refuses a repeated
+	// Name (the list is keyed by it); a repeated Ref is refused by the
+	// AgentClass controller, which parks the class Valid=False. A CEL rule
+	// for Ref is not used: a pairwise check over an unbounded list exceeds
+	// the apiserver's rule-cost budget.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	BrowserToolboxes []AgentClassBrowserToolboxRef `json:"browserToolboxes,omitempty"`
 
 	// WorkspaceSource optionally binds a single WorkspaceSource whose
@@ -232,8 +258,14 @@ type AgentClassSpec struct {
 	// anything else stays part of the literal name (and the pattern below refuses it).
 	//
 	// When settings require pinned delegation, delegation to an entry without
-	// a pin is refused. The entry stays on status.resolvedSubagents, and the
-	// class reports SubagentsPinned=False naming the unpinned entries.
+	// a pin is refused. So, with or without that requirement, is delegation to
+	// a class named with two different pins, and to a pinned class whose
+	// recorded install digest is missing or different. The class reports
+	// SubagentsPinned=False naming each such entry and why. Unlike a selector
+	// match, the entry is not hidden from status.resolvedSubagents: it is
+	// published whenever it is otherwise eligible, with its refusal recorded
+	// beside it, and the agent is told it was unavailable when its session
+	// started.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(@sha256:[a-f0-9]{64})?$`
@@ -467,6 +499,81 @@ type ToolBundle struct {
 	StageSkills []string `json:"stageSkills,omitempty"`
 }
 
+// agentIdentityFor is the one statement of the AgentIdentity override rule:
+// a ToolBundle's own agentIdentity wins, else the session's
+// spec.agentIdentity, else the class's spec.agentIdentity. b is nil when the
+// question is about the session as a whole (MCPServers, SidecarToolboxes)
+// rather than one bundle. Empty means there is no identity at all.
+//
+// Every reader and every grant derives from it through SessionAgentIdentity
+// and BundleAgentIdentity: the runner's reads, the per-session Role's
+// agentidentities grant, the operator stamping each bundle's
+// SpiceboxSession, and the operator's sidecar and token-grant resolution. Do
+// not restate the precedence anywhere else; a copy that drops a tier is how a
+// session's runner ends up reading an identity its Role never granted.
+func (s *AgentClassSpec) agentIdentityFor(sess *AgentSession, b *ToolBundle) string {
+	if b != nil && b.AgentIdentity != "" {
+		return b.AgentIdentity
+	}
+	if sess != nil && sess.Spec.AgentIdentity != "" {
+		return sess.Spec.AgentIdentity
+	}
+	if s == nil {
+		return ""
+	}
+	return s.AgentIdentity
+}
+
+// SessionAgentIdentity returns the AgentIdentity sess runs as when it runs as
+// the agent and no ToolBundle is involved: the session's own
+// spec.agentIdentity when it names one, the class's otherwise. MCPServer auth
+// and SidecarToolbox credentials resolve from this identity.
+func (s *AgentClassSpec) SessionAgentIdentity(sess *AgentSession) string {
+	return s.agentIdentityFor(sess, nil)
+}
+
+// BundleAgentIdentity returns the AgentIdentity bundle b draws its credentials
+// from when sess runs as the agent: the bundle's own agentIdentity, else
+// SessionAgentIdentity.
+func (s *AgentClassSpec) BundleAgentIdentity(sess *AgentSession, b ToolBundle) string {
+	return s.agentIdentityFor(sess, &b)
+}
+
+// RunnerAgentIdentity returns the session-level AgentIdentity the runner reads
+// at start under effectiveMode (the RESOLVED identity mode), or "" when it
+// reads none: no identity read under userPassthrough, where the runner reads
+// the session's SessionUserIdentity instead, and none when no tool resolves
+// credentials in the runner (ResolvesCredentialsInRunner). The runner's read
+// and the per-session Role's grant both come from here.
+func (s *AgentClassSpec) RunnerAgentIdentity(sess *AgentSession, effectiveMode string) string {
+	if effectiveMode == IdentityModeUserPassthrough || !s.ResolvesCredentialsInRunner() {
+		return ""
+	}
+	return s.SessionAgentIdentity(sess)
+}
+
+// RunnerBundleAgentIdentities returns every AgentIdentity the runner reads to
+// resolve a ToolBundle's credential descriptors under effectiveMode: none
+// under userPassthrough, where every bundle draws on the session's
+// SessionUserIdentity, and otherwise BundleAgentIdentity for each bundle,
+// each name once, sorted.
+//
+// Sorted and deduplicated so the per-session Role built from it is identical
+// across reconciles whatever order the bundles are listed in.
+func (s *AgentClassSpec) RunnerBundleAgentIdentities(sess *AgentSession, effectiveMode string) []string {
+	if s == nil || effectiveMode == IdentityModeUserPassthrough {
+		return nil
+	}
+	var names []string
+	for _, b := range s.ToolBundles {
+		if name := s.BundleAgentIdentity(sess, b); name != "" {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // AgentSkill is one skill this class opts into: a local handle plus a
 // reference to the shared skill, the same shape as ToolBundle{Name, Class}.
 type AgentSkill struct {
@@ -680,8 +787,10 @@ type AgentClassStatus struct {
 	// runner renders into the delegating agent's prompt so it knows whom it
 	// may delegate to. Members that can never be delegated to are omitted:
 	// identityMode ask or dynamic, and, when settings require digest-pinned
-	// delegation, any member reached only through the selector. Delegation
-	// itself never trusts this list:
+	// delegation, any member reached only through the selector. A member
+	// named in spec.subagents that the digest pin check refuses is NOT
+	// omitted; it carries the refusal. Delegation itself never trusts this
+	// list:
 	// the SubagentRequest controller re-resolves the roster live.
 	// +optional
 	// +listType=atomic
@@ -856,6 +965,19 @@ type ResolvedSubagent struct {
 	// single_turn first.
 	// +listType=atomic
 	Modes []string `json:"modes"`
+
+	// Refusal says the digest pin check currently refuses every delegation to
+	// this member, and why: DigestPinRequired (no pin, and settings require
+	// one), DigestPinConflict (named with different pins), DigestUnrecorded
+	// (pinned, but the member has no recorded install digest) or
+	// DigestPinMismatch (installed at a different digest than the pin). Empty
+	// when the check passes. The delegating agent's instructions mark such a
+	// member as unavailable when its session started, so it does not pick the
+	// member on its own; delegation is still checked live, so the agent may
+	// try it if someone says it has been fixed.
+	// Only a member named in spec.subagents can carry one.
+	// +optional
+	Refusal SubagentPinRefusal `json:"refusal,omitempty"`
 }
 
 // ResolvedPermissionTitle publishes the human phrase declared for one
@@ -1940,6 +2062,64 @@ func (s *AgentClassSpec) GetOwnerCeiling() *OwnerCeiling {
 		return nil
 	}
 	return s.Authz.OwnerCeiling
+}
+
+// ResolvesCredentialsInRunner reports whether any tool this class offers
+// resolves its upstream credential inside the runner: MCPServers (auth
+// headers) and ToolBundles (sandbox env). Only then does the runner read the
+// session-level AgentIdentity (SessionAgentIdentity), and only then does the
+// per-session Role grant it. SidecarToolboxes resolve controller-side and do
+// not count.
+//
+// The runner and the AgentSession controller MUST both gate on this one
+// predicate, through RunnerAgentIdentity. When they disagreed, a sidecar-only class's runner read an
+// AgentIdentity its Role never granted, and every session failed with
+// MCPAuthResolutionFailed.
+func (s *AgentClassSpec) ResolvesCredentialsInRunner() bool {
+	if s == nil {
+		return false
+	}
+	return len(s.MCPServers) > 0 || len(s.ToolBundles) > 0
+}
+
+// ConsumesAgentIdentity reports whether anything this class offers draws a
+// credential from its class-level AgentIdentity:
+//
+//   - SidecarToolboxes, always: the controller resolves a sidecar's upstream
+//     credential from the class identity in every identityMode.
+//   - MCPServers, unless identityMode is userPassthrough, where they resolve
+//     against the session user's identity instead.
+//   - A ToolBundle that names no agentIdentity of its own, under the same
+//     userPassthrough exception. A bundle naming its own identity never
+//     touches the class one.
+//
+// Known limitation: any SidecarToolbox counts, although a sidecar draws on
+// the identity only when its toolbox declares an upstream credential
+// (spec.upstreamAuth envVar and provider). A class whose sidecars declare
+// none can therefore miss the warning; it never raises a false one.
+//
+// It feeds only the diagnostic AgentIdentityInUse condition and gates
+// nothing. It is deliberately NOT ResolvesCredentialsInRunner, which decides
+// the runner's read and the Role grant and stays the coarser, safe superset.
+func (s *AgentClassSpec) ConsumesAgentIdentity() bool {
+	if s == nil {
+		return false
+	}
+	if len(s.SidecarToolboxes) > 0 {
+		return true
+	}
+	if s.IdentityMode == IdentityModeUserPassthrough {
+		return false
+	}
+	if len(s.MCPServers) > 0 {
+		return true
+	}
+	for _, b := range s.ToolBundles {
+		if b.AgentIdentity == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // rosterPinRE matches the one pin form a roster entry may carry. Anything

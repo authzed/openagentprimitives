@@ -76,7 +76,6 @@ type externalDataCapability struct{}
 // Enforcement is future work for whichever task wires a granted class's
 // config into the sidecar's own dispatch/inspector chain. This
 // mirrors the repo's own established precedent for exactly this situation:
-// SidecarToolboxSpec.MCPUIAppTools is "ACCEPTED BUT NOT CONSUMED", and
 // AgentSession.status.resolvedSidecarToolboxes' effectiveAllowedHosts is
 // "recorded, not enforced" until a DNS-aware egress controller exists.
 type externalDataConfig struct {
