@@ -26,6 +26,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/agent/completion"
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/triggerstatus"
+	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
@@ -35,6 +36,8 @@ import (
 const Key = "trigger-status-concluded"
 
 func init() { completion.Register(Requirement{}) }
+
+var _ completion.BypassObserver = Requirement{}
 
 // Requirement is the registered trigger-status-concluded kind.
 type Requirement struct{}
@@ -113,6 +116,17 @@ func (Requirement) Check(ctx context.Context, in completion.Input) (completion.F
 			"read there.",
 		reporter.TriggerSurfaceKind(), legalOutcomes()),
 	}, nil
+}
+
+// ObserveBypass keeps the agent's reason for leaving its trigger unanswered
+// on the session's trigger-status record, where the pinned opening message
+// reads it: the round's outcome is "couldn't finish, because …", not "in
+// progress". A session carrying no trigger-status record has nowhere to keep
+// it, and Check already refused on that.
+func (Requirement) ObserveBypass(sess *tool.SessionContext, reason string) {
+	if ts, ok := triggerstatus.TryFrom(sess); ok {
+		ts.RecordDeclined(reason)
+	}
 }
 
 // legalOutcomes renders the seam's own closed set for the refusal message.

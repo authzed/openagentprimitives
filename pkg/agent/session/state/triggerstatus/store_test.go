@@ -92,3 +92,30 @@ func TestStore_ReplayRebuildsAcrossResume(t *testing.T) {
 	assert.True(t, done, "the resumed session must know its trigger was already answered")
 	assert.Equal(t, channelkinds.TriggerOutcomeClean, outcome)
 }
+
+// TestStore_DeclinedIsHeldForThisRoundOnly: an agent that finished without
+// answering its trigger, and said why, leaves that reason here for the pinned
+// opening message to show. It is never persisted — a resumed session is a new
+// round, and a stale "couldn't run" must not cover work that is under way.
+func TestStore_DeclinedIsHeldForThisRoundOnly(t *testing.T) {
+	rec := &notesRecorder{}
+	s := triggerstatus.NewStore(state.Deps{AppendSystemNote: rec.append})
+	_, declined := s.Declined()
+	assert.False(t, declined, "a fresh session has declined nothing")
+
+	s.RecordDeclined("  pull request opened by an automation account  ")
+	reason, declined := s.Declined()
+	assert.True(t, declined)
+	assert.Equal(t, "pull request opened by an automation account", reason)
+	assert.Empty(t, rec.notes, "a decline is this round's fact and must not replay into the next")
+
+	_, done := s.Concluded()
+	assert.False(t, done, "declining is not an answer on the trigger's own surface")
+}
+
+func TestStore_BlankDeclineRecordsNothing(t *testing.T) {
+	s := triggerstatus.NewStore(state.Deps{})
+	s.RecordDeclined("   ")
+	_, declined := s.Declined()
+	assert.False(t, declined, "a decline with no reason gives the reader nothing to show")
+}

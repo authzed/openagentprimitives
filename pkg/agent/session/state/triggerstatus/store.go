@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state"
@@ -49,6 +50,8 @@ const noteVersion = 1
 type Store struct {
 	mu      sync.RWMutex
 	outcome channelkinds.TriggerOutcome
+	// declined is this round's bypass reason; see RecordDeclined.
+	declined string
 
 	deps state.Deps
 }
@@ -141,4 +144,35 @@ func (s *Store) ReplayNote(payload json.RawMessage) error {
 	defer s.mu.Unlock()
 	s.outcome = channelkinds.TriggerOutcome(d.Outcome)
 	return nil
+}
+
+// RecordDeclined notes that this round's agent finished WITHOUT answering its
+// trigger, and why — it bypassed the trigger-status-concluded requirement with
+// reason. The pinned opening message reads it, so a session that deliberately
+// did no work says so rather than reading "in progress" forever.
+//
+// Deliberately held in memory and never persisted. A decline is a fact about
+// the round that made it: a resumed session is woken by a new inbound and is
+// doing new work, and a replayed "couldn't run" would sit over that work as if
+// it were the answer. Nor is it a conclusion — nothing was written to the
+// trigger's surface, so Concluded stays false and the completion gate still
+// sees an unanswered trigger next round.
+//
+// A blank reason records nothing: there would be nothing to show.
+func (s *Store) RecordDeclined(reason string) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.declined = reason
+}
+
+// Declined reports the reason this round's agent gave for finishing without
+// answering its trigger, and whether it gave one.
+func (s *Store) Declined() (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.declined, s.declined != ""
 }
