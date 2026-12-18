@@ -40,6 +40,11 @@ func browserCodeFixture(t *testing.T, hs *fakeHumanStep) (tools []agenttool.Tool
 	tools, err = Synthesize(fx.rt, fx.gateURL, chromeToken, false, nil, hs, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, tools)
+	// kind="code" is not offered by default (no channel collects a typed code
+	// yet); these tests exercise the gated path itself.
+	for _, tl := range tools {
+		tl.(*browserTool).offerCode = true
+	}
 	sess = tools[0].(*browserTool).sess
 	t.Cleanup(func() { sess.Close() })
 	return tools, sess, fx.siteBase

@@ -136,6 +136,11 @@ type browserTool struct {
 	// The runner implements it over the approval host (pkg/agent/runner); a fake
 	// satisfies it in tests.
 	humanStep HumanStepRequester
+
+	// offerCode admits request_human_step kind="code". False until a channel
+	// can collect a person's typed answer: until then a code card could never
+	// be completed, so the kind is neither in the schema nor accepted.
+	offerCode bool
 }
 
 var (
@@ -466,6 +471,9 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, c
 			return errResult("request_human_step: no decision was recorded")
 		}
 	case humanStepKindCode:
+		if !t.offerCode {
+			return errResult("request_human_step: kind=\"code\" is not available in this session, because nothing here can collect a typed code from a person; use kind=\"confirm\" for a step the person can finish on their own, or omit kind to ask someone to take over")
+		}
 		return t.requestHumanStepCode(ctx, prompt, ref, callKey)
 	case "", "captcha":
 		// No actionable kind: a CAPTCHA, or any step the agent cannot do. Surface a
@@ -475,7 +483,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, c
 		}
 		return errResult("request_human_step: this step needs a person and cannot be completed automatically; a notice has been sent asking someone to take over in the browser")
 	default:
-		return errResult("request_human_step: unknown kind %q — use \"confirm\" or \"code\", or omit kind to report a CAPTCHA or other step needing a person", kind)
+		return errResult("request_human_step: unknown kind %q — use \"confirm\", or omit kind to report a CAPTCHA or other step needing a person", kind)
 	}
 }
 

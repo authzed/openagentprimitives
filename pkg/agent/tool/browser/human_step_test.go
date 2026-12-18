@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 )
 
@@ -49,7 +50,41 @@ func (f *fakeHumanStep) Captcha(_ context.Context, prompt string) error {
 }
 
 func humanStepTool(hs HumanStepRequester) *browserTool {
-	return &browserTool{op: requestHumanStepOp, humanStep: hs}
+	return &browserTool{op: requestHumanStepOp, humanStep: hs, offerCode: true}
+}
+
+// TestRequestHumanStepCode_NotOfferedIsRefused: with no channel able to collect
+// a typed code, kind="code" is absent from the schema, and a call that asks for
+// it anyway is refused before any card is posted.
+func TestRequestHumanStepCode_NotOfferedIsRefused(t *testing.T) {
+	tools, err := Synthesize(spiceboxv1alpha1.ResolvedBrowserToolbox{
+		Name: "web", Ref: "web",
+		Spec: spiceboxv1alpha1.BrowserToolboxSpec{Interaction: "act"},
+	}, "http://127.0.0.1:1", "tok", false, nil, &fakeHumanStep{}, nil)
+	require.NoError(t, err)
+	var hsTool *browserTool
+	for _, tl := range tools {
+		if bt := tl.(*browserTool); bt.op == requestHumanStepOp {
+			hsTool = bt
+		}
+	}
+	require.NotNil(t, hsTool, "request_human_step is offered in act mode")
+	var schema struct {
+		Properties map[string]struct {
+			Enum []string `json:"enum"`
+		} `json:"properties"`
+	}
+	require.NoError(t, json.Unmarshal(hsTool.InputSchema(), &schema))
+	assert.Equal(t, []string{"confirm"}, schema.Properties["kind"].Enum, "kind=code is not offered")
+	assert.NotContains(t, schema.Properties, "ref", "no code means no field to type it into")
+	assert.NotContains(t, hsTool.Description(), `kind="code"`)
+
+	hs := &fakeHumanStep{}
+	hsTool.humanStep = hs
+	res := runHumanStep(t, hsTool, map[string]any{"kind": "code", "prompt": "enter the code", "ref": "e3"})
+	assert.True(t, res.isError)
+	assert.Contains(t, res.content, `kind="code" is not available`)
+	assert.Equal(t, 0, hs.codeCalls, "a refused kind must not block a person")
 }
 
 func runHumanStep(t *testing.T, bt *browserTool, args map[string]any) agentResult {
