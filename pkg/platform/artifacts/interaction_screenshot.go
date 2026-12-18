@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"path"
+	"strings"
 	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
@@ -94,6 +95,50 @@ const (
 // the store shares, with a fresh id so two uploads never collide.
 func InteractionScreenshotKey(ns, session, id string) string {
 	return path.Join(ns, session, "interaction-screenshot", id, InteractionScreenshotFilename)
+}
+
+// InteractionScreenshotPrefix is the artifact-store prefix every stored
+// screenshot of the session lives under, with a trailing slash.
+func InteractionScreenshotPrefix(ns, session string) string {
+	return path.Join(ns, session, "interaction-screenshot") + "/"
+}
+
+// RequireInteractionScreenshotInput returns nil only when cr is shaped as the
+// screenshot render of its session's request and ref names a screenshot
+// stored under that session's prefix: the render carries the request
+// annotation, its name is the one InteractionScreenshotRenderName gives that
+// (session, request), and the key is "<prefix><id>/page.png". It is the
+// interaction-screenshot counterpart of artifactstore.RequireRenderInput, for
+// the artifactrender controller's payloadRef scope check.
+//
+// The key carries a random id rather than the render's name (two concurrent
+// stores of one request must not delete each other's bytes), so the binding
+// is to the session's screenshot prefix, not to one stored object. A render
+// that passes reads or deletes a screenshot of its own session and no other.
+func RequireInteractionScreenshotInput(store artifactstore.Store, cr *spiceboxv1alpha1.ArtifactRender, session string, ref artifactstore.Ref) error {
+	if store == nil {
+		return errors.New("no artifact store configured, so a stored screenshot cannot be recognized")
+	}
+	requestRef := cr.Annotations[AnnotationInteractionScreenshotRequest]
+	if requestRef == "" {
+		return fmt.Errorf("render %s/%s is not an interaction screenshot", cr.Namespace, cr.Name)
+	}
+	if want := InteractionScreenshotRenderName(session, requestRef); cr.Name != want {
+		return fmt.Errorf("render %s/%s is not named as the screenshot of its request (want %s)", cr.Namespace, cr.Name, want)
+	}
+	key, err := store.Key(ref)
+	if err != nil {
+		return fmt.Errorf("artifact ref %q does not resolve in this artifact store: %w", ref, err)
+	}
+	id, ok := strings.CutPrefix(key, InteractionScreenshotPrefix(cr.Namespace, session))
+	if !ok {
+		return fmt.Errorf("artifact %q is not a screenshot stored for session %s/%s", ref, cr.Namespace, session)
+	}
+	id, ok = strings.CutSuffix(id, "/"+InteractionScreenshotFilename)
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return fmt.Errorf("artifact %q is not a screenshot stored for session %s/%s", ref, cr.Namespace, session)
+	}
+	return nil
 }
 
 // NewInteractionScreenshotRender builds the ArtifactRender for a screenshot

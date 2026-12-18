@@ -3,6 +3,8 @@ package artifactrender_test
 import (
 	"bytes"
 	"context"
+	"image"
+	pngenc "image/png"
 	"io"
 	"strings"
 	"testing"
@@ -29,6 +31,7 @@ import (
 	"github.com/authzed/openagentprimitives/test/oaptest"
 
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/html"
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/image"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/mcpui"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/oap"
 )
@@ -221,7 +224,15 @@ func TestReconcile_FinalizerDeletesAnInteractionScreenshotsStoredBytes(t *testin
 	cr := artifacts.NewInteractionScreenshotRender("default", "s", "uid-s", "req-1", "artifact-1", string(payloadRef))
 	cr.Finalizers = []string{spiceboxv1alpha1.FinalizerArtifactRender}
 	cr.DeletionTimestamp = &now
-	cr.Status = spiceboxv1alpha1.ArtifactRenderStatus{Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputRef: string(outRef)}
+	// As the render path leaves it: verified against the live session, which
+	// the finalizer requires once the session is gone.
+	cr.Status = spiceboxv1alpha1.ArtifactRenderStatus{
+		Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputRef: string(outRef),
+		Conditions: []metav1.Condition{{
+			Type: spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope, Status: metav1.ConditionTrue,
+			Reason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefVerified, ObservedGeneration: cr.Generation,
+		}},
+	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr).WithStatusSubresource(cr).Build()
 	r := &artifactrender.Reconciler{Client: c, Store: store, MaxOutputAbsolute: 10 << 20}
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: "default"}})
@@ -654,6 +665,75 @@ func TestReconcile_PayloadRefSize(t *testing.T) {
 			assert.Equal(t, tc.wantPhase, got.Status.Phase, "status=%+v", got.Status)
 			assert.Equal(t, tc.wantReason, got.Status.FailureReason)
 			assert.LessOrEqual(t, store.read, int64(limit+1), "bytes read from the store")
+		})
+	}
+}
+
+// A screenshot render reads its stored image like a render input: the
+// operator stored it under the owning session's screenshot prefix, and the
+// render is named and annotated as that request's screenshot. Anything else
+// under that prefix shape is refused.
+func TestReconcile_InteractionScreenshotPayloadRefScope(t *testing.T) {
+	cases := []struct {
+		name      string
+		key       string
+		rename    string
+		wantPhase spiceboxv1alpha1.ArtifactRenderPhase
+	}{
+		{
+			name:      "its session's stored screenshot: Ready, PayloadRefInScope=True",
+			key:       artifacts.InteractionScreenshotKey("ns1", "sess", "id-1"),
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseReady,
+		},
+		{
+			name:      "a sibling session's stored screenshot: Failed/PayloadRefOutOfScope",
+			key:       artifacts.InteractionScreenshotKey("ns1", "victim", "id-1"),
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed,
+		},
+		{
+			name:      "its session's screenshot, render not named for its request: Failed/PayloadRefOutOfScope",
+			key:       artifacts.InteractionScreenshotKey("ns1", "sess", "id-1"),
+			rename:    "ar-not-a-screenshot",
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed,
+		},
+		{
+			name:      "under the screenshot prefix but not a stored screenshot: Failed/PayloadRefOutOfScope",
+			key:       "ns1/sess/interaction-screenshot/id-1/other/page.png",
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := blobstore.NewMem()
+			var png bytes.Buffer
+			require.NoError(t, pngenc.Encode(&png, image.NewRGBA(image.Rect(0, 0, 1, 1))))
+			ref, err := store.Put(ctx, tc.key, &png)
+			require.NoError(t, err)
+
+			cr := artifacts.NewInteractionScreenshotRender("ns1", "sess", "uid-sess", "req-1", "artifact-1", string(ref))
+			if tc.rename != "" {
+				cr.Name = tc.rename
+			}
+			cr.Generation = 1
+			cr.Finalizers = []string{spiceboxv1alpha1.FinalizerArtifactRender}
+			c := fake.NewClientBuilder().WithScheme(testfixtures.NewScheme(t)).
+				WithObjects(cr, liveSession("sess"), liveSession("victim")).WithStatusSubresource(cr).Build()
+			r := &artifactrender.Reconciler{Client: c, Store: store, MaxOutputAbsolute: 10 << 20}
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: "ns1"}})
+			require.NoError(t, err)
+
+			got := &spiceboxv1alpha1.ArtifactRender{}
+			require.NoError(t, c.Get(ctx, types.NamespacedName{Name: cr.Name, Namespace: "ns1"}, got))
+			assert.Equal(t, tc.wantPhase, got.Status.Phase, "status=%+v", got.Status)
+			scoped := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.ArtifactRenderConditionPayloadRefInScope)
+			require.NotNil(t, scoped)
+			if tc.wantPhase == spiceboxv1alpha1.ArtifactRenderPhaseReady {
+				assert.Equal(t, metav1.ConditionTrue, scoped.Status)
+			} else {
+				assert.Equal(t, metav1.ConditionFalse, scoped.Status)
+				assert.Equal(t, spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope, got.Status.FailureReason)
+			}
 		})
 	}
 }
