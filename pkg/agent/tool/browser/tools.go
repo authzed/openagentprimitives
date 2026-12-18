@@ -57,7 +57,15 @@ var (
 	_ agenttool.Tool        = (*browserTool)(nil)
 	_ agenttool.OriginTool  = (*browserTool)(nil)
 	_ agenttool.Cancellable = (*browserTool)(nil)
+
+	_ agenttool.UntrustedSourceTool = (*browserTool)(nil)
 )
+
+// UntrustedSource is always true: every browser tool returns what a web page
+// rendered, which is untrusted public content no matter which site the policy
+// let the browser reach. An allowlisted site is one the agent may visit, not
+// one whose text the agent may treat as instructions.
+func (t *browserTool) UntrustedSource() bool { return true }
 
 func (t *browserTool) Name() string                 { return t.name }
 func (t *browserTool) Kind() agenttool.Kind         { return agenttool.KindMCP }
