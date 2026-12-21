@@ -487,6 +487,11 @@ const (
 	// reports CapabilitySingleUser but informationLeakage.singleUserBypass
 	// is false.
 	ReasonSingleUserBypassDisabled = "SingleUserBypassDisabled"
+	// ReasonUserlessAudienceUnresolvable is set when a role=output Channel's
+	// kind reports CapabilitySingleUser (its audience IS the session's
+	// starter) but the AgentClass has an input no human starts. Such a session
+	// has no starter, so under mode=enforcing every reply would be denied.
+	ReasonUserlessAudienceUnresolvable = "UserlessAudienceUnresolvable"
 
 	// ReasonCapabilitiesValid is the Reason on
 	// AgentClassConditionCapabilitiesValid when status=True.
@@ -614,6 +619,22 @@ const (
 	// session that waited here skip the start gates — fatal settings, image
 	// pins — that bind every session not yet started.
 	AgentSessionConditionAgentIdentityResolved = "AgentIdentityResolved"
+	// AgentSessionConditionSidecarSetupRetrying is True
+	// (ReasonSidecarSetupTransientError) while a sidecar setup step — writing
+	// a sidecar's credential Secret, reconciling its separate pod — keeps
+	// failing with a transient error on a session whose runner has already
+	// started; the message names the sidecar, the step and the error. Its
+	// lastTransitionTime marks when the retrying began: once the error has
+	// lasted past the operator's cap, the session fails. False
+	// (ReasonSidecarSetupRecovered) once every step succeeds again. Absent for
+	// a session that never retried one.
+	AgentSessionConditionSidecarSetupRetrying = "SidecarSetupRetrying"
+)
+
+// AgentSessionConditionSidecarSetupRetrying reasons.
+const (
+	ReasonSidecarSetupTransientError = "TransientError"
+	ReasonSidecarSetupRecovered      = "Recovered"
 )
 
 // AgentSessionConditionCapacityHold reasons.
@@ -1399,6 +1420,12 @@ const (
 // its runner pod restarting on the same error.
 const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
 
+// ReasonAgentSessionNameReused is set on the AgentSession Failed condition when
+// a deleted session under the same name had a conversation. Memory is keyed by
+// name and the transcript outlives the session, so starting would resume the
+// old conversation. Set once, on the session's first reconcile.
+const ReasonAgentSessionNameReused = "NameReused"
+
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token
 // grants (a credential value that won't resolve, or a SpiceDB write failure). It
@@ -1481,6 +1508,19 @@ const (
 	// it would render as literal source). Distinct from RendererError so a bad
 	// input is greppable separately from an internal renderer fault.
 	ReasonArtifactRenderMalformedInput = "MalformedInput"
+	// ReasonArtifactRenderPayloadRefOutOfScope: spec.payloadRef does not
+	// name an input stored for this render by its owning AgentSession, the render
+	// does not have exactly one AgentSession owner to scope it to, or that
+	// owner's UID is not the live session's. A refusal, not a
+	// fault: the operator will not read another session's artifacts on a
+	// render's behalf.
+	ReasonArtifactRenderPayloadRefOutOfScope = "PayloadRefOutOfScope"
+	// ReasonArtifactRenderPayloadRefVerified: PayloadRefInScope=True. The
+	// render's sole AgentSession owner matched the live session by UID and
+	// spec.payloadRef names one of that session's render inputs.
+	ReasonArtifactRenderPayloadRefVerified = "PayloadRefVerified"
+	// ReasonArtifactRenderWidgetReplaced: Replaced=True.
+	ReasonArtifactRenderWidgetReplaced = "WidgetReplaced"
 )
 
 // IdentitiesNamespace is the fixed namespace that holds cluster-scoped

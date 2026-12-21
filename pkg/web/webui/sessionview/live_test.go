@@ -37,6 +37,8 @@ type liveFakeDeps struct {
 	trustedOrigin   func() string
 	sandboxBaseURL  string
 	signWidgetToken func(ns, sess, artifactID string) (string, error)
+	waitingCause    func() (string, error)
+	activeWidgets   func() ([]WidgetRef, error)
 	logger          logr.Logger
 }
 
@@ -51,7 +53,16 @@ func (f *liveFakeDeps) Logger() logr.Logger   { return f.logger }
 
 func (f *liveFakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
 func (f *liveFakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error) {
-	return nil, nil
+	if f.activeWidgets == nil {
+		return nil, nil
+	}
+	return f.activeWidgets()
+}
+func (f *liveFakeDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	if f.waitingCause == nil {
+		return "", nil
+	}
+	return f.waitingCause()
 }
 func (f *liveFakeDeps) SignWidgetToken(ns, sess, artifactID string) (string, error) {
 	if f.signWidgetToken == nil {
@@ -189,6 +200,164 @@ func TestLive_ReplaysHistoryThenForwardsPublishedEnvelope(t *testing.T) {
 	var pl channelevents.OutboundUserMessagePayload
 	require.NoError(t, json.Unmarshal(evt.Event.Payload, &pl))
 	assert.Equal(t, "live update", pl.Text)
+}
+
+// A page opened after the agent asked its question never sees the live
+// turn_activity event, so the snapshot has to say the session is waiting.
+func TestLive_SnapshotCarriesWaitingCause(t *testing.T) {
+	cases := []struct {
+		name  string
+		cause string
+		err   error
+		want  string
+	}{
+		{name: "waiting for a reply: in the snapshot", cause: channelevents.PauseCauseReply, want: "awaiting_reply"},
+		{name: "not waiting: absent"},
+		{name: "status read fails: snapshot still sent, without it", cause: "ignored", err: assert.AnError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var trusted string
+			d := liveTestDeps(&trusted)
+			d.waitingCause = func() (string, error) { return tc.cause, tc.err }
+			conn, _ := dialLive(t, d, &trusted, "default", "sess1")
+			require.NotNil(t, conn)
+			snap := readLive(t, conn)
+			assert.Equal(t, "snapshot", snap.Type)
+			assert.Equal(t, tc.want, snap.WaitingCause)
+		})
+	}
+}
+
+// liveWidgetFixture is a live handler over a real NATS server, plus the publish
+// side of a runner offering widgets.
+type liveWidgetFixture struct {
+	deps    *liveFakeDeps
+	trusted string
+	pub     *nats.Conn
+}
+
+func newLiveWidgetFixture(t *testing.T) *liveWidgetFixture {
+	t.Helper()
+	natsSrv := natstest.RunServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	t.Cleanup(natsSrv.Shutdown)
+	sub, err := nats.Connect(natsSrv.ClientURL())
+	require.NoError(t, err)
+	t.Cleanup(sub.Close)
+	pub, err := nats.Connect(natsSrv.ClientURL())
+	require.NoError(t, err)
+	t.Cleanup(pub.Close)
+
+	f := &liveWidgetFixture{pub: pub}
+	f.deps = liveTestDeps(&f.trusted)
+	f.deps.nc = sub
+	f.deps.sandboxBaseURL = "https://sandbox.example"
+	f.deps.signWidgetToken = func(_, _, artifactID string) (string, error) { return "tok-" + artifactID, nil }
+	return f
+}
+
+// offer publishes one widget_offer ONCE, stamped at, and returns when the
+// server has it. Never retried: a lost offer is what these tests look for.
+func (f *liveWidgetFixture) offer(t *testing.T, artifactID, key string, at time.Time) {
+	t.Helper()
+	env, err := channelevents.BuildEnvelope("default", "sess1", channelevents.KindWidgetOffer,
+		channelevents.WidgetOfferPayload{ArtifactID: artifactID, Key: key})
+	require.NoError(t, err)
+	env.PublishedAt = at
+	data, err := json.Marshal(env)
+	require.NoError(t, err)
+	subject := channelevents.SubjectOut(channelevents.SubjectPrefix("default", "sess1"), channelevents.KindWidgetOffer)
+	require.NoError(t, f.pub.Publish(subject, data))
+	require.NoError(t, f.pub.Flush())
+}
+
+func readOffer(t *testing.T, conn *websocket.Conn) widgetOfferClientPayload {
+	t.Helper()
+	msg := readLive(t, conn)
+	require.NotNil(t, msg.Event)
+	var p widgetOfferClientPayload
+	require.NoError(t, json.Unmarshal(msg.Event.Payload, &p))
+	return p
+}
+
+// Live offers are never replayed, so one missed before this socket subscribed
+// can only reach the page through the snapshot.
+func TestLive_SnapshotCarriesCurrentWidgets(t *testing.T) {
+	cases := []struct {
+		name    string
+		widgets []WidgetRef
+		err     error
+		sandbox string
+		want    []widgetProp
+	}{
+		{
+			name:    "widgets recorded: in the snapshot with a frame URL",
+			widgets: []WidgetRef{{ArtifactID: "n2", Key: "k", LeadPage: true}, {ArtifactID: "chart"}},
+			sandbox: "https://sandbox.example",
+			want: []widgetProp{
+				{ArtifactID: "n2", Key: "k", LeadPage: true, HostURL: "https://sandbox.example/mcpui-host?ct=tok-n2"},
+				{ArtifactID: "chart", HostURL: "https://sandbox.example/mcpui-host?ct=tok-chart"},
+			},
+		},
+		{name: "status read fails: snapshot still sent, without them", err: assert.AnError, sandbox: "https://sandbox.example"},
+		{name: "no usable sandbox origin: none offered", widgets: []WidgetRef{{ArtifactID: "n2"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLiveWidgetFixture(t)
+			f.deps.sandboxBaseURL = tc.sandbox
+			f.deps.activeWidgets = func() ([]WidgetRef, error) { return tc.widgets, tc.err }
+			conn, _ := dialLive(t, f.deps, &f.trusted, "default", "sess1")
+			require.NotNil(t, conn)
+			snap := readLive(t, conn)
+			assert.Equal(t, "snapshot", snap.Type)
+			assert.Equal(t, tc.want, snap.Widgets)
+		})
+	}
+}
+
+// The offer is published while the widgets are being read, so the snapshot
+// cannot contain it. It arrives only if the subscription was already live.
+func TestLive_OfferDuringWidgetRead_IsDelivered(t *testing.T) {
+	f := newLiveWidgetFixture(t)
+	recorded := time.Now().Truncate(time.Second)
+	f.deps.activeWidgets = func() ([]WidgetRef, error) {
+		f.offer(t, "n2", "k", recorded.Add(2*time.Second))
+		return []WidgetRef{{ArtifactID: "n1", Key: "k", RecordedAt: recorded}}, nil
+	}
+	conn, _ := dialLive(t, f.deps, &f.trusted, "default", "sess1")
+	require.NotNil(t, conn)
+
+	snap := readLive(t, conn)
+	require.Len(t, snap.Widgets, 1)
+	assert.Equal(t, "n1", snap.Widgets[0].ArtifactID)
+	assert.Equal(t, "n2", readOffer(t, conn).ArtifactID)
+}
+
+// An offer held back while the snapshot was built can be older than what the
+// snapshot shows. Relaying it would put the replaced widget back on the page.
+func TestLive_OfferOlderThanSnapshot_IsNotRelayed(t *testing.T) {
+	f := newLiveWidgetFixture(t)
+	recorded := time.Now().Truncate(time.Second)
+	f.deps.activeWidgets = func() ([]WidgetRef, error) {
+		f.offer(t, "n1", "k", recorded.Add(-time.Minute))
+		// Same age, but nothing in the snapshot supersedes these two.
+		f.offer(t, "other", "k2", recorded.Add(-time.Minute))
+		f.offer(t, "chart", "", recorded.Add(-time.Minute))
+		f.offer(t, "n3", "k", recorded.Add(time.Minute))
+		return []WidgetRef{{ArtifactID: "n2", Key: "k", RecordedAt: recorded}}, nil
+	}
+	conn, _ := dialLive(t, f.deps, &f.trusted, "default", "sess1")
+	require.NotNil(t, conn)
+
+	snap := readLive(t, conn)
+	require.Len(t, snap.Widgets, 1)
+	assert.Equal(t, "n2", snap.Widgets[0].ArtifactID)
+	var got []string
+	for range 3 {
+		got = append(got, readOffer(t, conn).ArtifactID)
+	}
+	assert.Equal(t, []string{"other", "chart", "n3"}, got)
 }
 
 // TestLive_NoMemoryAccess_SendsEmptySnapshotThenStillForwardsLive covers the

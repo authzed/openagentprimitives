@@ -177,6 +177,7 @@ func Synthesize(cr *spiceboxv1alpha1.MCPServer, live []probe.Tool, opts ...Optio
 					toolName:    t.Name,
 					llmName:     llmName,
 					description: buildDescription(t, liveT),
+					leadPage:    cr.Spec.MCPUIWidgets != nil && cr.Spec.MCPUIWidgets.LeadPage,
 					url:         cr.Spec.Server.URL,
 					timeout:     timeout,
 					args: mcpspec.Args{

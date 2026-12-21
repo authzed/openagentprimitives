@@ -97,8 +97,9 @@ const (
 	// SessionQueued — the session is held waiting for cluster capacity: its
 	// sandbox could not be scheduled because the cluster is full right now,
 	// and it will start by itself once room frees up (or give up at the time
-	// the notice names). Waiting, and non-terminal: the system is queueing as
-	// designed, and the reader's move is patience.
+	// the notice names). Housekeeping, and non-terminal: the system is
+	// queueing as designed, nobody is waiting on the reader, and there is
+	// nothing for them to do but let it run.
 	SessionQueued = "session_queued"
 
 	// AgentFailed — the session hit an unrecoverable fault and stopped.
@@ -275,7 +276,9 @@ func registerNotices() {
 		// Waiting, not degraded: a parked start approval is the system
 		// working as configured, and the reader's move is patience.
 		{Name: StartAwaitingApproval, Tone: channelinteractions.ToneWaiting},
-		{Name: SessionQueued, Tone: channelinteractions.ToneWaiting},
+		// Housekeeping, not waiting: ToneWaiting means a PERSON is blocked on
+		// the reader, and a capacity queue is the cluster doing its job.
+		{Name: SessionQueued, Tone: channelinteractions.ToneHousekeeping},
 		{Name: ContinuationDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ForkDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ToolboxUnavailable, Tone: channelinteractions.ToneDegraded},
