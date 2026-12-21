@@ -81,12 +81,17 @@ revisions.
 comparison. The threshold is percentage points; a positive drop at least that
 threshold is a regression. Threshold zero means any positive drop. Arithmetic
 uses exact rational statement ratios, without rounded percentages or integer
-overflow. Missing baselines, incompatible schema/analyzer/policy and zero or
-invalid denominators produce `compatible: false`, `regression: false`, and
-`drop_pp: null`. Callers must independently authenticate the exact tested base
-revision and identical measurement scope/instrumentation before supplying a base
-report. Profiles themselves cannot authenticate source or provider provenance.
-`--output FILE` writes report JSON; otherwise it goes to stdout.
+overflow. `--measurement FILE` records the fetched artifact's `metadata.json`
+(scope, instrumentation, toolchain and head/tested/base SHAs) in the report.
+Missing baselines, incompatible schema/analyzer/policy, a missing measurement on
+either report, a differing or unrecorded scope or toolchain, differing
+instrumentation, a base not measured at exactly the current report's `base_sha`,
+and zero or invalid denominators produce `compatible: false`,
+`regression: false`, `drop_pp: null` and a `reason`. The tool compares the
+recorded metadata; callers must still authenticate the artifacts it came from
+(`fetch-artifact` does). Profiles themselves cannot authenticate source or
+provider provenance. `--output FILE` writes report JSON; otherwise it goes to
+stdout.
 
 ## Authenticated artifact retrieval
 
@@ -124,5 +129,5 @@ directory entries. Extraction rejects absolute/traversing/backslash paths,
 symlinks, special entries, duplicates and existing output directories. It writes
 into a private staging directory and renames only a fully validated extraction.
 Downloaded code is never executed. Metadata assertions beyond the provider
-cross-checks, including PR/base/merge associations and comparable scope, remain
-the authenticated input handler's/caller's responsibility.
+cross-checks, including PR/base/merge associations, remain the authenticated
+input handler's/caller's responsibility; `analyze` checks comparable scope.

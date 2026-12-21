@@ -53,6 +53,20 @@ type Metric struct {
 	Total          int64    `json:"total"`
 	Percent        *float64 `json:"percent"`
 }
+
+// Measurement is the authenticated producer metadata a report was computed
+// from. Compare refuses a baseline whose measurement differs.
+type Measurement struct {
+	Scope           string `json:"scope"`
+	Instrumentation string `json:"instrumentation"`
+	Toolchain       string `json:"toolchain"`
+	// HeadSHA and TestedSHA identify the measured revision; BaseSHA is the
+	// exact revision a PR measurement must be compared against.
+	HeadSHA   string `json:"head_sha"`
+	TestedSHA string `json:"tested_sha,omitempty"`
+	BaseSHA   string `json:"base_sha,omitempty"`
+}
+
 type Report struct {
 	// Blocks is coverage-blind source evidence for applying a caller-defined policy.
 	// It is exposed separately by describe-blocks, never mixed into metric output.
@@ -67,6 +81,8 @@ type Report struct {
 	Excluded        Metric      `json:"excluded"`
 	Exclusions      []Exclusion `json:"exclusions"`
 	ExclusionsHash  string      `json:"exclusions_hash"`
+	// Measurement is set by the caller from the artifact's metadata.
+	Measurement *Measurement `json:"measurement,omitempty"`
 }
 
 func decode(r io.Reader, v any) error {

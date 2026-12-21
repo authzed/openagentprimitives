@@ -8,7 +8,9 @@ import (
 )
 
 // Comparison is unavailable when a compatible exact baseline is absent or either
-// denominator is zero. The caller authenticates the baseline revision and scope.
+// denominator is zero. The caller authenticates the artifacts the measurements
+// came from; Compare refuses a base measured under a different scope,
+// instrumentation or toolchain, or at any revision but the PR's exact base.
 type Comparison struct {
 	Metric         string   `json:"metric"`
 	Compatible     bool     `json:"compatible"`
@@ -46,6 +48,10 @@ func Compare(current Report, base *Report, name string, threshold float64) (Comp
 		out.Reason = "base schema, analyzer version or policy fingerprint differs"
 		return out, nil
 	}
+	if reason := measurementMismatch(current.Measurement, base.Measurement); reason != "" {
+		out.Reason = reason
+		return out, nil
+	}
 	if cur.Total <= 0 || prev.Total <= 0 || cur.Covered < 0 || prev.Covered < 0 || cur.Covered > cur.Total || prev.Covered > prev.Total {
 		out.Reason = "coverage denominator unavailable or counts invalid"
 		return out, nil
@@ -62,4 +68,28 @@ func Compare(current Report, base *Report, name string, threshold float64) (Comp
 	out.Compatible = true
 	out.Regression = diff.Sign() > 0 && diff.Cmp(thresholdRat) >= 0
 	return out, nil
+}
+
+// measurementMismatch returns why two measurements cannot be compared, or "".
+// An unrecorded scope or toolchain is a mismatch: equal emptiness proves nothing.
+func measurementMismatch(current, base *Measurement) string {
+	if current == nil || base == nil {
+		return "current or base measurement metadata missing"
+	}
+	switch {
+	case current.Scope == "" || current.Scope != base.Scope:
+		return fmt.Sprintf("measurement scope differs (current %q, base %q)", current.Scope, base.Scope)
+	case current.Toolchain == "" || current.Toolchain != base.Toolchain:
+		return fmt.Sprintf("measurement toolchain differs (current %q, base %q)", current.Toolchain, base.Toolchain)
+	case current.Instrumentation != base.Instrumentation:
+		return fmt.Sprintf("measurement instrumentation differs (current %q, base %q)", current.Instrumentation, base.Instrumentation)
+	}
+	measured := base.TestedSHA
+	if measured == "" {
+		measured = base.HeadSHA
+	}
+	if current.BaseSHA == "" || measured != current.BaseSHA || (base.TestedSHA != "" && base.HeadSHA != base.TestedSHA) {
+		return fmt.Sprintf("base revision differs (expected %q, base measured %q)", current.BaseSHA, measured)
+	}
+	return ""
 }

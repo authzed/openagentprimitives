@@ -44,7 +44,7 @@ metadata:
 spec:
   name: codecovbot-analysis
   version: "1"
-  toolkitRevision: "2026-10-22"
+  toolkitRevision: "2026-12-21"
   target:
     binary: codecovbot-tool
   parser: {kind: declarative}
@@ -76,6 +76,7 @@ spec:
         - {long: policy-json, type: string}
         - {long: exclusions-json, type: string}
         - {long: base-report, type: path}
+        - {long: measurement, type: path}
         - {long: preferred-metric, type: string}
         - {long: threshold, type: string}
         - {long: exclusions, type: path}
@@ -87,5 +88,5 @@ spec:
         reads: [filesystem]
         writes: [filesystem]
         network: {destinations: []}
-        filesystem: {paths: ['{flag:profile}', '{flag:source}', '{flag:policy}', '{flag:exclusions}', '{flag:base-report}', '{flag:output}']}
+        filesystem: {paths: ['{flag:profile}', '{flag:source}', '{flag:policy}', '{flag:exclusions}', '{flag:base-report}', '{flag:measurement}', '{flag:output}']}
         creds: {required: [], writes: []}

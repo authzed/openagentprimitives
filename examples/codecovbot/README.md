@@ -136,9 +136,11 @@ percentages.
 
 Compare only an artifact for the **exact tested base SHA** with compatible
 measurement scope, instrumentation/toolchain, analyzer version and policy hash.
-Never use arbitrary latest-main coverage. Missing, expired, failed, partial or
-incompatible evidence displays current coverage with **baseline unavailable**;
-it cannot establish a fabricated delta or replace a successful baseline.
+`codecovbot-tool analyze --measurement` records each artifact's metadata, and
+the comparison refuses a base that differs in any of these. Never use arbitrary
+latest-main coverage. Missing, expired, failed, partial or incompatible evidence
+displays current coverage with **baseline unavailable**; it cannot establish a
+fabricated delta or replace a successful baseline.
 
 ## Metrics and publication
 

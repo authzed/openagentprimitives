@@ -139,7 +139,8 @@ spec:
       If the policy cannot be applied faithfully to available evidence, report
       analysis unavailable; never silently substitute the example's default.
       Run coverage_codecovbot-analysis analyze --profile FILE --source DIR
-      --policy-json JSON [--exclusions-json JSON] --output FILE. Its schema is v1,
+      --measurement FETCHED_DIR/metadata.json --policy-json JSON
+      [--exclusions-json JSON] --output FILE. Its schema is v1,
       analyzer_version is go-functional-v2, and policy_hash is source-independent.
       Every exclusion records its source digest, coordinates, count and reason.
       Percent null means unavailable. Never invent counts or fingerprints. Apply
@@ -149,7 +150,9 @@ spec:
       repository-scoped authenticated Actions GET endpoints. Inspect run details
       and attempts, then fetch/validate its artifact and exact source revision as
       above. A latest-main artifact at another SHA is not a baseline. Compare only
-      identical measurement definition/scope/toolchain and analyzer/policy hash.
+      identical measurement definition/scope/toolchain and analyzer/policy hash;
+      analyze refuses a base whose scope, instrumentation, toolchain or revision
+      differs from the PR's recorded base, and reports the reason.
       If exact compatible base evidence is missing, expired, failed, inaccessible
       or ambiguous, show current metrics with baseline unavailable and no gating.
       Historical observations are supplementary evidence, not a replacement for

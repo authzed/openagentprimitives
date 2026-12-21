@@ -108,3 +108,30 @@ func TestDescribeBlocksSupportsCoverageBlindClassPolicy(t *testing.T) {
 		previous = out.String()
 	}
 }
+
+// --measurement carries the fetched artifact's metadata into the report, so a
+// later --base-report comparison can refuse a different scope or revision.
+func TestAnalyzeRecordsArtifactMeasurement(t *testing.T) {
+	dir := t.TempDir()
+	meta := `{"schema_version":"v1","repository":"owner/unit","run_id":1,"run_attempt":1,"head_sha":"aaa","tested_sha":"bbb","base_sha":"ccc","scope":"./...","instrumentation":"go-cover-v1","toolchain":"go1.26.6","profile":"coverage.out","source":"source","produced_at":"2026-01-01T00:00:00Z"}`
+	for name, data := range map[string]string{"go.mod": "module synthetic.test/unit\n", "unit.go": "package unit\nfunc f() {\n\tprintln()\n}\n", "coverage.out": "mode: set\nsynthetic.test/unit/unit.go:2.10,4.2 1 1\n", "metadata.json": meta} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	cmd := NewCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"analyze", "--profile", filepath.Join(dir, "coverage.out"), "--source", dir, "--measurement", filepath.Join(dir, "metadata.json")})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	report, err := coverage.ReadReport(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := coverage.Measurement{Scope: "./...", Instrumentation: "go-cover-v1", Toolchain: "go1.26.6", HeadSHA: "aaa", TestedSHA: "bbb", BaseSHA: "ccc"}
+	if report.Measurement == nil || *report.Measurement != want {
+		t.Fatalf("measurement=%+v", report.Measurement)
+	}
+}

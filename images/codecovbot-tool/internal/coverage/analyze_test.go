@@ -94,9 +94,7 @@ func TestExplicitExclusionAndStaleDigest(t *testing.T) {
 	}
 }
 func TestComparisonAndPolicyIdentity(t *testing.T) {
-	base := Report{SchemaVersion: "v1", AnalyzerVersion: AnalyzerVersion, PolicyHash: "same", Raw: metric(9, 10), Functional: metric(9, 10)}
-	current := base
-	current.Functional = metric(8, 10)
+	base, current := comparablePair(metric(9, 10), metric(8, 10))
 	got, err := Compare(current, &base, "functional", 5)
 	if err != nil {
 		t.Fatal(err)
@@ -164,9 +162,7 @@ func TestCoveredAndUncoveredPolicyIdentical(t *testing.T) {
 	}
 }
 func TestComparisonThresholdBoundary(t *testing.T) {
-	b := Report{SchemaVersion: "v1", AnalyzerVersion: AnalyzerVersion, PolicyHash: "same", Functional: metric(9, 10)}
-	c := b
-	c.Functional = metric(8, 10)
+	b, c := comparablePair(metric(9, 10), metric(8, 10))
 	got, err := Compare(c, &b, "functional", 10)
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +170,7 @@ func TestComparisonThresholdBoundary(t *testing.T) {
 	if !got.Regression {
 		t.Fatal("positive drop equal to threshold should regress")
 	}
-	c = b
+	c.Functional = b.Functional
 	got, err = Compare(c, &b, "functional", 0)
 	if err != nil {
 		t.Fatal(err)

@@ -15,7 +15,7 @@ import (
 func NewCmd() *cobra.Command {
 	root := &cobra.Command{Use: "codecovbot-tool", Short: "Analyze Go executable statement coverage offline"}
 	var profile, source, policy, exclusions, output string
-	var policyText, policyJSON, exclusionsJSON, baseReport, preferred string
+	var policyText, policyJSON, exclusionsJSON, baseReport, preferred, measurement string
 	var threshold float64
 	analyze := &cobra.Command{Use: "analyze", Short: "Compute raw and policy-filtered functional statement coverage", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		if profile == "" || source == "" {
@@ -84,6 +84,20 @@ func NewCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if measurement != "" {
+			b, err := os.ReadFile(measurement)
+			if err != nil {
+				return err
+			}
+			var meta artifact.Metadata
+			if err := json.Unmarshal(b, &meta); err != nil {
+				return fmt.Errorf("measurement: %w", err)
+			}
+			report.Measurement = &coverage.Measurement{
+				Scope: meta.Scope, Instrumentation: meta.Instrumentation, Toolchain: meta.Toolchain,
+				HeadSHA: meta.HeadSHA, TestedSHA: meta.TestedSHA, BaseSHA: meta.BaseSHA,
+			}
+		}
 		var base *coverage.Report
 		if baseReport != "" {
 			b, err := os.ReadFile(baseReport)
@@ -122,6 +136,7 @@ func NewCmd() *cobra.Command {
 	f.StringVar(&policyJSON, "policy-json", "", "Inline structured policy JSON, including explicit exclusion rules")
 	f.StringVar(&exclusionsJSON, "exclusions-json", "", "Reviewed exclusion manifest JSON (mutually exclusive with --exclusions)")
 	f.StringVar(&baseReport, "base-report", "", "Authenticated exact-base analysis report JSON")
+	f.StringVar(&measurement, "measurement", "", "The fetched artifact's metadata.json; a comparison needs it on both reports")
 	f.StringVar(&preferred, "preferred-metric", "functional", "Comparison metric: functional or raw")
 	f.Float64Var(&threshold, "threshold", 0, "Maximum allowed drop in percentage points")
 	root.AddCommand(analyze)
