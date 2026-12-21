@@ -134,6 +134,7 @@ type wizard struct {
 	convert         converter
 	workflowCatalog workflowCatalog
 	workflowMinter  githubapp.Minter
+	workflowEvents  installationEvents
 }
 
 // requiredGithubAnswers reads and validates the ten answers Result needs,
