@@ -24,6 +24,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github/appprovision"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/wizardkeys"
@@ -408,10 +409,76 @@ func (w *wizard) Resolve(ctx context.Context, in channelkinds.WizardInput, answe
 	for k, v := range resolved {
 		merged[k] = v
 	}
+	if err := w.requireUnsharedApp(ctx, in, merged); err != nil {
+		return nil, err
+	}
 	if err := w.validateWorkflowSelection(ctx, in, merged); err != nil {
 		return nil, err
 	}
 	return resolved, nil
+}
+
+// appConfigReader reads an App's own configuration (its webhook URL).
+type appConfigReader interface {
+	ReadAppConfig(ctx context.Context, p appprovision.ReadAppConfigParams) (*appprovision.AppConfig, error)
+}
+
+// requireUnsharedApp refuses to point a Channel at a brought App whose webhook
+// already delivers to a different Channel.
+//
+// An App has exactly one webhook URL, and the route resolves the Channel from
+// that URL's path, so two Channels cannot share an App: every delivery goes
+// to whichever Channel the URL names, and the other never hears anything.
+// Installing the second one anyway would leave it silently deaf (or, for an
+// App this tool registered, have the channel controller repoint the webhook
+// and deafen the first). An App whose webhook names this same Channel is a
+// re-install, and one whose webhook is not a Channel route at all is left to
+// the webhook drift check.
+func (w *wizard) requireUnsharedApp(ctx context.Context, in channelkinds.WizardInput, answers map[string]string) error {
+	if !bringsExistingApp(answers) {
+		return nil
+	}
+	appID, key := strings.TrimSpace(answers[keyAppID]), answers[keyPrivateKeyPEM]
+	channelName := strings.TrimSpace(answers[wizardkeys.KeyChannelName])
+	if appID == "" || strings.TrimSpace(key) == "" || channelName == "" || in.Namespace == "" {
+		// Not this step's refusal to make: Result names what is missing.
+		return nil
+	}
+	reader := w.appConfig
+	if reader == nil {
+		reader = appprovision.NewHTTPClient()
+	}
+	cfg, err := reader.ReadAppConfig(ctx, appprovision.ReadAppConfigParams{AppID: appID, PrivateKeyPEM: []byte(key)})
+	if err != nil {
+		return fmt.Errorf("github wizard: read the App's webhook URL to check it is not already serving another Channel: %w", err)
+	}
+	ns, name, ok := webhookRouteTarget(cfg.WebhookURL)
+	if !ok || (ns == in.Namespace && name == channelName) {
+		return nil
+	}
+	return fmt.Errorf("github wizard: GitHub App %s already delivers its webhooks to Channel %s/%s (%s). "+
+		"An App has one webhook URL, so it cannot serve two Channels: register a separate GitHub App for Channel %s/%s",
+		appID, ns, name, cfg.WebhookURL, in.Namespace, channelName)
+}
+
+// webhookRouteTarget names the Channel a webhook URL's path routes to, when
+// the path is this project's GitHub webhook route (possibly under a prefix).
+func webhookRouteTarget(raw string) (namespace, channel string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Path == "" {
+		return "", "", false
+	}
+	prefix := channelevents.WebhookPathFor("github", "", "")
+	prefix = strings.TrimSuffix(prefix, "/")
+	_, rest, found := strings.Cut(u.Path, prefix)
+	if !found {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }
 
 func (w *wizard) resolvePrivateKey(answers map[string]string) (map[string]string, error) {
