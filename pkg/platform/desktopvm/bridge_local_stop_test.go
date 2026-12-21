@@ -58,7 +58,7 @@ func TestLocalStopMethodMatrixAndAbsorbingRevoke(t *testing.T) {
 		_, err := b.call(context.Background(), method, req)
 		require.NoError(t, err, method)
 	}
-	for _, method := range []string{"/challenge", "/grant", "/ensure", "/exec", "/put", "/get"} {
+	for _, method := range []string{"/challenge", "/grant", "/ensure", "/exec", "/stream", "/put", "/get"} {
 		_, err := b.call(context.Background(), method, req)
 		require.EqualError(t, err, "execution disabled by local stop", method)
 		for _, field := range []string{"installation", "owner", "toolcall", "attempt", "policy"} {

@@ -27,17 +27,7 @@ func AcceptanceObservePhysical(ctx context.Context, disk, efi string) ([]Process
 // It returns immediately even when the underlying control write is blocked.
 // Pending/unavailable evidence can never qualify readiness or delay cleanup.
 func (p *Provider) AcceptanceObserveTransport(o desktopvm.Ownership) TransportObservation {
-	p.mu.Lock()
-	pr := p.clients[o.Handle]
-	p.mu.Unlock()
-	if pr == nil || pr.ownership != o {
-		return TransportObservation{Unavailable: true}
-	}
-	return pr.transport.poll(func() (TransportObservation, error) {
-		var result TransportObservation
-		err := pr.client.Call("Supervisor.TransportSnapshot", Empty{}, &result)
-		return result, err
-	})
+	return p.observeTransport(o)
 }
 
 // AcceptanceObserveGuestStartup filters the existing bounded serial capture;

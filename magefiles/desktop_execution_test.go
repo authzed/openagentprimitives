@@ -79,6 +79,29 @@ func TestExecutionPackagingRejectsChangedDisk(t *testing.T) {
 	require.True(t, os.IsNotExist(err))
 }
 
+func TestExecutionPackagingStagesVerifiedPreparedPolicy(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "prepared")
+	require.NoError(t, os.Mkdir(source, 0o700))
+	disk, worker, policy := []byte("disk"), []byte("worker"), []byte(`{"schema":1}`)
+	for name, data := range map[string][]byte{"execution.raw": disk, "apvmworker": worker, "execution.policy.json": policy} {
+		require.NoError(t, os.WriteFile(filepath.Join(source, name), data, 0o600))
+	}
+	hash := func(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+	manifest := fmt.Sprintf(`{"sha256":%q,"workerSHA256":%q,"policySHA256":%q,"platform":"linux/arm64","coldBootOnly":true}`,
+		hash(disk), hash(worker), hash(policy))
+	require.NoError(t, os.WriteFile(filepath.Join(source, "execution.manifest.json"), []byte(manifest), 0o600))
+	t.Setenv("OAP_DESKTOP_EXECUTION_IMAGE", "1")
+	t.Setenv("OAP_DESKTOP_EXECUTION_RESOURCES_DIR", source)
+	target := filepath.Join(dir, "Resources")
+	require.NoError(t, executionStageResources(target))
+	staged, err := os.ReadFile(filepath.Join(target, "execution", "execution.policy.json"))
+	require.NoError(t, err)
+	require.Equal(t, policy, staged)
+	require.NoError(t, os.WriteFile(filepath.Join(source, "execution.policy.json"), []byte("changed"), 0o600))
+	require.ErrorContains(t, executionStageResources(filepath.Join(dir, "Rejected")), "digest mismatch")
+}
+
 func TestExecutionInputsRejectCorruptionAndSymlinks(t *testing.T) {
 	script, err := filepath.Abs("../build/desktop/execution-rootfs-customize.sh")
 	require.NoError(t, err)

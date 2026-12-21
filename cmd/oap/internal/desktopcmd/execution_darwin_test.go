@@ -125,6 +125,18 @@ func TestExecutionResetRetainsTombstonesAndRotatesTransport(t *testing.T) {
 	require.NoError(t, e.reader.Get(context.Background(), client.ObjectKey{Namespace: cloud.WebdServiceNamespace, Name: cloud.OperatorDeploymentName}, &deployment))
 	require.NotEmpty(t, deployment.Spec.Template.Annotations["oap.authzed.com/desktop-execution-transport"])
 }
+func TestExecutionResetRetargetsPrivateGuestAddress(t *testing.T) {
+	e, _, _ := newAdminFixture(t)
+	e.relayIP = "192.168.64.13" // The owned control VM received a new DHCP lease.
+	require.NoError(t, e.adminAction(context.Background(), true))
+	var transport corev1.Secret
+	require.NoError(t, e.reader.Get(context.Background(), e.trust.TransportKey(), &transport))
+	require.Equal(t, "https://192.168.64.13:5053", string(transport.Data["endpoint"]))
+	var policy networkingv1.NetworkPolicy
+	require.NoError(t, e.reader.Get(context.Background(), client.ObjectKey{Namespace: cloud.WebdServiceNamespace, Name: e.trust.AuthorityKey().Name + "-relay"}, &policy))
+	require.Equal(t, "192.168.64.13/32", policy.Spec.Egress[0].To[0].IPBlock.CIDR)
+	require.False(t, e.trust.Disabled())
+}
 func TestExecutionResetRefusesUncertainCleanup(t *testing.T) {
 	e, p, h := newAdminFixture(t)
 	cert := append([]byte(nil), e.trust.Identity().ClientCertificate...)
@@ -243,9 +255,9 @@ func TestIsolatedSupportRejectsAliasOfPersistentDesktop(t *testing.T) {
 // This read-only acceptance check is opt-in because the accepted immutable disk
 // is 12GiB. It never constructs a provider, launches a VM or touches cluster state.
 func TestExecutionAcceptedResources(t *testing.T) {
-	directory := os.Getenv("TASK8_EXECUTION_RESOURCES")
+	directory := os.Getenv("OAP_DESKTOP_VM_TEST_EXECUTION_RESOURCES")
 	if directory == "" {
-		t.Skip("accepted artifact verification requires TASK8_EXECUTION_RESOURCES")
+		t.Skip("accepted artifact verification requires OAP_DESKTOP_VM_TEST_EXECUTION_RESOURCES")
 	}
 	require.NoError(t, verifyExecutionResources(directory))
 }
@@ -254,7 +266,7 @@ func TestPrivateUnixAdminCommandsStopAndReset(t *testing.T) {
 	e, _, h := newAdminFixture(t)
 	require.NoError(t, e.ensureRelayPolicy(context.Background()))
 	e.logf = t.Logf
-	dir, err := os.MkdirTemp("/private/tmp", "task8-admin-")
+	dir, err := os.MkdirTemp("/private/tmp", "oap-desktop-vm-admin-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
 	listener, err := openExecutionAdminListener(dir)
@@ -516,7 +528,22 @@ func TestDisabledBindingRestartRejectsAllRemoteMethods(t *testing.T) {
 		e.current.Load().bridge.ServeHTTP(response, request)
 		require.Equal(t, http.StatusUnauthorized, response.Code, method)
 	}
-	require.Error(t, e.localAdminStop(context.Background()))
+	require.NoError(t, e.localAdminStop(context.Background()), "restarted disabled installation must be able to finish full cleanup")
+}
+
+func TestRestartedDisabledInstallationCanFinishLocalStopWithoutRelayPolicy(t *testing.T) {
+	e, _, handle := newAdminFixture(t)
+	require.NoError(t, e.ensureRelayPolicy(context.Background()))
+	require.NoError(t, e.adminAction(context.Background(), false))
+	require.NoError(t, e.broker.Close())
+	require.NoError(t, e.bind())
+	require.True(t, e.startedDisabled)
+	require.Nil(t, e.relayPolicy)
+	require.NoError(t, e.localAdminStop(context.Background()))
+	require.False(t, e.current.Load().bridge.CleanupOnly())
+	state, err := e.broker.Status(context.Background(), handle)
+	require.NoError(t, err)
+	require.Equal(t, host.Gone, state.Phase)
 }
 func adminFixtureTLS(t *testing.T, e *executionHost) *tls.ConnectionState {
 	t.Helper()
@@ -625,7 +652,7 @@ func TestAdminHTTPServerFailureFullyRevokes(t *testing.T) {
 	e.cancel = cancel
 	defer cancel()
 	cluster := &startupFixtureCluster{listener: &startupFixtureListener{done: make(chan struct{})}}
-	support, err := os.MkdirTemp("/private/tmp", "task10-admin-failure-")
+	support, err := os.MkdirTemp("/private/tmp", "oap-desktop-vm-admin-failure-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(support)) })
 	logFile, err := os.Create(filepath.Join(support, "fixture.log"))

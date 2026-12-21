@@ -422,7 +422,7 @@ func TestExecuteInteractive_RoutesStdoutThroughParserWhenToolkitDeclaresStreamFo
 // TestExecuteStreaming_StreamModeToolCall verifies the stream-mode dispatch
 // path: a subcommand with Mode "stream" creates a Mode=stream ToolCall whose
 // deadline is carried by spec.timeout (not idleTimeout/maxDuration), and the
-// stdin Feed is NOT registered (stream mode has a closed stdin).
+// stdin Feed is NOT registered (stream mode uses finite spec.stdin).
 func TestExecuteStreaming_StreamModeToolCall(t *testing.T) {
 	cases := []struct {
 		name string
@@ -430,13 +430,14 @@ func TestExecuteStreaming_StreamModeToolCall(t *testing.T) {
 		// wantMode is the ToolCallMode the dispatch must produce.
 		wantMode spiceboxv1alpha1.ToolCallMode
 		// wantRegister is whether hooks.Register must be invoked — true for
-		// interactive (channel input feeds stdin), false for stream (closed
-		// stdin, one-shot).
+		// interactive (channel input feeds stdin), false for stream (finite
+		// spec.stdin, then EOF).
 		wantRegister bool
 		// wantTimeout asserts spec.timeout was set (>0) for stream mode.
 		wantTimeout bool
 		// wantIdle asserts spec.idleTimeout was set (>0) for interactive mode.
 		wantIdle bool
+		wantStdin string
 	}{
 		{
 			name:         "stream mode: Mode=stream, spec.timeout set, idleTimeout unset, Register NOT called",
@@ -445,6 +446,7 @@ func TestExecuteStreaming_StreamModeToolCall(t *testing.T) {
 			wantRegister: false,
 			wantTimeout:  true,
 			wantIdle:     false,
+			wantStdin:    "print('offline progress')\n",
 		},
 		{
 			name:         "interactive mode: Mode=interactive, idleTimeout set, Register called",
@@ -530,6 +532,7 @@ func TestExecuteStreaming_StreamModeToolCall(t *testing.T) {
 				"operation_id": op.ID,
 				"_reason":      "drive a streaming session",
 				"args":         []string{},
+				"stdin":        tc.wantStdin,
 			})
 			require.NoError(t, err)
 
@@ -545,6 +548,7 @@ func TestExecuteStreaming_StreamModeToolCall(t *testing.T) {
 				c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "alice-1-tu1"}, &created))
 
 			assert.Equal(t, tc.wantMode, created.Spec.Mode)
+			assert.Equal(t, tc.wantStdin, created.Spec.Stdin)
 			if tc.wantTimeout {
 				assert.Greater(t, created.Spec.Timeout.Duration, time.Duration(0), "stream mode sets spec.timeout")
 			}
@@ -581,6 +585,34 @@ func TestSandboxInteractive_MissingHooks(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, res.IsError, "should be IsError when hooks missing")
 	assert.Contains(t, res.Content, "without InteractiveHooks")
+}
+
+func TestSandboxStream_HeadlessCreatesToolCall(t *testing.T) {
+	c := newInteractiveFakeClient(t)
+	reg := operations.New(nil, nil)
+	op := reg.Begin("headless stream")
+	sess := &tool.SessionContext{
+		Namespace: "default", Name: "headless", AgentSessionUID: "uid-1",
+		K8sClient: c, BundleSessions: map[string]string{"lab": "headless-lab"}, Operations: reg,
+	}
+	stool := sandbox.NewSandboxTool(sandbox.SandboxOpts{
+		BundleName: "lab", Suffix: "run", PollInterval: 5 * time.Millisecond,
+		Subcommand: &toolkit.Subcommand{Mode: toolkit.SubcommandModeStream},
+	})
+	args, err := json.Marshal(map[string]any{
+		"operation_id": op.ID, "_reason": "one-shot offline test", "args": []string{"run"}, "stdin": "print('ready')",
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	ctx = sandbox.WithIDs(ctx, sandbox.IDs{TurnIndex: 1, ToolUseID: "tu1"})
+	result, err := stool.Execute(ctx, args, sess)
+	require.NoError(t, err)
+	assert.NotContains(t, result.Content, "without InteractiveHooks")
+	var tc spiceboxv1alpha1.ToolCall
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "headless-1-tu1"}, &tc))
+	assert.Equal(t, spiceboxv1alpha1.ToolCallModeStream, tc.Spec.Mode)
+	assert.Equal(t, "print('ready')", tc.Spec.Stdin)
 }
 
 func TestComposeStreamResult(t *testing.T) {

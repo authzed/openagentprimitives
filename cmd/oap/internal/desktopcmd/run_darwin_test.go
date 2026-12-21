@@ -46,6 +46,14 @@ func TestBringUpStepNamesInitializingFirst(t *testing.T) {
 	assert.Equal(t, setupui.StatusActive, snap.Steps[1].Status, "first real step is now active")
 }
 
+func TestExecutionDesktopReservesControlPlaneMemory(t *testing.T) {
+	ordinary := buildVMConfig("disk", "support", "resources", false)
+	execution := buildVMConfig("disk", "support", "resources", true)
+	require.Equal(t, uint64(4<<30), ordinary.MemoryBytes)
+	require.Equal(t, uint64(8<<30), execution.MemoryBytes)
+	require.Equal(t, ordinary.CPUCount, execution.CPUCount)
+}
+
 // statFileWithTimes writes content to a fresh file under t.TempDir() and
 // pins its mtime via os.Chtimes, so tests can construct os.FileInfo values
 // with exact, independently-controlled sizes and mtimes without depending

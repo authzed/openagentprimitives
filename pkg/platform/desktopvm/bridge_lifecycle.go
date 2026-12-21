@@ -91,7 +91,7 @@ func (b *Bridge) fence(local bool) {
 	// Revoke delivery and positive termination/cleanup proofs remain mandatory.
 	for h := range b.lifecycle.handlers {
 		switch h.method {
-		case "/challenge", "/grant", "/ensure", "/exec", "/put", "/get":
+		case "/challenge", "/grant", "/ensure", "/exec", "/stream", "/put", "/get":
 			h.cancel(errBridgeFenced)
 		}
 	}
@@ -190,7 +190,7 @@ func (b *Bridge) operationErrorLocked(method string) error {
 		if b.lifecycle.mode == bridgeStopping {
 			return fmt.Errorf("execution cleanup transition pending")
 		}
-	case "/challenge", "/grant", "/ensure", "/exec", "/put", "/get":
+	case "/challenge", "/grant", "/ensure", "/exec", "/stream", "/put", "/get":
 		if b.lifecycle.mode != bridgeActive {
 			return errors.New(localStopError)
 		}

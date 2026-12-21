@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -245,6 +247,23 @@ func (b *Bootstrap) Disable() error {
 func (b *Bootstrap) Rotate(ctx context.Context, c client.Client) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.rotateLocked(ctx, c, b.state.Endpoint)
+}
+
+// RotateEndpoint retargets a stopped installation after its owned control VM
+// receives a new private DHCP address. The old credential epoch must still be
+// pinned, and the caller must already have confirmed all execution guests Gone.
+func (b *Bootstrap) RotateEndpoint(ctx context.Context, c client.Client, endpoint string) error {
+	address, err := netip.ParseAddrPort(strings.TrimPrefix(endpoint, "https://"))
+	if !strings.HasPrefix(endpoint, "https://") || err != nil || !address.Addr().Is4() || !address.Addr().IsPrivate() || address.Port() != 5053 || endpoint != "https://"+address.String() {
+		return fmt.Errorf("execution relay endpoint must be a canonical private IPv4 address on TCP 5053")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rotateLocked(ctx, c, endpoint)
+}
+
+func (b *Bootstrap) rotateLocked(ctx context.Context, c client.Client, endpoint string) error {
 	if !b.state.Disabled {
 		return fmt.Errorf("stop and confirm cleanup before execution reset")
 	}
@@ -263,6 +282,7 @@ func (b *Bootstrap) Rotate(ctx context.Context, c client.Client) error {
 		return err
 	}
 	b.state.Phase = "rotating"
+	b.state.Endpoint = endpoint
 	if err = b.save(); err != nil {
 		return err
 	}

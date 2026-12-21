@@ -4,6 +4,7 @@ package vz
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/desktopvm"
 	"golang.org/x/sys/unix"
@@ -75,6 +78,31 @@ func lockCleanupDomain(o desktopvm.Ownership) ([]*os.File, error) {
 		}
 	}
 	return locks, nil
+}
+
+func lockCleanupDomainWithRetry(ctx context.Context, o desktopvm.Ownership) ([]*os.File, error) {
+	var lockContentionSince time.Time
+	for {
+		locks, err := lockCleanupDomain(o)
+		if err == nil || !errors.Is(err, syscall.EWOULDBLOCK) {
+			return locks, err
+		}
+		if lockContentionSince.IsZero() {
+			lockContentionSince = time.Now()
+		} else if time.Since(lockContentionSince) >= 4*time.Second {
+			return nil, fmt.Errorf("owned cleanup lock remained busy: %w", err)
+		}
+		if ctx.Err() != nil {
+			return nil, errors.Join(err, ctx.Err())
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 func pendingDomainName(name string) bool {

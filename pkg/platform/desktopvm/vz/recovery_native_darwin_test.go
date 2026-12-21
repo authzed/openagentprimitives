@@ -15,11 +15,11 @@ import (
 )
 
 func TestUnknownRecoveryKeepsIndependentWatcher(t *testing.T) {
-	worker := os.Getenv("TASK6_WORKER")
+	worker := os.Getenv("OAP_DESKTOP_VM_TEST_WORKER")
 	if worker == "" {
 		t.Skip("explicit signed recovery process canary")
 	}
-	root, e := os.MkdirTemp("/private/tmp", "task6-recovery-")
+	root, e := os.MkdirTemp("/private/tmp", "oap-desktop-vm-recovery-")
 	require.NoError(t, e)
 	dir := filepath.Join(root, "domain")
 	require.NoError(t, os.Mkdir(dir, 0700))

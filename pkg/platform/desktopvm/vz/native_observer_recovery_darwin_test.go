@@ -194,7 +194,7 @@ func nativeReconcileObserverWitness(ctx context.Context, p *Provider, w nativeOb
 // TestNativeObserverRecovery is a separately selected, explicitly pinned canary
 // cleanup entry. It has no Open/Start/guest/lease path and cannot spawn recovery.
 func TestNativeObserverRecovery(t *testing.T) {
-	root, pin, worker := os.Getenv("TASK6_RECOVER"), os.Getenv("TASK6_OBSERVER_SHA256"), os.Getenv("TASK6_WORKER")
+	root, pin, worker := os.Getenv("OAP_DESKTOP_VM_TEST_RECOVER"), os.Getenv("OAP_DESKTOP_VM_TEST_OBSERVER_SHA256"), os.Getenv("OAP_DESKTOP_VM_TEST_WORKER")
 	if root == "" && pin == "" && worker == "" {
 		t.Skip("requires explicit retained canary root, trusted observer SHA256 and accepted worker")
 	}
@@ -204,8 +204,8 @@ func TestNativeObserverRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.Equal(t, filepath.Clean(root), root)
-	require.True(t, strings.HasPrefix(root, "/private/tmp/task6-native-"))
-	require.True(t, pendingDomainName("pending-"+strings.TrimPrefix(root, "/private/tmp/task6-native-")), "requires a generated canary root")
+	require.True(t, strings.HasPrefix(root, "/private/tmp/oap-desktop-vm-native-"))
+	require.True(t, pendingDomainName("pending-"+strings.TrimPrefix(root, "/private/tmp/oap-desktop-vm-native-")), "requires a generated canary root")
 	require.NoError(t, nativeObserverPrivateDirectory(root))
 	owner := desktopvm.Ownership{Handle: "canary", Token: "canary-token", Directory: filepath.Join(root, "domain")}
 	witness := nativeObserverWitness{Ownership: owner, SHA256: pin}

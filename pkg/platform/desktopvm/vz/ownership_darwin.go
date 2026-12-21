@@ -300,7 +300,36 @@ func reapDomain(ctx context.Context, o desktopvm.Ownership) error {
 	return terminateDomain(ctx, r)
 }
 func terminateDomain(ctx context.Context, r domainRecord) error {
-	return terminateDomainUsing(ctx, r, terminationOps{signalIdentity, identityAbsent, discoverPhysical, signalPhysical})
+	return terminateDomainWith(ctx, r, terminationOps{signalIdentity, identityAbsent, discoverPhysical, signalPhysical})
+}
+
+func terminateDomainWith(ctx context.Context, r domainRecord, ops terminationOps) error {
+	// A concurrent owned ledger write can briefly hold domain.lock after the
+	// actors have been signalled. Keep retrying only that lock contention, and
+	// never beyond the caller's containment deadline. Every attempt rechecks
+	// process birth identities and the durable fencing record.
+	var lockContentionSince time.Time
+	for {
+		err := terminateDomainUsing(ctx, r, ops)
+		if err == nil || !errors.Is(err, syscall.EWOULDBLOCK) {
+			return err
+		}
+		if lockContentionSince.IsZero() {
+			lockContentionSince = time.Now()
+		} else if time.Since(lockContentionSince) >= 4*time.Second {
+			return fmt.Errorf("owned domain ledger lock remained busy: %w", err)
+		}
+		if ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 type terminationOps struct {

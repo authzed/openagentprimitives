@@ -126,6 +126,27 @@ func TestBootstrapRotationRetainsInstallationAndRequiresCleanup(t *testing.T) {
 	require.True(t, a.Spec.Enabled)
 }
 
+func TestBootstrapRotationRetargetsVerifiedPrivateRelay(t *testing.T) {
+	b, c, dir := bootstrapFixture(t)
+	ctx := context.Background()
+	require.NoError(t, b.Provision(ctx, c, "fixture", "https://192.168.64.67:5053"))
+	require.NoError(t, b.Disable())
+	for _, endpoint := range []string{"http://192.168.64.68:5053", "https://8.8.8.8:5053", "https://192.168.64.68:5054", "https://relay.example:5053"} {
+		require.Error(t, b.RotateEndpoint(ctx, c, endpoint))
+		require.True(t, b.Disabled())
+	}
+	require.NoError(t, b.RotateEndpoint(ctx, c, "https://192.168.64.68:5053"))
+	require.NoError(t, b.Check(ctx, c))
+	var transport corev1.Secret
+	require.NoError(t, c.Get(ctx, b.TransportKey(), &transport))
+	require.Equal(t, "https://192.168.64.68:5053", string(transport.Data["endpoint"]))
+	require.NoError(t, b.Close())
+	reopened, err := OpenBootstrap(dir)
+	require.NoError(t, err)
+	defer reopened.Close()
+	require.NoError(t, reopened.Check(ctx, c))
+}
+
 func TestLocalStopRevokesDespiteFailedTrustWrite(t *testing.T) {
 	trust, _, _ := bootstrapFixture(t)
 	broker, p, _, r, key, _ := setup(t)

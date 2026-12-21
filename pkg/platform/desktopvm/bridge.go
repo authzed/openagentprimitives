@@ -34,7 +34,25 @@ var digestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 // limits are pod vocabulary: root inside the VM is deliberately unrestricted.
 // Only the API's canonical pidsLimit default (64), or unset, is accepted;
 // customized pod limits fail instead of pretending to enforce them in a VM.
-type Profile struct{ Image, ManifestSHA256 string }
+type Profile struct {
+	Image, ManifestSHA256, Name string
+	Resources                   Resources
+	MaxDuration                 time.Duration
+}
+
+func (p Profile) approvedResources() Resources {
+	if p.Resources.CPUs == 0 {
+		return Resources{CPUs: 2, MemoryBytes: 3 << 30, DiskBytes: 12 << 30}
+	}
+	return p.Resources
+}
+
+func (p Profile) approvedName() string {
+	if p.Name == "" {
+		return "offline-kind-v1"
+	}
+	return p.Name
+}
 
 func ValidateDesktopClass(s api.SpiceboxClassSpec) error {
 	if s.EffectiveExecutionLifetime() != api.SandboxLifetimeInvocation {
@@ -43,8 +61,10 @@ func ValidateDesktopClass(s api.SpiceboxClassSpec) error {
 	if len(s.Image) != 71 || s.Image[:7] != "sha256:" || !digestPattern.MatchString(s.Image[7:]) {
 		return fmt.Errorf("desktop-vm requires a catalog image SHA256")
 	}
-	if s.Resources.CPU.Cmp(resource.MustParse("2")) != 0 || s.Resources.Memory.Cmp(resource.MustParse("3Gi")) != 0 || s.Resources.EphemeralStorage.Cmp(resource.MustParse("12Gi")) != 0 {
-		return fmt.Errorf("desktop-vm requires approved 2 CPU, 3 GiB RAM, 12 GiB disk profile")
+	base := s.Resources.CPU.Cmp(resource.MustParse("2")) == 0 && s.Resources.Memory.Cmp(resource.MustParse("3Gi")) == 0 && s.Resources.EphemeralStorage.Cmp(resource.MustParse("12Gi")) == 0
+	prepared := s.Resources.CPU.Cmp(resource.MustParse("8")) == 0 && s.Resources.Memory.Cmp(resource.MustParse("24Gi")) == 0 && s.Resources.EphemeralStorage.Cmp(resource.MustParse("64Gi")) == 0
+	if !base && !prepared {
+		return fmt.Errorf("desktop-vm requires an approved whole-VM resource profile")
 	}
 	if s.Resources.PidsLimit != 0 && s.Resources.PidsLimit != 64 {
 		return fmt.Errorf("custom pod PID limits are unsupported; desktop-vm enforces whole-VM resources")
@@ -91,6 +111,10 @@ func (p Profile) Validate(r sandboxkinds.InvocationRequest) error {
 	if r.Class.Image != p.Image {
 		return fmt.Errorf("image not in trusted Desktop catalog")
 	}
+	resources := p.approvedResources()
+	if r.Class.Resources.CPU.Cmp(resource.MustParse(fmt.Sprint(resources.CPUs))) != 0 || r.Class.Resources.Memory.Value() != resources.MemoryBytes || r.Class.Resources.EphemeralStorage.Value() != resources.DiskBytes {
+		return fmt.Errorf("class resources differ from trusted Desktop catalog")
+	}
 	var config struct {
 		Profile        string `json:"profile"`
 		ManifestSHA256 string `json:"manifestSHA256"`
@@ -101,7 +125,7 @@ func (p Profile) Validate(r sandboxkinds.InvocationRequest) error {
 	if err := strictJSON(bytes.NewReader(r.Config.Raw), &config); err != nil {
 		return err
 	}
-	if config.Profile != "offline-kind-v1" || config.ManifestSHA256 != p.ManifestSHA256 {
+	if config.Profile != p.approvedName() || config.ManifestSHA256 != p.ManifestSHA256 {
 		return fmt.Errorf("Desktop profile/manifest mismatch")
 	}
 	return nil
@@ -380,6 +404,10 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.file(w, r)
 		return
 	}
+	if r.URL.Path == "/stream" {
+		b.stream(w, r)
+		return
+	}
 	var request BridgeRequest
 	if err := strictJSON(http.MaxBytesReader(w, r.Body, bridgeRequestLimit), &request); err != nil {
 		http.Error(w, "invalid bounded bridge request", http.StatusBadRequest)
@@ -494,7 +522,7 @@ func (b *Bridge) call(ctx context.Context, method string, r BridgeRequest) (out 
 		if err = b.cfg.Profile.Validate(*inv); err != nil {
 			return out, err
 		}
-		out.Handle, err = b.cfg.Broker.Ensure(ctx, ProvisionRequest{Scope: r.Scope, AbsoluteExpiry: inv.AbsoluteDeadline, Resources: Resources{CPUs: 2, MemoryBytes: 3 << 30, DiskBytes: 12 << 30}})
+		out.Handle, err = b.cfg.Broker.Ensure(ctx, ProvisionRequest{Scope: r.Scope, AbsoluteExpiry: inv.AbsoluteDeadline, Resources: b.cfg.Profile.approvedResources()})
 		if err == nil {
 			_, err = b.boundGuest(ctx, r.Handle)
 		}
