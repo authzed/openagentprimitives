@@ -330,4 +330,11 @@ type TriggerConclusion struct {
 	// other than http/https: this is a link published under the operator's own
 	// app, to readers who did not choose to trust the agent.
 	DetailsURL string
+
+	// DetailsURLOptional says DetailsURL was filled in by the framework (the
+	// last result the session delivered), not named by whoever concluded. An
+	// implementation that would refuse a conclusion only because it carries a
+	// link may drop an optional one instead. A link the caller named is never
+	// optional: dropping it would record a delivery that was not published.
+	DetailsURLOptional bool
 }

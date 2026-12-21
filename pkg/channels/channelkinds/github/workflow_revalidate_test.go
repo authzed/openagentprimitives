@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -55,7 +56,7 @@ func TestWorkflowRevalidationRejectsChangedChannelAndNewAttempt(t *testing.T) {
 				attempt = 2
 			}
 			err = revalidateWorkflowCohort(context.Background(), c, client.ObjectKeyFromObject(ch), binding, p)
-			require.Error(t, err, "superseded cohort must not publish")
+			require.ErrorIs(t, err, errCohortSuperseded, "superseded cohort must not publish, and says it was superseded")
 		})
 	}
 }
@@ -67,36 +68,57 @@ func (revalidationMinter) Mint(context.Context, githubapp.MintRequest) (githubap
 }
 func TestTriggerConclusionRefusesStaleReportAndAllowsNeutralClosure(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		outcome channelkinds.TriggerOutcome
-		url     string
-		allowed bool
+		name      string
+		outcome   channelkinds.TriggerOutcome
+		url       string
+		optional  bool
+		transient bool
+		allowed   bool
 	}{
-		{"report", channelkinds.TriggerOutcomeClean, "", false},
-		{"neutral with report", channelkinds.TriggerOutcomeCouldNotFinish, "https://reports.invalid/report", false},
-		{"neutral without report", channelkinds.TriggerOutcomeCouldNotFinish, "", true},
+		{name: "superseded, report: refused", outcome: channelkinds.TriggerOutcomeClean},
+		{name: "superseded, neutral with a named report link: refused", outcome: channelkinds.TriggerOutcomeCouldNotFinish, url: "https://reports.invalid/report"},
+		{name: "superseded, neutral without report: closed", outcome: channelkinds.TriggerOutcomeCouldNotFinish, allowed: true},
+		{name: "superseded, neutral with a framework-filled link: closed without the link", outcome: channelkinds.TriggerOutcomeCouldNotFinish, url: "https://reports.invalid/report", optional: true, allowed: true},
+		{name: "superseded, report with a framework-filled link: still refused", outcome: channelkinds.TriggerOutcomeClean, url: "https://reports.invalid/report", optional: true},
+		{name: "revalidation failed transiently, neutral: refused as unverified, not superseded", outcome: channelkinds.TriggerOutcomeCouldNotFinish, transient: true},
+		{name: "revalidation failed transiently, report: refused as unverified, not superseded", outcome: channelkinds.TriggerOutcomeClean, transient: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writes := 0
 			checked := false
+			var written map[string]any
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
 					fmt.Fprint(w, `{"total_count":1,"check_runs":[{"id":1,"name":"check","external_id":"workflow-cohort:cohort","head_sha":"source","status":"in_progress"}]}`)
 				} else {
 					writes++
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&written))
 					fmt.Fprint(w, `{"id":1}`)
 				}
 			}))
 			defer server.Close()
-			surface := &checkRunSurface{repo: checkruns.Repo{Owner: "synthetic", Name: "unit"}, number: 7, name: "check", revision: "source", cohort: "cohort", minter: revalidationMinter{}, api: checkruns.New(checkruns.WithBaseURL(server.URL)), revalidate: func(context.Context, string) error { checked = true; return fmt.Errorf("superseded") }}
-			err := surface.Conclude(context.Background(), channelkinds.TriggerConclusion{Outcome: tc.outcome, Summary: "Synthetic result", DetailsURL: tc.url})
+			surface := &checkRunSurface{repo: checkruns.Repo{Owner: "synthetic", Name: "unit"}, number: 7, name: "check", revision: "source", cohort: "cohort", minter: revalidationMinter{}, api: checkruns.New(checkruns.WithBaseURL(server.URL)), revalidate: func(context.Context, string) error {
+				checked = true
+				if tc.transient {
+					return fmt.Errorf("github readiness HTTP 502")
+				}
+				return fmt.Errorf("%w: test", errCohortSuperseded)
+			}}
+			err := surface.Conclude(context.Background(), channelkinds.TriggerConclusion{Outcome: tc.outcome, Summary: "Synthetic result", DetailsURL: tc.url, DetailsURLOptional: tc.optional})
 			require.True(t, checked)
 			if tc.allowed {
 				require.NoError(t, err)
-				require.Equal(t, 1, writes)
+				assert.Equal(t, 1, writes)
+				assert.Empty(t, written["details_url"], "a superseded closure publishes no link")
+				return
+			}
+			require.Error(t, err)
+			assert.Zero(t, writes)
+			if tc.transient {
+				assert.NotContains(t, err.Error(), "no longer current")
+				assert.Contains(t, err.Error(), "could not verify")
 			} else {
-				require.Error(t, err)
-				require.Zero(t, writes)
+				assert.Contains(t, err.Error(), "no longer current")
 			}
 		})
 	}
@@ -135,7 +157,7 @@ func TestTriggerConclusion_SupersededCohortStillKeepsABlockingResult(t *testing.
 				api: checkruns.New(checkruns.WithBaseURL(server.URL)),
 				revalidate: func(context.Context, string) error {
 					if tc.supersede {
-						return fmt.Errorf("superseded")
+						return fmt.Errorf("%w: test", errCohortSuperseded)
 					}
 					return nil
 				},
@@ -192,4 +214,30 @@ func TestTriggerSurface_PartialCohortBindingIsRefused(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// A provider failure during revalidation says nothing about whether the cohort
+// is current, so it is not reported as supersession.
+func TestWorkflowRevalidationProviderFailureIsNotSupersession(t *testing.T) {
+	p := gateHTTPProvider(t, []int{7}, func(workflow string, _ int) []map[string]any {
+		return []map[string]any{gateHTTPRun(17, 1, "completed", "success", workflow)}
+	})
+	ch := gateHTTPChannel()
+	ch.Name, ch.Namespace, ch.Generation, ch.UID = "input", "default", 1, "channel-identity"
+	ready, err := admitWorkflow(context.Background(), ch, gateHTTPBody(t, gateHTTPRun(17, 1, "completed", "success", ".github/workflows/test.yml")), p)
+	require.NoError(t, err)
+	require.Len(t, ready.Ready, 1)
+	binding := &api.ChannelBinding{Key: ready.Ready[0].ChannelKey, External: ready.Ready[0].External}
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ch).Build()
+
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer failing.Close()
+	p.baseURL = failing.URL
+	err = revalidateWorkflowCohort(context.Background(), c, client.ObjectKeyFromObject(ch), binding, p)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errCohortSuperseded)
 }

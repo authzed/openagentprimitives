@@ -305,6 +305,7 @@ func (t *concludeTriggerStatusTool) Execute(ctx context.Context, args json.RawMe
 		detailsURL = ""
 	}
 	var publication *deliveries.Item
+	frameworkLink := false
 	if in.ArtifactID != "" {
 		item, link, err := t.cfg.preparedResultLink(ctx, sess, in.ArtifactID)
 		if err != nil {
@@ -324,11 +325,15 @@ func (t *concludeTriggerStatusTool) Execute(ctx context.Context, args json.RawMe
 		}
 	} else if detailsURL == "" {
 		detailsURL = t.cfg.deliveredResultLink(ctx, sess)
+		// Nobody asked for this link, so a surface that cannot publish one
+		// for this conclusion may leave it off rather than refuse to close.
+		frameworkLink = detailsURL != ""
 	}
 	if err := surface.Conclude(ctx, channelkinds.TriggerConclusion{
-		Outcome:    outcome,
-		Summary:    summary,
-		DetailsURL: detailsURL,
+		Outcome:            outcome,
+		Summary:            summary,
+		DetailsURL:         detailsURL,
+		DetailsURLOptional: frameworkLink,
 	}); err != nil {
 		// The surface declined to let this round replace the answer it already
 		// carries. Not a failed call — retrying would be refused the same way —

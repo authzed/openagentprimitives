@@ -5,11 +5,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// errCohortSuperseded marks a revalidation that established the cohort is no
+// longer the current one: the input Channel or target AgentClass changed or is
+// gone, or the provider no longer admits this exact run set. Any other
+// revalidation error means only that currency could not be checked, and is
+// worth retrying; it must not be read as supersession.
+var errCohortSuperseded = errors.New("workflow cohort superseded")
 
 type workflowClassIdentity struct {
 	Generation int64  `json:"generation"`
@@ -43,6 +52,9 @@ func loadWorkflowClassIdentity(ctx context.Context, c client.Reader, ch *api.Cha
 func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.ObjectKey, b *api.ChannelBinding, provider workflowProvider) error {
 	var current api.Channel
 	if err := c.Get(ctx, key, &current); err != nil {
+		if kerrors.IsNotFound(err) {
+			return fmt.Errorf("%w: input Channel is gone", errCohortSuperseded)
+		}
 		return fmt.Errorf("read current input Channel: %w", err)
 	}
 	var snapshot workflowSnapshot
@@ -55,14 +67,17 @@ func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.O
 		return fmt.Errorf("workflow cohort snapshot fingerprint mismatch")
 	}
 	if string(current.UID) != snapshot.ChannelUID || current.Generation != snapshot.ChannelGeneration {
-		return fmt.Errorf("input Channel configuration changed")
+		return fmt.Errorf("%w: input Channel configuration changed", errCohortSuperseded)
 	}
 	identity, err := loadWorkflowClassIdentity(ctx, c, &current)
 	if err != nil {
+		if kerrors.IsNotFound(err) {
+			return fmt.Errorf("%w: target AgentClass is gone", errCohortSuperseded)
+		}
 		return err
 	}
 	if identity != snapshot.AgentClass {
-		return fmt.Errorf("target AgentClass identity or generation changed")
+		return fmt.Errorf("%w: target AgentClass identity or generation changed", errCohortSuperseded)
 	}
 	if len(snapshot.Runs) == 0 {
 		return fmt.Errorf("workflow snapshot has no prerequisites")
@@ -82,5 +97,5 @@ func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.O
 			return nil
 		}
 	}
-	return fmt.Errorf("PR revision, base or workflow attempt cohort superseded: %s", ready.Reason)
+	return fmt.Errorf("%w: PR revision, base or workflow attempt changed: %s", errCohortSuperseded, ready.Reason)
 }

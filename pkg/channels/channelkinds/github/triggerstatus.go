@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -323,9 +324,21 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 	}
 	if s.revalidate != nil {
 		if err := s.revalidate(ctx, token); err != nil {
+			// Only an established supersession is reported as one. A provider
+			// or API server failure says nothing about currency: nothing is
+			// written, and the caller is told to retry.
+			if !errors.Is(err, errCohortSuperseded) {
+				return fmt.Errorf("github: could not verify the cohort is still current; nothing was written, retry: %w", err)
+			}
 			// A verdict is published only for a cohort that is still current.
 			// A superseded claim may still be closed, as could_not_finish and
-			// without a link, so it does not show "in progress" for ever.
+			// without a link, so it does not show "in progress" for ever. A
+			// link the framework filled in on its own is dropped for that
+			// closure; one the caller named is refused, so no delivery is
+			// recorded for a link that was never published.
+			if c.Outcome == channelkinds.TriggerOutcomeCouldNotFinish && c.DetailsURLOptional {
+				c.DetailsURL = ""
+			}
 			if c.Outcome != channelkinds.TriggerOutcomeCouldNotFinish || c.DetailsURL != "" {
 				return fmt.Errorf("github: cohort no longer current: %w", err)
 			}
