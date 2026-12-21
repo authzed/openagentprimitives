@@ -7,6 +7,7 @@
 package memory
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -81,6 +82,17 @@ type ContentBlock struct {
 	// reached the store, whether or not extraction also succeeded (see
 	// AttachmentBlock.TextRef).
 	Attachment *AttachmentBlock `json:"attachment,omitempty"`
+	// ProviderState is encrypted provider continuation data, not visible prose.
+	// omitempty preserves the signed encoding of older transcript blocks.
+	ProviderState *ProviderStateBlock `json:"providerState,omitempty"`
+}
+
+// ProviderStateBlock is the durable envelope for provider-owned opaque state.
+// The memory layer preserves bytes; only the originating provider interprets it.
+type ProviderStateBlock struct {
+	Provider string          `json:"provider"`
+	Format   string          `json:"format"`
+	Data     json.RawMessage `json:"data"`
 }
 
 // BlockTypeSenderMention marks a block whose Text is the channel-native

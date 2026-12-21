@@ -251,6 +251,11 @@ type ModelCatalogEntry struct {
 	// +optional
 	Provider string `json:"provider,omitempty"`
 
+	// OpenAIResponses selects the Responses API and pins provider request options
+	// for this catalog entry. Namespace catalog references cannot change it.
+	// +optional
+	OpenAIResponses *OpenAIResponsesConfig `json:"openAIResponses,omitempty"`
+
 	// TokenRef is the central API-token Secret (cluster tier only). Required at
 	// the cluster tier; forbidden below it.
 	// +optional
@@ -277,6 +282,14 @@ type ModelCatalogEntry struct {
 	// routing). Only consulted when Provider == "openrouter". Optional.
 	// +optional
 	Routing *OpenRouterRouting `json:"routing,omitempty"`
+}
+
+// OpenAIResponsesConfig is an administrator-approved provider request profile.
+// Access program names and values are opaque to OAP. The adapter requires an
+// exact program echo in the terminal provider response when this map is set.
+type OpenAIResponsesConfig struct {
+	// +optional
+	AccessPrograms map[string]string `json:"accessPrograms,omitempty"`
 }
 
 // HasPrice reports whether this entry carries a usable per-token price.

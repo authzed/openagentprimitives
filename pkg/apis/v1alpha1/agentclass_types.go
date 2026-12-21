@@ -427,6 +427,11 @@ type ModelConfig struct {
 	// the catalog entry.
 	// +optional
 	FromCatalog string `json:"fromCatalog,omitempty"`
+	// OpenAIResponses requests the exact provider profile approved by the
+	// administrator's model catalog. A mismatch fails model resolution.
+	// +optional
+	OpenAIResponses *OpenAIResponsesConfig `json:"openAIResponses,omitempty"`
+
 	// APIKey is a bring-your-own token. Only honored when allowModelOverride is
 	// granted (else a fatal violation). Catalog references leave this empty.
 	// +optional

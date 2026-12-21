@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -586,6 +587,9 @@ func resolveModel(in Inputs, prov map[string]string) (v1.ModelConfig, *v1.Namesp
 
 	// Legacy path: no catalog set anywhere — behave as before, no catalog gate.
 	if catalog == nil {
+		if in.ClassModel != nil && in.ClassModel.OpenAIResponses != nil {
+			vs = append(vs, Violation{Reason: ReasonModelAccessProgramInvalid, Message: "provider request profile requires an administrator model catalog", Fatal: true})
+		}
 		m.Provider = pickProvider(in)
 		switch {
 		case byo != nil:
@@ -607,6 +611,9 @@ func resolveModel(in Inputs, prov map[string]string) (v1.ModelConfig, *v1.Namesp
 		return m, nil, 0, 0, nil, vs
 	}
 	if byo != nil {
+		if in.ClassModel != nil && in.ClassModel.OpenAIResponses != nil {
+			vs = append(vs, Violation{Reason: ReasonModelAccessProgramInvalid, Message: "provider request profile cannot use a model override", Fatal: true})
+		}
 		if !allowModelOverride(in) {
 			vs = append(vs, Violation{Reason: ReasonModelOverrideNotAllowed, Message: "AgentClass supplies its own model apiKey but allowModelOverride is not granted", Fatal: true})
 		}
@@ -620,6 +627,25 @@ func resolveModel(in Inputs, prov map[string]string) (v1.ModelConfig, *v1.Namesp
 		return m, nil, 0, 0, nil, vs
 	}
 	m.Provider = entry.Provider
+	if profile := entry.OpenAIResponses; profile != nil {
+		if entry.Provider != "openai" || len(profile.AccessPrograms) > 8 {
+			vs = append(vs, Violation{Reason: ReasonModelAccessProgramInvalid, Message: "invalid provider request profile in model catalog", Fatal: true})
+		}
+		for key, value := range profile.AccessPrograms {
+			if len(key) == 0 || len(key) > 64 || len(value) == 0 || len(value) > 128 {
+				vs = append(vs, Violation{Reason: ReasonModelAccessProgramInvalid, Message: "invalid provider request profile entry", Fatal: true})
+				break
+			}
+		}
+		copy := &v1.OpenAIResponsesConfig{AccessPrograms: map[string]string{}}
+		for key, value := range profile.AccessPrograms {
+			copy.AccessPrograms[key] = value
+		}
+		m.OpenAIResponses = copy
+	}
+	if in.ClassModel != nil && in.ClassModel.OpenAIResponses != nil && !reflect.DeepEqual(in.ClassModel.OpenAIResponses, entry.OpenAIResponses) {
+		vs = append(vs, Violation{Reason: ReasonModelAccessProgramInvalid, Message: "class provider request profile differs from administrator catalog", Fatal: true})
+	}
 	if entry.TokenRef == nil {
 		vs = append(vs, Violation{Reason: ReasonModelMissingCredential, Message: "catalog model " + name + " has no tokenRef", Fatal: in.ForSession})
 		return m, nil, 0, 0, nil, vs

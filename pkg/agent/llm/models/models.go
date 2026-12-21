@@ -115,6 +115,8 @@ var Anthropic = map[string]ModelInfo{
 // WithoutCacheRatios. No OpenAI model carries a capability flag today.
 // Source: https://developers.openai.com/api/docs/pricing
 var OpenAI = map[string]ModelInfo{
+	// GPT-6 Sol regular list price, verified 2026-11-16.
+	"gpt-6-sol":     {Pricing: llm.ModelPricing{InputPerMTok: 4, OutputPerMTok: 20, CacheReadPerMTok: 0.4, Currency: "USD"}, Capabilities: llm.NewCapabilitySet()},
 	"gpt-5.5":       {Pricing: WithoutCacheRatios(5.00, 30.00), Capabilities: llm.NewCapabilitySet()},
 	"gpt-5.5-pro":   {Pricing: WithoutCacheRatios(30.00, 180.00), Capabilities: llm.NewCapabilitySet()},
 	"gpt-5.4":       {Pricing: WithoutCacheRatios(2.50, 15.00), Capabilities: llm.NewCapabilitySet()},

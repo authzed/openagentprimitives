@@ -1230,6 +1230,16 @@ spec:
                         type: string
                       name:
                         type: string
+                      openAIResponses:
+                        description: |-
+                          OpenAIResponses requests the exact provider profile approved by the
+                          administrator's model catalog. A mismatch fails model resolution.
+                        properties:
+                          accessPrograms:
+                            additionalProperties:
+                              type: string
+                            type: object
+                        type: object
                       provider:
                         enum:
                         - anthropic

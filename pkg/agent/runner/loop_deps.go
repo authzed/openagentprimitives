@@ -106,9 +106,11 @@ type Loop struct {
 	// Budget (which reads Elapsed for maxDuration). Paused/resumed at the same
 	// sites as the progress reporter; flushed to status.runDuration before the
 	// pod can sleep. May be nil (in-process/local callers); all uses nil-safe.
-	RunClock  *RunClock
-	Model     string
-	MaxTokens int
+	RunClock       *RunClock
+	Model          string
+	UseResponses   bool
+	AccessPrograms map[string]string
+	MaxTokens      int
 
 	// Routing carries the resolved OpenRouter dynamic-routing preferences
 	// (status.effectiveSettings.modelRouting, converted by internal/cmd/runner) onto

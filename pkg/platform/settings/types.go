@@ -217,22 +217,23 @@ type Violation struct {
 
 // Resolution reason constants.
 const (
-	ReasonAuthzClamped            = "AuthzClamped"            // non-fatal — an approval window exceeded a Limits.Authz ceiling
-	ReasonBudgetClamped           = "BudgetClamped"           // non-fatal
-	ReasonModelForbidden          = "ModelForbidden"          // fatal — name in deniedModels
-	ReasonModelNotInCatalog       = "ModelNotInCatalog"       // fatal — name absent from the effective catalog
-	ReasonModelOverrideNotAllowed = "ModelOverrideNotAllowed" // fatal — BYO token without allowModelOverride
-	ReasonToolkitNotAllowed       = "ToolkitNotAllowed"       // fatal
-	ReasonMCPServerNotAllowed     = "MCPServerNotAllowed"     // fatal
-	ReasonMCPToolNotAllowed       = "MCPToolNotAllowed"       // fatal
-	ReasonModelMissingModel       = "ModelMissingModel"       // fatal only when ForSession
-	ReasonModelMissingCredential  = "ModelMissingCredential"  // fatal only when ForSession
-	ReasonSkillNotAllowed         = "SkillNotAllowed"         // fatal
-	ReasonSkillDenied             = "SkillDenied"             // fatal
-	ReasonSkillPinningRequired    = "SkillPinningRequired"    // fatal
-	ReasonSkillRolling            = "SkillRolling"            // non-fatal warning
-	ReasonPinningRequired         = "PinningRequired"         // fatal when mode=block, else warning
-	ReasonPinRolling              = "PinRolling"              // non-fatal warning for unpinned non-skill kinds; emitted once those kinds land (reserved)
+	ReasonAuthzClamped              = "AuthzClamped"              // non-fatal — an approval window exceeded a Limits.Authz ceiling
+	ReasonBudgetClamped             = "BudgetClamped"             // non-fatal
+	ReasonModelForbidden            = "ModelForbidden"            // fatal — name in deniedModels
+	ReasonModelNotInCatalog         = "ModelNotInCatalog"         // fatal — name absent from the effective catalog
+	ReasonModelOverrideNotAllowed   = "ModelOverrideNotAllowed"   // fatal — BYO token without allowModelOverride
+	ReasonToolkitNotAllowed         = "ToolkitNotAllowed"         // fatal
+	ReasonMCPServerNotAllowed       = "MCPServerNotAllowed"       // fatal
+	ReasonMCPToolNotAllowed         = "MCPToolNotAllowed"         // fatal
+	ReasonModelAccessProgramInvalid = "ModelAccessProgramInvalid" // fatal — provider profile is invalid or exceeds catalog approval
+	ReasonModelMissingModel         = "ModelMissingModel"         // fatal only when ForSession
+	ReasonModelMissingCredential    = "ModelMissingCredential"    // fatal only when ForSession
+	ReasonSkillNotAllowed           = "SkillNotAllowed"           // fatal
+	ReasonSkillDenied               = "SkillDenied"               // fatal
+	ReasonSkillPinningRequired      = "SkillPinningRequired"      // fatal
+	ReasonSkillRolling              = "SkillRolling"              // non-fatal warning
+	ReasonPinningRequired           = "PinningRequired"           // fatal when mode=block, else warning
+	ReasonPinRolling                = "PinRolling"                // non-fatal warning for unpinned non-skill kinds; emitted once those kinds land (reserved)
 	// ReasonToolGuardRateBoundUnenforceable is non-fatal — a toolGuard
 	// sliding-window bound was authored with a missing or non-positive half, so
 	// it caps nothing (see v1.CallRate) and was dropped. Covers both surfaces

@@ -1,4 +1,4 @@
-// Package openai adapts the official OpenAI Go SDK (Chat Completions) to the
+// Package openai adapts the official OpenAI Go SDK to the
 // llm.Provider interface. Neutral tool_use/tool_result blocks are translated
 // to/from OpenAI tool_calls; the portable Cacheable hint is a no-op (OpenAI's
 // cache economics are not modeled — see pkg/agent/llm/models.WithoutCacheRatios).
@@ -72,11 +72,14 @@ func (*Provider) NativeInputMIMEs(model string) llm.MIMESet {
 	return models.OpenAI[model].NativeInputMIMEs
 }
 
-// Send drives one chat-completion turn. It always uses the SDK's streaming
-// endpoint and accumulates the full response; when req.OnEvent is set, neutral
-// stream events are forwarded live. The final llm.Response is identical to the
-// non-streaming result (rebuilt from the accumulator).
+// Send drives one model turn. Administrator-selected Responses profiles use
+// Responses; ordinary models retain Chat Completions. Content events are
+// buffered until the terminal provider options are confirmed; both paths
+// return a completed, validated response.
 func (p *Provider) Send(ctx context.Context, req llm.Request) (llm.Response, error) {
+	if req.UseResponses || len(req.AccessPrograms) != 0 {
+		return p.sendResponses(ctx, req)
+	}
 	params, err := openaicompat.BuildParams(req)
 	if err != nil {
 		return llm.Response{}, err
