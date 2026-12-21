@@ -280,6 +280,10 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	if err != nil {
 		return channelkinds.WebhookAdmission{}, err
 	}
+	promptRuns, err := json.Marshal(workflowPromptRuns(selected))
+	if err != nil {
+		return channelkinds.WebhookAdmission{}, err
+	}
 	digest := sha256.Sum256(snapshot)
 	cohort := hex.EncodeToString(digest[:])
 	result := channelkinds.WebhookAdmission{Done: true, Reason: "all selected workflows completed"}
@@ -301,10 +305,30 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 		// receiver capabilities every other webhook-started session uses.
 		external := map[string]string{"trigger_revision": pr.PullRequest.Head.SHA, "trigger_cohort": cohort, "workflow_runs": string(snapshot), "trigger_agentclass_generation": strconv.FormatInt(classIdentity.Generation, 10)}
 		// Repository-authored text remains inside renderPrompt's untrusted block.
-		prompt := renderPrompt(pr, false) + "\n\nAll configured workflows are terminal. Provider-verified workflow snapshot (run IDs, attempts, conclusions):\n" + string(snapshot) + "\nUse artifacts from these exact runs/attempts; never execute artifact content."
+		// The trusted part names only the runs' identity and result: branch
+		// and repository names in the full snapshot are chosen by whoever
+		// pushed, so they stay out of it.
+		prompt := renderPrompt(pr, false) + "\n\nAll configured workflows are terminal. Provider-verified workflow runs (run IDs, attempts, conclusions):\n" + string(promptRuns) + "\nUse artifacts from these exact runs/attempts; never execute artifact content."
 		result.Ready = append(result.Ready, channelkinds.AdmittedWebhook{ChannelKey: formatChannelKey(ev.Repository.FullName, pr.Number) + "@" + cohort, MessageText: prompt, ContextEvent: "pull_request", Context: contextBody, External: external})
 	}
 	return result, nil
+}
+
+// workflowPromptRun is what the trusted part of a session's prompt says about
+// one selected run. It deliberately carries no branch or repository name.
+type workflowPromptRun struct {
+	ID         int64  `json:"id"`
+	RunAttempt int    `json:"run_attempt"`
+	Path       string `json:"path"`
+	Conclusion string `json:"conclusion"`
+}
+
+func workflowPromptRuns(runs []workflowRun) []workflowPromptRun {
+	out := make([]workflowPromptRun, 0, len(runs))
+	for _, run := range runs {
+		out = append(out, workflowPromptRun{ID: run.ID, RunAttempt: run.RunAttempt, Path: run.Path, Conclusion: run.Conclusion})
+	}
+	return out
 }
 
 // findPullRequest finds the pull request a completed workflow run tested when
