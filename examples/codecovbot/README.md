@@ -25,6 +25,10 @@ insufficient. Run `oap agent lint examples/codecovbot`, then
 `oap agent install examples/codecovbot --namespace default --build-context tool="$PWD/images/codecovbot-tool"`
 and answer the GitHub handler questions and the bundle's coverage questions.
 
+Install it from a checkout of this repository, as above. The image is built from
+source outside the bundle, so a packed or registry copy cannot build it, and
+this example is not among the bundles published to the registry.
+
 Use a dedicated GitHub App/Check Run identity for coverage. The channel wizard
 writes `codecovbot-gh-creds`; the AgentIdentity uses that exact Secret. The App
 needs repository Contents/Metadata read, Actions read and its own Checks write,
