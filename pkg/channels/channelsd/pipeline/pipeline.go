@@ -1529,6 +1529,15 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 	// could not be established, and minting anyway is exactly how a
 	// predecessor's transcript becomes this session's working context.
 	sessName, err := p.freshSessionName(ctx, ev.Channel, ev.ChannelKey)
+	if errors.Is(err, errSessionNameHeld) {
+		log.FromContext(ctx).Info("fresh session: every name this conversation may use is held by a session not minted for it; refusing",
+			"channel", channelRefForLog(ev.Channel), "channelKey", ev.ChannelKey, "err", err.Error())
+		return channelkinds.InboundDecision{
+			Outcome:              channelkinds.OutcomeRefused,
+			RequesterCanonicalID: canonical.String(),
+			Notice:               sessionNameHeldNotice(),
+		}, nil
+	}
 	if err != nil {
 		log.FromContext(ctx).Info("fresh session: could not establish an unoccupied name; refusing to mint",
 			"channel", channelRefForLog(ev.Channel), "channelKey", ev.ChannelKey, "err", err.Error())
@@ -2513,9 +2522,14 @@ func joinableMint(existing *spiceboxv1alpha1.AgentSession, ch *spiceboxv1alpha1.
 	return spiceboxv1alpha1.MintedByChannelsdFor(existing, ch.Name, keyHash)
 }
 
-// sessionNameHeldNotice is posted when a fresh mint's name is held by a
-// session that was not minted for this conversation (joinableMint), so the
-// message was refused rather than delivered into it.
+// sessionNameHeldNotice is posted when a fresh mint cannot get a name free of
+// sessions not minted for this conversation, so the message was refused
+// rather than delivered into one. An ordinary squatter does not get here —
+// freshSessionName passes it over for a fallback name — so what is left is
+// residual: a holder created between the name walk and the Create (sending
+// again takes the fallback), a holder carrying this conversation's labels but
+// no mark (the next message routes to it by label), or a fallback name that
+// is held too (an administrator has to clear it).
 func sessionNameHeldNotice() *notice.Notice {
 	return notice.New(categories.SessionNameHeld, notice.Args{
 		Lead:     "Your message wasn't delivered",
@@ -2996,31 +3010,96 @@ const maxSessionNameGenerations = 512
 // duplicate. p.K8s is the uncached client.
 //
 // Any read error is returned, never guessed past: the caller refuses to mint.
+//
+// A live session under the name that does NOT carry this conversation's
+// channel labels was not minted for it: a session someone else made under the
+// name, or another conversation's whose name hash collides. Joining it would
+// hand this person's message to it, and refusing outright would block the
+// conversation for as long as it exists, so the walk is run again from a
+// fallback base (fallbackSessionBase) instead. Later messages route by label,
+// so the conversation keeps working there and the holder receives nothing.
 func (p *Pipeline) freshSessionName(ctx context.Context, ch *spiceboxv1alpha1.Channel, key string) (string, error) {
 	base := makeSessionName(ch, key)
+	name, holder, err := p.walkSessionNames(ctx, ch, key, base)
+	if err != nil || holder == nil || correlatesTo(holder, ch, key) {
+		return name, err
+	}
+	if holder.UID == "" {
+		return "", fmt.Errorf("%w: %s/%s has no UID to derive a fallback name from", errSessionNameHeld, ch.Namespace, name)
+	}
+	fallback := fallbackSessionBase(ch, key, holder.UID)
+	log.FromContext(ctx).Info("fresh session: name is held by a session not minted for this conversation; minting under a fallback name",
+		"held", ch.Namespace+"/"+name, "fallbackBase", fallback,
+		"channel", channelRefForLog(ch), "channelKey", key,
+		"holderChannel", holder.Labels[spiceboxv1alpha1.LabelChannelName])
+	name, holder, err = p.walkSessionNames(ctx, ch, key, fallback)
+	if err != nil {
+		return "", err
+	}
+	if holder != nil && !correlatesTo(holder, ch, key) {
+		// The fallback is held too. Its name depends on the first holder's
+		// UID, so this is someone who read that UID and squatted again — or
+		// a collision on both names. Refused rather than walking on: a
+		// further fallback would be just as reachable.
+		return "", fmt.Errorf("%w: both %s/%s and its fallback %s/%s are held by sessions not minted for this conversation",
+			errSessionNameHeld, ch.Namespace, base, ch.Namespace, name)
+	}
+	return name, nil
+}
+
+// errSessionNameHeld is freshSessionName's answer when no name it may mint
+// under is free of sessions that were not minted for this conversation. The
+// caller refuses the message with sessionNameHeldNotice.
+var errSessionNameHeld = errors.New("session name held by a session not minted for this conversation")
+
+// fallbackSessionBase is the base freshSessionName walks when the
+// conversation's own base is held by a session not minted for it: base plus
+// a hash of the holder's UID and the conversation.
+//
+// The UID is assigned by the apiserver when the holder is created, so nobody
+// can compute the fallback before the holder exists, and every replica reads
+// the same UID, so two replicas minting concurrently still collapse onto one
+// session through the same AlreadyExists race as the base name. The
+// conversation is hashed in too, so two conversations whose base names
+// collide on the same holder still get different fallbacks.
+//
+// Same length budget as makeSessionName: the channel part is cut to 40 so the
+// result stays at most 49 bytes and sessionNameGeneration's suffix still fits.
+func fallbackSessionBase(ch *spiceboxv1alpha1.Channel, key string, holderUID types.UID) string {
+	h := sha256.Sum256([]byte(string(holderUID) + "/" + ch.Name + "/" + key))
+	base := makeSessionName(ch, key)
+	cut := strings.LastIndexByte(base, '-')
+	return base[:cut] + "-" + hex.EncodeToString(h[:])[:8]
+}
+
+// walkSessionNames is freshSessionName's walk over the generations of one
+// base. It returns the name to mint under and, when that name is held by a
+// live session (to be joined by the Create's AlreadyExists, or refused), that
+// session.
+func (p *Pipeline) walkSessionNames(ctx context.Context, ch *spiceboxv1alpha1.Channel, key, base string) (string, *spiceboxv1alpha1.AgentSession, error) {
 	free := 0
 	for g := 1; g <= maxSessionNameGenerations; g++ {
 		name := sessionNameGeneration(base, g)
 		claim, existing, err := p.nameClaim(ctx, ch.Namespace, name)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		switch {
 		case claim == nameLive && (free == 0 || correlatesTo(existing, ch, key)):
 			p.logSkippedGenerations(ctx, ch, key, base, g)
-			return name, nil
+			return name, existing, nil
 		case claim == nameFree && free == 0:
 			free = g // keep looking past it for a live successor (see above)
 		case claim == nameFree:
 			p.logSkippedGenerations(ctx, ch, key, base, free)
-			return sessionNameGeneration(base, free), nil
+			return sessionNameGeneration(base, free), nil, nil
 		}
 	}
 	if free != 0 {
 		p.logSkippedGenerations(ctx, ch, key, base, free)
-		return sessionNameGeneration(base, free), nil
+		return sessionNameGeneration(base, free), nil, nil
 	}
-	return "", fmt.Errorf("every one of %d candidate names for %s key %q is held by a deleted session",
+	return "", nil, fmt.Errorf("every one of %d candidate names for %s key %q is held by a deleted session",
 		maxSessionNameGenerations, channelRefForLog(ch), key)
 }
 

@@ -151,6 +151,19 @@ func TestFreshMint_ReusedNameWithRetainedTranscript(t *testing.T) {
 					now := metav1.Now()
 					existing.DeletionTimestamp = &now
 					existing.Finalizers = []string{spiceboxv1alpha1.FinalizerAgentSession}
+				} else {
+					// A live holder is another replica's mint of this
+					// conversation, so it carries what every channelsd mint
+					// does: the channel labels and the creator mark. That is
+					// what lets the Create's AlreadyExists join it.
+					keyLabel := channelkey.LabelValue(key)
+					existing.Labels = map[string]string{
+						spiceboxv1alpha1.LabelChannelName: ch.Name,
+						spiceboxv1alpha1.LabelChannelKey:  keyLabel,
+					}
+					existing.Annotations = map[string]string{
+						spiceboxv1alpha1.AnnotationChannelsdMintedFor: spiceboxv1alpha1.ChannelsdMintMarkFor(ch.Name, keyLabel),
+					}
 				}
 				objs = append(objs, existing)
 			}

@@ -60,11 +60,12 @@ const (
 	ArchivedSessionNotYours = "archived_session_not_yours"
 
 	// SessionNameHeld — a new conversation's session could not start because
-	// the name it is given is held by a session that was not started for this
-	// conversation, so the message was not delivered into it. Degraded rather
-	// than critical: sending again does get through when the holder was
-	// another replica's session from before the mark existed, and otherwise an
-	// administrator can clear the name.
+	// every name it may use, the fallback included, is held by a session that
+	// was not started for this conversation, so the message was not delivered
+	// into it. Degraded rather than critical: sending again usually gets
+	// through (the holder appeared mid-mint, or was another replica's session
+	// from before the mark existed), and otherwise an administrator can clear
+	// the name.
 	SessionNameHeld = "session_name_held"
 
 	// SessionOwnerRecordMissing — the session's ownership record has not been
