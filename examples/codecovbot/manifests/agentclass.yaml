@@ -70,7 +70,12 @@ spec:
       toolspecs: [codecovbot-analyze]
   budget:
     maxTurns: 120
-    maxTokens: 120000
+    # Counted input is resent context on every call, not just new text. A
+    # typical run is about 30 calls whose context grows from roughly 8k tokens
+    # (system prompt plus tool schemas) by about 2k per call (paged block
+    # listings, source reads, the report), so about 1M uncached tokens in all.
+    # This leaves about 3x headroom; maxTurns and maxDuration are the real bounds.
+    maxTokens: 3000000
     maxDuration: 45m
     sessionExpiration: 1h
   systemPrompt:
