@@ -190,3 +190,56 @@ func TestRejectConflictingBlockExtents(t *testing.T) {
 		t.Fatal("conflicting block extents can double count the same statements")
 	}
 }
+
+// go test -coverprofile emits a zero-width, zero-statement block for an empty
+// case or default clause; this profile is verbatim from a real run.
+func TestAcceptEmptyClauseBlocks(t *testing.T) {
+	dir := fixture(t, "package unit\n\nfunc F(n int) int {\n\tswitch n {\n\tcase 1:\n\tcase 2:\n\t\treturn 2\n\tdefault:\n\t}\n\treturn 0\n}\n")
+	profile := "mode: set\n" +
+		"synthetic.test/unit/unit.go:3.19,4.11 1 1\n" +
+		"synthetic.test/unit/unit.go:5.9,5.9 0 0\n" +
+		"synthetic.test/unit/unit.go:6.9,7.11 1 1\n" +
+		"synthetic.test/unit/unit.go:8.10,8.10 0 0\n" +
+		"synthetic.test/unit/unit.go:10.2,10.10 1 0\n"
+	got, err := Analyze(strings.NewReader(profile), dir, DefaultPolicy(), Manifest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Raw.Covered != 2 || got.Raw.Total != 3 || got.Functional.Covered != 2 || got.Functional.Total != 3 {
+		t.Fatalf("unexpected report: %+v", got)
+	}
+	if len(got.Blocks) != 3 {
+		t.Fatalf("zero-statement blocks should not be listed: %+v", got.Blocks)
+	}
+}
+
+func TestRejectZeroWidthBlockWithStatements(t *testing.T) {
+	dir := fixture(t, "package unit\nfunc f() {}\n")
+	if _, err := Analyze(strings.NewReader("mode: set\nsynthetic.test/unit/unit.go:2.5,2.5 1 0\n"), dir, DefaultPolicy(), Manifest{}); err == nil {
+		t.Fatal("accepted a zero-width block that claims statements")
+	}
+}
+
+func TestModuleDirectiveForms(t *testing.T) {
+	for _, tc := range []struct{ name, gomod string }{
+		{"plain", "module synthetic.test/unit\n"},
+		{"trailing comment", "module synthetic.test/unit // the unit module\n"},
+		{"quoted", "module \"synthetic.test/unit\"\n"},
+		{"backquoted", "module `synthetic.test/unit`\n"},
+		{"leading comment and indentation", "// header\n  module synthetic.test/unit\n\ngo 1.26\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := fixture(t, "package unit\nfunc f() {\n\tprintln()\n}\n")
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(tc.gomod), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := Analyze(strings.NewReader("mode: set\nsynthetic.test/unit/unit.go:2.10,4.2 1 1\n"), dir, DefaultPolicy(), Manifest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Raw.Covered != 1 || got.Raw.Total != 1 {
+				t.Fatalf("unexpected report: %+v", got)
+			}
+		})
+	}
+}

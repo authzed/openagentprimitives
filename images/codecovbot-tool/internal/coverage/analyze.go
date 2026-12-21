@@ -144,14 +144,7 @@ func Analyze(r io.Reader, dir string, p Policy, manifest Manifest) (Report, erro
 	if err != nil {
 		return out, fmt.Errorf("read source module: %w", err)
 	}
-	module := ""
-	for _, line := range strings.Split(string(mod), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 2 && f[0] == "module" {
-			module = strings.Trim(f[1], `"`)
-			break
-		}
-	}
+	module := modulePath(mod)
 	if module == "" {
 		return out, fmt.Errorf("source go.mod has no module directive")
 	}
@@ -230,8 +223,17 @@ func Analyze(r io.Reader, dir string, p Policy, manifest Manifest) (Report, erro
 			}
 			sources[name] = src
 		}
-		if !validPosition(src, b.StartLine, b.StartColumn) || !validPosition(src, b.EndLine, b.EndColumn) || b.StartLine > b.EndLine || (b.StartLine == b.EndLine && b.StartColumn >= b.EndColumn) {
+		// cmd/cover emits a zero-width block with no statements for an empty
+		// case, default or select clause; only such a block may have start == end.
+		zeroWidth := b.StartLine == b.EndLine && b.StartColumn == b.EndColumn
+		if !validPosition(src, b.StartLine, b.StartColumn) || !validPosition(src, b.EndLine, b.EndColumn) || b.StartLine > b.EndLine ||
+			(b.StartLine == b.EndLine && b.StartColumn > b.EndColumn) || (zeroWidth && b.Statements != 0) {
 			return out, fmt.Errorf("block coordinates do not map to source: %s", b.key())
+		}
+		// A block without statements adds nothing to any total and cannot be
+		// excluded, so it is validated but not kept.
+		if b.Statements == 0 {
+			continue
 		}
 		b.SourceDigest = digest(src.data)
 		if old := blocks[b.key()]; old != nil {
@@ -320,6 +322,34 @@ func Analyze(r io.Reader, dir string, p Policy, manifest Manifest) (Report, erro
 	out.Excluded = metric(excludedCovered, excludedTotal)
 	out.Functional = metric(covered-excludedCovered, total-excludedTotal)
 	return out, nil
+}
+
+// modulePath returns the module path declared in a go.mod, or "" if there is
+// none. It follows golang.org/x/mod/modfile.ModulePath: comments are stripped,
+// and a quoted path is unquoted.
+func modulePath(mod []byte) string {
+	for _, line := range strings.Split(string(mod), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "module")
+		if !ok {
+			continue
+		}
+		path := strings.TrimSpace(rest)
+		if len(path) == len(rest) || path == "" {
+			continue
+		}
+		if path[0] == '"' || path[0] == '`' {
+			unquoted, err := strconv.Unquote(path)
+			if err != nil {
+				return ""
+			}
+			return unquoted
+		}
+		return path
+	}
+	return ""
 }
 func validPosition(s *source, line, col int) bool {
 	return line >= 1 && line <= len(s.lines) && col >= 1 && col <= len(s.lines[line-1])+1
