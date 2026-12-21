@@ -10,6 +10,8 @@ package agentsession_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity/sensitive"
 	"github.com/authzed/openagentprimitives/pkg/web/secretoutsrv"
 )
 
@@ -280,4 +283,168 @@ func TestReconcileSidecar_TransientRetryPastCapFailsSession(t *testing.T) {
 	require.NotNil(t, cond)
 	assert.Contains(t, cond.Message, box, "the failure names the sidecar")
 	assert.Contains(t, cond.Message, "apiserver blip", "the Failed message keeps the cause")
+}
+
+// switchableAppMinter is a GitHub App minter whose mint either succeeds or
+// fails with err, switchable between passes.
+type switchableAppMinter struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (m *switchableAppMinter) set(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.err = err
+}
+
+func (m *switchableAppMinter) Mint(context.Context, string, []byte, string) (sensitive.SensitiveValue, time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return sensitive.SensitiveValue{}, time.Time{}, m.err
+	}
+	return sensitive.NewSensitiveValue([]byte("minted-installation-token")), time.Now().Add(time.Hour), nil
+}
+
+// switchableTokenChecker answers every use_token check with allowed/err,
+// switchable between passes, and counts the checks.
+type switchableTokenChecker struct {
+	mu      sync.Mutex
+	allowed bool
+	err     error
+	calls   int
+}
+
+func (c *switchableTokenChecker) set(allowed bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.allowed, c.err, c.calls = allowed, err, 0
+}
+
+func (c *switchableTokenChecker) CheckUseToken(context.Context, string, string, string, string, bool) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	return c.allowed, c.err
+}
+
+func (c *switchableTokenChecker) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+// TestReconcileSidecar_TimedOutMintRechecksHeldCredential: on a running
+// session whose sidecar credential mint times out, the retry does not suspend
+// the use_token check — it runs on the credential the sidecar already holds.
+// A revoked grant fails the session at once, the way a deny of a freshly
+// minted value does; a check that itself errors keeps the retry, under the
+// same cap. (A GitHub App credential stands in for any minted kind: a
+// federated one is rejected on a real AgentIdentity.)
+func TestReconcileSidecar_TimedOutMintRechecksHeldCredential(t *testing.T) {
+	mintTimeout := fmt.Errorf("token endpoint: %w", context.DeadlineExceeded)
+
+	cases := []struct {
+		name       string
+		allowed    bool
+		checkErr   error
+		wantFailed bool
+		wantReason string
+		wantMsg    string
+	}{
+		{
+			name:       "grant revoked during the timeout: session fails at once with the revocation",
+			allowed:    false,
+			wantFailed: true,
+			wantReason: spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
+			wantMsg:    "has been revoked",
+		},
+		{
+			name:    "grant still allows the held credential: retried, session keeps serving",
+			allowed: true,
+			wantMsg: "deadline exceeded",
+		},
+		{
+			name:     "recheck errors too: retried under the cap, both causes kept",
+			checkErr: assert.AnError,
+			wantMsg:  assert.AnError.Error(),
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testenv.Shared(t)
+			ctx := context.Background()
+			suffix := string(rune('a' + i))
+			box := "app-box-" + suffix
+			sessName := "s-app-recheck-" + suffix
+
+			appSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "app-material-" + suffix, Namespace: "default"},
+				Data: map[string][]byte{
+					"app-id":          []byte("1"),
+					"private-key":     []byte("pem"),
+					"installation-id": []byte("2"),
+				},
+			}
+			require.NoError(t, env.Client.Create(ctx, appSecret), "create GitHub App Secret")
+			ai := &spiceboxv1alpha1.AgentIdentity{
+				ObjectMeta: metav1.ObjectMeta{Name: "ai-app-" + suffix, Namespace: "default"},
+				Spec: spiceboxv1alpha1.AgentIdentitySpec{
+					Credentials: []spiceboxv1alpha1.AgentCredential{{
+						Name:      box + "-creds",
+						Type:      "githubApp",
+						GitHubApp: &spiceboxv1alpha1.GitHubAppCredentialSource{SecretRef: spiceboxv1alpha1.SecretRef{Name: appSecret.Name}},
+					}},
+				},
+			}
+			require.NoError(t, env.Client.Create(ctx, ai), "create AgentIdentity")
+			require.NoError(t, env.Client.Create(ctx, sidecarToolbox(t, box, "github-app", "GITHUB_TOKEN")), "create SidecarToolbox")
+			ac := classWithSidecars("ac-app-recheck-"+suffix, spiceboxv1alpha1.AgentClassSidecarToolboxRef{Name: box, Ref: box})
+			ac.Spec.AgentIdentity = ai.Name
+			require.NoError(t, env.Client.Create(ctx, ac), "create AgentClass")
+			markValid(t, env, ac)
+			sess := validSession(sessName, ac.Name)
+			require.NoError(t, env.Client.Create(ctx, sess), "create AgentSession")
+
+			minter := &switchableAppMinter{}
+			checker := &switchableTokenChecker{allowed: true}
+			r := newReconciler(t, env)
+			r.GitHubApp = minter
+			r.TokenChecker = checker
+
+			// The sidecar is handed a credential while the grant allows it.
+			reconcileToWork(t, ctx, r, sessName)
+			var held corev1.Secret
+			require.NoError(t, env.Client.Get(ctx,
+				types.NamespacedName{Namespace: "default", Name: "agentsession-" + sessName + "-toolbox-" + box}, &held))
+			require.Equal(t, "minted-installation-token", string(held.Data["GITHUB_TOKEN"]), "the sidecar holds the minted credential")
+			seedRunnerStarted(t, ctx, env, sessName)
+
+			// The issuer then times out, and the grant changes.
+			minter.set(mintTimeout)
+			checker.set(tc.allowed, tc.checkErr)
+			lastErr := reconcileSessionN(ctx, r, sess, 2)
+
+			got := getBlipSession(t, ctx, env, sess)
+			assert.Positive(t, checker.callCount(), "the held credential is rechecked while the mint is retried")
+			if tc.wantFailed {
+				assert.Equal(t, spiceboxv1alpha1.AgentSessionPhaseFailed, got.Status.Phase, "a revoked grant fails the session")
+				assert.Equal(t, tc.wantReason, got.Status.FailureReason)
+				cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionFailed)
+				require.NotNil(t, cond)
+				assert.Contains(t, cond.Message, box, "the failure names the sidecar")
+				assert.Contains(t, cond.Message, tc.wantMsg)
+				return
+			}
+			require.Error(t, lastErr, "the timed-out mint is returned for a backed-off retry")
+			assert.Contains(t, lastErr.Error(), "deadline exceeded", "the retried error keeps the mint's cause")
+			assert.Contains(t, lastErr.Error(), tc.wantMsg)
+			assert.NotEqual(t, spiceboxv1alpha1.AgentSessionPhaseFailed, got.Status.Phase, "the session keeps serving")
+			retrying := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionSidecarSetupRetrying)
+			require.NotNil(t, retrying)
+			assert.Equal(t, metav1.ConditionTrue, retrying.Status)
+		})
+	}
 }

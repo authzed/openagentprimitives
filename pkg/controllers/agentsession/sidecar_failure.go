@@ -160,6 +160,11 @@ func sidecarRetryError(retries []sidecarSetupRetry) error {
 // because a failing admission webhook produces them, and that does not clear
 // by asking again. The use_token check's indeterminate outcome is never
 // transient either: it is an authorization verdict that fails closed.
+//
+// Retrying a failed credential resolve does not suspend the use_token check:
+// while it is retried, materializeSidecarSecret checks the value the sidecar
+// already holds (recheckHeldSidecarCredential), so a grant revoked during an
+// issuer outage still fails the session on the next pass.
 func isTransientSidecarError(err error) bool {
 	var authzErr *sidecarTokenAuthzUnavailableError
 	if stderrors.As(err, &authzErr) {
