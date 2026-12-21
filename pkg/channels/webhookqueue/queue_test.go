@@ -512,3 +512,37 @@ func TestRedeliveryOfFinishedRecordIsLogged(t *testing.T) {
 	assert.Contains(t, lines[0], "gave up: bad credentials")
 	assert.Contains(t, lines[0], `"record"="webhook-delivery-`)
 }
+
+// A receiver that asks to hold an undecided delivery longer than maxPending
+// (a draft pull request waiting to be marked ready) is given that long; once
+// the hold passes, an attempt that is still undecided finishes it.
+func TestUndecidedDeliveryIsHeldUntilTheReceiversHoldPasses(t *testing.T) {
+	ctx := context.Background()
+	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+	cli := queueTestClient(t, nil, ch)
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
+	var records api.WebhookAdmissionList
+	require.NoError(t, cli.List(ctx, &records))
+	start := records.Items[0].Spec.EnqueuedAt.Time
+	hold := start.Add(7 * 24 * time.Hour)
+	now := start
+	q := &Queue{Client: cli, Logger: logr.Discard(), Now: func() time.Time { return now },
+		Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
+			return channelkinds.WebhookAdmission{Reason: "waiting for ready for review", HoldUntil: hold}, nil
+		}}
+	phase := func() string {
+		var records api.WebhookAdmissionList
+		require.NoError(t, cli.List(ctx, &records))
+		return records.Items[0].Status.Phase
+	}
+	for now.Before(hold.Add(-time.Hour)) {
+		require.NoError(t, q.Process(ctx))
+		now = now.Add(time.Hour)
+	}
+	assert.NotEqual(t, "done", phase(), "held past maxPending, until the receiver's hold")
+	for now.Before(hold.Add(2 * maxRetryDelay)) {
+		require.NoError(t, q.Process(ctx))
+		now = now.Add(time.Minute)
+	}
+	assert.Equal(t, "done", phase(), "given up once the hold passed")
+}

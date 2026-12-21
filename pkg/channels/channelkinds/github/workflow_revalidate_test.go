@@ -306,3 +306,27 @@ func TestTriggerConclusion_ConfigChangeClosesCheckAskingForRerun(t *testing.T) {
 		})
 	}
 }
+
+// The queued notice a draft's admission left, tagged with the cohort, is the
+// run that cohort's review claims once the pull request is ready: it is
+// adopted and moved to in progress, not duplicated.
+func TestCohortClaimAdoptsTheWaitingNotice(t *testing.T) {
+	var methods []string
+	var written map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `{"total_count":1,"check_runs":[{"id":5,"name":"check","external_id":"workflow-cohort:cohort","head_sha":"source","status":"queued"}]}`)
+			return
+		}
+		methods = append(methods, r.Method+" "+r.URL.Path)
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&written))
+		fmt.Fprint(w, `{"id":5}`)
+	}))
+	defer server.Close()
+	surface := &checkRunSurface{repo: checkruns.Repo{Owner: "synthetic", Name: "unit"}, number: 7, name: "check", revision: "source", cohort: "cohort", minter: revalidationMinter{}, api: checkruns.New(checkruns.WithBaseURL(server.URL))}
+	claim, err := surface.Claim(context.Background())
+	require.NoError(t, err)
+	assert.False(t, claim.Concluded)
+	assert.Equal(t, []string{"PATCH /repos/synthetic/unit/check-runs/5"}, methods, "the waiting notice is adopted, never a second run created")
+	assert.Equal(t, "in_progress", written["status"])
+}

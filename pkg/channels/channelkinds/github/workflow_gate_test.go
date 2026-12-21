@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
@@ -405,4 +406,100 @@ func TestWorkflowSelectionIgnoresRepositoryCase(t *testing.T) {
 		require.Len(t, lines, 1)
 		assert.Contains(t, lines[0], `"repository"="acme/other"`)
 	})
+}
+
+// draftGate is one draft pull request (#7, head "abc") whose single selected
+// workflow finished at finished.
+func draftGate(t *testing.T, finished time.Time) (*api.Channel, *gateFixture, []byte) {
+	t.Helper()
+	ch := &api.Channel{Spec: api.ChannelSpec{GitHub: &api.GitHubChannelConfig{Trigger: &api.GitHubTriggerConfig{Event: "workflow_run", Actions: []string{"completed"}, Readiness: "all_completed", Workflows: map[string][]string{"acme/widget": {".github/workflows/test.yml"}}}}}}
+	var pr prEvent
+	require.NoError(t, json.Unmarshal([]byte(`{"number":7,"state":"open","draft":true,"head":{"sha":"abc","repo":{"full_name":"acme/widget"}},"base":{"sha":"base"},"user":{"id":19}}`), &pr.PullRequest))
+	pr.Number = 7
+	run := workflowRun{ID: 1, RunAttempt: 1, HeadSHA: "abc", Status: "completed", Conclusion: "success", Event: "pull_request", Path: ".github/workflows/test.yml", PullRequests: []workflowPR{{Number: 7}}, UpdatedAt: &finished}
+	run.PullRequests[0].Head.SHA, run.PullRequests[0].Base.SHA = "abc", "base"
+	body := []byte(`{"action":"completed","repository":{"full_name":"acme/widget"},"workflow_run":{"id":1,"head_sha":"abc","run_attempt":1,"path":".github/workflows/test.yml"}}`)
+	return ch, &gateFixture{prs: []prEvent{pr}, runs: map[string][]workflowRun{".github/workflows/test.yml": {run}}}, body
+}
+
+func setWorkflowNow(t *testing.T, now time.Time) {
+	t.Helper()
+	previous := workflowNow
+	workflowNow = func() time.Time { return now }
+	t.Cleanup(func() { workflowNow = previous })
+}
+
+// A draft whose CI has finished is held, not finished: the delivery stays
+// pending (the queue rechecks it), a queued check run tagged with the cohort
+// says it waits for ready for review, and once the pull request is marked
+// ready the same cohort is admitted, so the review adopts that run.
+func TestWorkflowGateHoldsADraftUntilItIsMarkedReady(t *testing.T) {
+	finished := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	setWorkflowNow(t, finished.Add(time.Hour))
+	ch, f, body := draftGate(t, finished)
+
+	result, checks, err := admitWorkflowWithChecks(context.Background(), ch, body, f)
+	require.NoError(t, err)
+	assert.False(t, result.Done, "a draft is held, not finished")
+	assert.Empty(t, result.Ready)
+	assert.Contains(t, result.Reason, "marked ready for review")
+	assert.Equal(t, finished.Add(draftWait+time.Hour), result.HoldUntil, "held past the queue's own limit, until just after the draft limit")
+	require.Len(t, checks, 1)
+	assert.True(t, checks[0].Queue)
+	assert.Equal(t, "abc", checks[0].SHA)
+	assert.Equal(t, "Waiting for ready for review", checks[0].Title)
+	waitingCohort := checks[0].Cohort
+	require.NotEmpty(t, waitingCohort)
+
+	f.prs[0].PullRequest.Draft = false
+	result, checks, err = admitWorkflowWithChecks(context.Background(), ch, body, f)
+	require.NoError(t, err)
+	assert.Empty(t, checks)
+	require.Len(t, result.Ready, 1)
+	assert.Equal(t, waitingCohort, result.Ready[0].External["trigger_cohort"], "the ready review is the cohort the waiting notice was filed under")
+}
+
+// Past the draft limit the delivery is finished and the notice closed as
+// action_required, so a required check stays blocked and says what to do.
+func TestWorkflowGateClosesADraftThatWaitedTooLong(t *testing.T) {
+	finished := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	setWorkflowNow(t, finished.Add(draftWait+time.Minute))
+	ch, f, body := draftGate(t, finished)
+
+	result, checks, err := admitWorkflowWithChecks(context.Background(), ch, body, f)
+	require.NoError(t, err)
+	assert.True(t, result.Done)
+	assert.Empty(t, result.Ready)
+	assert.Contains(t, result.Reason, "stayed a draft")
+	require.Len(t, checks, 1)
+	assert.False(t, checks[0].Queue)
+	assert.NotEmpty(t, checks[0].Cohort)
+	assert.Equal(t, "action_required", checks[0].Conclusion)
+}
+
+// A push while a draft waits supersedes it: rechecking the old delivery finds
+// the head moved, finishes it, and closes any queued notice on the old commit.
+func TestWorkflowGateSupersededDraftClosesItsWaitingNotice(t *testing.T) {
+	finished := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	setWorkflowNow(t, finished.Add(time.Hour))
+	ch, f, body := draftGate(t, finished)
+	_, checks, err := admitWorkflowWithChecks(context.Background(), ch, body, f)
+	require.NoError(t, err)
+	require.Len(t, checks, 1, "waiting while a draft")
+
+	// GitHub now reports the pull request's newer head on the old run.
+	run := f.runs[".github/workflows/test.yml"][0]
+	run.PullRequests[0].Head.SHA = "newer"
+	f.runs[".github/workflows/test.yml"][0] = run
+	superseded := &mergeGateFixture{gateFixture: f, verified: run}
+	superseded.verified.Path, superseded.verified.Event = ".github/workflows/test.yml", "pull_request"
+	superseded.verified.Repository.FullName = "acme/widget"
+	result, checks, err := admitWorkflowWithChecks(context.Background(), ch, body, superseded)
+	require.NoError(t, err)
+	assert.True(t, result.Done)
+	assert.Contains(t, result.Reason, "superseded")
+	require.Len(t, checks, 1)
+	assert.Equal(t, "abc", checks[0].SHA, "the notice on the old commit is the one closed")
+	assert.Empty(t, checks[0].Cohort, "every queued cohort notice on that commit")
+	assert.Equal(t, "neutral", checks[0].Conclusion)
 }

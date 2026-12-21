@@ -195,25 +195,22 @@ func (q *Queue) processPage(ctx context.Context, items []api.WebhookAdmission) e
 		previousReason := record.Status.Reason
 		logger := q.Logger.WithValues("namespace", record.Namespace, "record", record.Name, "deliveryID", record.Spec.DeliveryID)
 		record.Status.LeaseUntil = meta.Time{}
-		// Given up only once it has been tried at least once: a delivery that
-		// sat untried past maxPending (channelsd was down while webd kept
-		// accepting) is owed one real attempt before being finished.
-		if pending := q.now().Sub(record.Spec.EnqueuedAt.Time); pending > maxPending && record.Status.RetryCount > 0 {
-			// Decided without asking the provider again: it has had a day.
-			record.Status.Phase = "done"
-			record.Status.Reason = fmt.Sprintf("undecided after %s, so finished without starting a session; last reason: %s", maxPending, previousReason)
-			logger.Info("webhook admission gave up", "pending", pending.Round(time.Second).String(), "reason", record.Status.Reason)
-			if updateErr := q.Client.Status().Update(ctx, record); updateErr != nil {
-				errs = append(errs, updateErr)
-			}
-			continue
-		}
 		workCtx, cancel := context.WithTimeout(logr.NewContext(ctx, logger), 2*time.Minute)
-		err = q.processRecord(workCtx, record)
+		holdUntil, err := q.processRecord(workCtx, record)
 		cancel()
 		if err != nil {
 			record.Status.Reason = err.Error()
 			errs = append(errs, fmt.Errorf("webhook %s/%s: %w", record.Namespace, record.Name, err))
+		}
+		// Given up only after an attempt that still left it undecided: a
+		// delivery that sat untried past maxPending (channelsd was down while
+		// webd kept accepting) gets its real attempt first, and a receiver
+		// that asked to hold it longer (HoldUntil) is given that long, since
+		// it finishes the delivery itself, visibly, when its own limit passes.
+		if pending := q.now().Sub(record.Spec.EnqueuedAt.Time); record.Status.Phase != "done" && pending > maxPending && !q.now().Before(holdUntil) {
+			record.Status.Phase = "done"
+			record.Status.Reason = fmt.Sprintf("undecided after %s, so finished without starting a session; last reason: %s", pending.Round(time.Minute), record.Status.Reason)
+			logger.Info("webhook admission gave up", "pending", pending.Round(time.Second).String(), "reason", record.Status.Reason)
 		}
 		// Undecided either way — the provider said "not yet", or could not be
 		// asked — so the next attempt waits longer than this one did. A "not
@@ -250,20 +247,23 @@ func (q *Queue) claim(ctx context.Context, record *api.WebhookAdmission) (bool, 
 	}
 	return true, nil
 }
-func (q *Queue) processRecord(ctx context.Context, record *api.WebhookAdmission) error {
+
+// processRecord admits one delivery and records the result on it. It returns
+// the time the receiver asked the delivery be held until, if any.
+func (q *Queue) processRecord(ctx context.Context, record *api.WebhookAdmission) (time.Time, error) {
 	var ch api.Channel
 	if err := q.Client.Get(ctx, client.ObjectKey{Namespace: record.Namespace, Name: record.Spec.ChannelName}, &ch); err != nil {
 		if kerrors.IsNotFound(err) {
 			record.Status.Phase = "done"
 			record.Status.Reason = "channel deleted"
-			return nil
+			return time.Time{}, nil
 		}
-		return err
+		return time.Time{}, err
 	}
 	if ch.UID != record.Spec.ChannelUID {
 		record.Status.Phase = "done"
 		record.Status.Reason = "channel replaced"
-		return nil
+		return time.Time{}, nil
 	}
 	admit := q.Admit
 	if admit == nil {
@@ -271,18 +271,18 @@ func (q *Queue) processRecord(ctx context.Context, record *api.WebhookAdmission)
 	}
 	admission, err := admit(ctx, &ch, record.Spec.Event, record.Spec.Body)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	for _, ready := range admission.Ready {
 		if err := q.deliverCohort(ctx, &ch, record, ready); err != nil {
-			return err
+			return time.Time{}, err
 		}
 	}
 	record.Status.Reason = admission.Reason
 	if admission.Done {
 		record.Status.Phase = "done"
 	}
-	return nil
+	return admission.HoldUntil, nil
 }
 func (q *Queue) admit(ctx context.Context, ch *api.Channel, event string, body []byte) (channelkinds.WebhookAdmission, error) {
 	recv, ok := q.receiver(ch)

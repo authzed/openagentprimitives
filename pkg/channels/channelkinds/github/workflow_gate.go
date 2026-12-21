@@ -23,6 +23,7 @@ import (
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github/checkruns"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/githubapp"
 )
 
@@ -58,6 +59,12 @@ type workflowRun struct {
 	Event      string `json:"event"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
+	// UpdatedAt is when the provider last changed the run; for a completed
+	// run, about when it finished. Read only off the authenticated run, to
+	// bound how long a draft pull request's review may wait, and cleared from
+	// every run recorded in a cohort snapshot so the cohort's identity never
+	// depends on it.
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
 type workflowEvent struct {
 	Installation struct {
@@ -160,10 +167,118 @@ func (receiverInstance receiver) AdmitWebhook(ctx context.Context, ch *api.Chann
 	if err != nil {
 		return channelkinds.WebhookAdmission{}, err
 	}
-	return admitWorkflow(ctx, ch, body, &httpWorkflowProvider{token: string(minted.AccessToken.UnderlyingValue()), baseURL: minterBaseURL(providerAPIBaseURL), client: &http.Client{Timeout: 30 * time.Second}}, classIdentity)
+	token := string(minted.AccessToken.UnderlyingValue())
+	admission, checks, err := admitWorkflowWithChecks(ctx, ch, body, &httpWorkflowProvider{token: token, baseURL: minterBaseURL(providerAPIBaseURL), client: &http.Client{Timeout: 30 * time.Second}}, classIdentity)
+	if err != nil {
+		return channelkinds.WebhookAdmission{}, err
+	}
+	// Written before the admission is reported, and a failure fails the
+	// attempt: the queue retries it, so a notice or a closure the pull request
+	// is owed is never silently skipped.
+	if err := applyCohortChecks(ctx, checkruns.New(checkruns.WithBaseURL(minterBaseURL(providerAPIBaseURL))), token, delivery.Repository.FullName, checkRunName(ch), checks); err != nil {
+		return channelkinds.WebhookAdmission{}, err
+	}
+	return admission, nil
 }
 
+// draftWait is how long a draft pull request's finished CI waits to be marked
+// ready for review before its review is given up, counted from when the
+// triggering run finished. Well inside the admission queue's retention.
+const draftWait = 7 * 24 * time.Hour
+
+// workflowNow is admission's clock; a test replaces it.
+var workflowNow = time.Now
+
+// cohortCheck is one write admission owes a pull request's checks: a queued
+// notice that a cohort is waiting, or the closure of one that will never
+// start. Admission returns them as data rather than writing them, so
+// revalidation — which re-runs admission to compare — never writes at all.
+type cohortCheck struct {
+	SHA string
+	// Cohort names the one cohort run this is about. Empty only for a
+	// closure of every queued cohort notice on SHA (a superseded commit).
+	Cohort string
+	// Queue leaves a queued notice when the cohort has no run yet; otherwise
+	// the run is completed with Conclusion.
+	Queue      bool
+	Conclusion string
+	Title      string
+	Summary    string
+}
+
+// applyCohortChecks performs admission's check-run writes for repo.
+func applyCohortChecks(ctx context.Context, client *checkruns.Client, token, repo, name string, checks []cohortCheck) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	owner, repoName, ok := strings.Cut(repo, "/")
+	if !ok {
+		return fmt.Errorf("github: repository %q is not owner/name", repo)
+	}
+	target := checkruns.Repo{Owner: owner, Name: repoName}
+	for _, c := range checks {
+		output := &checkruns.Output{Title: c.Title, Summary: boundSummary(c.Summary)}
+		if c.Cohort == "" {
+			queued, err := client.QueuedByName(ctx, token, target, c.SHA, name, isCohortExternalID)
+			if err != nil {
+				return fmt.Errorf("github: read queued cohort check runs on %s@%s: %w", repo, c.SHA, err)
+			}
+			for _, run := range queued {
+				if err := client.Update(ctx, token, target, run.ID, checkruns.Write{Status: "completed", Conclusion: c.Conclusion, CompletedAt: workflowNow().UTC().Format(time.RFC3339), Output: output}); err != nil {
+					return fmt.Errorf("github: close superseded check run %d on %s: %w", run.ID, repo, err)
+				}
+			}
+			continue
+		}
+		existing, err := client.FindByIdentity(ctx, token, target, c.SHA, name, cohortExternalID(c.Cohort))
+		if err != nil {
+			return fmt.Errorf("github: read cohort check run on %s@%s: %w", repo, c.SHA, err)
+		}
+		if c.Queue {
+			// Left alone if the cohort already has a run: a notice never
+			// overwrites a review in progress or an answer.
+			if existing != nil {
+				continue
+			}
+			if _, err := client.Create(ctx, token, target, checkruns.Write{Name: name, HeadSHA: c.SHA, Status: "queued", ExternalID: cohortExternalID(c.Cohort), Output: output}); err != nil {
+				return fmt.Errorf("github: leave a waiting notice on %s@%s: %w", repo, c.SHA, err)
+			}
+			continue
+		}
+		if existing != nil && existing.Completed() {
+			continue
+		}
+		write := checkruns.Write{Status: "completed", Conclusion: c.Conclusion, CompletedAt: workflowNow().UTC().Format(time.RFC3339), ExternalID: cohortExternalID(c.Cohort), Output: output}
+		if existing != nil {
+			err = client.Update(ctx, token, target, existing.ID, write)
+		} else {
+			write.Name, write.HeadSHA = name, c.SHA
+			_, err = client.Create(ctx, token, target, write)
+		}
+		if err != nil {
+			return fmt.Errorf("github: close cohort check run on %s@%s: %w", repo, c.SHA, err)
+		}
+	}
+	return nil
+}
+
+// admitWorkflow is admission without its check-run writes: what revalidation
+// and most tests need.
 func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider workflowProvider, classIdentities ...workflowClassIdentity) (channelkinds.WebhookAdmission, error) {
+	admission, _, err := admitWorkflowWithChecks(ctx, ch, body, provider, classIdentities...)
+	return admission, err
+}
+
+func admitWorkflowWithChecks(ctx context.Context, ch *api.Channel, body []byte, provider workflowProvider, classIdentities ...workflowClassIdentity) (channelkinds.WebhookAdmission, []cohortCheck, error) {
+	var checks []cohortCheck
+	admission, err := admitWorkflowInto(ctx, ch, body, provider, &checks, classIdentities...)
+	if err != nil {
+		return channelkinds.WebhookAdmission{}, nil, err
+	}
+	return admission, checks, nil
+}
+
+func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provider workflowProvider, checks *[]cohortCheck, classIdentities ...workflowClassIdentity) (channelkinds.WebhookAdmission, error) {
 	var ev workflowEvent
 	if err := json.Unmarshal(body, &ev); err != nil {
 		return channelkinds.WebhookAdmission{}, err
@@ -230,6 +345,11 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 		reason := fmt.Sprintf("superseded: run tested %s, pull request head is now %s", authenticated.HeadSHA, association.Head.SHA)
 		logr.FromContextOrDiscard(ctx).Info("github: workflow run admission rejected; run did not test the pull request's current head",
 			"repository", ev.Repository.FullName, "runID", authenticated.ID, "runAttempt", authenticated.RunAttempt, "pullRequest", association.Number, "reason", reason)
+		// A waiting notice this commit was left (its pull request was a draft)
+		// will never be picked up now; it is closed rather than left queued.
+		*checks = append(*checks, cohortCheck{SHA: authenticated.HeadSHA, Conclusion: "neutral",
+			Title:   "Superseded by a newer push",
+			Summary: fmt.Sprintf("This commit is no longer the head of pull request #%d (now %s), so its review will not start here. The newer commit's CI starts its own.", association.Number, association.Head.SHA)})
 		return channelkinds.WebhookAdmission{Done: true, Reason: reason}, nil
 	}
 	if !lookedUp {
@@ -252,9 +372,6 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 			pr.PullRequest.Head.Repo.Fork = true
 		}
 		if pr.Number != association.Number || pr.PullRequest.State != "open" || pr.PullRequest.Head.SHA != association.Head.SHA || pr.PullRequest.Base.SHA != association.Base.SHA {
-			continue
-		}
-		if pr.PullRequest.Draft && (cfg.SkipDrafts == nil || *cfg.SkipDrafts) {
 			continue
 		}
 		// A fork pull request that is not eligible is NOT filtered here, for
@@ -312,6 +429,7 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 			return channelkinds.WebhookAdmission{Reason: "waiting for " + path}, nil
 		}
 		latest.Path = path
+		latest.UpdatedAt = nil
 		selected = append(selected, latest)
 	}
 	// Bind the complete workflow set, source revision, and all latest attempts.
@@ -329,6 +447,9 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	}
 	digest := sha256.Sum256(snapshot)
 	cohort := hex.EncodeToString(digest[:])
+	if draft := current[0]; draft.PullRequest.Draft && (cfg.SkipDrafts == nil || *cfg.SkipDrafts) {
+		return holdDraft(ctx, ev.Repository.FullName, draft, authenticated, cohort, checks), nil
+	}
 	result := channelkinds.WebhookAdmission{Done: true, Reason: "all selected workflows completed"}
 	for _, pr := range current {
 		if !reviewAllowed(pr) {
@@ -356,6 +477,48 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	}
 	return result, nil
 }
+
+// holdDraft is admission's answer for a draft pull request whose selected
+// workflows have all finished: keep the delivery pending, recheck it on the
+// queue's backoff, and say so on the pull request with a queued check run
+// tagged with the cohort, which the review adopts once the pull request is
+// marked ready (the cohort does not depend on draft state, so it is the same
+// one). No subscription to ready_for_review is needed: the recheck finds it.
+//
+// Bounded by draftWait from when the run finished. Past it the delivery is
+// finished and the notice closed as action_required, which keeps a required
+// check blocked and tells the author what restarts the review.
+func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun, cohort string, checks *[]cohortCheck) channelkinds.WebhookAdmission {
+	sha := draft.PullRequest.Head.SHA
+	var deadline time.Time
+	if run.UpdatedAt != nil && !run.UpdatedAt.IsZero() {
+		deadline = run.UpdatedAt.Add(draftWait)
+	}
+	if !deadline.IsZero() && !workflowNow().Before(deadline) {
+		reason := fmt.Sprintf("pull request #%d stayed a draft for %s after its CI finished, so its review was not started", draft.Number, draftWait)
+		logr.FromContextOrDiscard(ctx).Info("github: workflow admission finished; pull request stayed a draft past the wait limit",
+			"repository", repo, "pullRequest", draft.Number, "runID", run.ID, "cohort", cohort)
+		*checks = append(*checks, cohortCheck{SHA: sha, Cohort: cohort, Conclusion: "action_required",
+			Title:   "Review not started: still a draft",
+			Summary: fmt.Sprintf("CI finished for this commit, but the pull request stayed a draft for %s, so its review was not started. Mark it ready for review, then re-run the workflows (or push a new commit) to start one.", draftWait)})
+		return channelkinds.WebhookAdmission{Done: true, Reason: reason}
+	}
+	*checks = append(*checks, cohortCheck{SHA: sha, Cohort: cohort, Queue: true,
+		Title:   "Waiting for ready for review",
+		Summary: fmt.Sprintf("CI finished for this commit, but the pull request is a draft. The review starts once it is marked ready for review (checked about every %s), for up to %s after CI finished.", maxDraftRecheck, draftWait)})
+	result := channelkinds.WebhookAdmission{Reason: fmt.Sprintf("waiting for pull request #%d to be marked ready for review: it is a draft", draft.Number)}
+	if !deadline.IsZero() {
+		// An hour past the deadline, so the queue asks again after it and
+		// this function, not the queue's give-up, is what finishes it.
+		result.HoldUntil = deadline.Add(time.Hour)
+	}
+	return result
+}
+
+// maxDraftRecheck is the admission queue's longest retry spacing, which is how
+// often a waiting draft is rechecked once its backoff has grown. Stated here
+// only for the notice a person reads.
+const maxDraftRecheck = 15 * time.Minute
 
 // workflowPromptRun is what the trusted part of a session's prompt says about
 // one selected run. It deliberately carries no branch or repository name.
