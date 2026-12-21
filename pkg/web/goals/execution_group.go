@@ -241,7 +241,7 @@ func (s *Server) checkGroupTerms(ctx context.Context, g domain.Goal, t domain.Ex
 	if err := checkSkillsPinned(&class, t); err != nil {
 		return err
 	}
-	if err := checkExecutionGuards(&class); err != nil {
+	if err := domain.CheckExecutionGuards(&class); err != nil {
 		return err
 	}
 	if deciderChecks != nil {

@@ -2,7 +2,7 @@ import * as React from "react";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, cleanup, act, fireEvent } from "@testing-library/react";
 
-import { SessionView, type SessionViewProps } from "./SessionView";
+import { SessionView, placeWidget, type SessionViewProps } from "./SessionView";
 
 afterEach(() => {
   cleanup();
@@ -473,5 +473,345 @@ describe("SessionView – a server notice on a 200 response", () => {
     // A stale notice beside a fresh, accepted send would misreport what just
     // happened — the second send routed cleanly, so the slot must be empty.
     expect(queryByTestId("notice-banner")).toBeNull();
+  });
+});
+
+describe("placeWidget – a widget with a key is updated where it is", () => {
+  const w = (artifactId: string, key?: string) => ({ artifactId, hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`, key });
+  const said = { id: "m1", role: "agent" as const, text: "hello" };
+  const ids = (lines: ReturnType<typeof placeWidget>) => lines.map((l) => l.id);
+  const start = placeWidget([...placeWidget([], w("a", "k")), said], w("b"));
+
+  it("same key: takes the earlier one's place, with the new frame URL", () => {
+    const got = placeWidget(start, w("a2", "k"));
+    expect(ids(got)).toEqual(["widget:a2", "m1", "widget:b"]);
+    expect(got[0]!.hostUrl).toContain("ct=a2");
+  });
+
+  it("no key, or another key: added at the end", () => {
+    expect(ids(placeWidget(start, w("c")))).toEqual(["widget:a", "m1", "widget:b", "widget:c"]);
+    expect(ids(placeWidget(start, w("c", "k2")))).toEqual(["widget:a", "m1", "widget:b", "widget:c"]);
+  });
+
+  it("the same artifact again: nothing changes", () => {
+    expect(placeWidget(start, w("a", "k"))).toBe(start);
+  });
+});
+
+describe("SessionView – widget resize: untrusted heights are validated, clamped and applied to the sender only", () => {
+  const send = (height: unknown, source: Window | null, origin = "https://sandbox.example") =>
+    act(() => dispatchWidgetMessage({ ap: "mcpui", cmd: "resize", height }, origin, source));
+  const boxHeight = (f: HTMLIFrameElement) => (f.parentElement as HTMLElement).style.height;
+
+  it.each([
+    ["a tall widget gets its full height", 2400.2, "2401px"],
+    ["a small widget keeps the default height", 100, "480px"],
+    ["a huge height is capped", 10_000_000, "20000px"],
+    ["a negative height keeps the default", -5, "480px"],
+    ["NaN is ignored", NaN, "480px"],
+    ["Infinity is ignored", Infinity, "480px"],
+    ["a string is ignored", "9000", "480px"],
+    ["a missing height is ignored", undefined, "480px"],
+  ])("%s", (_name, height, want) => {
+    const { container } = render(<SessionView {...baseProps} />);
+    const iframe = mountedIframe(container);
+    send(height, iframe.contentWindow);
+    expect(boxHeight(iframe)).toBe(want);
+  });
+
+  it("ignores a height from another origin or an unmounted source", () => {
+    const { container } = render(<SessionView {...baseProps} />);
+    const iframe = mountedIframe(container);
+    send(2400, iframe.contentWindow, "https://evil.example");
+    send(2400, window);
+    expect(boxHeight(iframe)).toBe("480px");
+  });
+
+  it("resizes only the widget that reported", () => {
+    const { container } = render(
+      <SessionView {...baseProps} activeWidgets={[...baseProps.activeWidgets!, { artifactId: "w2", hostUrl: "https://sandbox.example/mcpui-host?ct=tok-w2" }]} />,
+    );
+    const [a, b] = Array.from(container.querySelectorAll("iframe"));
+    send(2400, b!.contentWindow);
+    expect(boxHeight(a!)).toBe("480px");
+    expect(boxHeight(b!)).toBe("2400px");
+  });
+});
+
+describe("SessionView – a widget updated in place starts at the old one's height, then uses its own", () => {
+  // The only socket these tests need: one that hands frames to the page.
+  let socket: { onmessage?: (ev: { data: string }) => void };
+  const offer = (artifactId: string, key?: string) =>
+    act(() =>
+      socket.onmessage!({
+        data: JSON.stringify({
+          type: "event",
+          event: { kind: "widget_offer", payload: { artifactId, hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`, key } },
+        }),
+      }),
+    );
+  const report = (f: HTMLIFrameElement, height: number) =>
+    act(() => dispatchWidgetMessage({ ap: "mcpui", cmd: "resize", height }, "https://sandbox.example", f.contentWindow));
+  const box = (f: HTMLIFrameElement) => f.parentElement as HTMLElement;
+  const isWide = (f: HTMLIFrameElement) => box(f).className.includes("1200px");
+
+  // Shows a keyed 2400px widget and replaces it, returning the replacement.
+  function replaced(): { container: HTMLElement; frame: HTMLIFrameElement } {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        onmessage?: (ev: { data: string }) => void;
+        constructor() {
+          socket = this;
+        }
+        close() {}
+      },
+    );
+    const { container } = render(
+      <SessionView {...baseProps} activeWidgets={[{ artifactId: "old", hostUrl: "https://sandbox.example/mcpui-host?ct=old", key: "k" }]} />,
+    );
+    report(mountedIframe(container), 2400);
+    offer("new", "k");
+    expect(container.querySelectorAll("iframe")).toHaveLength(1);
+    const frame = mountedIframe(container);
+    expect(frame.src).toContain("ct=new");
+    return { container, frame };
+  }
+  afterEach(() => vi.useRealTimers());
+
+  it("holds the old height and width while the new one loads", () => {
+    const { frame } = replaced();
+    expect(box(frame).style.height).toBe("2400px");
+    expect(isWide(frame)).toBe(true);
+  });
+
+  it("takes the new one's height as soon as it reports, and keeps it", () => {
+    const { frame } = replaced();
+    report(frame, 900);
+    expect(box(frame).style.height).toBe("900px");
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(box(frame).style.height).toBe("900px");
+    expect(isWide(frame)).toBe(true);
+  });
+
+  it("goes back to the default size when the new one never reports", () => {
+    const { frame } = replaced();
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(box(frame).style.height).toBe("480px");
+    expect(isWide(frame)).toBe(false);
+  });
+
+  // A height kept after its widget is gone has no other visible effect: the
+  // page only ever looks one up again when the same widget comes back.
+  it("forgets a replaced widget's height: shown again, it starts from the default", () => {
+    const { container } = replaced();
+    offer("newer", "k"); // "new" never reported, so there is no height to hold
+    offer("old", "k");
+    const frame = mountedIframe(container);
+    expect(frame.src).toContain("ct=old");
+    expect(box(frame).style.height).toBe("480px");
+  });
+
+  it("does not give the old height to an unrelated widget", () => {
+    const { container } = replaced();
+    offer("chart");
+    const frames = Array.from(container.querySelectorAll("iframe"));
+    expect(frames).toHaveLength(2);
+    expect(box(frames[1]!).style.height).toBe("480px");
+  });
+});
+
+describe("SessionView – a dashboard comes first, the conversation after it", () => {
+  let socket: { onmessage?: (ev: { data: string }) => void };
+  const frame = (f: unknown) => act(() => socket.onmessage!({ data: JSON.stringify(f) }));
+  const event = (kind: string, payload: unknown) => frame({ type: "event", event: { kind, payload } });
+  const widget = (artifactId: string, key?: string, leadPage = key !== undefined) => ({
+    artifactId,
+    hostUrl: `https://sandbox.example/mcpui-host?ct=${artifactId}`,
+    key,
+    leadPage,
+  });
+  const says = (text: string, role = "agent") => ({ kind: "message", role, text });
+
+  function open(activeWidgets: ReturnType<typeof widget>[], snapshot: Record<string, unknown> = {}) {
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        onmessage?: (ev: { data: string }) => void;
+        constructor() {
+          socket = this;
+        }
+        close() {}
+      },
+    );
+    const view = render(<SessionView {...baseProps} activeWidgets={activeWidgets} />);
+    frame({ type: "snapshot", history: [says("hello", "user"), says("**Dashboard** refreshed")], ...snapshot });
+    const region = (name: string) => view.queryByRole("region", { name });
+    return {
+      ...view,
+      dashboard: () => region("Dashboard"),
+      panel: () => view.container.querySelector("#conversation") as HTMLElement,
+      toggle: () => view.getByRole("button", { name: "Conversation" }),
+      status: () => view.getByRole("status").textContent,
+      iframe: (id: string) => view.container.querySelector(`iframe[src$="ct=${id}"]`) as HTMLIFrameElement,
+    };
+  }
+
+  // Records every iframe taken out of the document. Moving one counts: the
+  // browser reloads it, though React still holds the same element.
+  async function removedIframes(root: HTMLElement, during: () => void): Promise<number> {
+    let removed = 0;
+    const count = (records: MutationRecord[]) => {
+      for (const r of records)
+        for (const n of r.removedNodes) if (n instanceof HTMLElement && (n.matches("iframe") || n.querySelector("iframe"))) removed++;
+    };
+    const o = new MutationObserver(count);
+    o.observe(root, { childList: true, subtree: true });
+    during();
+    count(o.takeRecords());
+    o.disconnect();
+    return removed;
+  }
+
+  it("a session without one keeps the plain layout, ordinary widgets included", () => {
+    const v = open([widget("chart")]);
+    expect(v.dashboard()).toBeNull();
+    expect(v.queryByRole("button", { name: "Conversation" })).toBeNull();
+    expect(v.panel().contains(v.iframe("chart"))).toBe(true);
+    expect(v.panel().className).toContain("flex-1");
+  });
+
+  it("a widget updated in place that may not lead stays in the conversation, live replacements too", () => {
+    const v = open([widget("w1", "k", false)]);
+    expect(v.dashboard()).toBeNull();
+    event("widget_offer", widget("w2", "k", false));
+    expect(v.dashboard()).toBeNull();
+    expect(v.iframe("w1")).toBeNull();
+    expect(v.panel().contains(v.iframe("w2"))).toBe(true);
+    expect(v.panel().className).toContain("flex-1");
+  });
+
+  it("after a load: dashboards lead in order, the conversation is closed and comes before the message box", () => {
+    const v = open([widget("chart"), widget("dash1", "k1"), widget("dash2", "k2")]);
+    const shown = Array.from(v.dashboard()!.querySelectorAll("iframe")).map((f) => f.src.split("ct=")[1]);
+    expect(shown).toEqual(["dash1", "dash2"]);
+    expect(v.panel().contains(v.iframe("chart"))).toBe(true);
+    expect(v.toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(v.panel().className).toContain("invisible");
+    expect(v.status()).toBe("Dashboard refreshed");
+
+    const order = [v.dashboard()!, v.toggle(), v.panel(), v.container.querySelector("textarea")!];
+    for (let i = 1; i < order.length; i++)
+      expect(order[i - 1]!.compareDocumentPosition(order[i]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(v.toggle());
+    expect(v.toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(v.panel().className).not.toContain("invisible");
+  });
+
+  it("no iframe leaves the document when the first dashboard arrives, on messages, on a resync, or on open and close", async () => {
+    const v = open([widget("chart")]);
+    const removed = await removedIframes(v.container, () => {
+      event("widget_offer", widget("dash", "k"));
+      expect(v.dashboard()!.contains(v.iframe("dash"))).toBe(true);
+      event("user_message", { text: "one more" });
+      event("widget_offer", widget("chart2"));
+      fireEvent.click(v.toggle());
+      frame({ type: "snapshot", history: [says("a"), says("b"), says("c")] });
+      fireEvent.click(v.toggle());
+      event("turn_activity", { active: true });
+      event("turn_activity", { active: false, cause: "awaiting_reply" });
+    });
+    expect(removed).toBe(0);
+    expect(v.container.querySelectorAll("iframe")).toHaveLength(3);
+  });
+
+  it("a resync shows what was replaced while the socket was down, and reloads nothing else", async () => {
+    const v = open([widget("chart"), widget("dash", "k"), widget("steady", "k2")]);
+    const chart = v.iframe("chart");
+    const steady = v.iframe("steady");
+    const removed = await removedIframes(v.container, () => {
+      // The server mints a new URL for the same artifact on every snapshot.
+      const again = { ...widget("steady", "k2"), hostUrl: "https://sandbox.example/mcpui-host?ct=newer" };
+      // "chart" is gone from the list, as when the runner's cap drops it.
+      frame({ type: "snapshot", history: [says("hi")], widgets: [widget("dash9", "k"), again, widget("chart2")] });
+      expect(v.iframe("dash9")).not.toBeNull();
+      expect(v.iframe("dash")).toBeNull();
+      // The offer for a widget the snapshot already placed.
+      event("widget_offer", widget("dash9", "k"));
+    });
+    const shown = Array.from(v.dashboard()!.querySelectorAll("iframe"));
+    expect(shown.map((f) => f.src.split("ct=")[1])).toEqual(["dash9", "steady"]);
+    expect(shown[1]).toBe(steady);
+    expect(v.iframe("chart")).toBe(chart);
+    expect(v.panel().contains(v.iframe("chart2"))).toBe(true);
+    expect(v.container.querySelectorAll("iframe")).toHaveLength(4);
+    expect(removed).toBe(1); // the replaced dashboard, and only it
+  });
+
+  it("a resync without widgets keeps the ones on the page", () => {
+    const v = open([widget("chart"), widget("dash", "k")]);
+    frame({ type: "snapshot", history: [] });
+    expect(v.container.querySelectorAll("iframe")).toHaveLength(2);
+  });
+
+  it("the conversation stays open when the first dashboard arrives while someone is reading it", () => {
+    const v = open([]);
+    event("widget_offer", widget("dash", "k"));
+    expect(v.toggle().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("messages never scroll a dashboard page; an ordinary page still follows them", () => {
+    const scroll = vi.fn();
+    const had = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scroll;
+    try {
+      const plain = open([]);
+      scroll.mockClear();
+      event("user_message", { text: "new" });
+      expect(scroll).toHaveBeenCalled();
+      plain.unmount();
+
+      const v = open([widget("dash", "k")]);
+      v.dashboard()!.scrollTop = 120;
+      scroll.mockClear();
+      event("user_message", { text: "new" });
+      expect(scroll).not.toHaveBeenCalled();
+      expect(v.dashboard()!.scrollTop).toBe(120);
+    } finally {
+      Element.prototype.scrollIntoView = had;
+    }
+  });
+
+  it.each([
+    ["awaiting_reply", "Waiting for a reply"],
+    ["awaiting_approval", "Waiting for an approval"],
+    ["awaiting_leakage_approval", "Waiting for approval to share data"],
+    ["awaiting_identity_choice", "Waiting for a choice of identity"],
+    ["failed", "The agent hit an error"],
+    ["idle", "Dashboard refreshed"],
+  ])("closed, the bar shows %s, both live and after a reload", (cause, want) => {
+    const v = open([widget("dash", "k")], { waitingCause: cause });
+    expect(v.status()).toBe(want);
+    event("turn_activity", { active: true });
+    expect(v.status()).toBe("The agent is working…");
+    event("notification", { text: "Reading accounts" });
+    expect(v.status()).toBe("Reading accounts");
+    event("turn_activity", { active: false, cause });
+    expect(v.status()).toBe(want);
+  });
+
+  it("closed, an unanswered question is shown in full until the session moves on", () => {
+    const v = open([widget("dash", "k")]);
+    event("user_message", { text: "First line.\n\nWhich region should I use?" });
+    expect(v.queryByTestId("waiting-question")).toBeNull();
+    event("turn_activity", { active: false, cause: "awaiting_reply" });
+    expect(v.getByTestId("waiting-question").textContent).toContain("Which region should I use?");
+    fireEvent.click(v.toggle());
+    expect(v.queryByTestId("waiting-question")).toBeNull();
+    fireEvent.click(v.toggle());
+    event("turn_activity", { active: true });
+    expect(v.queryByTestId("waiting-question")).toBeNull();
   });
 });

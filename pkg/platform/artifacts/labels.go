@@ -15,6 +15,10 @@ const (
 	// LabelArtifactID groups every render of one logical artifact. Used by
 	// FinalizeRevision and the live-view to List/watch.
 	LabelArtifactID = "artifact.agentprimitives.authzed.com/id"
+	// LabelWidgetKey carries v1alpha1.WidgetRef.Key on the render of a widget
+	// that is updated in place. The operator deletes such a render once its
+	// session shows a later one under the same key.
+	LabelWidgetKey = "artifact.agentprimitives.authzed.com/widget-key"
 
 	AnnoParentRevision      = "artifact.agentprimitives.authzed.com/parent-revision"
 	AnnoChangeDescription   = "artifact.agentprimitives.authzed.com/change-description"

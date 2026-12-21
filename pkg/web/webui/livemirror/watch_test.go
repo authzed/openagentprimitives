@@ -49,10 +49,15 @@ func TestWatchOutbound_DecodesRequestedKindsAndStopsAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// What the connection carries before the watch subscribes, so the wait
+	// after cancel below is for the watch's own subscriptions to go, not for
+	// the connection to carry none at all.
+	baseline := subConn.NumSubscriptions()
 	ch, err := WatchOutbound(ctx, subConn, ns, name, channelevents.KindUserMessage, channelevents.KindPlanUpdate)
 	require.NoError(t, err)
 	require.NotNil(t, ch)
 	require.NoError(t, subConn.Flush()) // subscriptions registered server-side before we publish
+	require.Greater(t, subConn.NumSubscriptions(), baseline, "precondition: the watch subscribed")
 
 	publish := func(subj string, data []byte) error { return pubConn.Publish(subj, data) }
 
@@ -103,12 +108,13 @@ func TestWatchOutbound_DecodesRequestedKindsAndStopsAfterCancel(t *testing.T) {
 	// unlikely.
 	unsubscribed := false
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		if subConn.NumSubscriptions() == 0 {
+		if subConn.NumSubscriptions() == baseline {
 			unsubscribed = true
 			break
 		}
 	}
-	require.True(t, unsubscribed, "cancelling the watch must unsubscribe; %d subscriptions remain", subConn.NumSubscriptions())
+	require.True(t, unsubscribed, "cancelling the watch must unsubscribe; %d subscriptions remain, %d before the watch",
+		subConn.NumSubscriptions(), baseline)
 	require.NoError(t, subConn.Flush())
 
 	require.NoError(t, channelevents.PublishOut(publish, ns, name, channelevents.KindUserMessage,

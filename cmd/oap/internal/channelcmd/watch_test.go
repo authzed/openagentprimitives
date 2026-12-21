@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -162,6 +163,22 @@ func TestWatchChannel_Outcomes(t *testing.T) {
 	t.Run("Channel absent: NotFound is not an error, it is not-there-yet", func(t *testing.T) {
 		c := watchClient(t)
 		v, err := watchChannel(ctx, c, "default", "my-channel", 50*time.Millisecond, 10*time.Millisecond)
+		require.NoError(t, err)
+		assert.Equal(t, channelPending, v.state)
+	})
+
+	t.Run("the deadline cuts a read short: pending and no error, as for any other timeout", func(t *testing.T) {
+		// client-go's limiter with no token to give: told of a deadline it
+		// cannot meet, it refuses the read with an untyped error.
+		limiter := flowcontrol.NewTokenBucketRateLimiter(1.0/3600, 1)
+		require.True(t, limiter.TryAccept())
+		c := fake.NewClientBuilder().WithScheme(aptest.Scheme(t)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+					return limiter.Wait(ctx)
+				},
+			}).Build()
+		v, err := watchChannel(ctx, c, "default", "my-channel", time.Millisecond, 30*time.Millisecond)
 		require.NoError(t, err)
 		assert.Equal(t, channelPending, v.state)
 	})

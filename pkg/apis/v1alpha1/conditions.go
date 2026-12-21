@@ -348,9 +348,16 @@ const (
 
 // AgentClass reasons.
 const (
-	ReasonConfigMapMissing            = "ConfigMapMissing"
-	ReasonConfigMapKeyMissing         = "ConfigMapKeyMissing"
-	ReasonToolspecMissing             = "ToolspecMissing"
+	ReasonConfigMapMissing    = "ConfigMapMissing"
+	ReasonConfigMapKeyMissing = "ConfigMapKeyMissing"
+	ReasonToolspecMissing     = "ToolspecMissing"
+	// ReasonAgentIdentityMissing: an AgentIdentity a spec names does not
+	// exist. On an AgentClass's Valid condition, one its spec or a ToolBundle
+	// names. Also on an AgentSession's AgentIdentityResolved=False while the
+	// identity the runner would read (the session's own spec.agentIdentity,
+	// else its class's) is missing; the operator keeps requeueing, so that
+	// session starts once the identity is created, and the message names the
+	// identity and which spec named it.
 	ReasonAgentIdentityMissing        = "AgentIdentityMissing"
 	ReasonAgentIdentityBindingMissing = "AgentIdentityBindingMissing"
 	// ReasonAgentIdentityInvalid fires when the AgentClass's bound
@@ -480,6 +487,11 @@ const (
 	// reports CapabilitySingleUser but informationLeakage.singleUserBypass
 	// is false.
 	ReasonSingleUserBypassDisabled = "SingleUserBypassDisabled"
+	// ReasonUserlessAudienceUnresolvable is set when a role=output Channel's
+	// kind reports CapabilitySingleUser (its audience IS the session's
+	// starter) but the AgentClass has an input no human starts. Such a session
+	// has no starter, so under mode=enforcing every reply would be denied.
+	ReasonUserlessAudienceUnresolvable = "UserlessAudienceUnresolvable"
 
 	// ReasonCapabilitiesValid is the Reason on
 	// AgentClassConditionCapabilitiesValid when status=True.
@@ -542,6 +554,10 @@ const (
 	// ReasonAgentIdentityUnused is set when the class names an AgentIdentity
 	// carrying credentials but offers no tool that consumes any of them.
 	ReasonAgentIdentityUnused = "AgentIdentityUnused"
+
+	// ReasonAgentIdentityResolved is the Reason on an AgentSession's
+	// AgentIdentityResolved=True once an identity it waited on exists.
+	ReasonAgentIdentityResolved = "AgentIdentityResolved"
 )
 
 // AgentSession condition types.
@@ -591,6 +607,34 @@ const (
 	// taint or a volume-affinity conflict too) with the scheduler's raw text:
 	// this one is the policy decision layered on the capacity-shaped subset.
 	AgentSessionConditionCapacityHold = "CapacityHold"
+	// AgentSessionConditionAgentIdentityResolved is False
+	// (ReasonAgentIdentityMissing) while the AgentIdentity the runner would
+	// read — the session's own spec.agentIdentity, else its class's — does not
+	// exist, so the operator holds the session before building its runner's
+	// Role and keeps requeueing; True (ReasonAgentIdentityResolved) once it
+	// exists again. Absent for a session that never waited on one.
+	//
+	// A condition of its own, not RunnerReady: RunnerReady's presence is read
+	// as "a runner was already started" (podAlreadyStarted), which would let a
+	// session that waited here skip the start gates — fatal settings, image
+	// pins — that bind every session not yet started.
+	AgentSessionConditionAgentIdentityResolved = "AgentIdentityResolved"
+	// AgentSessionConditionSidecarSetupRetrying is True
+	// (ReasonSidecarSetupTransientError) while a sidecar setup step — writing
+	// a sidecar's credential Secret, reconciling its separate pod — keeps
+	// failing with a transient error on a session whose runner has already
+	// started; the message names the sidecar, the step and the error. Its
+	// lastTransitionTime marks when the retrying began: once the error has
+	// lasted past the operator's cap, the session fails. False
+	// (ReasonSidecarSetupRecovered) once every step succeeds again. Absent for
+	// a session that never retried one.
+	AgentSessionConditionSidecarSetupRetrying = "SidecarSetupRetrying"
+)
+
+// AgentSessionConditionSidecarSetupRetrying reasons.
+const (
+	ReasonSidecarSetupTransientError = "TransientError"
+	ReasonSidecarSetupRecovered      = "Recovered"
 )
 
 // AgentSessionConditionCapacityHold reasons.
@@ -955,6 +999,13 @@ const (
 	// annotation (AnnotationStartApprovalRequestRef), not this condition, to
 	// withhold the runner.
 	AgentSessionConditionStartApprovalPending = "StartApprovalPending"
+	// AgentSessionConditionCreatorStalled is True when a session has carried
+	// the operator's start hold (AnnotationOperatorStartHold) for longer than
+	// the operator allows its creator to finish setting the session up, and
+	// False once the hold is released. The runner stays withheld either way;
+	// the condition is what makes a hold that is not progressing visible
+	// instead of a session that silently never starts.
+	AgentSessionConditionCreatorStalled = "CreatorStalled"
 	// The three *ApprovalPending conditions are channelsd-owned observable
 	// surfaces for an outstanding decision of each category. All are written by
 	// the generic park handler (registry-driven via
@@ -1038,6 +1089,12 @@ const (
 	// goal session: a continuation would run with no occurrence, consent or
 	// bounds behind it, so goal runs are never forked or continued.
 	ReasonGoalExecutionNoRestart = "GoalExecutionNoRestart"
+
+	// ReasonRestartTargetConflict is the reason for RestartDenied=True when the
+	// name the continuation's child must have is already held by a session that
+	// is not a fork of this one. That session is never adopted as the child:
+	// the restart is refused and the person can ask again.
+	ReasonRestartTargetConflict = "RestartTargetConflict"
 
 	// ReasonRestartAttemptPending is the reason for
 	// AgentSessionConditionRestartDenied=False: the operator has picked up a new
@@ -1355,6 +1412,20 @@ const (
 	ReasonAgentSessionMCPConstraintCompileError = "MCPConstraintCompileError"
 )
 
+// ReasonAgentSessionBundleIdentityResolutionFailed is set on the AgentSession
+// Failed condition when the runner cannot read the AgentIdentity a ToolBundle
+// resolves its credentials from (AgentClassSpec.BundleAgentIdentity): the
+// identity does not exist, or the runner is not allowed to read it. Fatal at
+// start, like MCPAuthResolutionFailed, so the session reports why instead of
+// its runner pod restarting on the same error.
+const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
+
+// ReasonAgentSessionNameReused is set on the AgentSession Failed condition when
+// a deleted session under the same name had a conversation. Memory is keyed by
+// name and the transcript outlives the session, so starting would resume the
+// old conversation. Set once, on the session's first reconcile.
+const ReasonAgentSessionNameReused = "NameReused"
+
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token
 // grants (a credential value that won't resolve, or a SpiceDB write failure). It
@@ -1437,6 +1508,19 @@ const (
 	// it would render as literal source). Distinct from RendererError so a bad
 	// input is greppable separately from an internal renderer fault.
 	ReasonArtifactRenderMalformedInput = "MalformedInput"
+	// ReasonArtifactRenderPayloadRefOutOfScope: spec.payloadRef does not
+	// name an input stored for this render by its owning AgentSession, the render
+	// does not have exactly one AgentSession owner to scope it to, or that
+	// owner's UID is not the live session's. A refusal, not a
+	// fault: the operator will not read another session's artifacts on a
+	// render's behalf.
+	ReasonArtifactRenderPayloadRefOutOfScope = "PayloadRefOutOfScope"
+	// ReasonArtifactRenderPayloadRefVerified: PayloadRefInScope=True. The
+	// render's sole AgentSession owner matched the live session by UID and
+	// spec.payloadRef names one of that session's render inputs.
+	ReasonArtifactRenderPayloadRefVerified = "PayloadRefVerified"
+	// ReasonArtifactRenderWidgetReplaced: Replaced=True.
+	ReasonArtifactRenderWidgetReplaced = "WidgetReplaced"
 )
 
 // IdentitiesNamespace is the fixed namespace that holds cluster-scoped
@@ -1617,6 +1701,44 @@ const AnnotationStartedByCanonicalID = "agentprimitives.authzed.com/started-by-c
 // close. The operator withholds the runner (and owner resolution) while it is
 // present; the approve handler removes it to unpark.
 const AnnotationStartApprovalRequestRef = "agentprimitives.authzed.com/start-approval-request-ref"
+
+// AnnotationOperatorStartHold withholds a session's runner while the operator
+// finishes writing what the runner reads once at startup. The operator stamps
+// it ON THE CREATE of a session it builds from another object (a delegated
+// child, a restart, continuation or takeover child), then writes the child's
+// memory (the plan-gate root, the copied transcript and lineage) and sweeps
+// its stale tuples, and only then removes it. Those writes come after the
+// create so that they land only in a session the operator has proven is the
+// one it created: a write made before the create could land in an unrelated
+// session that took the name in between, and the memory kinds involved are
+// append-only.
+//
+// The value names the creator (OperatorStartHoldFor), so the creator can
+// tell its own held child from any other. Only the operator may set, change
+// or remove it (config/admission/agentsession-start-hold-policy.yaml): a
+// session cannot be pre-held by its creator or released by anyone the
+// operator did not finish for.
+//
+// The operator withholds the runner while it is present through the same gate
+// as AnnotationStartApprovalRequestRef, and flags a hold that outlives its
+// bound with AgentSessionConditionCreatorStalled.
+const AnnotationOperatorStartHold = "agentprimitives.authzed.com/operator-start-hold"
+
+// AnnotationOperatorCreatedBy records which object the operator created a
+// session for, with the same value as the start hold it was created under
+// (OperatorStartHoldFor: the creator's kind and UID). Stamped on the same
+// create as AnnotationOperatorStartHold and, unlike the hold, never removed.
+//
+// It is the durable proof that a session is a given creator's child. Every
+// step that confers something on a child or links it to its creator (the
+// restart tail's permission copy and the parent's supersededBy, a delegation's
+// lineage, data slots and childRef) acts only on a session carrying its
+// creator's value here. The fields that used to stand in for that proof,
+// spec.forkedFrom and the controller owner reference, are written by whoever
+// creates the session, so a session made by anyone else could carry them.
+// Only the operator may set, change or remove this annotation
+// (config/admission/agentsession-start-hold-policy.yaml).
+const AnnotationOperatorCreatedBy = "agentprimitives.authzed.com/operator-created-by"
 
 // AnnotationAuthzServiceSubject records the fully-qualified, non-human SpiceDB
 // subject ("service:<id>") an AgentSession acts as when its inbound carried no

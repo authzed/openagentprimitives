@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
+	"github.com/authzed/openagentprimitives/pkg/web/webui"
 )
 
 // downloadHandler serves an artifact's bytes as a direct browser download,
@@ -70,9 +71,10 @@ func downloadHandler(av Deps) http.Handler {
 			// The error carries the operator's status + body; a bare 502 with no
 			// log is the silent failure that makes a broken download
 			// undiagnosable.
-			av.Logger().Error(err, "artifactview download: FetchRenderBundle errored; returning 502",
+			av.Logger().Error(err, "artifactview download: FetchRenderBundle errored",
 				"artifactID", artifactID, "sessionRef", sessionRef, "renderName", renderName)
-			http.Error(w, "could not load the artifact", http.StatusBadGateway)
+			status, msg := webui.ArtifactFetchFailure(err, "could not load the artifact")
+			http.Error(w, msg, status)
 			return
 		}
 		if mime == "" {

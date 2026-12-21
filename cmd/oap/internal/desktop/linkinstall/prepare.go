@@ -42,6 +42,22 @@ var (
 	ErrConfirmFailed = errors.New("install approval dialog failed")
 )
 
+// NotAllowedError is ErrNotAllowed, saying how the answer was reached.
+//
+// RefParsed is true when the ref was matched against at least one configured
+// install source, which parses it as a registry reference. With no source
+// configured, the allowlist covers nothing and answers without looking at the
+// ref, so it is false: the ref is then exactly what the link carried, which is
+// whatever a web page put there. A caller that shows the ref reads this rather
+// than inferring it from the order Prepare does things in.
+type NotAllowedError struct {
+	RefParsed bool
+}
+
+func (e *NotAllowedError) Error() string { return ErrNotAllowed.Error() }
+
+func (e *NotAllowedError) Unwrap() error { return ErrNotAllowed }
+
 // InvalidSourceError is a malformed install-source entry, by prefix as
 // stored, so the refusal can say which entry to fix. It is ErrInvalidSource.
 type InvalidSourceError struct {
@@ -92,7 +108,7 @@ func Prepare(ctx context.Context, ref string, d Deps) ([]byte, Prompt, error) {
 		return nil, Prompt{}, fmt.Errorf("install source check for %q: %w: %w", ref, ErrInvalidRef, err)
 	}
 	if !ok {
-		return nil, Prompt{}, fmt.Errorf("%q: %w", ref, ErrNotAllowed)
+		return nil, Prompt{}, fmt.Errorf("%q: %w", ref, &NotAllowedError{RefParsed: len(d.Sources) > 0})
 	}
 
 	// Any error from RequiredKey is a refusal, even if it also reported pinned.
