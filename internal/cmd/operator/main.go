@@ -2733,6 +2733,9 @@ func run(cfg *config) {
 		// appends typed transition events (the append-only "lifecycle" kind,
 		// signed as system:operator) and folds them to compute phase.
 		LifecycleMemory: opSigned,
+		// Transcripts reads a reused name's turns to refuse a session that
+		// would resume a deleted one's conversation. Reads only.
+		Transcripts:     opSigned,
 		AuthzGranter:    spiceDBClient,
 		OrgViewerSyncer: spiceDBClient, // *spicedb.Client implements authz.ArtifactOrgViewerSyncer (SyncArtifactOrgViewer): levels the class's artifactVisibility opt-in per session
 		TokenGranter:    spiceDBClient, // *spicedb.Client implements agentsession.TokenGranter (authorized_token grant methods)

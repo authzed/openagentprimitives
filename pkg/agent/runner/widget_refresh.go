@@ -129,17 +129,23 @@ func (s *widgetSaves) done(key string, attempted bool) {
 	}
 }
 
-// claim reports whether the page numbered ticket may be shown under key, and if
-// so records that it is. It may not once a later request's page is shown.
-func (s *widgetSaves) claim(key string, ticket uint64) bool {
+// claim reports whether the page numbered ticket may be shown under key. It may
+// not once a later request's page is shown. When it may, record must be called
+// once viewers have been given it, and not if saving it failed: until then an
+// earlier request's page may still take the widget's place. The caller holds
+// uiResourceDeps.Mu across both, so no other page can be shown in between.
+func (s *widgetSaves) claim(key string, ticket uint64) (record func(), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := s.state(key)
-	if ticket < st.shown {
-		return false
+	if ticket < s.state(key).shown {
+		return nil, false
 	}
-	st.shown = ticket
-	return true
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		st := s.state(key)
+		st.shown = max(st.shown, ticket)
+	}, true
 }
 
 // abandon forgets and returns every page not yet saved.
@@ -236,7 +242,7 @@ func (l *Loop) saveWidgetPage(ctx context.Context, key string, page *widgetPage)
 		return false
 	}
 	deps := l.uiDeps()
-	deps.Claim = func(key string) bool { return l.widgetSaves.claim(key, page.ticket) }
+	deps.Claim = func(key string) (func(), bool) { return l.widgetSaves.claim(key, page.ticket) }
 	// Already escalated: whoever clicked is looking at the page, so no
 	// "open the session view" message is posted to the channel.
 	escalated := true

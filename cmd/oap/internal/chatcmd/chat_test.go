@@ -288,7 +288,7 @@ func TestSessionFailureDetail_PrefersConditionReasonAndMessage(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &spiceboxv1alpha1.AgentSession{Status: tc.status}
-			reason, message := sessionFailureDetail(s)
+			reason, message := apcmd.SessionFailureDetail(s)
 			assert.Equal(t, tc.wantReason, reason)
 			assert.Equal(t, tc.wantMessage, message)
 		})
