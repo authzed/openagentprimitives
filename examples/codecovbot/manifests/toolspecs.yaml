@@ -74,5 +74,5 @@ spec:
   name: codecovbot-analyze
   version: "1"
   intent: "Analyze an existing Go profile statically, without test execution or network access."
-  toolkit: {name: codecovbot-analysis, revision: "2026-10-22"}
+  toolkit: {name: codecovbot-analysis, revision: "2026-12-21"}
   allowSubcommands: [describe-blocks, analyze]
