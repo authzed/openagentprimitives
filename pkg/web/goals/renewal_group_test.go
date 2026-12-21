@@ -239,3 +239,26 @@ func TestGroupRequestExecutionWithoutTermsRenewsAnApprovalInForce(t *testing.T) 
 	assert.Equal(t, c.carol, after.Execution.Decision.Owner)
 	assert.Equal(t, before.Execution.Digest, after.PriorExecution.Digest, "the renewed approval keeps its runs")
 }
+
+// An approved renewal is announced as a renewal: the series has already run,
+// so its next occurrence is the next run, not a first one.
+func TestGroupRenewalApprovalIsAnnouncedAsRenewed(t *testing.T) {
+	c := newApprovedSeries(t)
+	c.renew(t)
+	_, err := c.click(t, "carol@example.com")
+	require.NoError(t, err)
+	g := c.current(t)
+	c.notices = nil
+
+	require.NoError(t, c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"}))
+
+	_, n := decidedNotice(t, c)
+	assert.Equal(t, "Renewed: "+g.Title, n.Lead)
+	by, ok := field(n, "Renewed by")
+	require.True(t, ok)
+	assert.Equal(t, "carol@example.com", by.Value)
+	_, ok = field(n, "Next run")
+	assert.True(t, ok, "the run time is the next run")
+	_, ok = field(n, "First run")
+	assert.False(t, ok, "a renewal has no first run")
+}

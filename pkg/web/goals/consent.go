@@ -272,7 +272,8 @@ func permanentVerifyFailure(err error) bool {
 
 // noticeDecision announces a decided execution request in the conversation it
 // was asked in: who decided and, for an approval, when the first run is (nil
-// for one started by an event). A consent decided on a management surface is
+// for one started by an event), or for an approved renewal, when the next run
+// is. A consent decided on a management surface is
 // shown there in the same click and is not announced. Best-effort, like
 // noticeRenewal: a failure is logged and the decision stands.
 func (p *ConsentPublisher) noticeDecision(ctx context.Context, g domain.Goal, firstRun *time.Time) {
@@ -293,10 +294,16 @@ func (p *ConsentPublisher) noticeDecision(ctx context.Context, g domain.Goal, fi
 	decider := channelevents.ExternalIdentity{Kind: "email", ExternalID: identity.RawExternalID(email), Email: identity.Email(email)}
 	args := notice.Args{Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceParticipants}}
 	if c.Decision.Approved {
-		args.Lead = "Approved: " + string(title)
-		args.Fields = []channelevents.InteractionField{{Label: "Approved by", Value: email, Mentions: []channelevents.ExternalIdentity{decider}}}
+		// A renewal continues a series that has already run, so its next
+		// occurrence is not a first run.
+		lead, by, run := "Approved: ", "Approved by", "First run"
+		if c.Renews != "" {
+			lead, by, run = "Renewed: ", "Renewed by", "Next run"
+		}
+		args.Lead = lead + string(title)
+		args.Fields = []channelevents.InteractionField{{Label: by, Value: email, Mentions: []channelevents.ExternalIdentity{decider}}}
 		if firstRun != nil {
-			args.Fields = append(args.Fields, channelevents.InteractionField{Label: "First run", Value: firstRun.UTC().Format("Mon 2 Jan 2006, 15:04 UTC")})
+			args.Fields = append(args.Fields, channelevents.InteractionField{Label: run, Value: firstRun.UTC().Format("Mon 2 Jan 2006, 15:04 UTC")})
 		} else {
 			args.Fields = append(args.Fields, channelevents.InteractionField{Label: "Runs", Value: "When the event it watches for happens"})
 		}
