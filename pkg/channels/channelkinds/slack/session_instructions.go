@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	slackapi "github.com/slack-go/slack"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -102,11 +103,7 @@ sections:
 				truncated = true
 				break sections
 			}
-			text := escapeSlackText(it.Text)
-			if it.Label != "" {
-				text = "*" + escapeSlackText(it.Label) + "*\n" + text
-			}
-			blocks = append(blocks, slackapi.NewSectionBlock(slackapi.NewTextBlockObject("mrkdwn", text, false, false), nil, nil))
+			blocks = append(blocks, slackapi.NewSectionBlock(slackapi.NewTextBlockObject("mrkdwn", detailItemText(it), false, false), nil, nil))
 		}
 	}
 	if truncated {
@@ -114,13 +111,39 @@ sections:
 	}
 	var refs []string
 	for _, r := range d.References {
-		refs = append(refs, escapeSlackText(r.Label)+": `"+escapeSlackText(r.Text)+"`")
+		refs = append(refs, inertProse(r.Label)+": `"+inertSpanValue(r.Text)+"`")
 	}
 	if len(refs) > 0 {
 		blocks = append(blocks, slackapi.NewContextBlock("", slackapi.NewTextBlockObject("mrkdwn", strings.Join(refs, " · "), false, false)))
 	}
 	blocks = append(blocks, slackapi.NewActionBlock("", instructionsButton(sessRef, "Exact instructions", 0)))
 	return slackapi.ModalViewRequest{Type: slackapi.VTModal, Title: slackapi.NewTextBlockObject("plain_text", "Run details", false, false), Close: slackapi.NewTextBlockObject("plain_text", "Close", false, false), Blocks: slackapi.Blocks{BlockSet: blocks}}
+}
+
+// slackSectionTextMax is Slack's limit on a section block's text, measured on
+// the text as sent: after escaping, so "&" counts as the five of "&amp;".
+const slackSectionTextMax = 3000
+
+// detailItemText renders one details item as section mrkdwn: the label in
+// bold over the text, both through inertProse so neither can mention anyone
+// or auto-link a bare URL. A text whose swept form would pass Slack's section
+// limit is cut BEFORE the sweep, shorter until it fits, so the cut never lands
+// inside an entity or between the backticks around a defused link.
+func detailItemText(it v1.SessionOpeningDetailItem) string {
+	head := ""
+	if it.Label != "" {
+		head = "*" + inertProse(it.Label) + "*\n"
+	}
+	raw := []rune(it.Text)
+	out := head + inertProse(it.Text)
+	for n := len(raw); utf8.RuneCountInString(out) > slackSectionTextMax && n > 0; {
+		// Each raw rune sweeps to at most five ("&amp;"), so dropping a fifth
+		// of the overflow never cuts more than is needed; repeat until it fits.
+		n -= max((utf8.RuneCountInString(out)-slackSectionTextMax+4)/5, 1)
+		n = max(n, 0)
+		out = head + inertProse(string(raw[:n])+"…")
+	}
+	return out
 }
 
 func unavailableModal(title, message string) slackapi.ModalViewRequest {

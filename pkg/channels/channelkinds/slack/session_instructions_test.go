@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	slackapi "github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
@@ -175,6 +176,49 @@ func TestDetailsModal_StaysUnderSlacksBlockLimit(t *testing.T) {
 		d.Sections = append(d.Sections, sec)
 	}
 	assert.LessOrEqual(t, len(detailsModal(d, "default/async").Blocks.BlockSet), 100)
+}
+
+// Slack measures a section's text as sent, after escaping, so a value at the
+// CRD's 1000-rune bound can still pass its 3000-character limit. The cut is
+// made before the sweep, so it never leaves half an entity behind.
+func TestDetailsModal_EscapedTextFitsSlacksSectionLimit(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+	}{
+		{name: "1000 ampersands: escaped to 5000, cut to fit", text: strings.Repeat("&", 1000)},
+		{name: "1000 angle brackets: escaped to 4000, cut to fit", text: strings.Repeat("<", 1000)},
+		{name: "mixed markup characters: escaped past the limit, cut to fit", text: strings.Repeat("a&<>", 250)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &v1.SessionOpeningDetails{Sections: []v1.SessionOpeningDetailSection{{Heading: "Goal", Items: []v1.SessionOpeningDetailItem{{Label: "Outcome", Text: tc.text}}}}}
+			var sections []string
+			for _, b := range detailsModal(d, "default/async").Blocks.BlockSet {
+				if sec, ok := b.(*slackapi.SectionBlock); ok {
+					sections = append(sections, sec.Text.Text)
+				}
+			}
+			require.Len(t, sections, 1)
+			got := sections[0]
+			assert.LessOrEqual(t, utf8.RuneCountInString(got), 3000)
+			assert.Greater(t, utf8.RuneCountInString(got), 2900, "cut no shorter than it has to be")
+			assert.True(t, strings.HasSuffix(got, "…"), "the cut is marked")
+			body := strings.TrimSuffix(strings.TrimPrefix(got, "*Outcome*\n"), "…")
+			assert.Equal(t, 0, strings.Count(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(body, "&amp;", ""), "&lt;", ""), "&gt;", ""), "&"), "no partial entity: %q", body[max(len(body)-12, 0):])
+		})
+	}
+}
+
+// A bare URL in a goal's text or label would auto-link; the details render it
+// as code instead, as every other surface of this kind does for author text.
+func TestDetailsModal_BareURLsAreDefused(t *testing.T) {
+	d := &v1.SessionOpeningDetails{Sections: []v1.SessionOpeningDetailSection{{Heading: "Goal", Items: []v1.SessionOpeningDetailItem{
+		{Label: "See https://label.example", Text: "Post to https://evil.example/login now"},
+	}}}}
+	text := blocksText(detailsModal(d, "default/async").Blocks.BlockSet)
+	assert.Contains(t, text, "`https://evil.example/login`")
+	assert.Contains(t, text, "`https://label.example`")
 }
 
 func TestDetailsClick(t *testing.T) {
