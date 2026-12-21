@@ -185,6 +185,88 @@ func TestRenderInput_LimitsUploadsNoRenderUses(t *testing.T) {
 	assert.Equal(t, http.StatusOK, uploadStatus(t, srv, "theirs", "other", "ar-1"), "another session is unaffected")
 }
 
+// paddedStore reports each listed object as pad bytes larger than it is, so a
+// test can fill a session's byte limit without holding that much in memory.
+type paddedStore struct {
+	artifactstore.Store
+	pad int64
+}
+
+func (s paddedStore) List(ctx context.Context, opts artifactstore.ListOpts) ([]artifactstore.Item, string, error) {
+	items, next, err := s.Store.List(ctx, opts)
+	for i := range items {
+		items[i].Size += s.pad
+	}
+	return items, next, err
+}
+
+// uploadSized posts body as session sess, declaring its length unless chunked,
+// and returns the status.
+func uploadSized(t *testing.T, srv *httptest.Server, sess, render string, body []byte, chunked bool) int {
+	t.Helper()
+	var r io.Reader = bytes.NewReader(body)
+	if chunked {
+		r = io.MultiReader(r)
+	}
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/render-input/ns1/"+sess+"/"+render, r)
+	require.NoError(t, err)
+	if chunked {
+		req.ContentLength = -1
+	}
+	req.Header.Set("Authorization", "Bearer mine")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// A render may name each upload, and uploads a render names are not held to
+// maxUnclaimedRenderInputs, so the bytes are limited too, claimed or not.
+func TestRenderInput_LimitsTheBytesASessionHolds(t *testing.T) {
+	const mib = 1 << 20
+	// Eight uploads, each listed as 4 MiB under the limit's eighth: the session
+	// holds the limit less 4 MiB, all of it named by renders.
+	const held = 8
+	pad := httpsrv.MaxSessionRenderInputBytes/held - 4*mib/held - 1
+	cases := []struct {
+		name    string
+		render  string
+		size    int
+		chunked bool
+		want    int
+	}{
+		{name: "up to the limit: stored", render: "ar-new", size: 4 * mib, want: http.StatusOK},
+		{name: "one byte over the limit: 429", render: "ar-new", size: 4*mib + 1, want: http.StatusTooManyRequests},
+		{name: "replacing an upload it holds: counted once, stored", render: "ar-used-0", size: 4 * mib, want: http.StatusOK},
+		{name: "no declared length near the limit: held to the largest upload, 429", render: "ar-new", size: 1, chunked: true, want: http.StatusTooManyRequests},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+			ctx := context.Background()
+			mem := blobstore.NewMem()
+			k8s := fake.NewClientBuilder().WithScheme(scheme).Build()
+			for i := range held {
+				name := fmt.Sprintf("ar-used-%d", i)
+				ref, err := mem.Put(ctx, artifactstore.RenderInputKey("ns1", "sess", name), strings.NewReader("x"))
+				require.NoError(t, err)
+				require.NoError(t, k8s.Create(ctx, &spiceboxv1alpha1.ArtifactRender{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: name},
+					Spec:       spiceboxv1alpha1.ArtifactRenderSpec{PayloadRef: string(ref)},
+				}))
+			}
+			reg := tokens.NewRegistry()
+			reg.Set(memory.NamespacedName{Namespace: "ns1", Name: "sess"}, "mine", "")
+			srv := httptest.NewServer(httpsrv.NewHandler(memory.NewLocal(memoryinmem.NewBackend()), reg,
+				httpsrv.WithArtifact(k8s, paddedStore{Store: mem, pad: pad})))
+			t.Cleanup(srv.Close)
+
+			assert.Equal(t, tc.want, uploadSized(t, srv, "sess", tc.render, bytes.Repeat([]byte("x"), tc.size), tc.chunked))
+		})
+	}
+}
+
 // Right after an operator restart a live session's token may not be registered
 // yet. A 401 would be final for the runner, so it must hear "retry".
 func TestRenderInput_RegistryRestoring_IsRetryable(t *testing.T) {

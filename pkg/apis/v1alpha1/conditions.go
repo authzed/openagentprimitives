@@ -619,6 +619,22 @@ const (
 	// session that waited here skip the start gates — fatal settings, image
 	// pins — that bind every session not yet started.
 	AgentSessionConditionAgentIdentityResolved = "AgentIdentityResolved"
+	// AgentSessionConditionSidecarSetupRetrying is True
+	// (ReasonSidecarSetupTransientError) while a sidecar setup step — writing
+	// a sidecar's credential Secret, reconciling its separate pod — keeps
+	// failing with a transient error on a session whose runner has already
+	// started; the message names the sidecar, the step and the error. Its
+	// lastTransitionTime marks when the retrying began: once the error has
+	// lasted past the operator's cap, the session fails. False
+	// (ReasonSidecarSetupRecovered) once every step succeeds again. Absent for
+	// a session that never retried one.
+	AgentSessionConditionSidecarSetupRetrying = "SidecarSetupRetrying"
+)
+
+// AgentSessionConditionSidecarSetupRetrying reasons.
+const (
+	ReasonSidecarSetupTransientError = "TransientError"
+	ReasonSidecarSetupRecovered      = "Recovered"
 )
 
 // AgentSessionConditionCapacityHold reasons.
@@ -1403,6 +1419,12 @@ const (
 // start, like MCPAuthResolutionFailed, so the session reports why instead of
 // its runner pod restarting on the same error.
 const ReasonAgentSessionBundleIdentityResolutionFailed = "BundleIdentityResolutionFailed"
+
+// ReasonAgentSessionNameReused is set on the AgentSession Failed condition when
+// a deleted session under the same name had a conversation. Memory is keyed by
+// name and the transcript outlives the session, so starting would resume the
+// old conversation. Set once, on the session's first reconcile.
+const ReasonAgentSessionNameReused = "NameReused"
 
 // ReasonAgentSessionTokenGrantFailed is set on the AgentSession Failed condition
 // when the operator cannot reconcile the session's externaltoken authorized_token
