@@ -224,6 +224,9 @@ func (g *FakeGitHub) handlePRRead(w http.ResponseWriter, r *http.Request) {
 		resp["html_url"] = fmt.Sprintf("https://github.example.invalid/%s/%s/pull/%s", r.PathValue("owner"), r.PathValue("repo"), r.PathValue("number"))
 		resp["user"] = map[string]any{"login": "demo-contributor", "id": 4242}
 		resp["author_association"] = "MEMBER"
+		// GitHub always names the head repository of an open pull request;
+		// admission treats one it does not name as a fork.
+		resp["head"] = map[string]any{"sha": head, "repo": map[string]any{"fork": false, "full_name": r.PathValue("owner") + "/" + r.PathValue("repo")}}
 		if wf.HeadRepository.Fork {
 			resp["author_association"] = "CONTRIBUTOR"
 			resp["head"] = map[string]any{"sha": head, "repo": map[string]any{"fork": true, "full_name": wf.HeadRepository.FullName}}
