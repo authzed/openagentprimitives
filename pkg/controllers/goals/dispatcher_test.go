@@ -72,6 +72,7 @@ func TestOpeningDetails_DescribeWhyAndUnderWhatTermsARunStarted(t *testing.T) {
 	g, o := groupGoalForDetails()
 	d := openingDetails(logr.Discard(), g, o, "team/goal-abc")
 	require.NotNil(t, d)
+	assert.Equal(t, "Post a digest of last week's changes.", d.Purpose, "the one line an alert shows")
 
 	assert.Equal(t, map[string]string{"Name": "Weekly digest", "Outcome": "Post a digest of last week's changes."}, section(t, d, "Goal"))
 

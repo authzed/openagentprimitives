@@ -33,6 +33,13 @@ describe("goal session alerts", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("carries the run's line under its name, but keeps it out of the OS notification", () => {
+    const notify = vi.fn();
+    render(<GoalSessionAlerts sessions={[{ ...row, openingLine: "Post a digest of last week's changes." }]} subject="owner" notify={notify} />);
+    expect(screen.getByTestId("goal-session-alert-line")).toHaveTextContent("Post a digest of last week's changes.");
+    expect(notify.mock.calls[0].join(" ")).not.toContain("digest");
+  });
+
   it("acknowledges a session when opened and does not alert again when leaving it", () => {
     const props = { sessions: [row], subject: "owner", notify: vi.fn() };
     const { rerender, unmount } = render(<GoalSessionAlerts {...props} />);

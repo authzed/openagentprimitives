@@ -450,6 +450,7 @@ func TestGoalSessionAlertsUseOnlyAuthorizedSessionMetadata(t *testing.T) {
 		s.Spec.GoalExecution = &spiceboxv1alpha1.GoalExecutionReference{}
 		s.Spec.OpeningSummary = "Session created for goal Stretch"
 		s.Spec.Prompt.Inline = "Private exact instructions"
+		s.Spec.OpeningDetails = &spiceboxv1alpha1.SessionOpeningDetails{Purpose: "Stand up and stretch."}
 	}
 	d := newListDeps(t,
 		lookupReturns(ref("demo-ns", "goal-run"), ref("demo-ns", "goal-pretender")),
@@ -469,12 +470,38 @@ func TestGoalSessionAlertsUseOnlyAuthorizedSessionMetadata(t *testing.T) {
 	assert.True(t, byName["goal-run"].GoalCreated)
 	assert.Equal(t, "goal-uid", byName["goal-run"].UID)
 	assert.Equal(t, "Session created for goal Stretch", byName["goal-run"].OpeningSummary)
+	assert.Equal(t, "Stand up and stretch.", byName["goal-run"].OpeningLine, "the alert carries what the run is for")
 	assert.False(t, byName["goal-pretender"].GoalCreated)
 	assert.Empty(t, byName["goal-pretender"].OpeningSummary)
 	raw, err := json.Marshal(rows)
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), "private-unlisted")
 	assert.NotContains(t, string(raw), "Private exact instructions")
+}
+
+// A goal session's alert line is the agent's own opening line once written,
+// until then what the run is meant to achieve, and empty with neither.
+func TestOpeningLine(t *testing.T) {
+	details := &spiceboxv1alpha1.SessionOpeningDetails{Purpose: "Post a digest."}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		details *spiceboxv1alpha1.SessionOpeningDetails
+		want    string
+	}{
+		{name: "the agent wrote a line: the line", body: "Gathering changes.", details: details, want: "Gathering changes."},
+		{name: "no line yet: the run's purpose", details: details, want: "Post a digest."},
+		{name: "a blank line: the run's purpose", body: "  ", details: details, want: "Post a digest."},
+		{name: "neither: empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &spiceboxv1alpha1.AgentSession{Spec: spiceboxv1alpha1.AgentSessionSpec{OpeningDetails: tc.details}}
+			if tc.body != "" {
+				s.Status.PinnedMessage = &spiceboxv1alpha1.PinnedMessageStatus{Body: tc.body}
+			}
+			assert.Equal(t, tc.want, openingLine(s))
+		})
+	}
 }
 
 // TestListJoinsTheLookupAgainstKubernetes is J1. The fixture is built so each

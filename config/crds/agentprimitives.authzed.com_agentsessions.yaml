@@ -259,6 +259,13 @@ spec:
                   instructions. Written once by whatever creates the session; render every
                   value as plain text.
                 properties:
+                  purpose:
+                    description: |-
+                      Purpose is one line saying what the session is meant to achieve (a
+                      goal's outcome), for a surface with room for a single line, such as an
+                      alert that the session started.
+                    maxLength: 1000
+                    type: string
                   references:
                     description: References are identifiers (a goal ID, a run ID),
                       shown last and small.

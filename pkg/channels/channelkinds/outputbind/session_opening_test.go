@@ -4,9 +4,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
@@ -163,4 +165,48 @@ func TestHasSessionOpening(t *testing.T) {
 			assert.Equal(t, tc.want, outputbind.HasSessionOpening(tc.sess))
 		})
 	}
+}
+
+func TestOpeningPresentation(t *testing.T) {
+	goalRun := func() *spiceboxv1alpha1.AgentSession {
+		return &spiceboxv1alpha1.AgentSession{Spec: spiceboxv1alpha1.AgentSessionSpec{
+			OpeningSummary: "Weekly digest",
+			Prompt:         spiceboxv1alpha1.PromptSource{Inline: "exact instructions"},
+			OpeningDetails: &spiceboxv1alpha1.SessionOpeningDetails{
+				Purpose:    "Post a digest.",
+				Sections:   []spiceboxv1alpha1.SessionOpeningDetailSection{{Heading: "Goal", Items: []spiceboxv1alpha1.SessionOpeningDetailItem{{Label: "Outcome", Text: "Post a digest."}}}},
+				References: []spiceboxv1alpha1.SessionOpeningDetailItem{{Label: "Run", Text: "occ-1"}},
+			},
+		}, Status: spiceboxv1alpha1.AgentSessionStatus{PinnedMessage: &spiceboxv1alpha1.PinnedMessageStatus{Body: "Gathering changes."}}}
+	}
+
+	t.Run("goal run: summary, the agent's line, the details and the exact instructions", func(t *testing.T) {
+		got := outputbind.OpeningPresentation(goalRun())
+		require.NotNil(t, got)
+		assert.Equal(t, channelevents.SessionOpening{
+			Summary: "Weekly digest", Instructions: "exact instructions", Body: "Gathering changes.",
+			Details: &channelevents.SessionOpeningDetails{
+				Purpose:    "Post a digest.",
+				Sections:   []channelevents.SessionOpeningDetailSection{{Heading: "Goal", Items: []channelevents.SessionOpeningDetailItem{{Label: "Outcome", Text: "Post a digest."}}}},
+				References: []channelevents.SessionOpeningDetailItem{{Label: "Run", Text: "occ-1"}},
+			},
+		}, *got)
+	})
+	t.Run("before the agent writes a line and without details: summary and instructions only", func(t *testing.T) {
+		s := goalRun()
+		s.Status.PinnedMessage, s.Spec.OpeningDetails = nil, nil
+		got := outputbind.OpeningPresentation(s)
+		require.NotNil(t, got)
+		assert.Empty(t, got.Body)
+		assert.Nil(t, got.Details)
+	})
+	t.Run("no opening summary or no inline instructions: none", func(t *testing.T) {
+		s := goalRun()
+		s.Spec.OpeningSummary = ""
+		assert.Nil(t, outputbind.OpeningPresentation(s))
+		s = goalRun()
+		s.Spec.Prompt.Inline = ""
+		assert.Nil(t, outputbind.OpeningPresentation(s))
+		assert.Nil(t, outputbind.OpeningPresentation(nil))
+	})
 }

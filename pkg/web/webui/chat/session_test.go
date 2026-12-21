@@ -1042,3 +1042,48 @@ func TestChatNeverReadsTheAuditSigningKey(t *testing.T) {
 	}
 	require.Positive(t, checked, "expected at least one non-test .go file to be checked")
 }
+
+// openingsOf keeps only the opening frames, in emit order.
+func openingsOf(emitted []any) []browser.MsgSessionOpening {
+	var out []browser.MsgSessionOpening
+	for _, e := range emitted {
+		if m, ok := e.(browser.MsgSessionOpening); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// A goal run's opening is re-sent when the agent rewrites its line, so an open
+// page shows the line under the goal's name; an unchanged line sends nothing
+// further.
+func TestWatchSessionHealth_ResendsAGoalRunsOpeningWhenItsLineChanges(t *testing.T) {
+	fastPoll(t, 5*time.Millisecond, time.Hour)
+	sess := chatSession("s1", spiceboxv1alpha1.AgentSessionPhaseRunning)
+	sess.Spec.OpeningSummary = "Weekly digest"
+	sess.Spec.Prompt.Inline = "exact instructions"
+	sess.Spec.OpeningDetails = &spiceboxv1alpha1.SessionOpeningDetails{Purpose: "Post a digest."}
+	k8s := newFakeK8sClient(t, sess)
+
+	rec, cancel := runHealth(t, k8s, "s1")
+	defer cancel()
+
+	require.Eventually(t, func() bool { e, _ := rec.snapshot(); return len(openingsOf(e)) == 1 }, time.Second, 5*time.Millisecond)
+	first := openingsOf(func() []any { e, _ := rec.snapshot(); return e }())[0]
+	assert.Equal(t, "Weekly digest", first.Opening.Summary)
+	assert.Empty(t, first.Opening.Body)
+	require.NotNil(t, first.Opening.Details)
+	assert.Equal(t, "Post a digest.", first.Opening.Details.Purpose)
+
+	var cur spiceboxv1alpha1.AgentSession
+	require.NoError(t, k8s.Get(context.Background(), client.ObjectKeyFromObject(sess), &cur))
+	cur.Status.PinnedMessage = &spiceboxv1alpha1.PinnedMessageStatus{Body: "Gathering last week's changes."}
+	require.NoError(t, k8s.Update(context.Background(), &cur))
+
+	require.Eventually(t, func() bool { e, _ := rec.snapshot(); return len(openingsOf(e)) >= 2 }, time.Second, 5*time.Millisecond)
+	time.Sleep(30 * time.Millisecond) // several more polls with the line unchanged
+	emitted, _ := rec.snapshot()
+	openings := openingsOf(emitted)
+	require.Len(t, openings, 2, "an unchanged line is not re-sent")
+	assert.Equal(t, "Gathering last week's changes.", openings[1].Opening.Body)
+}

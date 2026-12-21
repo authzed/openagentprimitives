@@ -1391,6 +1391,12 @@ const (
 // reader needs to look the run up. A channel kind renders it as it likes and
 // never interprets it.
 type SessionOpeningDetails struct {
+	// Purpose is one line saying what the session is meant to achieve (a
+	// goal's outcome), for a surface with room for a single line, such as an
+	// alert that the session started.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1000
+	Purpose string `json:"purpose,omitempty"`
 	// Sections are shown in order.
 	// +optional
 	// +kubebuilder:validation:MaxItems=8

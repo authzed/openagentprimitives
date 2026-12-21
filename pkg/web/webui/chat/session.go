@@ -19,6 +19,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/browser"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/outbound"
 	"github.com/authzed/openagentprimitives/pkg/channels/sessionnotice"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentstatus"
@@ -626,6 +627,11 @@ func watchSessionHealth(ctx context.Context, d Deps, ns, name, channelName strin
 	// wins even if the runner's real-time turn_activity(active:false) was missed
 	// or a late render tick re-armed it. Emitted once per Idle-entry.
 	lastPhase := ""
+	// openingBody is the agent's opening line last shown. A goal run's opening
+	// is re-sent when the agent rewrites it (update_opening_summary), so an open
+	// page shows the line under the goal's name as Slack's edited opening does.
+	// It starts unset, so the first poll sends the opening as it stands.
+	var openingBody *string
 	ref := browser.SessionRef{Namespace: ns, Name: name}
 	for {
 		select {
@@ -648,6 +654,11 @@ func watchSessionHealth(ctx context.Context, d Deps, ns, name, channelName strin
 					return
 				}
 				continue // transient; retry next tick
+			}
+			if opening := outputbind.OpeningPresentation(&s); opening != nil && (openingBody == nil || *openingBody != opening.Body) {
+				emit(browser.MsgSessionOpening{Session: ref, Opening: opening})
+				body := opening.Body
+				openingBody = &body
 			}
 			switch s.Status.Phase {
 			case spiceboxv1alpha1.AgentSessionPhaseFailed:

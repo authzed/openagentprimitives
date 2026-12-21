@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,6 +74,10 @@ type sessionRow struct {
 	UID            string     `json:"uid,omitempty"`
 	GoalCreated    bool       `json:"goalCreated,omitempty"`
 	OpeningSummary string     `json:"openingSummary,omitempty"`
+	// OpeningLine says what a goal-created session is doing: the agent's own
+	// opening line once it has written one, until then what the run is meant
+	// to achieve (spec.openingDetails.purpose). Empty when neither exists.
+	OpeningLine string `json:"openingLine,omitempty"`
 }
 
 // listNotices is every way the list is incomplete. Each field is rendered as
@@ -321,6 +326,7 @@ func buildSessionList(ctx context.Context, d Deps, subject string,
 			}
 			if sess.Spec.GoalExecution != nil {
 				rows[i].OpeningSummary = sess.Spec.OpeningSummary
+				rows[i].OpeningLine = openingLine(&sess)
 			}
 			return nil
 		})
@@ -751,4 +757,16 @@ func sessionsAPIHandler(d Deps) http.HandlerFunc {
 			d.Logger().Info("sessions: list API response encode failed", "subject", subject, "err", encErr.Error())
 		}
 	}
+}
+
+// openingLine is a goal-created session's one line for an alert: the agent's
+// opening line, else the run's purpose.
+func openingLine(sess *spiceboxv1alpha1.AgentSession) string {
+	if p := sess.Status.PinnedMessage; p != nil && strings.TrimSpace(p.Body) != "" {
+		return p.Body
+	}
+	if d := sess.Spec.OpeningDetails; d != nil {
+		return d.Purpose
+	}
+	return ""
 }

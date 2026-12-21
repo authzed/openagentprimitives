@@ -118,6 +118,7 @@ func openingDetails(logger logr.Logger, g domain.Goal, o domain.Occurrence, sess
 	}})
 
 	return &v1.SessionOpeningDetails{
+		Purpose:    truncate(strings.Join(strings.Fields(g.Outcome), " "), detailMaxText),
 		Sections:   sections,
 		References: []v1.SessionOpeningDetailItem{item("Goal", g.ID), item("Run", o.ID), item("Session", session)},
 	}

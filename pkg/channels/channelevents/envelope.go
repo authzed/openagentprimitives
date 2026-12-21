@@ -275,6 +275,34 @@ type OutboundUserMessagePayload struct {
 type SessionOpening struct {
 	Summary      string `json:"summary"`
 	Instructions string `json:"instructions"`
+	// Body is the agent's own line under the summary (update_opening_summary);
+	// empty until the agent writes one.
+	Body string `json:"body,omitempty"`
+	// Details is the platform's account of why the session started and under
+	// what terms, for a kind that shows it with the opening. Every value is
+	// display text. A kind that fetches the details itself on request (Slack's
+	// Show details) ignores it.
+	Details *SessionOpeningDetails `json:"details,omitempty"`
+}
+
+// SessionOpeningDetails is the wire form of an AgentSession's
+// spec.openingDetails: headed sections of labeled lines, then identifiers.
+type SessionOpeningDetails struct {
+	Purpose    string                        `json:"purpose,omitempty"`
+	Sections   []SessionOpeningDetailSection `json:"sections,omitempty"`
+	References []SessionOpeningDetailItem    `json:"references,omitempty"`
+}
+
+// SessionOpeningDetailSection is one headed group of lines.
+type SessionOpeningDetailSection struct {
+	Heading string                     `json:"heading"`
+	Items   []SessionOpeningDetailItem `json:"items"`
+}
+
+// SessionOpeningDetailItem is one labeled line; Label may be empty.
+type SessionOpeningDetailItem struct {
+	Label string `json:"label,omitempty"`
+	Text  string `json:"text"`
 }
 
 // AttachmentRef references an ArtifactRender CR whose status.outputRef

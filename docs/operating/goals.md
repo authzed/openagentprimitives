@@ -46,9 +46,11 @@ approve that plan in the new session. Open the session promptly: an unanswered
 approval can time out. You can instead explicitly authorize unattended private
 delivery when approving the schedule, as described below.
 
-In the browser, a new goal session shows an alert with a link to open it. The
-alert stays visible until you open the session or dismiss it, including after
-refreshing the page. It leaves your current conversation open.
+In the browser, a new goal session shows an alert with the goal's name, the
+agent's line about the run (or, until it writes one, the goal's outcome), and a
+link to open it. The alert stays visible until you open the session or dismiss
+it, including after refreshing the page. It leaves your current conversation
+open.
 
 Changing or pausing the goal invalidates its scheduled authorization. Resuming
 it requires a new scheduling request. Denied, cancelled, or expired requests do
@@ -250,11 +252,12 @@ what it is doing, such as:
 
 > **Stretch break** Time for your stretch reminder.
 
-In Slack, **Show details** explains why the run started and under what terms:
-the goal, when the run was due and on what schedule, who approved it, what each
-approved phase may do, the run's limits, and the goal, run and session IDs. From
-there, **Exact instructions** shows the complete instructions the run was given.
-In the browser, **View exact instructions** shows those instructions directly.
+**Show details** explains why the run started and under what terms: the goal,
+when the run was due and on what schedule, who approved it, what each approved
+phase may do, the run's limits, and the goal, run and session IDs. In Slack,
+**Exact instructions** in the details shows the complete instructions the run
+was given; in the browser, **View exact instructions** under the opening shows
+them.
 
 Newly recorded approval cards retain their review text and approval outcome when
 you refresh or reopen the conversation. Older cards may lack enough recorded
