@@ -24,7 +24,13 @@ const (
 	MaxArchiveBytes   int64 = 32 << 20
 	MaxEntryBytes     int64 = 32 << 20
 	MaxExtractedBytes int64 = 128 << 20
-	MaxEntries              = 512
+	// MaxEntries bounds file and directory entries. A measured module ships its
+	// whole source tree, so this is sized for large modules; the byte limits
+	// above are the decompression-bomb defence.
+	MaxEntries = 20000
+	// MaxAttemptArtifacts bounds how many same-named artifacts from different
+	// attempts of one run are inspected to find the requested attempt's.
+	MaxAttemptArtifacts = 10
 )
 
 type Fetcher struct {
@@ -166,18 +172,36 @@ func (f Fetcher) Fetch(ctx context.Context, o Options) (Result, error) {
 			break
 		}
 	}
-	if len(matches) != 1 {
-		return result, fmt.Errorf("expected one nonexpired artifact named %q, found %d", o.ArtifactName, len(matches))
+	// The run's listing spans attempts, so a re-run can list an earlier
+	// attempt's artifact under the same name. Keep the one whose metadata names
+	// the requested attempt; the provenance checks below still apply to it.
+	if len(matches) == 0 || len(matches) > MaxAttemptArtifacts {
+		return result, fmt.Errorf("expected nonexpired artifacts named %q, found %d", o.ArtifactName, len(matches))
 	}
-	artifactID := matches[0].ID
-	archiveURL := base + fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", o.Repository, artifactID)
-	data, err := download(ctx, &client, archiveURL, base, o.Token)
-	if err != nil {
-		return result, err
+	var (
+		artifactID int64
+		data       []byte
+		meta       Metadata
+		found      int
+	)
+	for _, a := range matches {
+		archiveURL := base + fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", o.Repository, a.ID)
+		candidate, err := download(ctx, &client, archiveURL, base, o.Token)
+		if err != nil {
+			return result, err
+		}
+		candidateMeta, err := metadata(candidate)
+		if err != nil {
+			return result, err
+		}
+		if candidateMeta.RunAttempt != o.Attempt {
+			continue
+		}
+		found++
+		artifactID, data, meta = a.ID, candidate, candidateMeta
 	}
-	meta, err := metadata(data)
-	if err != nil {
-		return result, err
+	if found != 1 {
+		return result, fmt.Errorf("expected one artifact named %q for attempt %d, found %d", o.ArtifactName, o.Attempt, found)
 	}
 	if meta.SchemaVersion != "v1" || !strings.EqualFold(meta.Repository, o.Repository) || meta.RunID != o.RunID || meta.RunAttempt != o.Attempt || meta.HeadSHA != sourceHead || (sourceBase != "" && meta.BaseSHA != sourceBase) || (run.HeadSHA != sourceHead && meta.TestedSHA != run.HeadSHA) {
 		return result, fmt.Errorf("artifact metadata does not match provider run/attempt/revision")
@@ -194,7 +218,9 @@ func (f Fetcher) Fetch(ctx context.Context, o Options) (Result, error) {
 				SHA string `json:"sha"`
 			} `json:"parents"`
 		}
-		if err := getJSON(ctx, &client, base+"/repos/"+o.Repository+"/commits/"+meta.TestedSHA, o.Token, &commit); err != nil {
+		// The git commits endpoint returns parents without file patches, so a
+		// large merge cannot exceed the JSON size cap.
+		if err := getJSON(ctx, &client, base+"/repos/"+o.Repository+"/git/commits/"+meta.TestedSHA, o.Token, &commit); err != nil {
 			return result, err
 		}
 		if commit.SHA != meta.TestedSHA || len(commit.Parents) != 2 || commit.Parents[0].SHA != sourceBase || commit.Parents[1].SHA != sourceHead {

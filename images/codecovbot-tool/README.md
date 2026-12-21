@@ -92,8 +92,9 @@ report. Profiles themselves cannot authenticate source or provider provenance.
 
 `codecovbot-tool fetch-artifact --repository OWNER/REPO --run-id N --attempt N --artifact-name NAME --output NEW_DIR [--expected-sha SHA]`
 uses `GITHUB_TOKEN`. It verifies the provider's run/attempt/repository/head,
-selects exactly one nonexpired named artifact from that run, and cross-checks
-`metadata.json`:
+selects the nonexpired named artifact from that run whose `metadata.json` names
+the requested attempt (a re-run's listing can also hold an earlier attempt's
+artifact under the same name), and cross-checks that metadata:
 
 ```json
 {
@@ -118,10 +119,10 @@ production/workflow metadata are retained when present. A result includes
 provider artifact identity, local profile/source paths and metadata. Credentials
 are never forwarded to redirected download URLs. Downloads allow GitHub HTTPS
 origins and Azure Blob/Actions signed storage hosts. Archives are limited to 32
-MiB compressed, 128 MiB total uncompressed, 32 MiB per entry, and 512 entries.
-Extraction rejects absolute/traversing/backslash paths, symlinks, special
-entries, duplicates and existing output directories. It writes into a private
-staging directory and renames only a fully validated extraction. Downloaded code
-is never executed. Metadata assertions beyond the provider cross-checks,
-including PR/base/merge associations and comparable scope, remain the
-authenticated input handler's/caller's responsibility.
+MiB compressed, 128 MiB total uncompressed, 32 MiB per entry, and 20000 file and
+directory entries. Extraction rejects absolute/traversing/backslash paths,
+symlinks, special entries, duplicates and existing output directories. It writes
+into a private staging directory and renames only a fully validated extraction.
+Downloaded code is never executed. Metadata assertions beyond the provider
+cross-checks, including PR/base/merge associations and comparable scope, remain
+the authenticated input handler's/caller's responsibility.

@@ -134,6 +134,34 @@ func TestDuplicateAndSymlinkArchiveRejected(t *testing.T) {
 		})
 	}
 }
+
+// A measured module ships its whole source tree, so an archive with thousands
+// of small files and directories must still be accepted.
+func TestArchiveAcceptsManySmallEntries(t *testing.T) {
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	for d := 0; d < 100; d++ {
+		if _, err := w.Create(fmt.Sprintf("source/pkg%d/", d)); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 40; i++ {
+			f, err := w.Create(fmt.Sprintf("source/pkg%d/file%d.go", d, i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = f.Write([]byte("package p\n")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "out")
+	if err := extract(b.Bytes(), dir); err != nil {
+		t.Fatalf("archive with 4100 entries rejected: %v", err)
+	}
+}
 func TestArchiveLimitsAndExistingOutput(t *testing.T) {
 	var b bytes.Buffer
 	w := zip.NewWriter(&b)
@@ -219,6 +247,9 @@ func TestFetchVerifiesDistinctCheckoutMergeParents(t *testing.T) {
 				t.Error(err)
 			}
 		case "/repos/owner/unit/commits/" + mergeSHA:
+			t.Error("merge parents must come from the git commits endpoint, which omits file patches")
+			http.NotFound(w, r)
+		case "/repos/owner/unit/git/commits/" + mergeSHA:
 			checked = true
 			fmt.Fprintf(w, `{"sha":%q,"parents":[{"sha":"base"},{"sha":"source"}]}`, mergeSHA)
 		default:
@@ -232,5 +263,41 @@ func TestFetchVerifiesDistinctCheckoutMergeParents(t *testing.T) {
 	}
 	if !checked {
 		t.Fatal("artifact checkout SHA differing from run SHA was trusted without authenticated merge-parent evidence")
+	}
+}
+
+// A re-run leaves the earlier attempt's same-named artifact in the run's
+// listing; the one whose metadata names the requested attempt is chosen.
+func TestFetchSelectsArtifactForRequestedAttempt(t *testing.T) {
+	meta := func(attempt int) string {
+		return fmt.Sprintf(`{"schema_version":"v1","repository":"owner/unit","run_id":17,"run_attempt":%d,"head_sha":"abc","profile":"coverage.out","source":"source"}`, attempt)
+	}
+	first := archive(t, map[string]string{"metadata.json": meta(1), "coverage.out": "mode: set\n", "source/go.mod": "module synthetic.test/unit\n"})
+	second := archive(t, map[string]string{"metadata.json": meta(2), "coverage.out": "mode: set\n", "source/go.mod": "module synthetic.test/unit\n"})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		switch r.URL.Path {
+		case "/repos/owner/unit/actions/runs/17/attempts/2":
+			fmt.Fprint(w, `{"id":17,"run_attempt":2,"head_sha":"abc","status":"completed","conclusion":"success","repository":{"full_name":"owner/unit"}}`)
+		case "/repos/owner/unit/actions/runs/17/artifacts":
+			fmt.Fprint(w, `{"total_count":2,"artifacts":[{"id":18,"name":"coverage-report","workflow_run":{"id":17,"head_sha":"abc"}},{"id":19,"name":"coverage-report","workflow_run":{"id":17,"head_sha":"abc"}}]}`)
+		case "/repos/owner/unit/actions/artifacts/18/zip":
+			_, err = w.Write(first)
+		case "/repos/owner/unit/actions/artifacts/19/zip":
+			_, err = w.Write(second)
+		default:
+			http.NotFound(w, r)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	got, err := (Fetcher{APIBaseURL: srv.URL, Client: srv.Client()}).Fetch(context.Background(), Options{Repository: "owner/unit", RunID: 17, Attempt: 2, ArtifactName: "coverage-report", Output: filepath.Join(t.TempDir(), "out"), ExpectedSHA: "abc", Token: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ArtifactID != 19 || got.Metadata.RunAttempt != 2 {
+		t.Fatalf("selected the wrong attempt's artifact: %+v", got)
 	}
 }
