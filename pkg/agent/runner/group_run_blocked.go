@@ -112,6 +112,6 @@ func (l *Loop) concludeGroupRunBlocked(ctx context.Context, e expiredApproval) e
 		"session", session, "requestID", e.RequestID, "kind", e.Kind)
 	l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
 	l.emitLifecycleEvent(ctx, lifecyclecore.AgentWorkComplete{Kubectl: false})
-	l.fireSessionEnd(ctx, "idle")
+	l.fireIdleSessionEnd(ctx, false) // blocked, not finished
 	return l.idleWithWakeRecheck(ctx, spiceboxv1alpha1.ReasonAgentSessionAgentWorkComplete)
 }

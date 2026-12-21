@@ -217,3 +217,66 @@ func TestGroupRunApprovalExpiryOnlyOnTheApprovalDeadline(t *testing.T) {
 		})
 	}
 }
+
+// A goal run takes no further message, so its idle exit is its end, and the
+// pause cause it publishes is what a surface reads to label the run. Only a
+// run that concluded through agent_work_complete is complete; every other way
+// a goal run reaches the idle exit ended it unfinished. Driven through Run
+// rather than fireIdleSessionEnd, so each case pins the call site's answer.
+func TestGoalRunIdleExitCauseByWayOut(t *testing.T) {
+	cases := []struct {
+		name  string
+		group bool
+		steps []llmfake.Step // nil keeps groupRunLoop's script
+		tools []tool.Tool    // added to meta.Load() when steps is set
+		want  string
+	}{
+		{
+			name:  "group run blocked on an expired approval: ended, not finished",
+			group: true, want: channelevents.PauseCauseEnded,
+		},
+		{
+			name: "private run that carries on to agent_work_complete: complete",
+			want: channelevents.PauseCauseComplete,
+		},
+		{
+			name:  "no tool_use recovery exit: ended, not finished",
+			steps: []llmfake.Step{{Resp: llm.Response{Content: []llm.ContentBlock{{Type: "text", Text: "done, I think"}}, StopReason: "end_turn"}}},
+			want:  channelevents.PauseCauseEnded,
+		},
+		{
+			name:  "await_user_message timeout: ended, not finished",
+			steps: []llmfake.Step{{Resp: llm.Response{Content: []llm.ContentBlock{{Type: "tool_use", ToolUse: &llm.ToolUseBlock{ID: "tu_a", Name: "await_user_message", Input: json.RawMessage(`{}`)}}}, StopReason: "tool_use"}}},
+			tools: []tool.Tool{meta.NewAwait(meta.AwaitConfig{IdleTTL: 0})},
+			want:  channelevents.PauseCauseEnded,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _, _ := groupRunLoop(t, tc.group)
+			l.GoalRun = true
+			if tc.steps != nil {
+				l.Provider = llmfake.New(tc.steps)
+				l.Tools = append(meta.Load(), tc.tools...)
+			}
+			var (
+				mu     sync.Mutex
+				causes []string
+			)
+			l.PublishTurnActivity = func(_ context.Context, active bool, cause string, _ uint64, _ string) {
+				if active {
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				causes = append(causes, cause)
+			}
+			require.NoError(t, l.Run(memory.WithSystemApproval(context.Background(), "test")))
+			require.True(t, l.Status.LocalIdle(), "the run reaches the idle exit")
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, causes, "the idle exit publishes a pause cause")
+			assert.Equal(t, tc.want, causes[len(causes)-1])
+		})
+	}
+}

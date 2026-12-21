@@ -516,8 +516,10 @@ func TestRenderPlanBlocksLegacy_PausedBannerAndNeutralise(t *testing.T) {
 	require.Contains(t, body, ":white_circle:")
 }
 
-// A finished run's card says it is finished; the generic "Paused" would read
-// as something left waiting.
-func TestPausedBannerText_CompleteSaysFinished(t *testing.T) {
+// A finished run's card says it is finished, and a run that is over without
+// finishing says that instead; the generic "Paused" would read as something
+// left waiting, and "Finished" on an unfinished run is wrong.
+func TestPausedBannerText_CompleteAndEndedRuns(t *testing.T) {
 	assert.Equal(t, "✅ Finished", pausedBannerText(channelevents.PauseCauseComplete))
+	assert.Equal(t, "⏹️ Ended without finishing", pausedBannerText(channelevents.PauseCauseEnded))
 }
