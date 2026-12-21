@@ -330,6 +330,15 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 			if !errors.Is(err, errCohortSuperseded) {
 				return fmt.Errorf("github: could not verify the cohort is still current; nothing was written, retry: %w", err)
 			}
+			// Superseded by a configuration edit alone: the same CI evidence
+			// would be admitted again, so the check run says so and what
+			// brings the review back, instead of being left as it was. The
+			// verdict itself is still not published under the old one.
+			if errors.Is(err, errCohortConfigChanged) {
+				log.FromContext(ctx).Info("github: closing a workflow cohort's check run superseded by a configuration change; asks for a CI rerun",
+					"repository", s.repo.String(), "pullRequest", s.number, "cohort", s.cohort, "outcome", string(c.Outcome), "err", err.Error())
+				return s.closeConfigChanged(ctx, token, sha, existing, c.Outcome, err)
+			}
 			// A verdict is published only for a cohort that is still current.
 			// A superseded claim may still be closed, as could_not_finish and
 			// without a link, so it does not show "in progress" for ever. A
@@ -382,6 +391,53 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 		return fmt.Errorf("github: record check run on %s#%d: %w", s.repo, s.number, err)
 	}
 	return nil
+}
+
+// configChangedTitle and configChangedSummary are what a cohort's check run
+// says when an edit to its input Channel or AgentClass superseded it.
+const (
+	configChangedTitle   = "Configuration changed: rerun CI to review"
+	configChangedSummary = "The review of this commit was started under an input Channel or AgentClass configuration that has since changed, " +
+		"so its result was not published. Re-run the workflows (or push a new commit) to start a review under the current configuration."
+)
+
+// closeConfigChanged closes a cohort's check run superseded by a
+// configuration edit as action_required, so a required check stays blocked
+// until a review under the current configuration runs. A completed result
+// that already blocks (findings from this cohort) is kept rather than
+// replaced. It answers nil only when the caller was closing the run anyway
+// (could_not_finish); a verdict it did not publish is reported as an error.
+func (s *checkRunSurface) closeConfigChanged(ctx context.Context, token, sha string, existing *checkruns.Run, outcome channelkinds.TriggerOutcome, cause error) error {
+	if existing != nil && existing.Completed() && blocksRequiredCheck(existing.Conclusion) {
+		// The same answer the ordinary path gives, so a caller closing the
+		// run out (the operator) reads it as answered and stops retrying.
+		kept := &channelkinds.TriggerAnswerKeptError{Kept: outcomeFromConclusion(existing.Conclusion)}
+		if kept.Kept != channelkinds.TriggerOutcomeProblemsFound {
+			kept.Detail = fmt.Sprintf("a blocking `%s` conclusion", existing.Conclusion)
+		}
+		return fmt.Errorf("github: check run on %s#%d not changed after a configuration change: %w", s.repo, s.number, kept)
+	}
+	write := checkruns.Write{
+		Status:      "completed",
+		Conclusion:  "action_required",
+		CompletedAt: time.Now().UTC().Format(time.RFC3339),
+		ExternalID:  s.externalID(sha),
+		Output:      &checkruns.Output{Title: configChangedTitle, Summary: configChangedSummary},
+	}
+	var err error
+	if existing != nil {
+		err = s.api.Update(ctx, token, s.repo, existing.ID, write)
+	} else {
+		write.Name, write.HeadSHA = s.name, sha
+		_, err = s.api.Create(ctx, token, s.repo, write)
+	}
+	if err != nil {
+		return fmt.Errorf("github: close check run on %s#%d after a configuration change: %w", s.repo, s.number, err)
+	}
+	if outcome == channelkinds.TriggerOutcomeCouldNotFinish {
+		return nil
+	}
+	return fmt.Errorf("github: cohort no longer current, so the %s result was not published; the check run on %s#%d now asks for a CI rerun: %w", outcome, s.repo, s.number, cause)
 }
 
 // locate mints a token and resolves this binding's check-run identity. Cohort

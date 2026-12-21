@@ -20,6 +20,14 @@ import (
 // worth retrying; it must not be read as supersession.
 var errCohortSuperseded = errors.New("workflow cohort superseded")
 
+// errCohortConfigChanged is the supersession in which nothing about the pull
+// request or its CI moved: the same commit, base and run set would still be
+// admitted, but under a different input Channel or AgentClass configuration.
+// It wraps errCohortSuperseded, so everything that treats a cohort as
+// superseded still does; what it adds is that the check run can say exactly
+// what to do next (rerun CI) rather than only that the verdict was refused.
+var errCohortConfigChanged = fmt.Errorf("%w: input Channel or target AgentClass configuration changed", errCohortSuperseded)
+
 type workflowClassIdentity struct {
 	Generation int64  `json:"generation"`
 	UID        string `json:"uid"`
@@ -66,8 +74,8 @@ func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.O
 	if hex.EncodeToString(digest[:]) != b.External["trigger_cohort"] {
 		return fmt.Errorf("workflow cohort snapshot fingerprint mismatch")
 	}
-	if string(current.UID) != snapshot.ChannelUID || current.Generation != snapshot.ChannelGeneration {
-		return fmt.Errorf("%w: input Channel configuration changed", errCohortSuperseded)
+	if string(current.UID) != snapshot.ChannelUID {
+		return fmt.Errorf("%w: input Channel was replaced", errCohortSuperseded)
 	}
 	identity, err := loadWorkflowClassIdentity(ctx, c, &current)
 	if err != nil {
@@ -76,9 +84,7 @@ func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.O
 		}
 		return err
 	}
-	if identity != snapshot.AgentClass {
-		return fmt.Errorf("%w: target AgentClass identity or generation changed", errCohortSuperseded)
-	}
+	configChanged := current.Generation != snapshot.ChannelGeneration || identity != snapshot.AgentClass
 	if len(snapshot.Runs) == 0 {
 		return fmt.Errorf("workflow snapshot has no prerequisites")
 	}
@@ -93,9 +99,28 @@ func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.O
 		return err
 	}
 	for _, admission := range ready.Ready {
-		if admission.ChannelKey == b.Key && admission.External["trigger_cohort"] == b.External["trigger_cohort"] {
+		if !configChanged && admission.ChannelKey == b.Key && admission.External["trigger_cohort"] == b.External["trigger_cohort"] {
 			return nil
+		}
+		if configChanged && sameCIEvidence(snapshot, admission.External["workflow_runs"]) {
+			return fmt.Errorf("%w (channel generation %d -> %d, agent class generation %d -> %d)", errCohortConfigChanged,
+				snapshot.ChannelGeneration, current.Generation, snapshot.AgentClass.Generation, identity.Generation)
 		}
 	}
 	return fmt.Errorf("%w: PR revision, base or workflow attempt changed: %s", errCohortSuperseded, ready.Reason)
+}
+
+// sameCIEvidence reports whether a fresh admission's snapshot names the same
+// pull request, commits and run attempts as the recorded one, ignoring only
+// the configuration identity the two were admitted under.
+func sameCIEvidence(recorded workflowSnapshot, fresh string) bool {
+	var current workflowSnapshot
+	if err := json.Unmarshal([]byte(fresh), &current); err != nil {
+		return false
+	}
+	recorded.ChannelGeneration, recorded.AgentClass = 0, workflowClassIdentity{}
+	current.ChannelGeneration, current.AgentClass = 0, workflowClassIdentity{}
+	a, errA := json.Marshal(recorded)
+	b, errB := json.Marshal(current)
+	return errA == nil && errB == nil && string(a) == string(b)
 }

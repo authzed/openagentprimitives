@@ -21,7 +21,7 @@ import (
 )
 
 func TestWorkflowRevalidationRejectsChangedChannelAndNewAttempt(t *testing.T) {
-	for _, change := range []string{"channel", "attempt", "class"} {
+	for _, change := range []string{"channel", "attempt", "class", "channel and attempt"} {
 		t.Run(change, func(t *testing.T) {
 			attempt := 1
 			p := gateHTTPProvider(t, []int{7}, func(workflow string, _ int) []map[string]any {
@@ -46,17 +46,27 @@ func TestWorkflowRevalidationRejectsChangedChannelAndNewAttempt(t *testing.T) {
 			require.NoError(t, api.AddToScheme(scheme))
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ch, class).Build()
 			require.NoError(t, revalidateWorkflowCohort(context.Background(), c, client.ObjectKeyFromObject(ch), binding, p), "unchanged cohort is publishable")
-			if change == "channel" {
+			switch change {
+			case "channel":
 				ch.Generation = 2
 				require.NoError(t, c.Update(context.Background(), ch))
-			} else if change == "class" {
+			case "class":
 				class.Generation = 4
 				require.NoError(t, c.Update(context.Background(), class))
-			} else {
+			case "attempt":
+				attempt = 2
+			default:
+				ch.Generation = 2
+				require.NoError(t, c.Update(context.Background(), ch))
 				attempt = 2
 			}
 			err = revalidateWorkflowCohort(context.Background(), c, client.ObjectKeyFromObject(ch), binding, p)
 			require.ErrorIs(t, err, errCohortSuperseded, "superseded cohort must not publish, and says it was superseded")
+			if change == "channel" || change == "class" {
+				assert.ErrorIs(t, err, errCohortConfigChanged, "only the configuration moved: the same CI evidence would be admitted again")
+			} else {
+				assert.NotErrorIs(t, err, errCohortConfigChanged, "the CI evidence moved too, so a rerun under new config is not what is owed")
+			}
 		})
 	}
 }
@@ -240,4 +250,59 @@ func TestWorkflowRevalidationProviderFailureIsNotSupersession(t *testing.T) {
 	err = revalidateWorkflowCohort(context.Background(), c, client.ObjectKeyFromObject(ch), binding, p)
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errCohortSuperseded)
+}
+
+// A cohort superseded only by a Channel or AgentClass edit is closed visibly:
+// action_required, saying to rerun CI, rather than left in progress. A
+// verdict is still not published under the old configuration, and a blocking
+// result already on the run is kept.
+func TestTriggerConclusion_ConfigChangeClosesCheckAskingForRerun(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		outcome   channelkinds.TriggerOutcome
+		existing  string
+		wantErr   bool
+		wantWrite bool
+	}{
+		{name: "verdict: not published, run closed asking for a rerun, error says so", outcome: channelkinds.TriggerOutcomeClean, existing: `"status":"in_progress"`, wantErr: true, wantWrite: true},
+		{name: "could_not_finish: run closed asking for a rerun", outcome: channelkinds.TriggerOutcomeCouldNotFinish, existing: `"status":"in_progress"`, wantWrite: true},
+		{name: "blocking result already on the run: kept, nothing written", outcome: channelkinds.TriggerOutcomeCouldNotFinish, existing: `"status":"completed","conclusion":"action_required"`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var written map[string]any
+			writes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					fmt.Fprintf(w, `{"total_count":1,"check_runs":[{"id":1,"name":"check","external_id":"workflow-cohort:cohort","head_sha":"source",%s}]}`, tc.existing)
+					return
+				}
+				writes++
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&written))
+				fmt.Fprint(w, `{"id":1}`)
+			}))
+			defer server.Close()
+			surface := &checkRunSurface{repo: checkruns.Repo{Owner: "synthetic", Name: "unit"}, number: 7, name: "check", revision: "source", cohort: "cohort", minter: revalidationMinter{}, api: checkruns.New(checkruns.WithBaseURL(server.URL)),
+				revalidate: func(context.Context, string) error { return fmt.Errorf("%w (test)", errCohortConfigChanged) }}
+			err := surface.Conclude(context.Background(), channelkinds.TriggerConclusion{Outcome: tc.outcome, Summary: "Synthetic result", DetailsURL: "https://reports.invalid/report", DetailsURLOptional: true})
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			if !tc.wantWrite {
+				assert.Zero(t, writes)
+				var kept *channelkinds.TriggerAnswerKeptError
+				assert.ErrorAs(t, err, &kept, "a kept result is reported as answered, so the operator stops retrying")
+				return
+			}
+			require.Equal(t, 1, writes)
+			assert.Equal(t, "action_required", written["conclusion"])
+			output, _ := written["output"].(map[string]any)
+			assert.Equal(t, configChangedTitle, output["title"])
+			assert.Empty(t, written["details_url"])
+			if tc.wantErr {
+				assert.Contains(t, err.Error(), "not published")
+			}
+		})
+	}
 }
