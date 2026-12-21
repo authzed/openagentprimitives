@@ -4,22 +4,27 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	core "github.com/authzed/openagentprimitives/pkg/agent/goals"
+	"github.com/authzed/openagentprimitives/pkg/agent/sessionschedule"
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -572,4 +577,32 @@ func TestGroupConsentDeclineVerificationFailure(t *testing.T) {
 			assert.Empty(t, c.notices, "an unverified decline is not announced")
 		})
 	}
+}
+
+// An approval notice whose schedule cannot be described leaves the Schedule
+// field out and logs why, rather than dropping the error.
+func TestDecisionNoticeLogsAnUndescribableSchedule(t *testing.T) {
+	var published [][]byte
+	p := &ConsentPublisher{Publish: func(_ string, raw []byte) error { published = append(published, raw); return nil }}
+	var lines []string
+	ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
+	due := time.Date(2026, 12, 17, 20, 1, 0, 0, time.UTC)
+	g := core.Goal{ID: "goal-1", Title: "Weekly digest", Execution: &core.ExecutionConsent{
+		Session: "team/chat-1", Digest: "d1",
+		Decision: &core.ExecutionDecision{Approved: true, Owner: "user:" + base64.RawURLEncoding.EncodeToString([]byte("alice@example.com"))},
+		Terms:    core.ExecutionTerms{Schedule: &sessionschedule.Spec{Kind: "no-such-kind", MaxRuns: 3}},
+	}}
+
+	p.noticeDecision(ctx, g, &due)
+
+	require.Len(t, published, 1, "the notice is still posted")
+	var env channelevents.Envelope
+	require.NoError(t, json.Unmarshal(published[0], &env))
+	var n channelevents.InteractionRequestPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &n))
+	_, ok := field(n, "Schedule")
+	assert.False(t, ok, "the Schedule field is left out")
+	joined := strings.Join(lines, "\n")
+	assert.Contains(t, joined, "schedule not describable")
+	assert.Contains(t, joined, `"goal"="goal-1"`)
 }

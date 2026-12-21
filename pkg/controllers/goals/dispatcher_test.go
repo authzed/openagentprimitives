@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -68,7 +70,7 @@ func section(t *testing.T, d *v1.SessionOpeningDetails, heading string) map[stri
 
 func TestOpeningDetails_DescribeWhyAndUnderWhatTermsARunStarted(t *testing.T) {
 	g, o := groupGoalForDetails()
-	d := openingDetails(g, o, "team/goal-abc")
+	d := openingDetails(logr.Discard(), g, o, "team/goal-abc")
 	require.NotNil(t, d)
 
 	assert.Equal(t, map[string]string{"Name": "Weekly digest", "Outcome": "Post a digest of last week's changes."}, section(t, d, "Goal"))
@@ -111,7 +113,7 @@ func TestOpeningDetails_ApprovalWording(t *testing.T) {
 			if tc.event {
 				g.Execution.Terms.Event = &domain.EventWatch{}
 			}
-			why := section(t, openingDetails(g, o, "team/goal-abc"), "Why it ran")
+			why := section(t, openingDetails(logr.Discard(), g, o, "team/goal-abc"), "Why it ran")
 			assert.Equal(t, tc.wantWhen, why["When"])
 			assert.Equal(t, tc.wantApproval, why["Approval"])
 		})
@@ -127,7 +129,7 @@ func TestOpeningDetails_StayWithinTheCRDBounds(t *testing.T) {
 		g.Execution.Terms.StandingPlan.Phases = append(g.Execution.Terms.StandingPlan.Phases,
 			plangate.Phase{Label: strings.Repeat("L", 200), Why: "w"})
 	}
-	d := openingDetails(g, o, "team/goal-abc")
+	d := openingDetails(logr.Discard(), g, o, "team/goal-abc")
 	assert.LessOrEqual(t, len(d.Sections), 8)
 	for _, s := range d.Sections {
 		assert.LessOrEqual(t, len(s.Items), 12, s.Heading)
@@ -143,6 +145,26 @@ func TestOpeningDetails_StayWithinTheCRDBounds(t *testing.T) {
 func TestOpeningDetails_StandingApprovalWithoutADecisionNamesNoOne(t *testing.T) {
 	g, o := groupGoalForDetails()
 	g.Execution.Decision = nil
-	why := section(t, openingDetails(g, o, "team/goal-abc"), "Why it ran")
+	why := section(t, openingDetails(logr.Discard(), g, o, "team/goal-abc"), "Why it ran")
 	assert.Equal(t, "Approved once by this goal's managers for every run", why["Approval"])
+}
+
+// A schedule the details cannot describe leaves its line out, and says so in
+// the log rather than dropping the error.
+func TestOpeningDetails_UndescribableScheduleIsLoggedAndLeftOut(t *testing.T) {
+	g, o := groupGoalForDetails()
+	g.Execution.Terms.Schedule.Kind = "no-such-kind"
+	g.Execution.Terms.Schedule.Timezone = "Not/AZone"
+	var lines []string
+	logger := funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{})
+
+	why := section(t, openingDetails(logger, g, o, "team/goal-abc"), "Why it ran")
+
+	assert.NotContains(t, why, "Schedule", "the line is left out")
+	assert.Equal(t, "Scheduled run, due Thu 17 Dec 2026, 20:01 UTC", why["When"], "an unknown zone falls back to UTC")
+	joined := strings.Join(lines, "\n")
+	assert.Contains(t, joined, "schedule not describable")
+	assert.Contains(t, joined, "no-such-kind")
+	assert.Contains(t, joined, "timezone not loadable")
+	assert.Contains(t, joined, `"goal"="goal-1"`)
 }

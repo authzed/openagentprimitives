@@ -392,7 +392,7 @@ func (d *Dispatcher) activate(ctx context.Context, o domain.Occurrence) error {
 	}
 	sess = v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: o.Domain.Namespace, Name: o.SessionName, Labels: runLabels(output), Annotations: annotations}, Spec: v1.AgentSessionSpec{Class: g.Domain.Class, GoalExecution: ref(o), InputChannel: output.DeepCopy(), OutputChannel: &output,
 		OpeningSummary: openingSummary(g),
-		OpeningDetails: openingDetails(g, o, o.Domain.Namespace+"/"+o.SessionName),
+		OpeningDetails: openingDetails(log.FromContext(ctx), g, o, o.Domain.Namespace+"/"+o.SessionName),
 		Budget:         &v1.BudgetConfig{MaxDuration: duration, SessionExpiration: duration, MaxTurns: int32(b.Turns), MaxTokens: b.Tokens},
 		Prompt:         v1.PromptSource{Inline: prompt + openingInstruction + reportInstructions(g) + eventContext}}}
 	latest, err := d.Store.Occurrence(ctx, o.ID)

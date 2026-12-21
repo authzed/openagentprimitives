@@ -303,6 +303,8 @@ func (p *ConsentPublisher) noticeDecision(ctx context.Context, g domain.Goal, fi
 		if s := c.Terms.Schedule; s != nil {
 			if desc, err := sessionschedule.Describe(*s); err == nil {
 				args.Fields = append(args.Fields, channelevents.InteractionField{Label: "Schedule", Value: fmt.Sprintf("%s, up to %d runs", desc, s.MaxRuns)})
+			} else {
+				log.FromContext(ctx).Info("goal decision notice: schedule not describable; leaving out the Schedule line", "goal", g.ID, "error", err.Error())
 			}
 		}
 	} else {

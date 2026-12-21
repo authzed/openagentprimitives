@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/go-logr/logr"
 
 	domain "github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/agent/sessionschedule"
@@ -37,7 +38,8 @@ const openingInstruction = " Before anything else, call update_opening_summary w
 // session for a channel to show on request: the goal, why the run started,
 // what it may do, its limits, and the identifiers to look it up by. Every
 // value is display text; the approved terms themselves stay in the goal store.
-func openingDetails(g domain.Goal, o domain.Occurrence, session string) *v1.SessionOpeningDetails {
+// A value that cannot be rendered is left out (or shown in UTC) and logged.
+func openingDetails(logger logr.Logger, g domain.Goal, o domain.Occurrence, session string) *v1.SessionOpeningDetails {
 	var terms domain.ExecutionTerms
 	if g.Execution != nil {
 		terms = g.Execution.Terms
@@ -46,6 +48,8 @@ func openingDetails(g domain.Goal, o domain.Occurrence, session string) *v1.Sess
 	if terms.Schedule != nil && terms.Schedule.Timezone != "" {
 		if l, err := time.LoadLocation(terms.Schedule.Timezone); err == nil {
 			loc = l
+		} else {
+			logger.Info("goal run details: schedule timezone not loadable; showing the due time in UTC", "goal", g.ID, "occurrence", o.ID, "timezone", terms.Schedule.Timezone, "error", err.Error())
 		}
 	}
 	when := o.DueAt.In(loc).Format("Mon 2 Jan 2006, 15:04 MST")
@@ -59,6 +63,8 @@ func openingDetails(g domain.Goal, o domain.Occurrence, session string) *v1.Sess
 	if terms.Schedule != nil {
 		if desc, err := sessionschedule.Describe(*terms.Schedule); err == nil {
 			why = append(why, item("Schedule", fmt.Sprintf("%s, up to %d runs", desc, terms.Schedule.MaxRuns)))
+		} else {
+			logger.Info("goal run details: schedule not describable; leaving out the Schedule line", "goal", g.ID, "occurrence", o.ID, "error", err.Error())
 		}
 	}
 	var approver string
