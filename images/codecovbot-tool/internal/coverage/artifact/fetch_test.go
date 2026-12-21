@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -299,5 +300,34 @@ func TestFetchSelectsArtifactForRequestedAttempt(t *testing.T) {
 	}
 	if got.ArtifactID != 19 || got.Metadata.RunAttempt != 2 {
 		t.Fatalf("selected the wrong attempt's artifact: %+v", got)
+	}
+}
+
+// GitHub leaves a fork pull request's workflow run without pull_requests, so a
+// synthetic merge checkout has no authenticated base to verify against. Fork
+// pull requests are unsupported, and the refusal says so.
+func TestFetchRefusesForkMergeCheckoutWithReason(t *testing.T) {
+	mergeSHA := "cccccccccccccccccccccccccccccccccccccccc"
+	metadataJSON := fmt.Sprintf(`{"schema_version":"v1","repository":"owner/unit","run_id":17,"run_attempt":2,"head_sha":"source","tested_sha":%q,"base_sha":"base","profile":"coverage.out","source":"source"}`, mergeSHA)
+	data := archive(t, map[string]string{"metadata.json": metadataJSON, "coverage.out": "mode: set\n", "source/go.mod": "module synthetic.test/unit\n"})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/unit/actions/runs/17/attempts/2":
+			fmt.Fprint(w, `{"id":17,"run_attempt":2,"head_sha":"source","status":"completed","conclusion":"success","repository":{"full_name":"owner/unit"},"pull_requests":[]}`)
+		case "/repos/owner/unit/actions/runs/17/artifacts":
+			fmt.Fprint(w, `{"total_count":1,"artifacts":[{"id":19,"name":"coverage-report","workflow_run":{"id":17,"head_sha":"source"}}]}`)
+		case "/repos/owner/unit/actions/artifacts/19/zip":
+			if _, err := w.Write(data); err != nil {
+				t.Error(err)
+			}
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	_, err := (Fetcher{APIBaseURL: srv.URL, Client: srv.Client()}).Fetch(context.Background(), Options{Repository: "owner/unit", RunID: 17, Attempt: 2, ArtifactName: "coverage-report", Output: filepath.Join(t.TempDir(), "out"), ExpectedSHA: "source", Token: "secret"})
+	if err == nil || !strings.Contains(err.Error(), "fork") {
+		t.Fatalf("fork merge checkout must be refused naming the reason, got %v", err)
 	}
 }

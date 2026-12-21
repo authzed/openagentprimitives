@@ -209,8 +209,14 @@ func (f Fetcher) Fetch(ctx context.Context, o Options) (Result, error) {
 	// If the workflow API names the source head while Actions checked out a
 	// synthetic merge, authenticate that merge's exact source/base parents.
 	if meta.TestedSHA != "" && meta.TestedSHA != sourceHead && meta.TestedSHA != run.HeadSHA {
-		if sourceBase == "" || !regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`).MatchString(meta.TestedSHA) {
-			return result, fmt.Errorf("artifact checkout has no verifiable merge association")
+		// GitHub omits pull_requests from a fork pull request's run, so there is
+		// no authenticated base to check the merge against. Fork pull requests
+		// are unsupported rather than trusted on artifact metadata alone.
+		if sourceBase == "" {
+			return result, fmt.Errorf("artifact checkout is a merge commit, but the run has no pull request association to verify it against (fork pull requests are unsupported)")
+		}
+		if !regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`).MatchString(meta.TestedSHA) {
+			return result, fmt.Errorf("artifact tested_sha is not a commit SHA, so its merge parents cannot be verified")
 		}
 		var commit struct {
 			SHA     string `json:"sha"`

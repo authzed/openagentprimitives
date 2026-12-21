@@ -134,6 +134,12 @@ executed. Multiple job profiles must be merged by identical block
 coordinates/counts with coverage combined using OR, never by averaging job
 percentages.
 
+**Fork pull requests are unsupported.** GitHub does not associate a fork pull
+request's workflow run with the pull request, so the run carries no
+authenticated base revision. When the producer tested a merge checkout, which is
+the `actions/checkout` default for pull requests, the fetch refuses it and the
+analysis is reported as unavailable with a reason that names fork pull requests.
+
 Compare only an artifact for the **exact tested base SHA** with compatible
 measurement scope, instrumentation/toolchain, analyzer version and policy hash.
 `codecovbot-tool analyze --measurement` records each artifact's metadata, and
