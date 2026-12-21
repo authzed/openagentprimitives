@@ -302,6 +302,9 @@ body:has(.doc-app) {
   border: 1px solid var(--doc-code-border);
   border-radius: 4px;
   padding: 1px 5px;
+  /* A long unbroken token (a label key, a path) would otherwise push the page
+     wider than a phone screen. */
+  overflow-wrap: anywhere;
 }
 .doc-article pre {
   background: var(--doc-code-bg);
@@ -314,6 +317,7 @@ body:has(.doc-app) {
   border: none;
   background: none;
   padding: 0;
+  overflow-wrap: normal;
 }
 .doc-article blockquote {
   margin: 16px 0;
