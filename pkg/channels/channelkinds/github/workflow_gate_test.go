@@ -9,6 +9,7 @@ import (
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -100,47 +101,68 @@ func (f *mergeGateFixture) Runs(ctx context.Context, repo, path, sha string) ([]
 	f.queriedSHA = sha
 	return f.gateFixture.Runs(ctx, repo, path, sha)
 }
-func TestWorkflowGateDistinguishesSourceHeadAndTestedMerge(t *testing.T) {
-	ch := gateHTTPChannel()
+
+// newerHeadFixture builds the shape GitHub reports when a push lands while CI
+// runs: the run tested olderSHA, but its pull_requests entry (and the pull
+// request itself) name the pull request's CURRENT head, gateHTTPHead.
+func newerHeadFixture(t *testing.T, ch *api.Channel, olderSHA, conclusion string) *mergeGateFixture {
+	t.Helper()
 	var pr prEvent
 	require.NoError(t, json.Unmarshal([]byte(`{"state":"open","head":{"sha":"`+gateHTTPHead+`","repo":{"full_name":"synthetic/unit"}},"base":{"sha":"`+gateHTTPBase+`"},"user":{"id":41}}`), &pr.PullRequest))
 	pr.Number = 7
 	pr.Repository.FullName = "synthetic/unit"
 	var verified workflowRun
-	require.NoError(t, json.Unmarshal(gateHTTPBodyRun(t, gateHTTPRun(17, 1, "completed", "success", ".github/workflows/test.yml")), &verified))
-	mergeSHA := "cccccccccccccccccccccccccccccccccccccccc"
-	verified.HeadSHA = mergeSHA
+	require.NoError(t, json.Unmarshal(gateHTTPBodyRun(t, gateHTTPRun(17, 1, "completed", conclusion, ".github/workflows/test.yml")), &verified))
+	verified.HeadSHA = olderSHA
 	f := &mergeGateFixture{gateFixture: &gateFixture{prs: []prEvent{pr}, runs: map[string][]workflowRun{}}, verified: verified}
 	for _, path := range ch.Spec.GitHub.Trigger.Workflows["synthetic/unit"] {
 		run := verified
 		run.Path = path
 		f.runs[path] = []workflowRun{run}
 	}
-	body := gateHTTPBody(t, map[string]any{"id": 17, "run_attempt": 1, "head_sha": mergeSHA, "path": ".github/workflows/test.yml"})
+	return f
+}
+
+// A run that tested an older commit than the pull request's current head is
+// superseded: its verdict must not be published on a commit CI never ran
+// against. That holds for a run that finished and for one cancel-in-progress
+// cancelled when the newer push arrived.
+func TestWorkflowGateRefusesRunOfOlderHead(t *testing.T) {
+	const olderSHA = "cccccccccccccccccccccccccccccccccccccccc"
+	for _, conclusion := range []string{"success", "cancelled"} {
+		t.Run(conclusion+" run of an older commit: done, superseded, no session", func(t *testing.T) {
+			ch := gateHTTPChannel()
+			f := newerHeadFixture(t, ch, olderSHA, conclusion)
+			body := gateHTTPBody(t, map[string]any{"id": 17, "run_attempt": 1, "head_sha": olderSHA, "path": ".github/workflows/test.yml"})
+			result, err := admitWorkflow(context.Background(), ch, body, f)
+			require.NoError(t, err)
+			assert.True(t, result.Done)
+			assert.Empty(t, result.Ready)
+			assert.Contains(t, result.Reason, "superseded: run tested "+olderSHA)
+			assert.Empty(t, f.queriedSHA, "no run set is collected for a commit that is no longer the head")
+		})
+	}
+}
+
+func TestWorkflowGateNewCohortOnReconfigurationAndBase(t *testing.T) {
+	ch := gateHTTPChannel()
+	f := newerHeadFixture(t, ch, gateHTTPHead, "success")
+	body := gateHTTPBody(t, map[string]any{"id": 17, "run_attempt": 1, "head_sha": gateHTTPHead, "path": ".github/workflows/test.yml"})
 	result, err := admitWorkflow(context.Background(), ch, body, f)
 	require.NoError(t, err)
 	require.Len(t, result.Ready, 1)
-	require.Equal(t, gateHTTPHead, result.Ready[0].External["trigger_revision"])
-	require.Equal(t, mergeSHA, f.queriedSHA)
-	var snapshot struct {
-		TestedSHA string `json:"run_head_sha"`
-		HeadSHA   string `json:"head_sha"`
-		BaseSHA   string `json:"base_sha"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(result.Ready[0].External["workflow_runs"]), &snapshot))
-	require.Equal(t, mergeSHA, snapshot.TestedSHA)
-	require.Equal(t, gateHTTPHead, snapshot.HeadSHA)
-	require.Equal(t, gateHTTPBase, snapshot.BaseSHA)
+	assert.Equal(t, gateHTTPHead, result.Ready[0].External["trigger_revision"])
+	assert.Equal(t, gateHTTPHead, f.queriedSHA)
 	firstKey := result.Ready[0].ChannelKey
 	ch.Generation++
 	result, err = admitWorkflow(context.Background(), ch, body, f)
 	require.NoError(t, err)
 	require.Len(t, result.Ready, 1)
-	require.NotEqual(t, firstKey, result.Ready[0].ChannelKey, "handler reconfiguration must create a new CI cohort")
+	assert.NotEqual(t, firstKey, result.Ready[0].ChannelKey, "handler reconfiguration must create a new CI cohort")
 	f.prs[0].PullRequest.Base.SHA = "new-base"
 	result, err = admitWorkflow(context.Background(), ch, body, f)
 	require.NoError(t, err)
-	require.Empty(t, result.Ready, "old tested base cannot publish on a newer base association")
+	assert.Empty(t, result.Ready, "old tested base cannot publish on a newer base association")
 }
 func gateHTTPBodyRun(t *testing.T, r map[string]any) []byte {
 	t.Helper()

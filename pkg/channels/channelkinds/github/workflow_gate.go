@@ -184,6 +184,18 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	if association.Number <= 0 || association.Head.SHA == "" || association.Base.SHA == "" {
 		return channelkinds.WebhookAdmission{Done: true, Reason: "run has incomplete pull-request revision association"}, nil
 	}
+	// GitHub reports a run's pull_requests[].head.sha as the pull request's
+	// CURRENT head, not the commit the run tested. A run that tested an older
+	// commit (a push landed while it ran, or cancel-in-progress cancelled it)
+	// would otherwise be filed under the newer head and its verdict published
+	// on code CI never ran against. Only a run of the current head counts; the
+	// newer head's own runs start their own admission.
+	if association.Head.SHA != authenticated.HeadSHA {
+		reason := fmt.Sprintf("superseded: run tested %s, pull request head is now %s", authenticated.HeadSHA, association.Head.SHA)
+		logr.FromContextOrDiscard(ctx).Info("github: workflow run admission rejected; run did not test the pull request's current head",
+			"repository", ev.Repository.FullName, "runID", authenticated.ID, "runAttempt", authenticated.RunAttempt, "pullRequest", association.Number, "reason", reason)
+		return channelkinds.WebhookAdmission{Done: true, Reason: reason}, nil
+	}
 	if !lookedUp {
 		var err error
 		prs, err = provider.Pulls(ctx, ev.Repository.FullName, authenticated.HeadSHA)
