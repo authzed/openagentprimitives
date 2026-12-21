@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 type gateFixture struct {
@@ -180,14 +183,20 @@ func TestWorkflowGateAdmitsIneligibleForkSoItIsDeclinedVisibly(t *testing.T) {
 		name        string
 		association string
 		wantAllowed bool
+		headRepo    string
 	}{
 		{name: "fork by an outside contributor: admitted, told to decline, reason recorded", association: "CONTRIBUTOR"},
 		{name: "fork by an organization member: admitted as eligible", association: "MEMBER", wantAllowed: true},
+		{name: "head repository deleted (null) by an outside author: treated as a fork and declined", association: "NONE", headRepo: "null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ch := &api.Channel{Spec: api.ChannelSpec{GitHub: &api.GitHubChannelConfig{Trigger: &api.GitHubTriggerConfig{Event: "workflow_run", Actions: []string{"completed"}, Readiness: "all_completed", Workflows: map[string][]string{"acme/widget": {".github/workflows/test.yml"}}}}}}
+			headRepo := tc.headRepo
+			if headRepo == "" {
+				headRepo = `{"fork":true,"full_name":"outsider/widget"}`
+			}
 			var pr prEvent
-			require.NoError(t, json.Unmarshal([]byte(`{"number":7,"state":"open","author_association":"`+tc.association+`","head":{"sha":"abc","repo":{"fork":true,"full_name":"outsider/widget"}},"base":{"sha":"base"},"user":{"id":19}}`), &pr.PullRequest))
+			require.NoError(t, json.Unmarshal([]byte(`{"number":7,"state":"open","author_association":"`+tc.association+`","head":{"sha":"abc","repo":`+headRepo+`},"base":{"sha":"base"},"user":{"id":19}}`), &pr.PullRequest))
 			pr.Number = 7
 			pr.Repository.FullName = "acme/widget"
 			run := workflowRun{ID: 1, RunAttempt: 1, HeadSHA: "abc", Status: "completed", Conclusion: "success", Event: "pull_request", Path: ".github/workflows/test.yml", PullRequests: []workflowPR{{Number: 7}}}
@@ -361,4 +370,39 @@ func TestWorkflowGateKeepsRunBranchAndRepositoryOutOfTrustedPrompt(t *testing.T)
 	assert.Contains(t, trusted, `"id":1`)
 	assert.Contains(t, trusted, `"conclusion":"success"`)
 	assert.Contains(t, result.Ready[0].External["workflow_runs"], branch, "the recorded snapshot is unchanged")
+}
+
+// Repository names are case-insensitive on GitHub, and install stores what was
+// typed; a Channel configured as Acme/Widget still selects acme/widget's
+// deliveries, at translation and at admission.
+func TestWorkflowSelectionIgnoresRepositoryCase(t *testing.T) {
+	ch := &api.Channel{Spec: api.ChannelSpec{GitHub: &api.GitHubChannelConfig{Trigger: &api.GitHubTriggerConfig{Event: "workflow_run", Actions: []string{"completed"}, Readiness: "all_completed", Workflows: map[string][]string{"Acme/Widget": {".github/workflows/test.yml"}}}}}}
+	body := []byte(`{"action":"completed","repository":{"full_name":"acme/widget"},"workflow_run":{"id":1,"head_sha":"abc","run_attempt":1,"path":".github/workflows/test.yml"}}`)
+	headers := http.Header{}
+	headers.Set("X-GitHub-Event", "workflow_run")
+
+	inbound, err := translateWorkflow(context.Background(), ch, channelkinds.WebhookRequest{Headers: headers, Body: body})
+	require.NoError(t, err)
+	require.NotNil(t, inbound, "a mixed-case configured repository still selects the delivery")
+
+	var pr prEvent
+	require.NoError(t, json.Unmarshal([]byte(`{"number":7,"state":"open","head":{"sha":"abc","repo":{"full_name":"acme/widget"}},"base":{"sha":"base"},"user":{"id":19}}`), &pr.PullRequest))
+	pr.Number = 7
+	run := workflowRun{ID: 1, RunAttempt: 1, HeadSHA: "abc", Status: "completed", Conclusion: "success", Event: "pull_request", Path: ".github/workflows/test.yml", PullRequests: []workflowPR{{Number: 7}}}
+	run.PullRequests[0].Head.SHA, run.PullRequests[0].Base.SHA = "abc", "base"
+	f := &gateFixture{prs: []prEvent{pr}, runs: map[string][]workflowRun{".github/workflows/test.yml": {run}}}
+	result, err := admitWorkflow(context.Background(), ch, body, f)
+	require.NoError(t, err)
+	assert.Len(t, result.Ready, 1, "admission selects the same repository translation did")
+
+	t.Run("a repository the Channel does not select: ignored, and logged", func(t *testing.T) {
+		var lines []string
+		ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
+		other := []byte(`{"action":"completed","repository":{"full_name":"acme/other"},"workflow_run":{"id":1,"head_sha":"abc","run_attempt":1,"path":".github/workflows/test.yml"}}`)
+		inbound, err := translateWorkflow(ctx, ch, channelkinds.WebhookRequest{Headers: headers, Body: other})
+		require.NoError(t, err)
+		assert.Nil(t, inbound)
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], `"repository"="acme/other"`)
+	})
 }

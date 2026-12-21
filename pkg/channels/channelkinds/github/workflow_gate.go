@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
@@ -80,7 +82,33 @@ type workflowProvider interface {
 func (receiver) RequiresAdmission(ch *api.Channel, event string) bool {
 	return ch.Spec.GitHub != nil && ch.Spec.GitHub.Trigger != nil && event == "workflow_run"
 }
-func translateWorkflow(ch *api.Channel, r channelkinds.WebhookRequest) (*channelkinds.WebhookInbound, error) {
+
+// selectedWorkflows returns the workflow paths a Channel selects for repo.
+// GitHub repository names are case-insensitive, and install validates a
+// typed name through GitHub's API, which accepts any case, then stores it as
+// typed; so a delivery's name is matched without regard to case. An exact
+// match wins, so a configuration naming one repository twice in different
+// cases still reads deterministically.
+func selectedWorkflows(cfg *api.GitHubTriggerConfig, repo string) []string {
+	if cfg == nil {
+		return nil
+	}
+	if paths, ok := cfg.Workflows[repo]; ok {
+		return paths
+	}
+	// Compared lowercased rather than with strings.EqualFold, which this
+	// package's signature guard bans outright to keep the MAC comparison
+	// constant time. Repository names are ASCII, so the two agree here.
+	want := strings.ToLower(repo)
+	for _, key := range slices.Sorted(maps.Keys(cfg.Workflows)) {
+		if strings.ToLower(key) == want {
+			return cfg.Workflows[key]
+		}
+	}
+	return nil
+}
+
+func translateWorkflow(ctx context.Context, ch *api.Channel, r channelkinds.WebhookRequest) (*channelkinds.WebhookInbound, error) {
 	if r.Headers.Get("X-GitHub-Event") != "workflow_run" {
 		return nil, nil
 	}
@@ -94,7 +122,15 @@ func translateWorkflow(ch *api.Channel, r channelkinds.WebhookRequest) (*channel
 	if ev.Run.ID <= 0 || ev.Run.RunAttempt <= 0 || ev.Run.HeadSHA == "" || ev.Repository.FullName == "" {
 		return nil, fmt.Errorf("github workflow delivery is missing run identity")
 	}
-	paths := ch.Spec.GitHub.Trigger.Workflows[ev.Repository.FullName]
+	paths := selectedWorkflows(ch.Spec.GitHub.Trigger, ev.Repository.FullName)
+	if len(paths) == 0 {
+		// Verified, and from a repository the App is installed on, but not
+		// one this Channel selects: worth a line, because a misspelled
+		// repository otherwise looks exactly like a quiet one.
+		log.FromContext(ctx).Info("github: workflow_run delivery names a repository this Channel does not select; ignored",
+			"namespace", ch.Namespace, "channel", ch.Name, "repository", ev.Repository.FullName, "runID", ev.Run.ID)
+		return nil, nil
+	}
 	workflowPath, pathErr := normalizeWorkflowPath(ev.Run.Path)
 	if pathErr != nil {
 		return nil, pathErr
@@ -136,7 +172,7 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	if cfg == nil || cfg.Trigger == nil {
 		return channelkinds.WebhookAdmission{Done: true, Reason: "trigger removed"}, nil
 	}
-	paths := slices.Clone(cfg.Trigger.Workflows[ev.Repository.FullName])
+	paths := slices.Clone(selectedWorkflows(cfg.Trigger, ev.Repository.FullName))
 	sort.Strings(paths)
 	eventPath, pathErr := normalizeWorkflowPath(ev.Run.Path)
 	if ev.Action != "completed" || ev.Run.ID <= 0 || ev.Run.RunAttempt <= 0 || ev.Run.HeadSHA == "" || pathErr != nil || len(paths) == 0 || !slices.Contains(paths, eventPath) {
@@ -208,6 +244,13 @@ func admitWorkflow(ctx context.Context, ch *api.Channel, body []byte, provider w
 	}
 	var current []prEvent
 	for _, pr := range prs {
+		// GitHub returns head.repo as null once a fork is deleted, which would
+		// decode as a same-repository pull request and clear the fork gate.
+		// Without a head repository there is no evidence it is not a fork, so
+		// it is treated as one.
+		if pr.PullRequest.Head.Repo.FullName == "" {
+			pr.PullRequest.Head.Repo.Fork = true
+		}
 		if pr.Number != association.Number || pr.PullRequest.State != "open" || pr.PullRequest.Head.SHA != association.Head.SHA || pr.PullRequest.Base.SHA != association.Base.SHA {
 			continue
 		}
