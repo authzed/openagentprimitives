@@ -2,7 +2,10 @@ package runner
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"sync"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -91,24 +94,27 @@ func recomputePinnedMessage(ctx context.Context, sess *tool.SessionContext, hasO
 	if os, ok := openingsummary.TryFrom(sess); ok {
 		body = os.Body()
 	}
-	var concluded bool
-	var outcome, link string
+	var concluded, declined bool
+	var outcome, link, reason string
 	if ts, ok := triggerstatus.TryFrom(sess); ok {
 		if o, done := ts.Concluded(); done {
 			concluded, outcome = true, string(o)
-		} else if reason, declined := ts.Declined(); declined {
-			// The agent finished without answering its trigger and said why
-			// (a bypass of trigger-status-concluded). That is this round's
-			// outcome: "couldn't finish", with the reason in place of whatever
-			// progress body the agent last wrote. A real answer still outranks
-			// it, above.
-			concluded, outcome, body = true, string(spiceboxv1alpha1.OpeningBadgeCouldNotFinish), reason
+		} else {
+			// The agent finished without answering its trigger (a bypass of
+			// trigger-status-concluded). That is this round's outcome:
+			// "couldn't finish", with the gated reason in its own field — never
+			// in Body, because it is untrusted and each channel kind renders it
+			// inert. A real answer still outranks it, above.
+			reason, declined = ts.Declined()
 		}
 	}
 	if concluded {
 		link = deliveredLinkFor(ctx, sess)
 	}
 	desired := pinnedmessage.Derive(hasOpening, concluded, outcome, body, link)
+	if declined {
+		desired = pinnedmessage.DeriveDeclined(hasOpening, reason)
+	}
 	if equalPinned(lastPinnedFor(sess), desired) {
 		return nil
 	}
@@ -123,15 +129,81 @@ func recomputePinnedMessage(ctx context.Context, sess *tool.SessionContext, hasO
 	return nil
 }
 
-// recomputeAndPatchPinnedMessage is loop.go's thin per-turn wrapper wiring
-// recomputePinnedMessage to this Loop's live status writer. l.Status is nil
-// for a kubectl-driven/local session or a bare test Loop — no AgentSession
-// status exists to patch there, so this is a clean no-op rather than a panic.
+// pinnedMessageAttempts bounds how many times one recompute tries the status
+// write, and pinnedMessageRetryBackoff is the pause before each retry (doubled
+// each time). Bounded because a write that keeps failing must not hold the
+// turn — or the Idle park — hostage; the memo is left stale on failure, so
+// the next recompute tries again anyway. Vars so a test can shorten them.
+var (
+	pinnedMessageAttempts     = 3
+	pinnedMessageRetryBackoff = 250 * time.Millisecond
+)
+
+// recomputePinnedMessageWithRetry is recomputePinnedMessage with a bounded
+// retry of the status write. Each failed attempt is logged; the last error is
+// returned. A retry matters most on the round's LAST turn: nothing recomputes
+// after the session parks Idle, so a single transient failure there would
+// leave the projection at in_progress — which channelsd renders as "done" for
+// a triggered session that deliberately did no work.
+func recomputePinnedMessageWithRetry(ctx context.Context, sess *tool.SessionContext, hasOpening bool,
+	patch func(context.Context, *spiceboxv1alpha1.PinnedMessageStatus) error) error {
+	backoff := pinnedMessageRetryBackoff
+	var err error
+	for attempt := 1; attempt <= pinnedMessageAttempts; attempt++ {
+		if err = recomputePinnedMessage(ctx, sess, hasOpening, patch); err == nil {
+			return nil
+		}
+		log.FromContext(ctx).Info("pinnedMessage: status write failed",
+			"session", sess.Namespace+"/"+sess.Name, "attempt", attempt, "of", pinnedMessageAttempts, "err", err.Error())
+		if attempt == pinnedMessageAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("pinned message write abandoned: %w (last error: %v)", ctx.Err(), err)
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+	return fmt.Errorf("pinned message write failed after %d attempts: %w", pinnedMessageAttempts, err)
+}
+
+// recomputeAndPatchPinnedMessage is loop.go's thin wrapper wiring
+// recomputePinnedMessageWithRetry to this Loop's live status writer. l.Status
+// is nil for a kubectl-driven/local session or a bare test Loop — no
+// AgentSession status exists to patch there, so this is a clean no-op rather
+// than a panic.
 func (l *Loop) recomputeAndPatchPinnedMessage(ctx context.Context, sess *tool.SessionContext, hasOpening bool) error {
-	if l.Status == nil {
+	if l.Status == nil || sess == nil {
 		return nil
 	}
-	return recomputePinnedMessage(ctx, sess, hasOpening, l.Status.setPinnedMessage)
+	return recomputePinnedMessageWithRetry(ctx, sess, hasOpening, l.Status.setPinnedMessage)
+}
+
+// clearTriggerDecline forgets a previous round's decline when new work starts
+// in this session — a message drained into a new turn, or a stop-reason
+// advisory that voided the round's agent_work_complete — and, when there was
+// one, re-projects the pinned message straight away, so "couldn't finish"
+// does not sit over the new work until the next turn's dispatch. Failures are
+// logged, never fatal: the session's work goes on either way.
+func (l *Loop) clearTriggerDecline(ctx context.Context, sess *tool.SessionContext) {
+	ts, ok := triggerstatus.TryFrom(sess)
+	if !ok {
+		return
+	}
+	session := l.SessionKey.Namespace + "/" + l.SessionKey.Name
+	cleared, err := ts.ClearDeclined(ctx)
+	if err != nil {
+		slog.Default().Info("clear trigger decline: persisting the cleared decline failed; a restart before the next note may show it again",
+			"session", session, "err", err.Error())
+	}
+	if !cleared {
+		return
+	}
+	if err := l.recomputeAndPatchPinnedMessage(ctx, sess, l.HasSessionOpening); err != nil {
+		slog.Default().Info("clear trigger decline: re-projecting the pinned message failed; the next turn retries",
+			"session", session, "err", err.Error())
+	}
 }
 
 // deliveredLinkFor composes the durable, subject-independent report-view link

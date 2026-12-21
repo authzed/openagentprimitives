@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"strings"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
 	"github.com/authzed/openagentprimitives/pkg/agent/completion"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
+	"github.com/authzed/openagentprimitives/pkg/agent/toolenvelope"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 )
 
 // CompletionConfig carries the per-session completion gate.
@@ -28,6 +32,14 @@ type CompletionConfig struct {
 	// non-empty: the gate refuses a bypass it cannot record, because a bypass
 	// nobody can see is just an off switch.
 	RecordBypass func(ctx context.Context, b completion.Bypass) error
+
+	// LeakageGate screens the bypass reason before a requirement that SHOWS it
+	// (completion.BypassObserver) is told — the same write-side gate, wired
+	// from the same Env value, as update_opening_summary's body, because the
+	// reason lands on the same channel-visible pinned message. A refused
+	// reason is withheld from display, not from the bypass: the bypass record
+	// and the user's notice carry it inert as before. Nil means no gate.
+	LeakageGate func(ctx context.Context, sess *tool.SessionContext, text string, attachments []channelevents.AttachmentRef) error
 }
 
 // completionGate is the completion-requirement check itself, embedded by BOTH
@@ -131,23 +143,60 @@ func (g completionGate) check(ctx context.Context, toolName string, bypassReason
 			IsError: true, Trusted: true,
 		}, false
 	}
-	observeBypass(sess, reason, unmet)
+	g.observeBypass(ctx, sess, reason, unmet)
 	return tool.Result{}, true
 }
 
-// observeBypass tells each unmet requirement that cares that it was bypassed,
-// resolved through the same registry lookup Evaluate used. The trigger-status
-// requirement uses this to keep the agent's reason as the round's outcome, so
-// the pinned opening message says "couldn't finish" and why instead of reading
-// "in progress" forever.
-func observeBypass(sess *tool.SessionContext, reason string, unmet []completion.Unmet) {
-	for _, u := range unmet {
-		r, ok := completion.Get(u.Key)
-		if !ok {
-			continue // the synthetic check-failed entry, or an unregistered key
+// shownReason is the bypass reason as it may be SHOWN on a channel-visible
+// surface: through the leakage gate, then stripped of provenance markup —
+// update_opening_summary's order exactly. "" when the gate refuses it, which
+// is logged: the decline still stands, without the why.
+func (g completionGate) shownReason(ctx context.Context, sess *tool.SessionContext, reason string) string {
+	if g.cfg.LeakageGate != nil {
+		if err := g.cfg.LeakageGate(ctx, sess, reason, nil); err != nil {
+			log.FromContext(ctx).Info("completion bypass: the leakage gate refused the reason for display; it will be shown without one",
+				"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+			return ""
 		}
-		if o, ok := r.(completion.BypassObserver); ok {
-			o.ObserveBypass(sess, reason)
+	}
+	if stripped, had := toolenvelope.StripPt(reason); had {
+		return stripped
+	}
+	return reason
+}
+
+// observeBypass tells each bypassed requirement that cares that it was
+// bypassed, resolved through the same registry lookup Evaluate used. That
+// includes the requirements whose Check ERRORED (folded into the synthetic
+// check-failed entry): a bypass over a failed check bypassed them just the
+// same, and leaving them untold would leave a declined trigger reading "done".
+// The trigger-status requirement uses this to make the reason the round's
+// outcome on the pinned opening message.
+func (g completionGate) observeBypass(ctx context.Context, sess *tool.SessionContext, reason string, unmet []completion.Unmet) {
+	var shown *string
+	seen := map[string]bool{}
+	for _, u := range unmet {
+		for _, key := range u.RequirementKeys() {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			r, ok := completion.Get(key)
+			if !ok {
+				continue // an unregistered key: nothing to tell
+			}
+			o, ok := r.(completion.BypassObserver)
+			if !ok {
+				continue
+			}
+			if shown == nil {
+				s := g.shownReason(ctx, sess, reason)
+				shown = &s
+			}
+			if err := o.ObserveBypass(ctx, sess, *shown); err != nil {
+				log.FromContext(ctx).Info("completion bypass: a requirement could not note that it was bypassed",
+					"session", sess.Namespace+"/"+sess.Name, "requirement", key, "err", err.Error())
+			}
 		}
 	}
 }

@@ -59,14 +59,20 @@ type Requirement interface {
 
 // BypassObserver is an optional Requirement extension for a kind whose bypass
 // changes what the session should report about itself. The completion gate
-// calls ObserveBypass on each unmet requirement implementing it, after the
-// bypass was recorded and before the round ends — so a bypass that was refused
-// or could not be recorded is never observed.
+// calls ObserveBypass on each bypassed requirement implementing it — every
+// unmet one, AND every one whose Check errored (Unmet.RequirementKeys) — after
+// the bypass was recorded and before the round ends, so a bypass that was
+// refused or could not be recorded is never observed.
+//
+// shownReason is the agent's reason as it may be SHOWN: it has been through
+// the session's leakage gate, and is "" when the gate refused it. It is still
+// agent-authored and untrusted; a surface renders it inert.
 //
 // Like Check, it reaches its own state through the session (State); the
-// registered value stays stateless.
+// registered value stays stateless. An error is logged by the gate; the
+// bypass itself already stands.
 type BypassObserver interface {
-	ObserveBypass(sess *tool.SessionContext, reason string)
+	ObserveBypass(ctx context.Context, sess *tool.SessionContext, shownReason string) error
 }
 
 // Input is what a Check reads. It carries the runner-side session handle rather
@@ -99,6 +105,21 @@ type Unmet struct {
 	Key     string
 	Title   string
 	Missing string
+
+	// Failed is set only on the synthetic KeyCheckFailed entry: the declared
+	// requirement keys whose Check returned an error. A bypass over that entry
+	// bypasses those requirements too, so the gate must tell them.
+	Failed []string
+}
+
+// RequirementKeys names the declared requirements this entry stands for: its
+// own Key, or — for the synthetic check-failed entry — the requirements whose
+// Check errored. What a bypass of this entry actually bypassed.
+func (u Unmet) RequirementKeys() []string {
+	if u.Key == KeyCheckFailed {
+		return u.Failed
+	}
+	return []string{u.Key}
 }
 
 // Bypass is an agent's recorded decision to finish anyway.

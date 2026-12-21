@@ -93,29 +93,98 @@ func TestStore_ReplayRebuildsAcrossResume(t *testing.T) {
 	assert.Equal(t, channelkinds.TriggerOutcomeClean, outcome)
 }
 
-// TestStore_DeclinedIsHeldForThisRoundOnly: an agent that finished without
-// answering its trigger, and said why, leaves that reason here for the pinned
-// opening message to show. It is never persisted — a resumed session is a new
-// round, and a stale "couldn't run" must not cover work that is under way.
-func TestStore_DeclinedIsHeldForThisRoundOnly(t *testing.T) {
+// replay rebuilds a fresh store from every note rec captured, in order, the
+// way a restarted runner's ReplayStateNotes does.
+func replay(t *testing.T, rec *notesRecorder) *triggerstatus.Store {
+	t.Helper()
+	reg := state.NewRegistry(state.Deps{})
+	for _, n := range rec.notes {
+		raw, err := json.Marshal(n)
+		require.NoError(t, err)
+		matched, err := state.DispatchSystemNote(reg, raw)
+		require.NoError(t, err)
+		require.True(t, matched)
+	}
+	got, ok := reg.Get(triggerstatus.KindName)
+	require.True(t, ok)
+	return got.(*triggerstatus.Store)
+}
+
+// TestStore_DeclineSurvivesARestart: an agent that finished without answering
+// its trigger leaves its (gated) reason on the record, and a restarted runner
+// must still know — the pinned message is re-derived from this record, and a
+// decline lost to a restart reads "done" for a session that did no work.
+func TestStore_DeclineSurvivesARestart(t *testing.T) {
 	rec := &notesRecorder{}
 	s := triggerstatus.NewStore(state.Deps{AppendSystemNote: rec.append})
 	_, declined := s.Declined()
 	assert.False(t, declined, "a fresh session has declined nothing")
 
-	s.RecordDeclined("  pull request opened by an automation account  ")
+	require.NoError(t, s.RecordDeclined(context.Background(), "  pull request opened by an automation account  "))
 	reason, declined := s.Declined()
 	assert.True(t, declined)
 	assert.Equal(t, "pull request opened by an automation account", reason)
-	assert.Empty(t, rec.notes, "a decline is this round's fact and must not replay into the next")
+	require.Len(t, rec.notes, 1, "a decline is persisted like a conclusion")
+
+	reason, declined = replay(t, rec).Declined()
+	assert.True(t, declined, "the restarted runner must still know the round was declined")
+	assert.Equal(t, "pull request opened by an automation account", reason)
 
 	_, done := s.Concluded()
 	assert.False(t, done, "declining is not an answer on the trigger's own surface")
 }
 
-func TestStore_BlankDeclineRecordsNothing(t *testing.T) {
-	s := triggerstatus.NewStore(state.Deps{})
-	s.RecordDeclined("   ")
+// TestStore_ClearedDeclineStaysClearedAcrossARestart: a new round clears the
+// decline, and the clearing is persisted too, or a restart mid-way through the
+// new round would put the old "couldn't finish" back over it.
+func TestStore_ClearedDeclineStaysClearedAcrossARestart(t *testing.T) {
+	rec := &notesRecorder{}
+	s := triggerstatus.NewStore(state.Deps{AppendSystemNote: rec.append})
+	require.NoError(t, s.RecordDeclined(context.Background(), "automation PR"))
+
+	cleared, err := s.ClearDeclined(context.Background())
+	require.NoError(t, err)
+	assert.True(t, cleared)
 	_, declined := s.Declined()
-	assert.False(t, declined, "a decline with no reason gives the reader nothing to show")
+	assert.False(t, declined)
+
+	_, declined = replay(t, rec).Declined()
+	assert.False(t, declined, "the cleared decline must not come back on replay")
+
+	cleared, err = s.ClearDeclined(context.Background())
+	require.NoError(t, err)
+	assert.False(t, cleared, "nothing to clear the second time")
+	assert.Len(t, rec.notes, 2, "clearing nothing writes no note")
+}
+
+// A decline whose reason the leakage gate refused is still a decline: the
+// round could not finish, it just cannot say why.
+func TestStore_DeclineWithoutAShowableReasonStillStands(t *testing.T) {
+	s := triggerstatus.NewStore(state.Deps{})
+	require.NoError(t, s.RecordDeclined(context.Background(), "   "))
+	reason, declined := s.Declined()
+	assert.True(t, declined)
+	assert.Empty(t, reason)
+}
+
+// A note written before declines were persisted carries only an outcome, and
+// says nothing about a decline; a decline note carries no outcome and must not
+// erase an answer already on record.
+func TestStore_ReplayKeepsOutcomeAndDeclineIndependent(t *testing.T) {
+	rec := &notesRecorder{}
+	s := triggerstatus.NewStore(state.Deps{AppendSystemNote: rec.append})
+	require.NoError(t, s.RecordConcluded(context.Background(), channelkinds.TriggerOutcomeClean))
+	require.NoError(t, s.RecordDeclined(context.Background(), "later round declined"))
+
+	r := replay(t, rec)
+	outcome, done := r.Concluded()
+	assert.True(t, done)
+	assert.Equal(t, channelkinds.TriggerOutcomeClean, outcome)
+
+	legacy := triggerstatus.NewStore(state.Deps{})
+	require.NoError(t, legacy.ReplayNote(json.RawMessage(`{"outcome":"problems_found"}`)))
+	_, declined := legacy.Declined()
+	assert.False(t, declined)
+	assert.Error(t, legacy.ReplayNote(json.RawMessage(`{"outcome":""}`)),
+		"a note carrying neither an outcome nor a decline says nothing and is refused")
 }

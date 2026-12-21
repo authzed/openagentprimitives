@@ -36,9 +36,9 @@ func Desired(sess *v1alpha1.AgentSession) (channelkinds.OpeningMessageContent, b
 	}
 
 	var badge v1alpha1.OpeningBadge
-	var body, link string
+	var body, link, reason string
 	if p := sess.Status.PinnedMessage; p != nil {
-		badge, body, link = p.Badge, p.Body, p.Link
+		badge, body, link, reason = p.Badge, p.Body, p.Link, p.Reason
 	}
 	// A recorded outcome always wins. Otherwise derive from terminal phase.
 	if !isTerminalOutcome(badge) {
@@ -77,6 +77,7 @@ func Desired(sess *v1alpha1.AgentSession) (channelkinds.OpeningMessageContent, b
 		Badge:        badge,
 		Body:         body,
 		Link:         link,
+		Reason:       reason,
 		Instructions: instructions,
 	}, true
 }

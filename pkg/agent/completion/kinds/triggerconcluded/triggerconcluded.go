@@ -118,15 +118,20 @@ func (Requirement) Check(ctx context.Context, in completion.Input) (completion.F
 	}, nil
 }
 
-// ObserveBypass keeps the agent's reason for leaving its trigger unanswered
-// on the session's trigger-status record, where the pinned opening message
-// reads it: the round's outcome is "couldn't finish, because …", not "in
-// progress". A session carrying no trigger-status record has nowhere to keep
-// it, and Check already refused on that.
-func (Requirement) ObserveBypass(sess *tool.SessionContext, reason string) {
-	if ts, ok := triggerstatus.TryFrom(sess); ok {
-		ts.RecordDeclined(reason)
+// ObserveBypass records the decline on the session's trigger-status record,
+// where the pinned opening message reads it: the round's outcome is
+// "couldn't finish, because …", not "in progress" — and not "done", which is
+// what an Idle triggered session would otherwise show. shownReason is already
+// gated; it may be empty, and the decline still stands.
+//
+// A session carrying no trigger-status record has nowhere to keep it; that is
+// returned for the gate to log rather than dropped.
+func (Requirement) ObserveBypass(ctx context.Context, sess *tool.SessionContext, shownReason string) error {
+	ts, ok := triggerstatus.TryFrom(sess)
+	if !ok {
+		return fmt.Errorf("%s: session carries no trigger-status record to note the decline on", Key)
 	}
+	return ts.RecordDeclined(ctx, shownReason)
 }
 
 // legalOutcomes renders the seam's own closed set for the refusal message.
