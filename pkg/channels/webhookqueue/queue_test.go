@@ -10,6 +10,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestDeferredAdmissionSurvivesRestartAndDeduplicatesCohort(t *testing.T) {
@@ -406,4 +408,107 @@ func TestWaitingResultDoesNotResetRetryCount(t *testing.T) {
 	st := status()
 	assert.EqualValues(t, 2, st.RetryCount)
 	assert.WithinDuration(t, now.Add(retryDelay(2)), st.LeaseUntil.Time, time.Second)
+}
+
+func queueTestClient(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) client.Client {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, core.AddToScheme(scheme))
+	b := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.WebhookAdmission{}).WithObjects(objs...)
+	if funcs != nil {
+		b = b.WithInterceptorFuncs(*funcs)
+	}
+	return b.Build()
+}
+
+// The worker never holds every record at once: each List asks for one page,
+// and records on every page are processed.
+func TestProcessPagesTheRecordList(t *testing.T) {
+	ctx := context.Background()
+	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+	var limits []int64
+	var continues []string
+	funcs := &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		lo := (&client.ListOptions{}).ApplyOptions(opts)
+		records, ok := list.(*api.WebhookAdmissionList)
+		if !ok {
+			return c.List(ctx, list, opts...)
+		}
+		limits = append(limits, lo.Limit)
+		continues = append(continues, lo.Continue)
+		var all api.WebhookAdmissionList
+		if err := c.List(ctx, &all); err != nil {
+			return err
+		}
+		require.Len(t, all.Items, 2)
+		// Serve one record per page, in name order, as the API server would.
+		if all.Items[0].Name > all.Items[1].Name {
+			all.Items[0], all.Items[1] = all.Items[1], all.Items[0]
+		}
+		if lo.Continue == "" {
+			records.Items = all.Items[:1]
+			records.Continue = "page-2"
+			return nil
+		}
+		records.Items = all.Items[1:]
+		return nil
+	}}
+	cli := queueTestClient(t, funcs, ch)
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":2}`)))
+	var admitted []string
+	q := &Queue{Client: cli, Logger: logr.Discard(), Admit: func(_ context.Context, _ *api.Channel, _ string, body []byte) (channelkinds.WebhookAdmission, error) {
+		admitted = append(admitted, string(body))
+		return channelkinds.WebhookAdmission{Done: true, Reason: "nothing to do"}, nil
+	}}
+	require.NoError(t, q.Process(ctx))
+	assert.Equal(t, []int64{listPageSize, listPageSize}, limits, "every List carries a limit")
+	assert.Equal(t, []string{"", "page-2"}, continues, "the second page is asked for with the first page's continue token")
+	assert.ElementsMatch(t, []string{`{"id":1}`, `{"id":2}`}, admitted, "records on both pages are processed")
+}
+
+// A delivery that sat untried for more than maxPending, because channelsd was
+// down while webd kept accepting, is tried once before it can be given up.
+func TestDeliveryOlderThanMaxPendingIsTriedBeforeGivingUp(t *testing.T) {
+	ctx := context.Background()
+	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+	cli := queueTestClient(t, nil, ch)
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
+	now := time.Now().Add(maxPending + time.Hour)
+	admits, delivered := 0, 0
+	q := &Queue{Client: cli, Logger: logr.Discard(), Now: func() time.Time { return now },
+		Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
+			admits++
+			return channelkinds.WebhookAdmission{Done: true, Ready: []channelkinds.AdmittedWebhook{{ChannelKey: "cohort", MessageText: "ready"}}}, nil
+		},
+		Deliver: func(context.Context, channelkinds.InboundEvent) error { delivered++; return nil }}
+	require.NoError(t, q.Process(ctx))
+	assert.Equal(t, 1, admits, "an untried delivery is admitted, not given up")
+	assert.Equal(t, 1, delivered, "and its ready result is delivered")
+}
+
+// Redelivering a body whose record already finished is accepted, as before,
+// but no longer silently: the log says it will not be admitted again.
+func TestRedeliveryOfFinishedRecordIsLogged(t *testing.T) {
+	ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+	cli := queueTestClient(t, nil, ch)
+	var lines []string
+	ctx := logr.NewContext(context.Background(), funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{}))
+	body := []byte(`{"id":1}`)
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "delivery-1", body))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "delivery-2", body))
+	assert.Empty(t, lines, "a redelivery of a record still pending is ordinary")
+
+	q := &Queue{Client: cli, Logger: logr.Discard(), Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
+		return channelkinds.WebhookAdmission{Done: true, Reason: "gave up: bad credentials"}, nil
+	}}
+	require.NoError(t, q.Process(ctx))
+	require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "delivery-3", body))
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0], "redelivered after its record finished")
+	assert.Contains(t, lines[0], `"deliveryID"="delivery-3"`)
+	assert.Contains(t, lines[0], `"firstDeliveryID"="delivery-1"`)
+	assert.Contains(t, lines[0], "gave up: bad credentials")
+	assert.Contains(t, lines[0], `"record"="webhook-delivery-`)
 }
