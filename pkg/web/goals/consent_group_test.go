@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -527,4 +528,48 @@ func TestGroupConsentDeclineIsAnnouncedInTheConversationThatAsked(t *testing.T) 
 	due, err := c.store.Due(operatorCtx(), g.Execution.Terms.DueAt.Add(time.Minute), 100)
 	require.NoError(t, err)
 	assert.Empty(t, due, "a declined goal is not scheduled")
+}
+
+// failingVerifier is the flow's real execution authority with VerifyDecision
+// replaced by a fixed error.
+type failingVerifier struct {
+	core.ExecutionAuthority
+	err error
+}
+
+func (f failingVerifier) VerifyDecision(context.Context, core.Goal, core.ExecutionDecision) error {
+	return f.err
+}
+
+// A decline whose verification fails is retried when the failure could pass
+// later (the approve path returns the same error), and consumed without a
+// notice when the decision can never verify.
+func TestGroupConsentDeclineVerificationFailure(t *testing.T) {
+	transient := errors.New("publisher key lookup unavailable")
+	cases := []struct {
+		name    string
+		err     error
+		wantErr error
+	}{
+		{name: "transient error: returned so the event is retried, nothing announced", err: transient, wantErr: transient},
+		{name: "denied: consumed, nothing announced", err: fmt.Errorf("witness mismatch: %w", core.ErrDenied)},
+		{name: "malformed witness: consumed, nothing announced", err: &json.SyntaxError{Offset: 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newGroupConsentFlow(t)
+			_, err := c.decide(t, "alice@example.com", "deny")
+			require.NoError(t, err)
+			g := c.stored(t)
+			c.publisher.Service.ExecutionAuth = failingVerifier{ExecutionAuthority: c.publisher.Service.ExecutionAuth, err: tc.err}
+
+			err = c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"})
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Empty(t, c.notices, "an unverified decline is not announced")
+		})
+	}
 }

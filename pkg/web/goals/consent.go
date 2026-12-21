@@ -48,10 +48,17 @@ func (p *ConsentPublisher) Notify(ctx context.Context, event domain.Event) error
 		}
 		if g.Execution != nil && g.Revision == event.Goal.Revision && g.Execution.Decision != nil && !g.Execution.Decision.Approved {
 			// A decline schedules nothing; it is only announced, and only once
-			// it is verified. One that fails verification is not retried.
+			// it is verified. A decision that can never verify (denied, or a
+			// malformed witness) is consumed; any other error, such as a
+			// publisher key not yet loaded, is returned so the event is retried,
+			// as the approve path below does.
 			if err := p.Service.ExecutionAuth.VerifyDecision(ctx, g, *g.Execution.Decision); err != nil {
-				log.FromContext(ctx).Info("declined goal decision did not verify; not announced", "goal", g.ID, "error", err)
-				return nil
+				if permanentVerifyFailure(err) {
+					log.FromContext(ctx).Info("declined goal decision did not verify; not announced", "goal", g.ID, "error", err)
+					return nil
+				}
+				log.FromContext(ctx).Info("declined goal decision could not be verified yet; retrying", "goal", g.ID, "error", err)
+				return err
 			}
 			p.noticeDecision(ctx, g, nil)
 			return nil
@@ -253,6 +260,14 @@ func (p *ConsentPublisher) noticeRenewal(ctx context.Context, g domain.Goal, ns,
 	if err := n.Publish(p.Publish, channelevents.SessionRef{Namespace: ns, Name: name}, "goalrenewal-notice-"+g.Execution.Digest); err != nil {
 		log.FromContext(ctx).Info("group goal renewal notice could not be posted; the renewal card was", "goal", g.ID, "session", ns+"/"+name, "error", err)
 	}
+}
+
+// permanentVerifyFailure reports whether a VerifyDecision error says the
+// decision will never verify, rather than that it could not be checked now.
+func permanentVerifyFailure(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	return errors.Is(err, domain.ErrDenied) || errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
 }
 
 // noticeDecision announces a decided execution request in the conversation it
