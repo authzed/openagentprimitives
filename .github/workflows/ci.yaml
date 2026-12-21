@@ -31,6 +31,9 @@ jobs:
           go-version-file: go.mod
       - run: go install github.com/magefile/mage@v1.17.2 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: mage test:unit
+      # Tests may not read examples/, so some run against testdata copies of
+      # shipped toolspecs; this fails when a copy drifts from its original.
+      - run: mage check:toolspecCopies
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s images/promptinjection-detector -p 'test_*.py'
 
   integration:
