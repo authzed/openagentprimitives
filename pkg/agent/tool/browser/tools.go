@@ -229,8 +229,16 @@ func isHumanCodeCall(op string, args map[string]any) bool {
 	if op != requestHumanStepOp {
 		return false
 	}
+	return humanStepKind(args) == humanStepKindCode
+}
+
+// humanStepKind is the one reading of request_human_step's kind, shared by the
+// authorization gate and Execute. It matches the key exactly: encoding/json
+// decodes a struct field case-insensitively, so a {"Kind":"code"} the gate read
+// as no kind would otherwise run as kind="code" with no web_host check.
+func humanStepKind(args map[string]any) string {
 	kind, _ := args["kind"].(string)
-	return kind == humanStepKindCode
+	return kind
 }
 
 // writesPage reports whether a call mutates the page and so is authorized
@@ -349,6 +357,9 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 			return errResult("invalid arguments: %v", err), nil
 		}
 	}
+	// The kind decides whether the call types into the page, so it is taken
+	// from the map the gate read, never from the case-insensitive struct decode.
+	a.Kind = humanStepKind(args)
 	key := callKey(t.op, args)
 	switch t.op {
 	case "navigate":
