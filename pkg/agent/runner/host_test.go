@@ -304,6 +304,32 @@ func TestRunnerHost_Audit_ApprovalResolved_PersistedWithApprover(t *testing.T) {
 	assert.Equal(t, "alice", rec.Details["approver"])
 }
 
+// TestRunnerHost_Audit_ApprovalNoApprovers_Persisted: a call refused because no
+// one in the session can approve it reaches the durable audit log with the
+// approval kind and the reason, not only the log line.
+func TestRunnerHost_Audit_ApprovalNoApprovers_Persisted(t *testing.T) {
+	var captured []infoleakageaudit.AuditRecord
+	l := &Loop{
+		AuditMemoryAppend: func(_ context.Context, rec infoleakageaudit.AuditRecord) error {
+			captured = append(captured, rec)
+			return nil
+		},
+	}
+	h := newRunnerHost(l, hostSession{Namespace: "ns", Name: "s"})
+	require.NoError(t, h.Audit(context.Background(), []pipeline.AuditRecord{{
+		Kind: "approval_no_approvers",
+		Fields: map[string]any{
+			"approvalKind": "browser_action",
+			"err":          "no one can approve",
+		},
+	}}))
+	require.Len(t, captured, 1, "approval_no_approvers must be persisted, not dropped")
+	assert.Equal(t, "approval_no_approvers", captured[0].Kind)
+	assert.Equal(t, "ns/s", captured[0].Session)
+	assert.Equal(t, "browser_action", captured[0].Details["approvalKind"])
+	assert.Equal(t, "no one can approve", captured[0].Details["err"])
+}
+
 // testNotice builds a real notice for a test that only cares that SOME
 // user-facing message was produced. It uses a registered category so the
 // notice is valid end-to-end rather than a hand-built struct that could drift
