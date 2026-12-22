@@ -23,7 +23,7 @@ func TestDeterministicClassify(t *testing.T) {
 		{
 			name: "plain link-follow resolves to navigate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "pricing",
+				Op: "click", Role: "link", Text: "pricing", PlainLink: true,
 				FormAction: "/pricing", Host: "example.com", PageURL: "https://example.com/",
 			},
 			want: judge.TierNavigate,
@@ -63,7 +63,7 @@ func TestDeterministicClassify(t *testing.T) {
 		{
 			name: "link text carrying a mutating verb fails closed to mutate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "delete account",
+				Op: "click", Role: "link", Text: "delete account", PlainLink: true,
 				FormAction: "/account/delete", Host: "example.com", PageURL: "https://example.com/settings",
 			},
 			want: judge.TierMutate,
@@ -71,7 +71,7 @@ func TestDeterministicClassify(t *testing.T) {
 		{
 			name: "link with no real href fails closed to mutate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "details",
+				Op: "click", Role: "link", Text: "details", PlainLink: true,
 				FormAction: "", Host: "example.com", PageURL: "https://example.com/",
 			},
 			want: judge.TierMutate,
@@ -92,7 +92,7 @@ func TestDeterministicClassify(t *testing.T) {
 		{
 			name: "destructive href disguised with benign link text fails closed to mutate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "Yes, I'm sure",
+				Op: "click", Role: "link", Text: "Yes, I'm sure", PlainLink: true,
 				FormAction: "/account/delete", Host: "example.com", PageURL: "https://example.com/settings",
 			},
 			want: judge.TierMutate,
@@ -100,7 +100,7 @@ func TestDeterministicClassify(t *testing.T) {
 		{
 			name: "empty-text link with any href fails closed to mutate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "",
+				Op: "click", Role: "link", Text: "", PlainLink: true,
 				FormAction: "/foo", Host: "example.com", PageURL: "https://example.com/",
 			},
 			want: judge.TierMutate,
@@ -108,7 +108,7 @@ func TestDeterministicClassify(t *testing.T) {
 		{
 			name: "genuine navigation link with benign path and text resolves to navigate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "My trips",
+				Op: "click", Role: "link", Text: "My trips", PlainLink: true,
 				FormAction: "/trips", Host: "example.com", PageURL: "https://example.com/",
 			},
 			want: judge.TierNavigate,
@@ -329,7 +329,7 @@ func TestDeterministicClassify(t *testing.T) {
 		{
 			name: "a link-role submit control inside a form fails closed to mutate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "notifications", Submits: true, FormHasSubmit: true,
+				Op: "click", Role: "link", Text: "notifications", PlainLink: true, Submits: true, FormHasSubmit: true,
 				FormAction: "/settings", Host: "example.com", PageURL: "https://example.com/settings",
 			},
 			want: judge.TierMutate,
@@ -340,7 +340,7 @@ func TestDeterministicClassify(t *testing.T) {
 			// enclosing form's action is benign.
 			name: "a link inside a form whose own href is destructive fails closed to mutate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "yes, i'm sure", FormHasSubmit: true,
+				Op: "click", Role: "link", Text: "yes, i'm sure", PlainLink: true, FormHasSubmit: true,
 				FormAction: "/account/delete", Host: "example.com", PageURL: "https://example.com/search",
 			},
 			want: judge.TierMutate,
@@ -350,8 +350,36 @@ func TestDeterministicClassify(t *testing.T) {
 			// destination; actionfacts.go reports an empty FormAction for it.
 			name: "a same-page link with only a click handler fails closed to mutate",
 			action: judge.Action{
-				Op: "click", Role: "link", Text: "archive", FormAction: "",
+				Op: "click", Role: "link", Text: "archive", PlainLink: true, FormAction: "",
 				Host: "example.com", PageURL: "https://example.com/items/42",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			// The facts could not prove the link plain: it has its own
+			// handler, or a framework or clickable row may handle the click.
+			name: "a link not proved plain fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "link", Text: "details",
+				FormAction: "/items", Host: "example.com", PageURL: "https://example.com/",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			// A link inside a handler-bearing element: the click runs that
+			// element's handler too.
+			name: "a link inside another clickable control fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "link", Text: "details", PlainLink: true, InsideControl: true,
+				FormAction: "/items", Host: "example.com", PageURL: "https://example.com/",
+			},
+			want: judge.TierMutate,
+		},
+		{
+			name: "a tab inside another clickable control fails closed to mutate",
+			action: judge.Action{
+				Op: "click", Role: "tab", Text: "reviews", InsideControl: true,
+				Host: "example.com", PageURL: "https://example.com/product",
 			},
 			want: judge.TierMutate,
 		},

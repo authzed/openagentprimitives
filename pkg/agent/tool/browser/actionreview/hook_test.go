@@ -50,7 +50,7 @@ func (j *fakeJudge) Judge(context.Context, judge.Action, judge.PageContext) (jud
 var (
 	placeOrder = browser.ActionFacts{Op: "click", Role: "button", Text: "place order", FormAction: "/orders",
 		Host: "shop.example", PageURL: "https://shop.example/cart", Submits: true, FormHasSubmit: true}
-	pricingLink = browser.ActionFacts{Op: "click", Role: "link", Text: "pricing", FormAction: "/pricing",
+	pricingLink = browser.ActionFacts{Op: "click", Role: "link", Text: "pricing", FormAction: "/pricing", PlainLink: true,
 		Host: "shop.example", PageURL: "https://shop.example/"}
 )
 

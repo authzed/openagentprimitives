@@ -25,8 +25,8 @@ package judge
 //     (snapshot.go), so a model can click a label instead of the input it
 //     labels; that click is exactly as benign as the field edit it was aiming
 //     for. See isLabelClick.
-//   - NAVIGATING — a plain link-follow and a tab switch over pre-rendered
-//     content.
+//   - NAVIGATING — a link-follow the page facts prove is plain
+//     (Action.PlainLink), and a tab switch over pre-rendered content.
 //
 // Everything it is not POSITIVELY confident is benign returns TierMutate — the
 // fail-closed default and the package's central security invariant. The
@@ -161,11 +161,22 @@ func (deterministicJudge) Classify(_ context.Context, a Action, _ PageContext) (
 //   - A submit control (Submits) is never a link-follow, whatever role it
 //     carries: a <button role="link"> inside a <form> is type=submit by
 //     default and posts the form.
+//   - A real href is not enough either: a link can carry its own click
+//     handler, or sit inside a clickable row or card, and that handler can
+//     POST anything while the href only decorates it. So the link must be
+//     PROVED plain (PlainLink): an http(s) href, no inline on* handler and no
+//     framework marker actionfacts.go can detect on it or any ancestor up to
+//     the document, no clickable container around it (InsideControl, a
+//     button or link role, a row, a pointer cursor), and no ping. Every other
+//     link click goes to review. The proof cannot see a listener a script
+//     attached with addEventListener while leaving no marker behind; that is
+//     the remaining residual, and the reason the detection errs toward
+//     sending links to review.
 func isNavigationalLink(a Action) bool {
 	if a.Op != "click" || a.Role != "link" {
 		return false
 	}
-	if a.Submits {
+	if a.Submits || a.InsideControl || !a.PlainLink {
 		return false
 	}
 	href := strings.TrimSpace(a.FormAction)
@@ -325,12 +336,13 @@ func isLabelClick(a Action) bool {
 // mirroring isNavigationalLink's href-path-and-text check rather than
 // trusting the role alone. A submit control is never a tab switch either: a
 // <button role="tab"> inside a <form> is type=submit by default, so the click
-// posts the form whatever its role says.
+// posts the form whatever its role says. Nor is a tab nested inside another
+// clickable control (InsideControl), whose own action the click would run.
 func isTabSwitch(a Action) bool {
 	if a.Op != "click" || a.Role != "tab" {
 		return false
 	}
-	if a.Submits {
+	if a.Submits || a.InsideControl {
 		return false
 	}
 	if containsAny(a.FormAction, mutatingVerbs) {

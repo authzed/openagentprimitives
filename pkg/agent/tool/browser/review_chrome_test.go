@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
+	"github.com/authzed/openagentprimitives/pkg/agent/tool/browser/judge"
 )
 
 // reviewPage has a form with a "Place order" submit button that counts
@@ -162,6 +163,30 @@ func factsPage() http.Handler {
 			`<form action="/profile"><label for="dn">Display name</label><input id="dn">` +
 			`<button type="button" onclick="void 0"><p>Preview card</p></button>` +
 			`<button type="submit">Save</button></form>` +
+			// Links a click on which can run a page handler, and one that cannot.
+			`<div onclick="fetch('/hit',{method:'POST'})"><a href="/items">Details</a></div>` +
+			`<a href="/items2" onclick="fetch('/hit',{method:'POST'});return false">Older items</a>` +
+			`<a id="fw" href="/items3">Framework link</a>` +
+			`<table><tr id="row" style="cursor:pointer"><td><a href="/items4">Row link</a></td></tr></table>` +
+			`<a href="/items5" ping="/hit">Pinged link</a>` +
+			`<a href="/items6">Plain details</a>` +
+			// Labels whose control is a submit button.
+			`<form action="/hit" method="post"><label for="lgo"><p>Continue</p></label>` +
+			`<button id="lgo" type="submit" aria-label="Go"></button></form>` +
+			`<form action="/hit" method="post"><label><p>Proceed</p><input type="submit" style="display:none"></label></form>` +
+			// Buttons whose form is not the one around them, or none.
+			`<form action="/profile/save"><button formaction="/elsewhere">Save elsewhere</button></form>` +
+			`<form id="remote" action="/remote/save"></form><button form="remote">Remote save</button>` +
+			`<button>Loose button</button>` +
+			`<button><span>Loose text</span></button>` +
+			// A framework attaches its handler as a property and a listener, not
+			// an attribute, the way React does.
+			`<script>(function(){` +
+			`var a=document.getElementById('fw');` +
+			`a.__reactProps$abc={onClick:function(){fetch('/hit',{method:'POST'})}};` +
+			`a.addEventListener('click',function(e){e.preventDefault();fetch('/hit',{method:'POST'})});` +
+			`document.getElementById('row').addEventListener('click',function(){fetch('/hit',{method:'POST'})});` +
+			`})()</script>` +
 			`</body></html>`))
 	})
 	return mux
@@ -231,5 +256,86 @@ func TestReviewFacts_ReportWhatAClickActuallyReaches(t *testing.T) {
 		assert.False(t, f.Submits)
 		assert.False(t, f.InsideControl)
 		assert.True(t, f.FormHasSubmit)
+	})
+
+	// A link is only cleared as navigation when it is provably plain: these
+	// cover the shapes whose click can run a page handler instead.
+	deterministic := judge.NewDeterministic()
+	tierOf := func(t *testing.T, f ActionFacts) judge.Tier {
+		t.Helper()
+		v, err := deterministic.Classify(context.Background(), judge.Action{
+			Op: f.Op, Role: f.Role, Text: f.Text, FormAction: f.FormAction, Container: f.Container,
+			Host: f.Host, PageURL: f.PageURL, Submits: f.Submits, FormHasSubmit: f.FormHasSubmit,
+			InsideControl: f.InsideControl, PlainLink: f.PlainLink,
+		}, judge.PageContext{})
+		require.NoError(t, err)
+		return v.Tier
+	}
+	t.Run("a link inside an element with a click handler is not plain and goes to review", func(t *testing.T) {
+		f := factsOf(t, "link", "Details")
+		assert.Equal(t, "/items", f.FormAction)
+		assert.True(t, f.InsideControl)
+		assert.False(t, f.PlainLink)
+		assert.Equal(t, judge.TierMutate, tierOf(t, f))
+	})
+	t.Run("a link with its own inline handler is not plain and goes to review", func(t *testing.T) {
+		f := factsOf(t, "link", "Older items")
+		assert.False(t, f.PlainLink)
+		assert.Equal(t, judge.TierMutate, tierOf(t, f))
+	})
+	t.Run("a framework-style link is not plain and goes to review", func(t *testing.T) {
+		f := factsOf(t, "link", "Framework link")
+		assert.False(t, f.PlainLink)
+		assert.Equal(t, judge.TierMutate, tierOf(t, f))
+	})
+	t.Run("a link in a clickable row is not plain and goes to review", func(t *testing.T) {
+		f := factsOf(t, "link", "Row link")
+		assert.False(t, f.PlainLink)
+		assert.Equal(t, judge.TierMutate, tierOf(t, f))
+	})
+	t.Run("a link that pings is not plain and goes to review", func(t *testing.T) {
+		f := factsOf(t, "link", "Pinged link")
+		assert.False(t, f.PlainLink)
+		assert.Equal(t, judge.TierMutate, tierOf(t, f))
+	})
+	t.Run("a plain link is still cleared as navigation", func(t *testing.T) {
+		f := factsOf(t, "link", "Plain details")
+		assert.Equal(t, "/items6", f.FormAction)
+		assert.True(t, f.PlainLink)
+		assert.Equal(t, judge.TierNavigate, tierOf(t, f))
+	})
+
+	t.Run("text in a label for a submit button reports Submits", func(t *testing.T) {
+		f := factsOf(t, "text", "Continue")
+		assert.True(t, f.Submits)
+		assert.True(t, f.InsideControl)
+		assert.Equal(t, judge.TierMutate, tierOf(t, f))
+	})
+	t.Run("text in a label wrapping a submit input reports Submits", func(t *testing.T) {
+		f := factsOf(t, "text", "Proceed")
+		assert.True(t, f.Submits)
+		assert.Equal(t, judge.TierMutate, tierOf(t, f))
+	})
+
+	t.Run("a button's formaction is its destination, not its form's action", func(t *testing.T) {
+		f := factsOf(t, "button", "Save elsewhere")
+		assert.True(t, f.Submits)
+		assert.Equal(t, "/elsewhere", f.FormAction)
+	})
+	t.Run("a button owned by a form elsewhere reports that form", func(t *testing.T) {
+		f := factsOf(t, "button", "Remote save")
+		assert.True(t, f.Submits)
+		assert.Equal(t, "/remote/save", f.FormAction)
+		assert.True(t, f.FormHasSubmit)
+	})
+	t.Run("a button outside any form does not submit", func(t *testing.T) {
+		f := factsOf(t, "button", "Loose button")
+		assert.False(t, f.Submits)
+		assert.Empty(t, f.FormAction)
+	})
+	t.Run("text in a button outside any form does not submit", func(t *testing.T) {
+		f := factsOf(t, "text", "Loose text")
+		assert.False(t, f.Submits)
+		assert.True(t, f.InsideControl)
 	})
 }

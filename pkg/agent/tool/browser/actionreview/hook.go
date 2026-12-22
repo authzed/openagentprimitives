@@ -178,7 +178,7 @@ func toJudgeAction(f browser.ActionFacts) judge.Action {
 	return judge.Action{
 		Op: f.Op, Role: f.Role, Text: f.Text, FormAction: f.FormAction, Container: f.Container,
 		Host: f.Host, PageURL: f.PageURL, Submits: f.Submits, FormHasSubmit: f.FormHasSubmit,
-		InsideControl: f.InsideControl, Value: f.Value, Key: f.Key,
+		InsideControl: f.InsideControl, PlainLink: f.PlainLink, Value: f.Value, Key: f.Key,
 	}
 }
 

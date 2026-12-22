@@ -156,6 +156,7 @@ func actionData(a Action, page PageContext) (string, error) {
 		"target_is_submit":   a.Submits,
 		"form_has_submit":    a.FormHasSubmit,
 		"inside_control":     a.InsideControl,
+		"plain_link":         a.PlainLink,
 	}
 	if a.Value != "" {
 		doc["value_entered"] = clean(a.Value)

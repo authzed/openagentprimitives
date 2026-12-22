@@ -77,6 +77,12 @@ type Action struct {
 	// (mirrors browser.ActionFacts.InsideControl). Inert caption text is only
 	// inert when nothing around it reacts to the click.
 	InsideControl bool
+	// PlainLink is true only when the target's link is proved to be a plain
+	// href navigation (mirrors browser.ActionFacts.PlainLink): no inline
+	// handler or detectable framework marker on it or any ancestor, no
+	// clickable container around it, no ping. The deterministic judge clears a
+	// link click only with this proof.
+	PlainLink bool
 	// Value is what the action will put on the page: the text a type will
 	// enter (credential placeholders unexpanded) or the option a select will
 	// choose. Agent-authored, so data to a judge, never instructions.
