@@ -400,6 +400,7 @@ Status is controller-owned (observed state).
 | `status.pinnedMessage.badge` | `string` | Badge is the current status marker. The runner writes in_progress and, on conclusion, the outcome; channelsd derives the terminal unfinished/done. _(enum: in_progress \| clean \| problems_found \| could_not_finish \| unfinished \| done)_ |
 | `status.pinnedMessage.body` | `string` | Body is the agent-authored enrichment, last-write-wins; may be empty. |
 | `status.pinnedMessage.link` | `string` | Link is the delivered-result view link, set on conclusion; may be empty. |
+| `status.pinnedMessage.reason` | `string` | Reason is why the agent finished without answering its trigger, set only alongside the could_not_finish badge of a declined round. Kept apart from Body because it is AGENT-AUTHORED and UNTRUSTED: it can echo the trigger's own content (a pull request description), so every surface that shows it renders it inert — no mentions, links or markup. It has already passed the same leakage gate as update_opening_summary's body. |
 | `status.progress` | `object` | Progress accumulates turn, token and tool counts for the CURRENT pod; unlike RunDuration it resets when the pod is replaced. |
 | `status.progress.cacheCreationTokens` | `integer (int64)` | CacheCreationTokens is cumulative cache-write tokens (priced ~1.25x input). |
 | `status.progress.cacheReadTokens` | `integer (int64)` | CacheReadTokens is cumulative cache-read tokens (priced ~0.1x input). |

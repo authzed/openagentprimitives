@@ -135,6 +135,12 @@ func (p *SearchProvider) Search(ctx context.Context, req memory.SearchRequest) (
 			args = append(args, k)
 		}
 	}
+	if len(req.ExcludeKinds) > 0 {
+		extraClauses = append(extraClauses, "e.kind NOT IN ("+sqlPlaceholders(len(req.ExcludeKinds))+")")
+		for _, k := range req.ExcludeKinds {
+			args = append(args, k)
+		}
+	}
 	for _, tag := range req.Tags {
 		extraClauses = append(extraClauses, "EXISTS (SELECT 1 FROM json_each(e.tags) WHERE value = ?)")
 		args = append(args, tag)
