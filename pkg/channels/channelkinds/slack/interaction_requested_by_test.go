@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity"
 )
 
@@ -268,4 +269,40 @@ func TestInteractionSender_ToolApproval_NamesTheRequesterOnPendingAndResolvedCar
 				"the requester resolves once, when the prompt is sent; the resolved card reuses it")
 		})
 	}
+}
+
+// TestReviewModalAfterARestartNamesTheRequester verifies the Review modal
+// names the requester when this process no longer has the request cached (a
+// restart) and the card is read back from its durable record. That record is
+// the payload as published, so its "Requested by" mention has never been
+// resolved; the modal resolves it, as delivery does, rather than showing the
+// bare email.
+func TestReviewModalAfterARestartNamesTheRequester(t *testing.T) {
+	withRealCategories(t)
+	requester := &channelevents.InteractionField{
+		Label: "Requested by", Value: "bob@corp.example",
+		Mentions: []channelevents.ExternalIdentity{{
+			Kind: identity.KindSlack, Email: "bob@corp.example",
+			Subject: identity.Subject("user:" + emailCanonical("bob@corp.example")),
+		}},
+	}
+	stored := requestedByToolApproval(requester, true)
+	reviewer := &fakeReviewer{answer: channelkinds.InteractionReviewAnswer{Allowed: true, Request: &stored}}
+	l, openedViews, _ := newReviewListener(t, reviewer)
+	l.ephemeralClient = &fakeSlackClient{lookupByEmail: map[string]*slackapi.User{
+		"bob@corp.example": {ID: "U_BOB", Profile: slackapi.UserProfile{Email: "bob@corp.example"}},
+	}}
+
+	handled, err := l.handleInteractionReviewClick(context.Background(),
+		reviewClick("U_APPROVER", stored.RequestRef, stored.Category))
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	views := openedViews()
+	require.Len(t, views, 1, "the modal opens from the durable record")
+	rendered := unescapeJSONHTML(t, blocksJSON(t, views[0].Blocks.BlockSet))
+	assert.Contains(t, rendered, "*Requested by*: <@U_BOB>", "the requester is a live mention")
+	assert.NotContains(t, rendered, "bob@corp.example", "not the bare email")
+	assert.NotContains(t, rendered, "&lt;@U_BOB&gt;", "and not an escaped mention")
+	assert.Equal(t, "bob@corp.example", stored.Fields[0].Value, "the durable record is not modified")
 }

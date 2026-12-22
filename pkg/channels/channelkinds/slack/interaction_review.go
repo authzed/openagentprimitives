@@ -37,6 +37,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	slackapi "github.com/slack-go/slack"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -188,8 +189,14 @@ func (l *slackListener) handleInteractionReviewClick(ctx context.Context, cb sla
 				req = &cached
 			}
 		}
-		if req == nil {
-			req = answer.Request
+		if req == nil && answer.Request != nil {
+			// The durable copy is the payload as published: its mentions were
+			// never resolved, which only the delivery path does. Resolve them
+			// here, or the requester shows as a bare email or ID. The cached
+			// copy above is already resolved; resolving it again would escape
+			// its mentions.
+			resolved := l.resolveReviewMentions(ctx, *answer.Request, logger)
+			req = &resolved
 		}
 		if req == nil {
 			logger.Info("interaction review: request is no longer available to show (no cached or durable copy)")
@@ -216,6 +223,35 @@ func (l *slackListener) handleInteractionReviewClick(ctx context.Context, cb sla
 		return true, nil
 	}
 	return false, nil
+}
+
+// interactionReviewMentionTimeout bounds the mention lookups for a request
+// read from its durable record. The eligibility check may already have spent
+// most of the trigger_id's three seconds; a lookup that misses falls back to
+// the inert display text.
+const interactionReviewMentionTimeout = 500 * time.Millisecond
+
+// resolveReviewMentions resolves a durable request's field mentions and
+// excerpt the way sendRequest does at delivery. With no Slack client it drops
+// the fields' Mentions instead, so their Values are escaped as plain text
+// rather than passed through as if already resolved.
+func (l *slackListener) resolveReviewMentions(ctx context.Context, req channelevents.InteractionRequestPayload, logger logr.Logger) channelevents.InteractionRequestPayload {
+	cli := l.ephemeralSurface()
+	if cli == nil {
+		logger.Info("interaction review: no Slack client to resolve the request's mentions; showing their display text")
+		fields := make([]channelevents.InteractionField, len(req.Fields))
+		for i, f := range req.Fields {
+			f.Mentions = nil
+			fields[i] = f
+		}
+		req.Fields = fields
+		return req
+	}
+	ctx, cancel := context.WithTimeout(ctx, interactionReviewMentionTimeout)
+	defer cancel()
+	req.Fields = resolveFieldMentions(ctx, cli, req.Fields, logger, req.RequestRef)
+	req.Excerpt = resolveExcerptMentions(ctx, cli, req.Excerpt, logger, req.RequestRef)
+	return req
 }
 
 // buildInteractionReviewModal renders a request's full card as a modal: the
