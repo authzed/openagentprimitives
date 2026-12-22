@@ -230,7 +230,8 @@ func closeBrowserTools(ctx context.Context, sessKey client.ObjectKey, name strin
 
 // chainToolRefreshers runs several refreshers as the loop's one ToolRefresher.
 // Each keeps the contract it has when it runs alone: a refresher that errors
-// still contributes its advisories and none of its tools, and its error is
+// still contributes its advisories and none of its tools (neither Added nor
+// AppTools), and its error is
 // logged here with the line the loop would have logged. The chain itself
 // reports no error, so one refresher's transient failure cannot discard the
 // tools another one built and has already recorded as synthesized.
@@ -246,6 +247,7 @@ func chainToolRefreshers(sessKey client.ObjectKey, refreshers ...func(ctx contex
 				continue
 			}
 			merged.Added = append(merged.Added, res.Added...)
+			merged.AppTools = append(merged.AppTools, res.AppTools...)
 		}
 		return merged, nil
 	}

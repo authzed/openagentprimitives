@@ -94,6 +94,11 @@ type Query struct {
 	Since, Until *time.Time    // half-open CreatedAt window; nil means unbounded
 	OrderBy      OrderBy
 	Limit        int // 0 means the backend's own cap
+	// OmitContentKeys is a projection: top-level Content keys left out of
+	// every returned entry, for a caller that needs an entry's metadata and
+	// small fields but not a large one (a document revision's text). It
+	// narrows what is READ, never what matches. See StripContentKeys.
+	OmitContentKeys []string
 }
 
 // CrossScopeQuery matches entries of the given kinds across ALL scopes of
@@ -109,6 +114,8 @@ type CrossScopeQuery struct {
 	OrderDesc bool       // true = newest first
 	Limit     int        // 0 = no limit
 	Offset    int        // rows to skip after ordering
+	// OmitContentKeys is the projection Query.OmitContentKeys describes.
+	OmitContentKeys []string
 }
 
 // QueryResult is what Backend.Query returns.

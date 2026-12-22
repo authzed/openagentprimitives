@@ -982,6 +982,13 @@ type OpeningMessageContent struct {
 	Badge       spiceboxv1alpha1.OpeningBadge
 	Body        string
 	Link        string
+	// Reason is why the agent finished without answering its trigger, shown
+	// with the could_not_finish badge. AGENT-AUTHORED and UNTRUSTED (it may
+	// echo the trigger's own content), unlike Body: an editor MUST render it
+	// inert in its own dialect — no mention, link or markup in it may take
+	// effect. That escaping belongs to the kind, which alone knows its
+	// dialect; a kind whose surface has no markup shows it as plain text.
+	Reason string
 	// Instructions enables inspection of the exact initial prompt when the
 	// opening is a summary. Editors must retain its inspection control.
 	Instructions string

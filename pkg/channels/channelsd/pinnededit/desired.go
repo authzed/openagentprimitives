@@ -36,9 +36,9 @@ func Desired(sess *v1alpha1.AgentSession) (channelkinds.OpeningMessageContent, b
 	}
 
 	var badge v1alpha1.OpeningBadge
-	var body, link string
+	var body, link, reason string
 	if p := sess.Status.PinnedMessage; p != nil {
-		badge, body, link = p.Badge, p.Body, p.Link
+		badge, body, link, reason = p.Badge, p.Body, p.Link, p.Reason
 	}
 	// A recorded outcome always wins. Otherwise derive from terminal phase.
 	if !isTerminalOutcome(badge) {
@@ -50,7 +50,10 @@ func Desired(sess *v1alpha1.AgentSession) (channelkinds.OpeningMessageContent, b
 		case "":
 			// not started yet; leave whatever the projection had
 		default:
-			if badge == "" {
+			// The runner projects in_progress for every triggered session until
+			// it concludes, so in_progress is as open to the gate as no
+			// projection at all — otherwise the gate never fires in production.
+			if badge == "" || badge == v1alpha1.OpeningBadgeInProgress {
 				// An Idle session's runner has YIELDED — nothing is actively in
 				// progress. A registered idle-status gate may force a terminal
 				// badge (e.g. a triggered, humanless session that will never
@@ -74,6 +77,7 @@ func Desired(sess *v1alpha1.AgentSession) (channelkinds.OpeningMessageContent, b
 		Badge:        badge,
 		Body:         body,
 		Link:         link,
+		Reason:       reason,
 		Instructions: instructions,
 	}, true
 }

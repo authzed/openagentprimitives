@@ -716,6 +716,12 @@ func (s *StatusPatcher) ClearAwaitingUserInput(ctx context.Context) error {
 // never re-sent, so it never conflicts with a concurrent operator/channelsd
 // write. p==nil clears the projection (merge-patch null) — the session's
 // input kind carries no opening message to project onto.
+//
+// The projection REPLACES what was there: a JSON merge patch merges nested
+// objects, so a field the new value leaves empty is sent as an explicit null.
+// Marshalling p with its omitempty tags would instead leave the old value in
+// place — a previous round's decline Reason surviving under "in progress", or
+// an in-progress Body under a conclusion that has none.
 func (s *StatusPatcher) setPinnedMessage(ctx context.Context, p *spiceboxv1alpha1.PinnedMessageStatus) error {
 	if s.local {
 		return nil
@@ -724,7 +730,18 @@ func (s *StatusPatcher) setPinnedMessage(ctx context.Context, p *spiceboxv1alpha
 	if p == nil {
 		body = `{"status":{"pinnedMessage":null}}`
 	} else {
-		b, err := json.Marshal(p)
+		orNull := func(v string) any {
+			if v == "" {
+				return nil
+			}
+			return v
+		}
+		b, err := json.Marshal(map[string]any{
+			"badge":  orNull(string(p.Badge)),
+			"body":   orNull(p.Body),
+			"link":   orNull(p.Link),
+			"reason": orNull(p.Reason),
+		})
 		if err != nil {
 			return fmt.Errorf("marshal pinnedMessage patch: %w", err)
 		}

@@ -161,6 +161,23 @@ func TestRequestHumanStepCodeEnvelopedRunsWhatWasAuthorized(t *testing.T) {
 	assert.Equal(t, 0, hs.codeCalls, "no person is asked for a code the check never authorized")
 }
 
+// TestRequestHumanStepCodeMisspelledKindRunsWhatWasAuthorized: the gate reads
+// "kind" exactly, while a struct decode matches keys case-insensitively. A call
+// spelled {"Kind":"code"} is authorized as a kind-less (Stateless) call, so it
+// must also run as one: no person is asked for a code, and nothing is typed.
+func TestRequestHumanStepCodeMisspelledKindRunsWhatWasAuthorized(t *testing.T) {
+	hs := &fakeHumanStep{codeOutcome: HumanStepCodeOutcome{Approved: true, Code: "123456"}}
+	bt := humanStepTool(hs)
+	args := map[string]any{"Kind": "code", "prompt": "enter the code", "ref": "e3"}
+
+	_, ok := bt.PermissionForCall(args)
+	require.False(t, ok, "precondition: the gate sees no kind, so it applies the Stateless base permission")
+
+	res := runHumanStep(t, bt, args)
+	assert.True(t, res.isError, "the call runs as the kind-less call the gate authorized: %s", res.content)
+	assert.Equal(t, 0, hs.codeCalls, "no person is asked for a code the check never authorized")
+}
+
 // TestRequestHumanStepConfirm maps each confirm outcome to the tool result. The
 // approve result is a STATUS only (success, no secret); deny and timeout are
 // fail-closed error results — a timeout never silently succeeds.
