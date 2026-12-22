@@ -166,11 +166,11 @@ type BrowserToolboxSpec struct {
 // BrowserActionReview configures the model that reviews browser actions.
 type BrowserActionReview struct {
 	// Model is the model id that reviews actions, from the session's own model
-	// provider. Unset means the operator's default
+	// provider. Unset means the operator's default for that provider
 	// (settings defaults.authz.browserActionReviewModel), else that provider's
-	// fast model. When none of the three resolves, every action the
-	// deterministic review does not clear is put to a person, and the
-	// toolbox's ReviewModelResolved condition says so.
+	// fast model. Each candidate must pass the settings' deniedModels and
+	// model catalog; when none is set or permitted, the session's own model
+	// reviews, and the toolbox's ReviewModelResolved condition says so.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	Model string `json:"model,omitempty"`

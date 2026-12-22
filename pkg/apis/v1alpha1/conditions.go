@@ -2019,16 +2019,23 @@ const (
 
 	// BrowserToolboxConditionReviewModelResolved is True when every AgentClass
 	// that references this toolbox resolves a model to review its browser
-	// actions: the toolbox's spec.actionReview.model, else the settings
-	// default browserActionReviewModel the class resolved, else the class's
-	// model provider's fast model. False names the classes that resolve
-	// none; in their sessions every browser action the deterministic review
+	// actions: the first of the toolbox's spec.actionReview.model, the
+	// settings default browserActionReviewModel for the class's provider, and
+	// that provider's fast model that deniedModels and the model catalog
+	// permit, else the class's own model. A class that falls back to its own
+	// model is named in the True condition's message (reason
+	// SessionModelReviews). False names the classes that resolve no model at
+	// all; in their sessions every browser action the deterministic review
 	// does not clear is put to a person. Purely diagnostic: it does not
 	// affect Valid, since asking a person is the safe direction.
 	BrowserToolboxConditionReviewModelResolved = "ReviewModelResolved"
 	// ReasonBrowserToolboxReviewModelResolved is the True reason, including
 	// when no class references the toolbox yet.
 	ReasonBrowserToolboxReviewModelResolved = "ReviewModelResolved"
+	// ReasonBrowserToolboxSessionModelReviews is the True reason when some
+	// class reviews with its own session model because no review model is
+	// set or permitted for it.
+	ReasonBrowserToolboxSessionModelReviews = "SessionModelReviews"
 	// ReasonBrowserToolboxNoReviewModel is the False reason.
 	ReasonBrowserToolboxNoReviewModel = "NoReviewModel"
 )

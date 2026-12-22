@@ -14,6 +14,7 @@ func (e EffectiveSettings) ToStatus() v1.EffectiveSettings {
 		ModelInputPerMTok:  e.ModelInputPerMTok,
 		ModelOutputPerMTok: e.ModelOutputPerMTok,
 		ModelRouting:       e.ModelRouting,
+		ModelLimits:        e.ModelLimits,
 		Budget:             e.Budget,
 		Authz: v1.EffectiveAuthz{
 			ApprovalTimeout:               metav1.Duration{Duration: e.Authz.ApprovalTimeout},

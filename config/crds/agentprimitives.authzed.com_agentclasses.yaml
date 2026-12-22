@@ -2542,8 +2542,9 @@ spec:
                       browserActionReviewModel:
                         description: |-
                           BrowserActionReviewModel is the resolved operator default for the model
-                          that reviews browser actions (DefaultAuthz.BrowserActionReviewModel,
-                          namespace over cluster). "" when no tier sets one.
+                          that reviews browser actions: the DefaultAuthz.BrowserActionReviewModel
+                          entry for this model's provider, namespace over cluster. "" when no tier
+                          sets one for the provider.
                         type: string
                       informationLeakageApprovalTTL:
                         description: |-
@@ -3001,6 +3002,34 @@ spec:
                       cost estimator prefers these over the built-in table so its figure matches
                       the admin dashboard (which is catalog-authoritative).
                     type: number
+                  modelLimits:
+                    description: |-
+                      ModelLimits are the model limits (deniedModels and the model catalog)
+                      as they apply to Model's provider, for a model chosen after the
+                      session's own, such as the one that reviews browser actions. nil on a
+                      snapshot resolved before this field existed.
+                    properties:
+                      catalog:
+                        description: |-
+                          Catalog is true when a model catalog is in effect for this session:
+                          then only CatalogModels may be used.
+                        type: boolean
+                      catalogModels:
+                        description: |-
+                          CatalogModels names the effective catalog's models on the session's
+                          model provider, sorted.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      deniedModels:
+                        description: DeniedModels is every tier's limits.deniedModels,
+                          sorted.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
                   modelOutputPerMTok:
                     description: ModelOutputPerMTok is the output half of the same
                       catalog price.

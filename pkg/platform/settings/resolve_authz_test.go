@@ -156,30 +156,64 @@ func TestResolve_AuthzProvenance(t *testing.T) {
 }
 
 // TestResolve_BrowserActionReviewModel: the operator default for the browser
-// action review model folds namespace over cluster, records its tier, and
-// reaches the status copy the runner reads.
+// action review model is set per provider. Only the entry for the session's
+// own provider is used, namespace over cluster per provider; it records its
+// tier and reaches the status copy the runner reads.
 func TestResolve_BrowserActionReviewModel(t *testing.T) {
-	tier := func(model string) *v1.SettingsSpec {
-		return &v1.SettingsSpec{Defaults: &v1.SettingsDefaults{Authz: &v1.DefaultAuthz{BrowserActionReviewModel: model}}}
+	tier := func(m map[string]string) *v1.SettingsSpec {
+		return &v1.SettingsSpec{Defaults: &v1.SettingsDefaults{Authz: &v1.DefaultAuthz{BrowserActionReviewModel: m}}}
 	}
 	cases := []struct {
 		name      string
+		provider  string
 		cluster   *v1.SettingsSpec
 		namespace *v1.SettingsSpec
 		want      string
 		wantTier  string
 	}{
-		{name: "no tier sets it: empty, no provenance", want: ""},
-		{name: "cluster sets it: the cluster's", cluster: tier("cluster-model"), want: "cluster-model", wantTier: "cluster"},
-		{name: "namespace sets it too: the namespace's", cluster: tier("cluster-model"), namespace: tier("ns-model"), want: "ns-model", wantTier: "namespace"},
-		{name: "namespace only: the namespace's", namespace: tier("ns-model"), want: "ns-model", wantTier: "namespace"},
+		{name: "no tier sets it: empty, no provenance", provider: "anthropic", want: ""},
+		{name: "cluster sets it for the provider: the cluster's", provider: "anthropic", cluster: tier(map[string]string{"anthropic": "cluster-model"}), want: "cluster-model", wantTier: "cluster"},
+		{name: "namespace sets it too: the namespace's", provider: "anthropic", cluster: tier(map[string]string{"anthropic": "cluster-model"}), namespace: tier(map[string]string{"anthropic": "ns-model"}), want: "ns-model", wantTier: "namespace"},
+		{name: "namespace only: the namespace's", provider: "anthropic", namespace: tier(map[string]string{"anthropic": "ns-model"}), want: "ns-model", wantTier: "namespace"},
+		{name: "set only for another provider: empty", provider: "anthropic", cluster: tier(map[string]string{"openrouter": "anthropic/claude-haiku-4.5"}), want: ""},
+		{name: "namespace sets another provider: the cluster's entry for this one", provider: "openrouter", cluster: tier(map[string]string{"openrouter": "router-model"}), namespace: tier(map[string]string{"anthropic": "ns-model"}), want: "router-model", wantTier: "cluster"},
+		{name: "no provider named: the anthropic entry", provider: "", cluster: tier(map[string]string{"anthropic": "cluster-model", "openai": "other"}), want: "cluster-model", wantTier: "cluster"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _ := Resolve(Inputs{Cluster: tc.cluster, Namespace: tc.namespace})
+			got, _ := Resolve(Inputs{Cluster: tc.cluster, Namespace: tc.namespace, ClassModel: &v1.ModelConfig{Provider: tc.provider, Name: "main-model"}})
 			assert.Equal(t, tc.want, got.Authz.BrowserActionReviewModel)
 			assert.Equal(t, tc.wantTier, got.Provenance["authz.browserActionReviewModel"])
 			assert.Equal(t, tc.want, got.ToStatus().Authz.BrowserActionReviewModel)
 		})
 	}
+}
+
+// TestResolve_ModelLimits: deniedModels and the effective catalog reach the
+// status as they apply to the session's provider, for the review model.
+func TestResolve_ModelLimits(t *testing.T) {
+	entry := func(name, provider string) v1.ModelCatalogEntry {
+		return v1.ModelCatalogEntry{Name: name, Provider: provider, TokenRef: &v1.NamespacedSecretKeyRef{Namespace: "sys", Name: "tok", Key: "k"}}
+	}
+	t.Run("no catalog: denied models only, no catalog constraint", func(t *testing.T) {
+		got, _ := Resolve(Inputs{
+			Cluster:    &v1.SettingsSpec{Limits: &v1.SettingsLimits{DeniedModels: []string{"b", "a"}}},
+			Namespace:  &v1.SettingsSpec{Limits: &v1.SettingsLimits{DeniedModels: []string{"c"}}},
+			ClassModel: &v1.ModelConfig{Provider: "anthropic", Name: "main-model"},
+		})
+		require.NotNil(t, got.ModelLimits)
+		assert.Equal(t, []string{"a", "b", "c"}, got.ModelLimits.DeniedModels)
+		assert.False(t, got.ModelLimits.Catalog)
+		assert.Equal(t, got.ModelLimits, got.ToStatus().ModelLimits)
+	})
+	t.Run("a catalog: its models on the session's provider", func(t *testing.T) {
+		catalog := []v1.ModelCatalogEntry{entry("main-model", "anthropic"), entry("small-model", "anthropic"), entry("router-model", "openrouter")}
+		got, _ := Resolve(Inputs{
+			Cluster:    &v1.SettingsSpec{ModelCatalog: &catalog},
+			ClassModel: &v1.ModelConfig{Name: "main-model"},
+		})
+		require.NotNil(t, got.ModelLimits)
+		assert.True(t, got.ModelLimits.Catalog)
+		assert.Equal(t, []string{"main-model", "small-model"}, got.ModelLimits.CatalogModels)
+	})
 }

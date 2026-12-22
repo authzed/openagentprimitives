@@ -9,6 +9,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/browser"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/browser/judge"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/settings"
 )
 
 // Table is a session's reviewable browser tools, by name, each with the model
@@ -16,24 +17,44 @@ import (
 // mid-session (a recreated browser pod), so it is updated in place and read on
 // every call.
 type Table struct {
-	provider     llm.Provider
-	providerName string
-	// defaultModel is the operator's default review model
-	// (EffectiveAuthz.BrowserActionReviewModel); "" for none.
-	defaultModel string
+	provider llm.Provider
+	// settings are the session's resolved settings: its model and provider,
+	// the operator's default review model for that provider, and the model
+	// limits a review model must pass. nil means none were resolved.
+	settings *spiceboxv1alpha1.EffectiveSettings
+	// routing is the session's OpenRouter provider policy, narrowed to what
+	// binds every request (see reviewRouting); nil for none.
+	routing *llm.OpenRouterRouting
 
 	mu      sync.RWMutex
 	targets map[string]Target
 }
 
 // NewTable returns a Table whose judges ask provider, the session's own model
-// provider (providerName is its registry name, for its fast model).
-// defaultModel is the operator's default review model from the session's
-// effective settings, used when a toolbox names none. A nil provider means no
-// model is available: every action the deterministic judge does not clear is
-// put to a person.
-func NewTable(provider llm.Provider, providerName, defaultModel string) *Table {
-	return &Table{provider: provider, providerName: providerName, defaultModel: defaultModel, targets: map[string]Target{}}
+// provider, with the session's resolved settings eff choosing the review
+// model (settings.BrowserActionReviewModel) and its OpenRouter routing
+// policy routing applied to every review call. A nil provider means no model
+// is available: every action the deterministic judge does not clear is put
+// to a person.
+func NewTable(provider llm.Provider, eff *spiceboxv1alpha1.EffectiveSettings, routing *llm.OpenRouterRouting) *Table {
+	return &Table{provider: provider, settings: eff, routing: reviewRouting(routing), targets: map[string]Target{}}
+}
+
+// reviewRouting keeps the provider preferences of the session's OpenRouter
+// routing (sort, order, only, ignore, fallbacks, required parameters, data
+// collection, price caps): they say where any request of this session may be
+// sent, and a review call carries the page URL, element text and the values
+// being typed. It drops the fallback model list and the auto-router hints,
+// which choose models for the main turn, not where a request goes.
+func reviewRouting(r *llm.OpenRouterRouting) *llm.OpenRouterRouting {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.Models = nil
+	out.AllowedModels = nil
+	out.CostQualityTradeoff = nil
+	return &out
 }
 
 // Add registers a toolbox's tools. Every reviewable one is made to require
@@ -63,30 +84,38 @@ func (t *Table) Lookup(name string) (Target, bool) {
 // Hook returns the review hook over this table.
 func (t *Table) Hook() *Hook { return &Hook{Lookup: t.Lookup} }
 
-// judgeFor resolves the reviewing model: the toolbox's own setting, else the
-// operator's default, else the provider's fast model (models.Resolve, the same
-// resolution the BrowserToolbox controller reports on). No provider or no model
-// means no judge (a nil interface, so the hook asks a person).
+// judgeFor resolves the reviewing model with settings.BrowserActionReviewModel,
+// the same resolution the BrowserToolbox controller reports on. No provider or
+// no model means no judge (a nil interface, so the hook asks a person).
 func (t *Table) judgeFor(review *spiceboxv1alpha1.BrowserActionReview) Judge {
 	if t.provider == nil {
 		return nil
 	}
+	model, _, ok := t.resolve(review)
+	if !ok {
+		return nil
+	}
+	return judge.LLM{Provider: t.provider, Model: model, Routing: t.routing}
+}
+
+func (t *Table) resolve(review *spiceboxv1alpha1.BrowserActionReview) (string, models.Source, bool) {
 	own := ""
 	if review != nil {
 		own = review.Model
 	}
-	model, ok := models.Resolve(own, t.defaultModel, t.providerName, models.TierFast)
-	if !ok {
-		return nil
-	}
-	return judge.LLM{Provider: t.provider, Model: model}
+	return settings.BrowserActionReviewModel(own, t.settings)
 }
 
 // ModelFor reports the model a toolbox's actions are reviewed with, "" for
-// none. For logs and tests.
-func (t *Table) ModelFor(review *spiceboxv1alpha1.BrowserActionReview) string {
-	if j, ok := t.judgeFor(review).(judge.LLM); ok {
-		return j.Model
+// none, and where it came from (models.SourceSession when no review model is
+// set or permitted and the session's own model reviews). For logs and tests.
+func (t *Table) ModelFor(review *spiceboxv1alpha1.BrowserActionReview) (string, models.Source) {
+	if t.provider == nil {
+		return "", ""
 	}
-	return ""
+	model, src, ok := t.resolve(review)
+	if !ok {
+		return "", ""
+	}
+	return model, src
 }

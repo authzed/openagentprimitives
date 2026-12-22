@@ -401,16 +401,19 @@ type DefaultAuthz struct {
 	// +optional
 	Metaagent *MetaagentConfig `json:"metaagent,omitempty"`
 
-	// BrowserActionReviewModel is the model id that reviews browser actions
-	// when a BrowserToolbox names none (spec.actionReview.model), asked of the
-	// session's own model provider. A toolbox's own setting overrides it, and
-	// with neither the provider's fast model is used. Set it where the
-	// provider has no fast model (OpenRouter): with no review model at all,
-	// every browser action the deterministic review does not clear is put to
-	// a person. The namespace tier overrides the cluster tier.
+	// BrowserActionReviewModel maps a model provider (anthropic, openai,
+	// openrouter) to the model id that reviews browser actions for sessions
+	// on that provider, when a BrowserToolbox names none
+	// (spec.actionReview.model). A session on a provider with no entry gets
+	// none: one provider's model id is never sent to another. A toolbox's own
+	// setting overrides it; with neither, the provider's fast model is used,
+	// and when no candidate is set, or deniedModels or the model catalog
+	// forbids each one, the session's own model reviews. Set an entry where
+	// the provider has no fast model (OpenRouter), or to pick a cheaper
+	// reviewer than the session's model. The namespace tier's entry for a
+	// provider overrides the cluster tier's.
 	// +optional
-	// +kubebuilder:validation:MinLength=1
-	BrowserActionReviewModel string `json:"browserActionReviewModel,omitempty"`
+	BrowserActionReviewModel map[string]string `json:"browserActionReviewModel,omitempty"`
 }
 
 // SettingsStatus is the shared status for both settings CRDs.

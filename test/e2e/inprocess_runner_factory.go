@@ -1266,7 +1266,12 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 	browserLoopFn := func() *runner.Loop { return loop }
 	// The browser action review, as production wires it (internal/cmd/runner):
 	// one table of reviewed tools, added to by the boot pass and the refresher.
-	browserReview := actionreview.NewTable(f.BrowserReviewProvider, "anthropic", "")
+	// The harness pins the review to the anthropic provider's fast model, as
+	// it always has: its scripted review provider answers whatever model is
+	// named, and hand-built sessions here carry no resolved settings. Like the
+	// main loop here, it sends no OpenRouter routing.
+	browserReview := actionreview.NewTable(f.BrowserReviewProvider,
+		&spiceboxv1alpha1.EffectiveSettings{Model: spiceboxv1alpha1.ModelConfig{Provider: "anthropic"}}, nil)
 	var browserReviewHook *actionreview.Hook
 	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
 		browserReviewHook = browserReview.Hook()

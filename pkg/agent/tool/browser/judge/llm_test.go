@@ -72,6 +72,19 @@ func TestLLMJudge_AsksTheModelOneConstrainedQuestion(t *testing.T) {
 	assert.Contains(t, reqs[0].Messages[0].Content[0].Text, `"target_text": "buy now"`)
 }
 
+// TestLLMJudge_SendsTheSessionRoutingPolicy: a review call carries the page
+// URL, element text and typed values, so the session's OpenRouter provider
+// policy (dataCollection: deny, only, ignore, ...) must bind it too.
+func TestLLMJudge_SendsTheSessionRoutingPolicy(t *testing.T) {
+	p := fake.New([]fake.Step{reply(`{"decision":"ask"}`)})
+	routing := &llm.OpenRouterRouting{DataCollection: "deny", Only: []string{"provider-a"}}
+	_, _, err := judge.LLM{Provider: p, Model: "small-model", Routing: routing}.Judge(context.Background(), buyNow, judge.PageContext{})
+	require.NoError(t, err)
+	reqs := p.Requests()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, routing, reqs[0].ProviderRouting)
+}
+
 func TestLLMJudge_UnavailableIsAnError(t *testing.T) {
 	_, _, err := judge.LLM{Provider: fake.New([]fake.Step{{Err: errors.New("503")}}), Model: "m"}.Judge(context.Background(), buyNow, judge.PageContext{})
 	assert.Error(t, err)

@@ -14,7 +14,11 @@
 // releases or provider price changes.
 package models
 
-import "github.com/authzed/openagentprimitives/pkg/agent/llm"
+import (
+	"slices"
+
+	"github.com/authzed/openagentprimitives/pkg/agent/llm"
+)
 
 // ModelInfo carries the per-model facts this registry knows: list pricing, the
 // set of provider-neutral capabilities the model supports, and the MIME types
@@ -229,26 +233,78 @@ type Tier string
 // question asked often, such as whether a browser action needs approval.
 const TierFast Tier = "fast"
 
-// Resolve picks the model a task runs on: its own setting, else an operator's
-// default, else provider's model for tier (DefaultModel). ok is false when
-// none of the three names one.
-func Resolve(own, operatorDefault, provider string, tier Tier) (string, bool) {
-	if own != "" {
-		return own, true
+// Limits are the model limits an operator set (deniedModels, and the model
+// catalog when one is in effect), as they apply to one provider. A model a
+// task picks after the session's own model was resolved must pass them too.
+type Limits struct {
+	// Denied names models no task may use.
+	Denied []string
+	// Catalog is true when a model catalog is in effect for the provider:
+	// then only the models in Allowed may be used. False means no catalog
+	// constrains the choice.
+	Catalog bool
+	// Allowed names the catalog's models on the provider.
+	Allowed []string
+}
+
+// Permits reports whether id may be used under l.
+func (l Limits) Permits(id string) bool {
+	if id == "" || slices.Contains(l.Denied, id) {
+		return false
 	}
-	if operatorDefault != "" {
-		return operatorDefault, true
+	return !l.Catalog || slices.Contains(l.Allowed, id)
+}
+
+// Source names where Resolve found a task's model.
+type Source string
+
+const (
+	// SourceOwn is the task's own setting.
+	SourceOwn Source = "own"
+	// SourceDefault is the operator's default for the provider.
+	SourceDefault Source = "default"
+	// SourceTier is the provider's built-in model for the tier.
+	SourceTier Source = "tier"
+	// SourceSession is the session's own model, used when none of the others
+	// is set or permitted.
+	SourceSession Source = "session"
+)
+
+// Resolve picks the model a task runs on: the first of its own setting, the
+// operator's default for provider, and provider's model for tier
+// (DefaultModel) that is set and that l permits, else sessionModel, the
+// session's own model (which passed the same limits when it was resolved).
+// ok is false only when none of them names a model.
+func Resolve(own, operatorDefault, provider, sessionModel string, tier Tier, l Limits) (string, Source, bool) {
+	if l.Permits(own) {
+		return own, SourceOwn, true
 	}
-	return DefaultModel(provider, tier)
+	if l.Permits(operatorDefault) {
+		return operatorDefault, SourceDefault, true
+	}
+	if m, ok := DefaultModel(provider, tier); ok && l.Permits(m) {
+		return m, SourceTier, true
+	}
+	if sessionModel != "" {
+		return sessionModel, SourceSession, true
+	}
+	return "", "", false
+}
+
+// ProviderOrDefault returns provider, or "anthropic" for the empty provider a
+// model configuration that names none resolves to.
+func ProviderOrDefault(provider string) string {
+	if provider == "" {
+		return "anthropic"
+	}
+	return provider
 }
 
 // DefaultModel returns provider's model for tier. ok is false for a provider
 // with no built-in table or no model of that tier; the caller decides what
 // that means, and a gate fails closed.
 func DefaultModel(provider string, tier Tier) (string, bool) {
-	if provider == "" {
-		provider = "anthropic"
-	}
+	provider = ProviderOrDefault(provider)
 	for _, t := range byProvider {
 		if t.provider == provider {
 			m, ok := t.tiers[tier]

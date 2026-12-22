@@ -2770,8 +2770,9 @@ spec:
                       browserActionReviewModel:
                         description: |-
                           BrowserActionReviewModel is the resolved operator default for the model
-                          that reviews browser actions (DefaultAuthz.BrowserActionReviewModel,
-                          namespace over cluster). "" when no tier sets one.
+                          that reviews browser actions: the DefaultAuthz.BrowserActionReviewModel
+                          entry for this model's provider, namespace over cluster. "" when no tier
+                          sets one for the provider.
                         type: string
                       informationLeakageApprovalTTL:
                         description: |-
@@ -3229,6 +3230,34 @@ spec:
                       cost estimator prefers these over the built-in table so its figure matches
                       the admin dashboard (which is catalog-authoritative).
                     type: number
+                  modelLimits:
+                    description: |-
+                      ModelLimits are the model limits (deniedModels and the model catalog)
+                      as they apply to Model's provider, for a model chosen after the
+                      session's own, such as the one that reviews browser actions. nil on a
+                      snapshot resolved before this field existed.
+                    properties:
+                      catalog:
+                        description: |-
+                          Catalog is true when a model catalog is in effect for this session:
+                          then only CatalogModels may be used.
+                        type: boolean
+                      catalogModels:
+                        description: |-
+                          CatalogModels names the effective catalog's models on the session's
+                          model provider, sorted.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      deniedModels:
+                        description: DeniedModels is every tier's limits.deniedModels,
+                          sorted.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
                   modelOutputPerMTok:
                     description: ModelOutputPerMTok is the output half of the same
                       catalog price.
@@ -6017,8 +6046,9 @@ spec:
                       browserActionReviewModel:
                         description: |-
                           BrowserActionReviewModel is the resolved operator default for the model
-                          that reviews browser actions (DefaultAuthz.BrowserActionReviewModel,
-                          namespace over cluster). "" when no tier sets one.
+                          that reviews browser actions: the DefaultAuthz.BrowserActionReviewModel
+                          entry for this model's provider, namespace over cluster. "" when no tier
+                          sets one for the provider.
                         type: string
                       informationLeakageApprovalTTL:
                         description: |-
@@ -6476,6 +6506,34 @@ spec:
                       cost estimator prefers these over the built-in table so its figure matches
                       the admin dashboard (which is catalog-authoritative).
                     type: number
+                  modelLimits:
+                    description: |-
+                      ModelLimits are the model limits (deniedModels and the model catalog)
+                      as they apply to Model's provider, for a model chosen after the
+                      session's own, such as the one that reviews browser actions. nil on a
+                      snapshot resolved before this field existed.
+                    properties:
+                      catalog:
+                        description: |-
+                          Catalog is true when a model catalog is in effect for this session:
+                          then only CatalogModels may be used.
+                        type: boolean
+                      catalogModels:
+                        description: |-
+                          CatalogModels names the effective catalog's models on the session's
+                          model provider, sorted.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      deniedModels:
+                        description: DeniedModels is every tier's limits.deniedModels,
+                          sorted.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
                   modelOutputPerMTok:
                     description: ModelOutputPerMTok is the output half of the same
                       catalog price.
@@ -8507,11 +8565,11 @@ spec:
                             model:
                               description: |-
                                 Model is the model id that reviews actions, from the session's own model
-                                provider. Unset means the operator's default
+                                provider. Unset means the operator's default for that provider
                                 (settings defaults.authz.browserActionReviewModel), else that provider's
-                                fast model. When none of the three resolves, every action the
-                                deterministic review does not clear is put to a person, and the
-                                toolbox's ReviewModelResolved condition says so.
+                                fast model. Each candidate must pass the settings' deniedModels and
+                                model catalog; when none is set or permitted, the session's own model
+                                reviews, and the toolbox's ReviewModelResolved condition says so.
                               minLength: 1
                               type: string
                           type: object
@@ -10566,16 +10624,21 @@ spec:
                         description: ApprovalTimeout defaults AuthzBlock.ApprovalTimeout.
                         type: string
                       browserActionReviewModel:
+                        additionalProperties:
+                          type: string
                         description: |-
-                          BrowserActionReviewModel is the model id that reviews browser actions
-                          when a BrowserToolbox names none (spec.actionReview.model), asked of the
-                          session's own model provider. A toolbox's own setting overrides it, and
-                          with neither the provider's fast model is used. Set it where the
-                          provider has no fast model (OpenRouter): with no review model at all,
-                          every browser action the deterministic review does not clear is put to
-                          a person. The namespace tier overrides the cluster tier.
-                        minLength: 1
-                        type: string
+                          BrowserActionReviewModel maps a model provider (anthropic, openai,
+                          openrouter) to the model id that reviews browser actions for sessions
+                          on that provider, when a BrowserToolbox names none
+                          (spec.actionReview.model). A session on a provider with no entry gets
+                          none: one provider's model id is never sent to another. A toolbox's own
+                          setting overrides it; with neither, the provider's fast model is used,
+                          and when no candidate is set, or deniedModels or the model catalog
+                          forbids each one, the session's own model reviews. Set an entry where
+                          the provider has no fast model (OpenRouter), or to pick a cheaper
+                          reviewer than the session's model. The namespace tier's entry for a
+                          provider overrides the cluster tier's.
+                        type: object
                       informationLeakageApprovalTTL:
                         description: InformationLeakageApprovalTTL defaults InformationLeakagePolicy.ApprovalTTL.
                         type: string
@@ -12706,11 +12769,11 @@ spec:
                   model:
                     description: |-
                       Model is the model id that reviews actions, from the session's own model
-                      provider. Unset means the operator's default
+                      provider. Unset means the operator's default for that provider
                       (settings defaults.authz.browserActionReviewModel), else that provider's
-                      fast model. When none of the three resolves, every action the
-                      deterministic review does not clear is put to a person, and the
-                      toolbox's ReviewModelResolved condition says so.
+                      fast model. Each candidate must pass the settings' deniedModels and
+                      model catalog; when none is set or permitted, the session's own model
+                      reviews, and the toolbox's ReviewModelResolved condition says so.
                     minLength: 1
                     type: string
                 type: object
@@ -13562,16 +13625,21 @@ spec:
                         description: ApprovalTimeout defaults AuthzBlock.ApprovalTimeout.
                         type: string
                       browserActionReviewModel:
+                        additionalProperties:
+                          type: string
                         description: |-
-                          BrowserActionReviewModel is the model id that reviews browser actions
-                          when a BrowserToolbox names none (spec.actionReview.model), asked of the
-                          session's own model provider. A toolbox's own setting overrides it, and
-                          with neither the provider's fast model is used. Set it where the
-                          provider has no fast model (OpenRouter): with no review model at all,
-                          every browser action the deterministic review does not clear is put to
-                          a person. The namespace tier overrides the cluster tier.
-                        minLength: 1
-                        type: string
+                          BrowserActionReviewModel maps a model provider (anthropic, openai,
+                          openrouter) to the model id that reviews browser actions for sessions
+                          on that provider, when a BrowserToolbox names none
+                          (spec.actionReview.model). A session on a provider with no entry gets
+                          none: one provider's model id is never sent to another. A toolbox's own
+                          setting overrides it; with neither, the provider's fast model is used,
+                          and when no candidate is set, or deniedModels or the model catalog
+                          forbids each one, the session's own model reviews. Set an entry where
+                          the provider has no fast model (OpenRouter), or to pick a cheaper
+                          reviewer than the session's model. The namespace tier's entry for a
+                          provider overrides the cluster tier's.
+                        type: object
                       informationLeakageApprovalTTL:
                         description: InformationLeakageApprovalTTL defaults InformationLeakagePolicy.ApprovalTTL.
                         type: string

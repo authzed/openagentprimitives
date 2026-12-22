@@ -8,6 +8,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/llm/models"
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/tools/skills/canonical"
 )
@@ -47,6 +48,8 @@ func Resolve(in Inputs) (EffectiveSettings, []Violation) {
 	authz, authzVs := resolveAuthz(in, out.Provenance)
 	out.Authz = authz
 	vs = append(vs, authzVs...)
+	out.Authz.BrowserActionReviewModel = resolveBrowserActionReviewModel(in, out.Model.Provider, out.Provenance)
+	out.ModelLimits = resolveModelLimits(in, out.Model.Provider)
 
 	// ContentInspectors: union across tiers (ceiling — lower tiers add, never
 	// weaken). No dedup: duplicate instances are strictly stricter (AND).
@@ -359,6 +362,51 @@ func budgetAgents(b *v1.BudgetConfig) int64 {
 		return 0
 	}
 	return int64(b.MaxDelegatedAgents)
+}
+
+// resolveBrowserActionReviewModel is the operator default for the model that
+// reviews browser actions on provider: the namespace tier's entry for that
+// provider, else the cluster tier's. Only the session's own provider is
+// looked up, so a model id meant for one provider is never sent to another.
+// Whether deniedModels and the catalog permit it is decided where the model
+// is chosen (models.Resolve over ModelLimits), with the toolbox's own model.
+func resolveBrowserActionReviewModel(in Inputs, provider string, prov map[string]string) string {
+	provider = models.ProviderOrDefault(provider)
+	for _, t := range []struct {
+		spec *v1.SettingsSpec
+		tier string
+	}{{in.Namespace, "namespace"}, {in.Cluster, "cluster"}} {
+		if d := defAuthz(t.spec); d != nil && d.BrowserActionReviewModel[provider] != "" {
+			prov["authz.browserActionReviewModel"] = t.tier
+			return d.BrowserActionReviewModel[provider]
+		}
+	}
+	return ""
+}
+
+// resolveModelLimits is deniedModels and the effective catalog as they apply
+// to a model picked later for provider. The catalog constrains it only when
+// it constrained the session's own model: a class that brings its own model
+// key is not held to the catalog there either.
+func resolveModelLimits(in Inputs, provider string) *v1.EffectiveModelLimits {
+	out := &v1.EffectiveModelLimits{}
+	for n := range deniedModelSet(in) {
+		out.DeniedModels = append(out.DeniedModels, n)
+	}
+	sort.Strings(out.DeniedModels)
+	catalog := effectiveCatalog(in)
+	if catalog == nil || classAPIKey(in) != nil {
+		return out
+	}
+	out.Catalog = true
+	provider = models.ProviderOrDefault(provider)
+	for _, e := range catalog {
+		if models.ProviderOrDefault(e.Provider) == provider {
+			out.CatalogModels = append(out.CatalogModels, e.Name)
+		}
+	}
+	sort.Strings(out.CatalogModels)
+	return out
 }
 
 // clusterCatalog returns the cluster-tier registry (entries carry tokens), or nil.
@@ -930,16 +978,6 @@ func resolveAuthz(in Inputs, prov map[string]string) (EffectiveAuthz, []Violatio
 
 	out.PlanGate = resolvePlanGate(in)
 	out.Metaagent = resolveMetaagent(in)
-
-	// BrowserActionReviewModel: an operator default only (a BrowserToolbox
-	// carries its own override), namespace over cluster.
-	if d := defAuthz(in.Namespace); d != nil && d.BrowserActionReviewModel != "" {
-		out.BrowserActionReviewModel = d.BrowserActionReviewModel
-		prov["authz.browserActionReviewModel"] = "namespace"
-	} else if d := defAuthz(in.Cluster); d != nil && d.BrowserActionReviewModel != "" {
-		out.BrowserActionReviewModel = d.BrowserActionReviewModel
-		prov["authz.browserActionReviewModel"] = "cluster"
-	}
 
 	windows := []struct {
 		name string

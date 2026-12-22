@@ -1552,8 +1552,8 @@ func run(cfg *config) error {
 	// its actions (pkg/agent/tool/browser/actionreview), through the session's
 	// own provider. Tools from a pod recreated mid-session are added the same
 	// way, so none can act unreviewed.
-	browserReview := actionreview.NewTable(provider, sess.Status.EffectiveSettings.Model.Provider,
-		sess.Status.EffectiveSettings.Authz.BrowserActionReviewModel)
+	browserReview := actionreview.NewTable(provider, sess.Status.EffectiveSettings,
+		routingToLLM(sess.Status.EffectiveSettings.ModelRouting))
 	var browserReviewHook *actionreview.Hook
 	if len(sess.Status.ResolvedBrowserToolboxes) > 0 {
 		browserReviewHook = browserReview.Hook()
@@ -1594,9 +1594,12 @@ func run(cfg *config) error {
 			return nil, serr
 		}
 		browserReview.Add(rt.Spec.ActionReview, built)
-		if m := browserReview.ModelFor(rt.Spec.ActionReview); m != "" {
+		if m, src := browserReview.ModelFor(rt.Spec.ActionReview); m != "" {
+			// src says whether the model is the toolbox's own, the operator's
+			// default for this provider, the provider's fast model, or the
+			// session's own model because none of those is set or permitted.
 			slog.Info("browser actions are reviewed before they run",
-				"session", ns+"/"+sess.Name, "browser", rt.Name, "reviewModel", m)
+				"session", ns+"/"+sess.Name, "browser", rt.Name, "reviewModel", m, "reviewModelSource", string(src))
 		} else {
 			// Not silent: with no review model, every browser action the
 			// deterministic review does not clear is put to a person. The

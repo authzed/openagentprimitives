@@ -29,6 +29,7 @@ import (
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
+	"github.com/authzed/openagentprimitives/pkg/platform/settings"
 )
 
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=browsertoolboxes,verbs=get;list;watch
@@ -134,18 +135,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// just asks a person about every action the deterministic review does not
 	// clear, and that is what the condition is there to make visible.
 	reviewModelCheck := func(ctx context.Context) apreconcile.Outcome {
-		missing, err := r.classesWithoutReviewModel(ctx, &cr)
+		missing, sessionModel, err := r.classesByReviewModel(ctx, &cr)
 		if err != nil {
 			return apreconcile.FailWith(err)
 		}
+		fallback := ""
+		if len(sessionModel) > 0 {
+			fallback = fmt.Sprintf("AgentClass %s reviews this toolbox's browser actions with its own session model, because no review model for its provider is set (spec.actionReview.model, or the settings default authz.browserActionReviewModel) or the settings' deniedModels or model catalog permit none",
+				strings.Join(sessionModel, ", "))
+		}
 		if len(missing) == 0 {
-			conditions.SetTrue(&cr, &cr.Status.Conditions,
-				spiceboxv1alpha1.BrowserToolboxConditionReviewModelResolved,
-				spiceboxv1alpha1.ReasonBrowserToolboxReviewModelResolved)
+			if fallback == "" {
+				conditions.SetTrue(&cr, &cr.Status.Conditions,
+					spiceboxv1alpha1.BrowserToolboxConditionReviewModelResolved,
+					spiceboxv1alpha1.ReasonBrowserToolboxReviewModelResolved)
+				return apreconcile.Continue()
+			}
+			conditions.Set(&cr, &cr.Status.Conditions, metav1.Condition{
+				Type:    spiceboxv1alpha1.BrowserToolboxConditionReviewModelResolved,
+				Status:  metav1.ConditionTrue,
+				Reason:  spiceboxv1alpha1.ReasonBrowserToolboxSessionModelReviews,
+				Message: fallback,
+			})
 			return apreconcile.Continue()
 		}
 		msg := fmt.Sprintf("no model reviews this toolbox's browser actions for AgentClass %s, so every action the deterministic review does not clear asks a person; set spec.actionReview.model, or the settings default authz.browserActionReviewModel",
 			strings.Join(missing, ", "))
+		if fallback != "" {
+			msg += "; " + fallback
+		}
 		log.FromContext(ctx).Info("browser toolbox has no review model for some classes",
 			"browsertoolbox", cr.Namespace+"/"+cr.Name, "classes", missing)
 		conditions.SetFalse(&cr, &cr.Status.Conditions,
@@ -161,23 +179,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{}, nil
 }
 
-// classesWithoutReviewModel names, sorted, the AgentClasses in cr's namespace
-// that reference cr and resolve no model to review its browser actions, using
-// the same resolution the runner's review table does (models.Resolve over the
-// toolbox's own model, the class's resolved settings default, and its model
-// provider's fast model). A class whose effective settings are not resolved
-// yet is skipped: there is no provider to judge it by, and the AgentClass
-// watch re-runs this once they are.
-func (r *Reconciler) classesWithoutReviewModel(ctx context.Context, cr *spiceboxv1alpha1.BrowserToolbox) ([]string, error) {
+// classesByReviewModel names, sorted, the AgentClasses in cr's namespace that
+// reference cr and resolve no model to review its browser actions (missing),
+// and those that review with their own session model because no review model
+// is set or permitted (sessionModel). It uses the same resolution the
+// runner's review table does (settings.BrowserActionReviewModel). A class
+// whose effective settings are not resolved yet is skipped: there is no
+// provider to judge it by, and the AgentClass watch re-runs this once they
+// are.
+func (r *Reconciler) classesByReviewModel(ctx context.Context, cr *spiceboxv1alpha1.BrowserToolbox) (missing, sessionModel []string, err error) {
 	var classes spiceboxv1alpha1.AgentClassList
 	if err := r.Client.List(ctx, &classes, client.InNamespace(cr.Namespace)); err != nil {
-		return nil, fmt.Errorf("list AgentClasses: %w", err)
+		return nil, nil, fmt.Errorf("list AgentClasses: %w", err)
 	}
 	own := ""
 	if cr.Spec.ActionReview != nil {
 		own = cr.Spec.ActionReview.Model
 	}
-	var missing []string
 	for i := range classes.Items {
 		ac := &classes.Items[i]
 		if !referencesToolbox(ac, cr.Name) {
@@ -187,12 +205,16 @@ func (r *Reconciler) classesWithoutReviewModel(ctx context.Context, cr *spicebox
 		if eff == nil || eff.Model.Provider == "" {
 			continue
 		}
-		if _, ok := models.Resolve(own, eff.Authz.BrowserActionReviewModel, eff.Model.Provider, models.TierFast); !ok {
+		switch _, src, ok := settings.BrowserActionReviewModel(own, eff); {
+		case !ok:
 			missing = append(missing, ac.Name)
+		case src == models.SourceSession:
+			sessionModel = append(sessionModel, ac.Name)
 		}
 	}
 	sort.Strings(missing)
-	return missing, nil
+	sort.Strings(sessionModel)
+	return missing, sessionModel, nil
 }
 
 func referencesToolbox(ac *spiceboxv1alpha1.AgentClass, toolbox string) bool {

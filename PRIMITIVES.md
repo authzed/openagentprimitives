@@ -182,18 +182,21 @@ MCP servers, validated against a toolspec.
   hook ordered after every authorization gate
   (`pkg/agent/tool/browser/actionreview`). A deterministic judge
   (`pkg/agent/tool/browser/judge`) clears what plainly changes nothing —
-  following a link, typing into a field of a form with its own submit button,
-  switching a tab; everything else goes to a model through the provider registry
-  (the session's own provider; `BrowserToolbox.spec.actionReview.model`, else
-  that provider's fast model), asked one question with the action passed as
-  escaped, capped data, and accepted only as a single JSON object deciding
-  `proceed` or `ask`. `ask`, an unreachable or unconfigured model, and any
-  answer out of form put the call to a person as a `browser_action` approval:
-  the session approve-set decides, through the decision pipe's standing check,
-  and an approval lets that one call run and leaves no grant. The hook records
-  what it judged against the call's id, and the browser tool re-reads the target
-  inside the same session lock as the action and refuses if the page changed in
-  between. Trust model, by design:
+  following a link it can prove is a plain href navigation, typing into a field
+  of a form with its own submit button, switching a tab; everything else goes to
+  a model through the provider registry (the session's own provider, under the
+  session's OpenRouter routing policy; the first of
+  `BrowserToolbox.spec.actionReview.model`, the settings default
+  `browserActionReviewModel` for that provider, and that provider's fast model
+  that `deniedModels` and the model catalog permit, else the session's own
+  model), asked one question with the action passed as escaped, capped data, and
+  accepted only as a single JSON object deciding `proceed` or `ask`. `ask`, an
+  unreachable or unconfigured model, and any answer out of form put the call to
+  a person as a `browser_action` approval: the session approve-set decides,
+  through the decision pipe's standing check, and an approval lets that one call
+  run and leaves no grant. The hook records what it judged against the call's
+  id, and the browser tool re-reads the target inside the same session lock as
+  the action and refuses if the page changed in between. Trust model, by design:
   - a compromised runner can read the bound identities' website logins: its Role
     grants `get` on exactly those credential Secrets, by name, and nothing
     wider;

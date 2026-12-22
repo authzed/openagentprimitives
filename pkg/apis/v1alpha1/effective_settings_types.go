@@ -28,6 +28,12 @@ type EffectiveSettings struct {
 	// Only set when Model.Provider == "openrouter".
 	// +optional
 	ModelRouting *OpenRouterRouting `json:"modelRouting,omitempty"`
+	// ModelLimits are the model limits (deniedModels and the model catalog)
+	// as they apply to Model's provider, for a model chosen after the
+	// session's own, such as the one that reviews browser actions. nil on a
+	// snapshot resolved before this field existed.
+	// +optional
+	ModelLimits *EffectiveModelLimits `json:"modelLimits,omitempty"`
 	// Budget is the resolved per-session budget, clamped to every tier ceiling.
 	// +optional
 	Budget BudgetConfig `json:"budget,omitempty"`
@@ -92,6 +98,24 @@ type EffectiveSettings struct {
 	RequireStandingFor []string `json:"requireStandingFor,omitempty"`
 }
 
+// EffectiveModelLimits are the model limits that apply to a model chosen for
+// a task after the session's own model was resolved.
+type EffectiveModelLimits struct {
+	// DeniedModels is every tier's limits.deniedModels, sorted.
+	// +optional
+	// +listType=atomic
+	DeniedModels []string `json:"deniedModels,omitempty"`
+	// Catalog is true when a model catalog is in effect for this session:
+	// then only CatalogModels may be used.
+	// +optional
+	Catalog bool `json:"catalog,omitempty"`
+	// CatalogModels names the effective catalog's models on the session's
+	// model provider, sorted.
+	// +optional
+	// +listType=atomic
+	CatalogModels []string `json:"catalogModels,omitempty"`
+}
+
 // EffectiveAuthz is the resolved authz timeout set.
 type EffectiveAuthz struct {
 	// ApprovalTimeout is how long a decision may wait for a human before the
@@ -126,8 +150,9 @@ type EffectiveAuthz struct {
 	Metaagent *MetaagentConfig `json:"metaagent,omitempty"`
 
 	// BrowserActionReviewModel is the resolved operator default for the model
-	// that reviews browser actions (DefaultAuthz.BrowserActionReviewModel,
-	// namespace over cluster). "" when no tier sets one.
+	// that reviews browser actions: the DefaultAuthz.BrowserActionReviewModel
+	// entry for this model's provider, namespace over cluster. "" when no tier
+	// sets one for the provider.
 	// +optional
 	BrowserActionReviewModel string `json:"browserActionReviewModel,omitempty"`
 }
