@@ -524,7 +524,7 @@ var runnerWritableStatusFields = map[string]string{
 		"runner could already evade by freezing runDuration",
 	"progress": "the per-turn/per-tool caption the runner publishes for the status surface",
 	"result":   "the agent's own summary + artifact refs, written by WriteSucceeded",
-	"pinnedMessage": "the runner's projection of the triggered session's opening-message status (badge/body/link), " +
+	"pinnedMessage": "the runner's projection of the triggered session's opening-message status (badge/body/link/reason), " +
 		"written by setPinnedMessage each turn; channelsd reads it only to re-render the session's OWN output-channel " +
 		"opening message. The body is model text already bounded to that same thread the runner writes freely via " +
 		"respond_to_user (and gated identically), and badge/link are cosmetic — no credential or cross-session reach, " +

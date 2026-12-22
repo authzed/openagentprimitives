@@ -1,0 +1,61 @@
+{
+  "name": "trigger-declined-pins-could-not-finish",
+  "description": "A pull request opened by an automation account spawns a review session from a signed webhook, and the agent deliberately declines it: it tries to finish without answering the pull request, is refused by trigger-status-concluded, and finishes with a bypass_reason instead.\n\nWhat this pins is the session's pinned opening message once the round ends. Before the fix it read \"in progress\" forever, because only a real conclusion moved the runner's projection — and once channelsd's idle gate saw that projection, an Idle triggered session would have read \"done\" instead, with the pull request unanswered. The decline must read \"couldn't finish\", from both the runner's projection and channelsd's derivation over the whole session, with the agent's reason carried in its own field.\n\nThe reason deliberately carries a Slack channel ping. It is stored as the agent wrote it (after the leakage gate); rendering it inert is the Slack kind's job and is asserted by that kind's own tests, because this driver does not run channelsd's pinned-message edit loop.\n\nThe tool-result assertions establish the path: the first agent_work_complete is refused with the requirement named, the second is accepted.",
+  "agentDir": "testdata/agent-reviewbot",
+  "agentClass": "demo-reviewbot",
+  "trigger": {
+    "channel": "demo-reviewbot-gh",
+    "payload": "pull_request_opened.json",
+    "event": "pull_request",
+    "channelKey": "pr:demo-org/demo-repo#4",
+    "headSHA": "d00dfeedd00dfeedd00dfeedd00dfeedd00dfeed",
+    "statusName": "demo-reviewbot"
+  },
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "Pull request demo-org/demo-repo#4 was opened"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "Skipped an automated version bump."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "agent_work_complete",
+        "lastToolResultIsError": true,
+        "lastToolResultContains": "trigger-status-concluded"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "Skipped an automated version bump.",
+              "bypass_reason": "Skipped: this pull request was opened by an automation account <!channel>, and automated version bumps are out of scope for review."
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "pinnedMessage": {
+      "badge": "could_not_finish",
+      "reasonContains": [
+        "opened by an automation account",
+        "<!channel>"
+      ]
+    },
+    "toolsCalled": [
+      "agent_work_complete"
+    ]
+  }
+}

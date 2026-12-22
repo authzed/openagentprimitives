@@ -52,6 +52,16 @@ func TestDesired(t *testing.T) {
 	// Succeeded with no outcome -> neutral done.
 	c, _ = pinnededit.Desired(anchored("Succeeded", &v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeInProgress}))
 	assert.Equal(t, v1alpha1.OpeningBadgeDone, c.Badge)
+
+	// A declined round on an Idle session: the decline is a recorded outcome,
+	// so the idle gate does not turn it into "done", and the untrusted reason
+	// travels in its own field for the kind to render inert.
+	c, _ = pinnededit.Desired(anchored("Idle", &v1alpha1.PinnedMessageStatus{
+		Badge: v1alpha1.OpeningBadgeCouldNotFinish, Reason: "automation PR <!channel>",
+	}))
+	assert.Equal(t, v1alpha1.OpeningBadgeCouldNotFinish, c.Badge)
+	assert.Equal(t, "automation PR <!channel>", c.Reason)
+	assert.Empty(t, c.Body, "the reason never rides in Body, which kinds render as trusted markup")
 }
 
 func TestSummaryUpdatesItsOwnMessage(t *testing.T) {
