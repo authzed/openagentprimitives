@@ -1053,13 +1053,43 @@ func TestReapIdle_NeverReclaimsAReservationBeingWired(t *testing.T) {
 	reg.mu.Unlock()
 	assert.True(t, stillThere, "a slot a wiring holds is never reclaimed, whatever its age")
 
-	reg.endWiring(key)
+	reg.endWiring(key, claim)
 	now = now.Add(2 * reservationTTL)
 	reg.reapIdle()
 	reg.mu.Lock()
 	_, stillThere = reg.sessions[key]
 	reg.mu.Unlock()
 	assert.False(t, stillThere, "once nothing is wiring it, an aged reservation is reclaimed")
+}
+
+// TestClaimForWiring_AFailedWiringDoesNotClearAnotherClaim: a wiring that fails
+// releases its slot before its deferred endWiring runs. If another request
+// claims a fresh slot for the same key in between, the late endWiring must
+// leave that claim's marker alone, or a third request would find the slot idle
+// and wire the session a second time.
+func TestClaimForWiring_AFailedWiringDoesNotClearAnotherClaim(t *testing.T) {
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: newFakeK8sClient(t)}, newFakeBuilder().build)
+	key := sessionKey{Namespace: "demo-ns", Name: "race-5555"}
+
+	first, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	require.True(t, first.created)
+	reg.releaseSlot(key) // the first wiring failed
+
+	second, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	require.True(t, second.created, "the second request claims a fresh slot")
+
+	reg.endWiring(key, first) // the first wiring's deferred cleanup runs late
+
+	third, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	assert.True(t, third.busy, "the second claim is still wiring, so a third must back off")
+
+	reg.endWiring(key, second)
+	fourth, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	assert.False(t, fourth.busy, "once the second wiring ends, the slot is idle again")
 }
 
 // TestClaimForWiring_TakingOverAReservationRefreshesItsWindow: a retry gets a

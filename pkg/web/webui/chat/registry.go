@@ -471,6 +471,11 @@ type wireClaim struct {
 	created bool // this call created the slot; it alone must release it on failure
 	live    bool // slot already holds a published entry — nothing to wire
 	busy    bool // another goroutine already owns wiring this slot right now
+	// slot is the slot this claim marked in flight (nil when live or busy).
+	// endWiring clears the marker only while the key still maps to it: a
+	// failed wiring releases its slot before its deferred endWiring runs, and
+	// in between another request may claim a fresh slot for the same key.
+	slot *liveSlot
 }
 
 // claimForWiring is claimSlot's counterpart for a caller about to WIRE a slot
@@ -490,7 +495,7 @@ type wireClaim struct {
 //     retry the wiring rather than being refused.
 //
 // Marks inFlight=true before returning in the "neither" case; the caller MUST
-// call endWiring(key) exactly once, however the wiring ends.
+// call endWiring(key, claim) exactly once, however the wiring ends.
 func (r *Registry) claimForWiring(key sessionKey, subject string) (wireClaim, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -508,7 +513,7 @@ func (r *Registry) claimForWiring(key sessionKey, subject string) (wireClaim, er
 		// A retry takes over an idle reservation that may be nearly
 		// reservationTTL old; give it a fresh window.
 		slot.reservedAt = r.now()
-		return wireClaim{}, nil
+		return wireClaim{slot: slot}, nil
 	}
 	mine := 0
 	for _, slot := range r.sessions {
@@ -522,18 +527,22 @@ func (r *Registry) claimForWiring(key sessionKey, subject string) (wireClaim, er
 	if len(r.sessions) >= limits.total {
 		return wireClaim{}, ErrServerAtCapacity
 	}
-	r.sessions[key] = &liveSlot{subject: subject, reservedAt: r.now(), inFlight: true}
-	return wireClaim{created: true}, nil
+	slot := &liveSlot{subject: subject, reservedAt: r.now(), inFlight: true}
+	r.sessions[key] = slot
+	return wireClaim{created: true, slot: slot}, nil
 }
 
-// endWiring clears key's in-flight marker, whether its wiring succeeded or
-// failed. A no-op if the slot is gone (publish already removed it on a
-// Shutdown race) — see Adopt/rehydrate for why clearing after a FAILURE,
-// specifically, is what makes an abandoned reservation adoptable again.
-func (r *Registry) endWiring(key sessionKey) {
+// endWiring clears the in-flight marker claim set, whether its wiring
+// succeeded or failed. A no-op if key no longer maps to claim's slot: it is
+// gone (publish removed it on a Shutdown race), or a failed wiring released
+// it and another request has since claimed a fresh slot for the key, whose
+// marker is that request's to clear. See Adopt/rehydrate for why clearing
+// after a FAILURE, specifically, is what makes an abandoned reservation
+// adoptable again.
+func (r *Registry) endWiring(key sessionKey, claim wireClaim) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if slot, ok := r.sessions[key]; ok {
+	if slot, ok := r.sessions[key]; ok && slot == claim.slot {
 		slot.inFlight = false
 	}
 }
@@ -616,7 +625,7 @@ func (r *Registry) Adopt(ctx context.Context, ns, name, subject string) error {
 	// Deferred so a panic in build clears the marker too: the reaper never
 	// reclaims a slot while it is set. It runs after publish, which is the
 	// order that matters (see rehydrate).
-	defer r.endWiring(key)
+	defer r.endWiring(key, claim)
 	entry, err := r.build(ctx, r.deps, key, subject, func(tn terminalNotice) {
 		r.teardown(key, tn)
 	})
@@ -850,7 +859,7 @@ func (r *Registry) rehydrate(ctx context.Context, key sessionKey, subject string
 	}
 	// Deferred so a panic while wiring clears the marker too (the reaper never
 	// reclaims a slot while it is set), and so it runs after publish below.
-	defer r.endWiring(key)
+	defer r.endWiring(key, claim)
 
 	entry, err := wireExistingSession(r.deps, key, sess, subject,
 		func(tn terminalNotice) { r.teardown(key, tn) })
