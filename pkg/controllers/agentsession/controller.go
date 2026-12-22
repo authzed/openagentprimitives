@@ -3048,13 +3048,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			var tb spiceboxv1alpha1.BrowserToolbox
 			if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: ref.Ref}, &tb); err != nil {
 				if errors.IsNotFound(err) {
-					// A dangling ref is a terminal session-setup failure. The
-					// AgentClass validation (Task 4) makes this unreachable in steady
-					// state, but fail closed anyway — this Get is the only gate at
-					// session time.
-					return r.markBootFailed(ctx, &sess,
-						spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-						fmt.Sprintf("BrowserToolbox %q missing in namespace %q", ref.Ref, sess.Namespace))
+					// A dangling ref fails a session that has not started yet:
+					// this Get is the only gate at session time. Once a runner
+					// is serving, the missing toolbox is usually a delete or a
+					// `kubectl replace --force` that the toolbox watch reported
+					// before the AgentClass controller marked the class
+					// Valid=False. browserReconcileFailed returns the error for
+					// a retry instead, and that retry stops at the class gate
+					// once the class is invalid, so the session keeps serving.
+					return r.browserReconcileFailed(ctx, &sess, ref.Ref, "get BrowserToolbox",
+						fmt.Errorf("BrowserToolbox %q missing in namespace %q: %w", ref.Ref, sess.Namespace, err))
 				}
 				return ctrl.Result{}, fmt.Errorf("get BrowserToolbox %q: %w", ref.Ref, err)
 			}
