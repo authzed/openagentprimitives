@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -220,6 +223,56 @@ func TestRefusedDecisionIsAnsweredWhereItWasClicked(t *testing.T) {
 			}
 			_, remembered := store.clicks.take(decision.ResponseRef, time.Now())
 			assert.False(t, remembered, "what was remembered about the click is used once and forgotten")
+		})
+	}
+}
+
+// TestRefusedDecisionWithoutASlackClickIsNotADeliveryFailure verifies that a
+// refused decision nobody clicked in Slack — one made with `oap session
+// approve`, which carries no ResponseRef — is not reported as a failed
+// delivery. Send's error is what marks the Channel undeliverable, and nothing
+// is wrong with the Channel. A refusal that did come from a click, and whose
+// answer could not be delivered, still errors.
+func TestRefusedDecisionWithoutASlackClickIsNotADeliveryFailure(t *testing.T) {
+	cases := []struct {
+		name        string
+		clicker     channelevents.ExternalIdentity
+		responseRef string
+		wantErr     bool
+		wantPosts   int
+	}{
+		{name: "decision from the CLI, no ResponseRef: no error, nothing sent",
+			clicker: channelevents.ExternalIdentity{Kind: identity.KindCLI, ExternalID: "someone@example.com"}},
+		{name: "decision from a Slack click whose response_url fails: still an error",
+			clicker:     channelevents.ExternalIdentity{Kind: identity.KindSlack, ExternalID: "U_CLICKER"},
+			responseRef: testResponseURL, wantErr: true, wantPosts: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bodies := &capturedBodies{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				bodies.add(string(b))
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(srv.Close)
+
+			fc := &fakeSlackClient{}
+			sender := &interactionSender{client: fc, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
+			_, err := sender.Send(context.Background(), sessionWithChannel("CHAN", "1.0"),
+				interactionEnvelope(t, channelevents.KindInteractionDecisionRejected, channelevents.InteractionDecisionRejectedPayload{
+					RequestRef: "r1", Category: categories.ToolApproval, Clicker: tc.clicker,
+					ResponseRef: tc.responseRef, Class: "not_authorized",
+				}))
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Len(t, bodies.values(), tc.wantPosts, "response_url POSTs")
+			assert.Empty(t, fc.snapshotEphemeralCalls(), "no ephemeral posted")
+			assert.Empty(t, fc.postMessageCalls, "no message posted")
 		})
 	}
 }

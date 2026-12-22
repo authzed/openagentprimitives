@@ -186,6 +186,16 @@ func (s *interactionSender) sendRejected(ctx context.Context, sess channelkinds.
 	if s.delivery != nil && p.ResponseRef != "" {
 		target, _ = s.delivery.clicks.take(p.ResponseRef, time.Now())
 	}
+	// A decision that never came from a Slack click — one made with `oap
+	// session approve`, which carries no ResponseRef — has no click to answer
+	// here. That is not a delivery failure: reporting it as one would mark a
+	// healthy Channel undeliverable.
+	if p.ResponseRef == "" && target.ChannelID == "" {
+		logger.Info("slack: refused decision has no Slack click to answer; nothing to deliver",
+			"requestRef", p.RequestRef, "category", p.Category, "class", p.Class,
+			"clickerKind", string(p.Clicker.Kind))
+		return nil
+	}
 	clicker := ""
 	if p.Clicker.Kind == identity.KindSlack {
 		clicker = string(p.Clicker.ExternalID)
