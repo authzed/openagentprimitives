@@ -189,3 +189,28 @@ func TestBuildQuery_ParamNumbering(t *testing.T) {
 	assert.Equal(t, 10, len(args))
 	assert.Contains(t, sql, "LIMIT $10")
 }
+
+// The projection is numbered after every other parameter, so a projected
+// query's WHERE reads exactly as an unprojected one's; an unsafe key is left
+// out rather than rendered.
+func TestBuildQuery_OmitContentKeys(t *testing.T) {
+	q := memory.Query{
+		Scope: memory.Scope{Kind: "resource", ID: "dossier:d-1"},
+		Kinds: []string{"document_revision"},
+		Limit: 5,
+	}
+	plainSQL, plainArgs, _ := buildQuery(q)
+
+	q.OmitContentKeys = []string{"text", "a.b"}
+	sql, args, _ := buildQuery(q)
+	assert.True(t, strings.HasPrefix(sql, "SELECT scope_kind, scope_id, kind, entry_id, created_at, tags, content - $5::text[], links, provenance FROM"), sql)
+	assert.Equal(t, strings.TrimPrefix(plainSQL, selectEntryColumns), strings.SplitN(sql, ", links, provenance", 2)[1])
+	assert.Equal(t, append(plainArgs, []string{"text"}), args)
+
+	cross, crossArgs := buildCrossScopeQuery(memory.CrossScopeQuery{
+		ScopeKind: "resource", Kinds: []string{"document_revision"}, Limit: 10, Offset: 20,
+		OmitContentKeys: []string{"text"},
+	})
+	assert.Contains(t, cross, "content - $5::text[]")
+	assert.Equal(t, []string{"text"}, crossArgs[4])
+}

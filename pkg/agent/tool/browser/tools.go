@@ -29,7 +29,9 @@ import (
 const (
 	// maxPageBytes is the read pagination budget per page.
 	maxPageBytes = 16 * 1024
-	// maxNameRunes caps one node's accessible name in read and find output.
+	// maxNameRunes caps one node's accessible name in find output, so 50
+	// matches stay small. read prints names whole; the agent reads a long one
+	// with read(ref=...) across pages.
 	maxNameRunes = 512
 	// navigateTimeout bounds a navigation (navigate / follow / back).
 	navigateTimeout = 30 * time.Second
@@ -242,8 +244,16 @@ func isHumanCodeCall(op string, args map[string]any) bool {
 	if op != requestHumanStepOp {
 		return false
 	}
+	return humanStepKind(args) == humanStepKindCode
+}
+
+// humanStepKind is the one reading of request_human_step's kind, shared by the
+// authorization gate and Execute. It matches the key exactly: encoding/json
+// decodes a struct field case-insensitively, so a {"Kind":"code"} the gate read
+// as no kind would otherwise run as kind="code" with no web_host check.
+func humanStepKind(args map[string]any) string {
 	kind, _ := args["kind"].(string)
-	return kind == humanStepKindCode
+	return kind
 }
 
 // writesPage reports whether a call mutates the page and so is authorized
@@ -362,6 +372,9 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 			return errResult("invalid arguments: %v", err), nil
 		}
 	}
+	// The kind decides whether the call types into the page, so it is taken
+	// from the map the gate read, never from the case-insensitive struct decode.
+	a.Kind = humanStepKind(args)
 	key := callKey(t.op, args)
 	switch t.op {
 	case "navigate":
@@ -656,6 +669,7 @@ func (t *browserTool) navigateTo(ctx context.Context, rawURL string) agenttool.R
 		// credential placeholder was typed into — clear the blanking alongside
 		// refs so a fresh page is read/screenshotted normally (spec §3.6).
 		t.sess.clearBlanked()
+		t.sess.pageLoaded()
 		out = okResult(fmt.Sprintf("loaded %s — title: %s", finalURL, title))
 		return nil
 	})
@@ -690,7 +704,7 @@ func (t *browserTool) locationTitle(c context.Context) (string, string) {
 
 func (t *browserTool) read(ctx context.Context, pageNum int, ref string) agenttool.Result {
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, snapshotTimeout, func(c context.Context) error {
 		var startBackend int64
 		if ref != "" {
 			e, ok := t.sess.lookupRef(ref)
@@ -700,7 +714,7 @@ func (t *browserTool) read(ctx context.Context, pageNum int, ref string) agentto
 			}
 			startBackend = e.backendNodeID
 		}
-		lines, refs, e := snapshot(c, startBackend, t.sess.snapValues())
+		lines, refs, e := snapshot(c, &t.sess.numbering, startBackend, t.sess.snapValues())
 		if e != nil {
 			return e
 		}
@@ -728,8 +742,8 @@ func (t *browserTool) find(ctx context.Context, text string) agenttool.Result {
 		return errResult("find requires non-empty text")
 	}
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-		lines, refs, e := snapshot(c, 0, t.sess.snapValues())
+	runErr := t.sess.doPage(ctx, snapshotTimeout, func(c context.Context) error {
+		lines, refs, e := snapshot(c, &t.sess.numbering, 0, t.sess.snapValues())
 		if e != nil {
 			return e
 		}
@@ -766,7 +780,7 @@ func (t *browserTool) follow(ctx context.Context, ref string) agenttool.Result {
 	}
 	var handled *agenttool.Result
 	var href string
-	runErr := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, snapshotTimeout, func(c context.Context) error {
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			r := errResult("ref %s is stale; call read again", ref)
@@ -804,7 +818,7 @@ func (t *browserTool) follow(ctx context.Context, ref string) agenttool.Result {
 
 func (t *browserTool) back(ctx context.Context) agenttool.Result {
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, navigateTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, navigateTimeout, func(c context.Context) error {
 		if e := navigateBack(c); e != nil {
 			return e
 		}
@@ -834,7 +848,7 @@ func (t *browserTool) scroll(ctx context.Context, direction, ref string) agentto
 		return errResult(`scroll requires direction "up" or "down" (or a ref to scroll into view)`)
 	}
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
 		if ref != "" {
 			e, ok := t.sess.lookupRef(ref)
 			if !ok {
@@ -892,7 +906,7 @@ func (t *browserTool) screenshot(ctx context.Context, ref string) agenttool.Resu
 			"has not been submitted; submit the form or navigate away before capturing a screenshot")
 	}
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, snapshotTimeout, func(c context.Context) error {
 		var data []byte
 		if ref != "" {
 			e, ok := t.sess.lookupRef(ref)
@@ -947,7 +961,7 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	var targetBackend int64
 	if ref != "" {
 		var staleRes *agenttool.Result
-		if e := t.sess.do(ctx, shortTimeout, func(context.Context) error {
+		if e := t.sess.doPage(ctx, shortTimeout, func(context.Context) error {
 			entry, ok := t.sess.lookupRef(ref)
 			if !ok {
 				r := errResult("ref %s is stale; call read again", ref)
@@ -968,8 +982,8 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	needle := strings.ToLower(text)
 	for {
 		var found bool
-		if e := t.sess.do(ctx, snapshotTimeout, func(c context.Context) error {
-			lines, refs, se := snapshot(c, 0, t.sess.snapValues())
+		if e := t.sess.doPage(ctx, snapshotTimeout, func(c context.Context) error {
+			lines, refs, se := snapshot(c, &t.sess.numbering, 0, t.sess.snapValues())
 			if se != nil {
 				return se
 			}
@@ -1093,9 +1107,10 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	}
 
 	// A plain-text type (no placeholder) leaves nothing to blank, and is the
-	// agent's own entry, which a snapshot may show back to it.
+	// agent's own entry, which a snapshot may show back to it while the field
+	// still holds exactly this text.
 	if !kinds.any() {
-		t.sess.markAgentTyped(backendNodeID)
+		t.sess.markAgentTyped(backendNodeID, filled)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))
 }
@@ -1232,8 +1247,9 @@ func (t *browserTool) selectOption(ctx context.Context, ref, option string) agen
 			out = errResult("select failed: ref %s is not a <select>, or has no option matching %q", ref, option)
 			return nil
 		}
-		// The agent chose this option, so a snapshot may show it.
-		t.sess.markAgentTyped(e.backendNodeID)
+		// No agent-typed mark: a select is not editable, so its value is one of
+		// the page's own fixed options and a snapshot shows it however it was
+		// chosen.
 		t.sess.clearRefs()
 		out = okResult(fmt.Sprintf("selected %q on ref %s", option, ref))
 		return nil

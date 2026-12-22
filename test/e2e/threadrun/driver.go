@@ -505,6 +505,7 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	checkSystemPrompt(t, h, b)
 	checkTriggerStatus(t, h, b)
 	checkChannelPosts(t, h, b)
+	checkPinnedMessage(t, h, b)
 	checkArtifactsDelivered(t, h, b)
 	checkNoticesPublished(t, h, b)
 	checkNoticeCounts(t, h, b)

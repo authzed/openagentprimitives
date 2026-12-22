@@ -2,7 +2,8 @@
 
 // Integration tests for the browser-toolbox reconcile paths that keep a
 // session's browser state consistent over its life: a class dropping its last
-// browser, a transient apiserver error under a live session, and per-session
+// browser, a transient apiserver error or a deleted toolbox under a live
+// session, and per-session
 // object names that collide with another session's.
 package agentsession_test
 
@@ -121,6 +122,27 @@ func TestReconcileBrowser_TransientErrorDoesNotFailRunningSession(t *testing.T) 
 
 	got := browserSessionState(t, ctx, env, "s-browser-blip")
 	assert.NotEqual(t, spiceboxv1alpha1.AgentSessionPhaseFailed, got.Status.Phase, "a running session is not failed by a transient error")
+	assert.Empty(t, got.Status.FailureReason)
+}
+
+// TestReconcileBrowser_DeletedToolboxDoesNotFailRunningSession: the toolbox
+// watch re-reconciles a session the moment its BrowserToolbox is deleted, while
+// the AgentClass may still read Valid=True. A session with a runner must get the
+// error back for a retry, not a terminal BrowserToolboxBootFailed.
+func TestReconcileBrowser_DeletedToolboxDoesNotFailRunningSession(t *testing.T) {
+	env := testenv.Shared(t)
+	ctx := context.Background()
+	r := newBrowserReconciler(t, env)
+
+	sess := startBrowserSession(t, ctx, env, r, "s-browser-tbdel", "ac-browser-tbdel", "btb-tbdel", true)
+	require.NoError(t, env.Client.Delete(ctx, browserToolbox("btb-tbdel", "example.com")), "delete the BrowserToolbox")
+
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sess)})
+	require.Error(t, err, "the missing toolbox is returned so controller-runtime retries")
+	assert.Contains(t, err.Error(), "missing in namespace")
+
+	got := browserSessionState(t, ctx, env, "s-browser-tbdel")
+	assert.NotEqual(t, spiceboxv1alpha1.AgentSessionPhaseFailed, got.Status.Phase, "a running session is not failed by a toolbox delete")
 	assert.Empty(t, got.Status.FailureReason)
 }
 

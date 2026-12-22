@@ -14,9 +14,13 @@ package browser
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,6 +81,16 @@ type Session struct {
 	// refs is the latest snapshot's ref map, rebuilt atomically by read/find.
 	// A ref not present here is stale (the page changed since it was minted).
 	refs map[string]refEntry
+	// numbering gives a DOM node the same ref across snapshots of one page, so
+	// a ref never moves to a different element when the page changes. It is
+	// reset on navigation along with refs.
+	numbering refNumbering
+
+	// pageLost is set when a live connection is torn down (a Chrome or gate
+	// restart, Cancel, Close). The reconnect opens a fresh blank tab, so every
+	// page operation but navigate refuses until the agent navigates again,
+	// instead of reading an empty page as if it were the one it had open.
+	pageLost bool
 
 	// netMu guards the network-event capture below. It is SEPARATE from mu
 	// because the chromedp event listener fires on its own goroutine while mu is
@@ -98,8 +112,11 @@ type Session struct {
 	hold map[string]heldCred
 	// blanked is the set of DOM backend node IDs a credential was typed into,
 	// recorded by the type tool for Phase C Task C5's blanking pass to consume.
-	blanked    map[int64]bool
-	agentTyped map[int64]bool
+	blanked map[int64]bool
+	// agentTyped maps each node the agent typed plain text into to the exact
+	// text it typed, so a snapshot shows a field's value only while it is still
+	// that text (see snapValues).
+	agentTyped map[int64]string
 
 	// store persists captured session state (cookies + localStorage) across reap
 	// and wake for a `persistent` toolbox (Task C9). nil for an `ephemeral`
@@ -109,15 +126,29 @@ type Session struct {
 	// logName is the LLM-facing toolbox name, used only as structured log context
 	// for best-effort capture/inject failures.
 	logName string
-	// injectAttempted guards the once-per-boot cookie inject on first attach.
+	// browserID names the Chrome instance the current connection reached: the
+	// id in its /devtools/browser/<id> debugger URL, which changes on every
+	// Chrome launch. Empty until read (cleared when the connection is torn
+	// down), and left empty when the read fails, so it is retried.
+	browserID string
+	// cookiesRestoredTo is the browserID the saved cookies were last restored
+	// into. The cookie jar is browser-wide and outlives a connection, so a
+	// reconnect to the SAME Chrome (an interrupt) restores nothing: the live
+	// jar is newer, and restoring could undo a logout. A different browserID
+	// means Chrome restarted, and a restart loses every session cookie, so the
+	// saved ones are restored again. It is set only once the saved state was
+	// loaded, and captureAndPersist refuses to save until it matches the
+	// current browserID, so a jar that was never restored is never saved over
+	// the stored one.
+	cookiesRestoredTo string
 	// seedAttempted guards the localStorage seed script, which is per TARGET: it
 	// is cleared whenever the target is torn down (Close), so the next connection
-	// registers it again. Both are guarded by mu (set inside do(), which holds
-	// mu), so a concurrent first tool call injects exactly once. Each is
-	// ATTEMPTED once even if it fails, so a persistently bad blob cannot wedge
-	// every subsequent call behind a retry.
-	injectAttempted bool
-	seedAttempted   bool
+	// registers it again. Like the fields above it is guarded by mu (set inside
+	// do(), which holds mu), so a concurrent first tool call injects exactly
+	// once. It is set once the saved state was loaded, even if registering the
+	// seed then fails, so a persistently bad blob cannot wedge every subsequent
+	// call behind a retry; a failed Load is retried on the next call.
+	seedAttempted bool
 }
 
 // heldCred is one Fetched credential kept briefly in the §5.3 hold so repeated
@@ -141,11 +172,12 @@ type refEntry struct {
 // first tool call.
 func newSession(gateURL, token string) *Session {
 	s := &Session{
-		gateURL: gateURL,
-		token:   token,
-		refs:    map[string]refEntry{},
-		hold:    map[string]heldCred{},
-		blanked: map[int64]bool{},
+		gateURL:   gateURL,
+		token:     token,
+		refs:      map[string]refEntry{},
+		numbering: newRefNumbering(),
+		hold:      map[string]heldCred{},
+		blanked:   map[int64]bool{},
 	}
 	s.newAllocator = func(parent context.Context) (context.Context, context.CancelFunc) {
 		// The gate rewrites /json/version's webSocketDebuggerUrl back to itself
@@ -236,14 +268,43 @@ func (s *Session) ensureConnected() error {
 			time.Sleep(connectRetryDelay)
 		}
 	}
-	return fmt.Errorf("connecting to browser gate %s: %w", s.gateURL, lastErr)
+	// The allocator URL carries the gate token as ?t=, and url.Error (and a
+	// websocket dial error on the rewritten debugger URL) quotes it. This error
+	// reaches the tool result, so the token is redacted and the original error
+	// is deliberately NOT wrapped: nothing up the chain can print it.
+	return errors.New(s.redact("connecting to browser gate " + s.gateURL + ": " + lastErr.Error()))
 }
+
+// redact replaces the gate token in msg.
+func (s *Session) redact(msg string) string {
+	if s.token == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, s.token, "REDACTED")
+}
+
+// errPageLost is what a page operation returns after the browser connection
+// was reset: the reconnect opened a fresh blank tab, and the refs the agent
+// holds describe a page that no longer exists.
+var errPageLost = errors.New("the browser connection was reset and the page was lost; call navigate again")
 
 // do runs fn against the browser tab, honoring the caller's ctx for
 // cancellation and applying a per-call timeout. It serializes all browser
 // operations and connects lazily. fn receives a context already bound to the
 // chromedp browser context, so it can invoke chromedp.Run / cdproto actions.
 func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx context.Context) error) error {
+	return s.run(ctx, timeout, false, fn)
+}
+
+// doPage is do for an operation on the page the agent already has open (read,
+// find, follow, scroll, back, wait_for, screenshot). It refuses with
+// errPageLost when the connection was reset since the last navigate. The check
+// runs after ensureConnected because that is where a lost connection is found.
+func (s *Session) doPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context) error) error {
+	return s.run(ctx, timeout, true, fn)
+}
+
+func (s *Session) run(ctx context.Context, timeout time.Duration, needPage bool, fn func(ctx context.Context) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureConnected(); err != nil {
@@ -254,6 +315,9 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 	// Once per boot, best-effort, under mu (the connection is live here). A nil
 	// store (ephemeral) or an empty Secret (first boot) makes this a no-op.
 	s.maybeInject(ctx)
+	if needPage && s.pageLost {
+		return errPageLost
+	}
 	runCtx, cancel := context.WithTimeout(s.browseCtx, timeout)
 	defer cancel()
 	// Propagate the caller's cancellation (an interrupt or the LLM call ending)
@@ -266,23 +330,44 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 // maybeInject restores persisted state into the connection. It is called with
 // s.mu held (from do, right after ensureConnected) and runs directly on
 // s.browseCtx — NOT through s.do, which would re-lock mu. The cookie jar is
-// browser-wide and injected once per boot; the localStorage seed script belongs
-// to the target and is registered once per connection (Close clears
-// seedAttempted). A nil store disables it; an empty blob (first boot) injects
-// nothing. Failures are LOGGED with context and swallowed (repo rule: never
-// crash the turn on a best-effort restore — the login simply isn't present and
-// the model re-logs-in, spec §5.5).
+// browser-wide, so the saved cookies are restored once per Chrome INSTANCE
+// (see cookiesRestoredTo), and only those the live jar does not already hold;
+// the localStorage seed script belongs to the target and is registered once
+// per connection (Close clears seedAttempted). A nil store disables it; an
+// empty blob (first boot) injects nothing. Failures are LOGGED with context and
+// swallowed (repo rule: never crash the turn on a best-effort restore — the
+// login simply isn't present and the model re-logs-in, spec §5.5).
 func (s *Session) maybeInject(ctx context.Context) {
-	if s.store == nil || (s.injectAttempted && s.seedAttempted) {
+	if s.store == nil {
 		return
 	}
-	cookies := !s.injectAttempted
-	s.injectAttempted, s.seedAttempted = true, true
+	if s.browserID == "" {
+		id, err := s.readBrowserID(ctx)
+		if err != nil {
+			// Without the instance id a restart cannot be told from an interrupt,
+			// so cookies are neither restored nor (captureAndPersist) saved until
+			// a later call reads it.
+			slog.Warn("browser: could not identify the browser instance; saved cookies are not restored or saved until it can be",
+				"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+		} else {
+			s.browserID = id
+		}
+	}
+	cookies := s.browserID != "" && s.cookiesRestoredTo != s.browserID
+	if !cookies && s.seedAttempted {
+		return
+	}
 	data, err := s.store.Load(ctx)
 	if err != nil {
-		slog.Warn("browser: load persisted state failed; starting with a clean session",
+		// Nothing is marked: the next call loads again, and until it succeeds
+		// captureAndPersist will not save the unrestored jar over the stored one.
+		slog.Warn("browser: load persisted state failed; will retry on the next call",
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
 		return
+	}
+	s.seedAttempted = true
+	if cookies {
+		s.cookiesRestoredTo = s.browserID
 	}
 	blob, err := unmarshalBlob(data)
 	if err != nil {
@@ -296,15 +381,65 @@ func (s *Session) maybeInject(ctx context.Context) {
 	ictx, cancel := context.WithTimeout(s.browseCtx, shortTimeout)
 	defer cancel()
 	if cookies {
-		if err := injectCookies(ictx, blob); err != nil {
+		if err := restoreMissingCookies(ictx, blob); err != nil {
 			slog.Warn("browser: inject persisted cookies failed; the model may need to log in again",
-				"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+				"toolbox", s.logName, "gate", s.gateURL, "browser", s.browserID, "err", err.Error())
 		}
 	}
 	if err := registerLocalStorageSeed(ictx, blob); err != nil {
 		slog.Warn("browser: restore persisted localStorage failed; the model may need to log in again",
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
 	}
+}
+
+// errStateNotRestored refuses a capture while the saved state has not been
+// restored into the Chrome the connection reached, so a restarted browser's
+// empty jar is never saved over the stored login.
+var errStateNotRestored = errors.New("saved browser state is not yet restored into this browser instance; keeping the stored state rather than saving over it")
+
+// browserIDPrefix is the path of a browser-level DevTools websocket; the rest
+// of the path is the id Chrome mints at launch.
+const browserIDPrefix = "/devtools/browser/"
+
+// readBrowserID asks the gate which Chrome instance it fronts: the path of the
+// webSocketDebuggerUrl in its /json/version answer, which Chrome mints anew on
+// every launch and the gate passes through.
+func (s *Session) readBrowserID(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, shortTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.gateURL+"/json/version?t="+url.QueryEscape(s.token), nil)
+	if err != nil {
+		return "", fmt.Errorf("build browser version request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("read browser version: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("read browser version: gate answered %s", resp.Status)
+	}
+	var v struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return "", fmt.Errorf("decode browser version: %w", err)
+	}
+	return browserIDFromDebuggerURL(v.WebSocketDebuggerURL)
+}
+
+// browserIDFromDebuggerURL extracts the instance id from a browser-level
+// DevTools websocket URL (ws://host/devtools/browser/<id>?t=…).
+func browserIDFromDebuggerURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("parse browser debugger url: %w", err)
+	}
+	id, ok := strings.CutPrefix(u.Path, browserIDPrefix)
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return "", fmt.Errorf("browser debugger url %q has no browser id", u.Path)
+	}
+	return id, nil
 }
 
 // captureAndPersist captures the live cookie jar + current-origin localStorage,
@@ -319,6 +454,13 @@ func (s *Session) captureAndPersist(ctx context.Context) error {
 	}
 	var captured stateBlob
 	if err := s.do(ctx, shortTimeout, func(c context.Context) error {
+		// do ran maybeInject first. If the saved cookies are still not restored
+		// into this Chrome (its id could not be read, or the saved state could
+		// not be loaded), the live jar may be a restarted browser's empty one:
+		// saving it would erase the stored login. Keep the stored state.
+		if s.browserID == "" || s.cookiesRestoredTo != s.browserID {
+			return errStateNotRestored
+		}
 		return captureInto(c, &captured)
 	}); err != nil {
 		return fmt.Errorf("capture browser state: %w", err)
@@ -409,9 +551,18 @@ func (s *Session) setRefs(refs map[string]refEntry) {
 
 // clearRefs drops the ref map; any ref presented afterward is stale. Called on
 // every navigation (navigate / successful follow / back), because the page the
-// refs described is gone.
+// refs described is gone. The node table is reset too, but the ref counter is
+// not: a ref minted on the old page is never handed out again, so it reports
+// stale rather than resolving to an element on the new page.
 func (s *Session) clearRefs() {
 	s.refs = map[string]refEntry{}
+	s.numbering.reset()
+}
+
+// pageLoaded records a successful navigation: the agent has a real page open
+// again, so page operations are allowed.
+func (s *Session) pageLoaded() {
+	s.pageLost = false
 }
 
 // lookupRef returns the entry for ref, and whether it is present (i.e. not
@@ -515,19 +666,23 @@ func (s *Session) clearBlanked() {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 	s.blanked = map[int64]bool{}
-	s.agentTyped = map[int64]bool{}
+	s.agentTyped = map[int64]string{}
 }
 
-// markAgentTyped records that the agent itself entered backendNodeID's value
-// as plain text (or chose its option), so a snapshot may show it. Cleared with
-// the blanked set on navigation.
-func (s *Session) markAgentTyped(backendNodeID int64) {
+// markAgentTyped records that the agent itself typed text into backendNodeID
+// as plain text, so a snapshot may show the field's value while it is exactly
+// that text. Recording WHAT was typed, not only that something was, is what
+// keeps a type that never landed from revealing the value it failed to
+// replace: a read-only field, a page that cancels the input, or a handler that
+// puts the old value back all leave a value the agent did not type, and that
+// value stays hidden. Cleared with the blanked set on navigation.
+func (s *Session) markAgentTyped(backendNodeID int64, text string) {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 	if s.agentTyped == nil {
-		s.agentTyped = map[int64]bool{}
+		s.agentTyped = map[int64]string{}
 	}
-	s.agentTyped[backendNodeID] = true
+	s.agentTyped[backendNodeID] = text
 }
 
 // snapValues returns copies of the blanked and agent-typed sets for a
@@ -535,12 +690,12 @@ func (s *Session) markAgentTyped(backendNodeID int64) {
 func (s *Session) snapValues() snapValues {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
-	v := snapValues{blanked: make(map[int64]bool, len(s.blanked)), agentTyped: make(map[int64]bool, len(s.agentTyped))}
+	v := snapValues{blanked: make(map[int64]bool, len(s.blanked)), agentTyped: make(map[int64]string, len(s.agentTyped))}
 	for id := range s.blanked {
 		v.blanked[id] = true
 	}
-	for id := range s.agentTyped {
-		v.agentTyped[id] = true
+	for id, text := range s.agentTyped {
+		v.agentTyped[id] = text
 	}
 	return v
 }
@@ -555,8 +710,13 @@ func (s *Session) Close() {
 }
 
 // teardownLocked cancels every context the connection holds and marks the
-// session disconnected. Must be called with s.mu held.
+// session disconnected. Dropping a live connection loses the page, so its refs
+// are cleared and pageLost is set. Must be called with s.mu held.
 func (s *Session) teardownLocked() {
+	if s.connected {
+		s.clearRefs()
+		s.pageLost = true
+	}
 	if s.browseCl != nil {
 		s.browseCl()
 		s.browseCl = nil
@@ -573,8 +733,10 @@ func (s *Session) teardownLocked() {
 	s.browseCtx = nil
 	s.connected = false
 	// The localStorage seed script went with the target; the next connection
-	// registers it again. Cookies are browser-wide and stay injected.
+	// registers it again. Cookies are browser-wide: the next connection reads
+	// which Chrome it reached, and restores them only if that is a new one.
 	s.seedAttempted = false
+	s.browserID = ""
 
 	// Drop every held credential and the blanked set: a closed session must
 	// leave no plaintext secret in memory. credMu is taken after mu here; no

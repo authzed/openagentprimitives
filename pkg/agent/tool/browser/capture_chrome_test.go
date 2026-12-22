@@ -10,6 +10,7 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"testing"
@@ -32,6 +33,24 @@ func (f *fakeStateStore) Load(context.Context) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]byte(nil), f.data...), nil
+}
+
+// failFirstLoadStore is a fakeStateStore whose first Load fails, as a
+// transient API error reading the state Secret would.
+type failFirstLoadStore struct {
+	fakeStateStore
+	failed bool
+}
+
+func (f *failFirstLoadStore) Load(ctx context.Context) ([]byte, error) {
+	f.mu.Lock()
+	first := !f.failed
+	f.failed = true
+	f.mu.Unlock()
+	if first {
+		return nil, errors.New("state secret unavailable")
+	}
+	return f.fakeStateStore.Load(ctx)
 }
 
 func (f *fakeStateStore) Save(_ context.Context, data []byte) error {
@@ -155,6 +174,104 @@ func TestBrowserReconnectRestoresLocalStorageSeed(t *testing.T) {
 	var blob stateBlob
 	require.NoError(t, json.Unmarshal(store.data, &blob))
 	assert.Equal(t, "dark", localValue(blob, "prefs"), "a capture after the reconnect must not overwrite the saved keys")
+}
+
+// savedSessionCookie is a persisted blob holding one session cookie (no
+// expiry) for the fixture site, the kind a Chrome restart loses.
+func savedSessionCookie(t *testing.T) []byte {
+	t.Helper()
+	data, err := marshalBlob(stateBlob{Cookies: []stateCookie{{Name: "login_session", Value: "saved-login", Domain: "site.test", Path: "/"}}})
+	require.NoError(t, err)
+	return data
+}
+
+func storedBlob(t *testing.T, s StateStore) stateBlob {
+	t.Helper()
+	data, err := s.Load(context.Background())
+	require.NoError(t, err)
+	b, err := unmarshalBlob(data)
+	require.NoError(t, err)
+	return b
+}
+
+// TestBrowserRestartRestoresSavedCookies: when the Chrome behind the gate
+// restarts, every session cookie is gone from the new browser. The session
+// must restore the saved ones into it, so the next capture saves them back
+// rather than erasing the stored login with the restarted browser's empty jar.
+func TestBrowserRestartRestoresSavedCookies(t *testing.T) {
+	fx := startFixture(t, siteHandler())
+	store := &fakeStateStore{data: savedSessionCookie(t)}
+	sess := newSession(fx.gateURL, chromeToken)
+	sess.store = store
+	sess.logName = "restart"
+	t.Cleanup(sess.Close)
+
+	navSession(t, sess, fx.siteBase+"/")
+	require.NoError(t, sess.captureAndPersist(context.Background()))
+	require.True(t, hasCookie(storedBlob(t, store), "login_session", "saved-login"), "precondition: the cookie is saved")
+
+	// A Chrome restart: the connection drops, and the next one reaches a new
+	// browser instance behind the gate.
+	restarted := startFixture(t, siteHandler())
+	sess.mu.Lock()
+	sess.gateURL = restarted.gateURL
+	sess.browseCl()
+	sess.mu.Unlock()
+
+	navSession(t, sess, restarted.siteBase+"/")
+	var gotCookie string
+	evalOn(t, sess, `document.cookie`, &gotCookie)
+	assert.Contains(t, gotCookie, "login_session=saved-login", "the restarted browser gets the saved session cookie back")
+
+	require.NoError(t, sess.captureAndPersist(context.Background()))
+	assert.True(t, hasCookie(storedBlob(t, store), "login_session", "saved-login"),
+		"a capture after the restart must not erase the saved session cookie")
+}
+
+// TestBrowserInterruptDoesNotRestoreDeletedCookie: an interrupt (Close) leaves
+// the same Chrome running, so its live jar is newer than the saved one. A
+// cookie deleted in it (a logout) must not come back from the saved state on
+// the reconnect.
+func TestBrowserInterruptDoesNotRestoreDeletedCookie(t *testing.T) {
+	fx := startFixture(t, siteHandler())
+	store := &fakeStateStore{data: savedSessionCookie(t)}
+	sess := newSession(fx.gateURL, chromeToken)
+	sess.store = store
+	sess.logName = "interrupt"
+	t.Cleanup(sess.Close)
+
+	navSession(t, sess, fx.siteBase+"/")
+	var ignore any
+	evalOn(t, sess, `document.cookie = "login_session=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"; 0`, &ignore)
+	sess.Close()
+
+	navSession(t, sess, fx.siteBase+"/")
+	var gotCookie string
+	evalOn(t, sess, `document.cookie`, &gotCookie)
+	assert.NotContains(t, gotCookie, "login_session", "a reconnect to the same browser must not restore a cookie deleted in it")
+}
+
+// TestBrowserFailedLoadDoesNotEraseSavedCookies: a Load that fails on the
+// first call leaves the browser without the saved cookies. They must be
+// restored once a later Load succeeds, and a capture must never save the
+// unrestored jar over them.
+func TestBrowserFailedLoadDoesNotEraseSavedCookies(t *testing.T) {
+	fx := startFixture(t, siteHandler())
+	store := &failFirstLoadStore{fakeStateStore: fakeStateStore{data: savedSessionCookie(t)}}
+	sess := newSession(fx.gateURL, chromeToken)
+	sess.store = store
+	sess.logName = "failed-load"
+	t.Cleanup(sess.Close)
+
+	navSession(t, sess, fx.siteBase+"/") // the first Load fails here
+	require.True(t, store.failed, "precondition: the first Load failed")
+
+	require.NoError(t, sess.captureAndPersist(context.Background()))
+	assert.True(t, hasCookie(storedBlob(t, store), "login_session", "saved-login"),
+		"a capture after a failed Load must keep the saved session cookie")
+	var gotCookie string
+	evalOn(t, sess, `document.cookie`, &gotCookie)
+	assert.Contains(t, gotCookie, "login_session=saved-login", "the saved cookie is restored once a Load succeeds")
 }
 
 // TestBrowserEphemeralCapturesNothing proves a nil store (ephemeral toolbox)

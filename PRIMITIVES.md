@@ -138,21 +138,23 @@ MCP servers, validated against a toolspec.
   browser (default `persistent` when an identity is bound) captures cookies +
   localStorage after each acting call and on graceful stop into a per-session
   Secret — the one Secret the runner is RBAC-allowed to write, never
-  model-visible — and re-injects it when the pod wakes after a reap, so a login
-  survives pod churn (`pkg/agent/tool/browser/capture.go`). The session
-  controller restores the Secret's owner reference if an update drops it, so
-  that state is deleted with the session. Observation shows a text field's value
-  only when the agent typed it as plain text (or chose its option); any other
-  value — restored by the page from that state, remembered, or typed by a person
-  — is hidden. Phase D offers a **redacted** page screenshot on the browser asks
-  someone decides — the acting-approval (`web_host#act`) plan-gate ask and
-  `request_human_step`'s confirm/code prompts (the CAPTCHA notice, which nobody
-  decides, carries none): credential-filled fields are painted opaque black
-  (`pkg/agent/tool/browser/screenshot_capture.go` resolves each filled field's
-  box via `dom.GetBoxModel` and fails closed on any unresolved box;
-  `pkg/agent/tool/browser/screenshot_redact.go` does the pixel paint-over)
-  before the PNG is stored, and it is never placed in the model's context. The
-  screenshot is private detail: the request carries only a LINK
+  model-visible — and re-injects it when the pod wakes after a reap or the
+  browser restarts, so a login survives pod churn
+  (`pkg/agent/tool/browser/capture.go`); until the saved state is back in the
+  running browser, nothing is saved over it. The session controller restores the
+  Secret's owner reference if an update drops it, so that state is deleted with
+  the session. Observation shows a text field's value only while it is exactly
+  the plain text the agent typed into it; any other value — restored by the page
+  from that state, remembered, typed by a person, or left in place by a type
+  that did not land — is hidden. Phase D offers a **redacted** page screenshot
+  on the browser asks someone decides — the acting-approval (`web_host#act`)
+  plan-gate ask and `request_human_step`'s confirm/code prompts (the CAPTCHA
+  notice, which nobody decides, carries none): credential-filled fields are
+  painted opaque black (`pkg/agent/tool/browser/screenshot_capture.go` resolves
+  each filled field's box via `dom.GetBoxModel` and fails closed on any
+  unresolved box; `pkg/agent/tool/browser/screenshot_redact.go` does the pixel
+  paint-over) before the PNG is stored, and it is never placed in the model's
+  context. The screenshot is private detail: the request carries only a LINK
   (`InteractionRequestPayload.ScreenshotURL`) naming the session and request —
   no artifact id, render name or token — to webd's `/interaction-screenshot`
   (`pkg/web/webui/interactionscreenshot`). Every fetch is checked when it is
