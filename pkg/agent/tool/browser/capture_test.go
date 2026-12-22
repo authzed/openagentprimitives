@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/chromedp/cdproto/network"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,6 +80,42 @@ func TestBoundBlob(t *testing.T) {
 			got, err := unmarshalBlob(data)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantOrigins, originNames(got))
+		})
+	}
+}
+
+func TestMissingCookies(t *testing.T) {
+	saved := []stateCookie{
+		{Name: "sid", Domain: "app.example.com", Path: "/", Value: "saved"},
+		{Name: "pref", Domain: "app.example.com", Path: "/", Value: "saved"},
+		{Name: "sid", Domain: "other.example.com", Path: "/", Value: "saved"},
+	}
+	live := []*network.Cookie{nil, {Name: "sid", Domain: "app.example.com", Path: "/", Value: "newer"}}
+
+	got := missingCookies(saved, live)
+	assert.Equal(t, saved[1:], got, "a cookie the live jar holds (same name, domain, path) is not restored over the newer live one")
+	assert.Equal(t, saved, missingCookies(saved, nil), "an empty live jar (a restarted Chrome) gets every saved cookie back")
+}
+
+func TestBrowserIDFromDebuggerURL(t *testing.T) {
+	cases := []struct {
+		name, raw, want string
+		wantErr         bool
+	}{
+		{name: "gate-rewritten browser url: the id", raw: "ws://gate:9222/devtools/browser/0f1e2d3c?t=tok", want: "0f1e2d3c"},
+		{name: "page url: error", raw: "ws://gate:9222/devtools/page/0f1e2d3c", wantErr: true},
+		{name: "no id: error", raw: "ws://gate:9222/devtools/browser/", wantErr: true},
+		{name: "empty: error", raw: "", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := browserIDFromDebuggerURL(tc.raw)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }

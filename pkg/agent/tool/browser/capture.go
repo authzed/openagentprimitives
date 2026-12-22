@@ -129,14 +129,57 @@ func captureInto(ctx context.Context, out *stateBlob) error {
 	})
 }
 
-// injectCookies writes a saved blob's cookie jar back into a freshly-booted
-// browser via Storage.setCookies. The jar is browser-wide, so it lands BEFORE any
-// navigation (the login-bearer path that must be in place before the first tool
-// runs) and survives a reconnect to a new target: it is injected once per boot.
+// restoreMissingCookies writes back the saved cookies the live jar does not
+// already hold. It runs when a connection reaches a Chrome instance the saved
+// cookies were not yet restored into: a pod boot, or a Chrome restart. A
+// restarted Chrome reloads its persistent cookies from the profile but loses
+// every session cookie, so the saved ones fill exactly that gap. A cookie the
+// live jar already holds (same name, domain and path) is left alone, since the
+// live one is the newer of the two.
 //
 // ctx MUST already be bound to the chromedp browser context. Best-effort: a
 // failure is returned with context so the caller can log and continue — a missing
 // restore means the model re-logs-in (spec §5.5), never a crash.
+func restoreMissingCookies(ctx context.Context, blob stateBlob) error {
+	if len(blob.Cookies) == 0 {
+		return nil
+	}
+	var live []*network.Cookie
+	if err := runAction(ctx, func(ac context.Context) error {
+		var err error
+		live, err = storage.GetCookies().Do(ac)
+		return err
+	}); err != nil {
+		return fmt.Errorf("get live cookies: %w", err)
+	}
+	return injectCookies(ctx, stateBlob{Cookies: missingCookies(blob.Cookies, live)})
+}
+
+// cookieKey identifies a cookie the way the browser does: two cookies with
+// the same name, domain and path are the same cookie.
+type cookieKey struct{ name, domain, path string }
+
+// missingCookies returns the saved cookies the live jar does not hold.
+func missingCookies(saved []stateCookie, live []*network.Cookie) []stateCookie {
+	held := make(map[cookieKey]bool, len(live))
+	for _, c := range live {
+		if c != nil {
+			held[cookieKey{c.Name, c.Domain, c.Path}] = true
+		}
+	}
+	var out []stateCookie
+	for _, c := range saved {
+		if !held[cookieKey{c.Name, c.Domain, c.Path}] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// injectCookies writes cookies into the browser via Storage.setCookies. The jar
+// is browser-wide, so it lands BEFORE any navigation (the login-bearer path that
+// must be in place before the first tool runs) and survives a reconnect to a
+// new target. Called through restoreMissingCookies.
 func injectCookies(ctx context.Context, blob stateBlob) error {
 	if len(blob.Cookies) == 0 {
 		return nil

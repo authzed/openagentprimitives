@@ -14,9 +14,13 @@ package browser
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -112,15 +116,29 @@ type Session struct {
 	// logName is the LLM-facing toolbox name, used only as structured log context
 	// for best-effort capture/inject failures.
 	logName string
-	// injectAttempted guards the once-per-boot cookie inject on first attach.
+	// browserID names the Chrome instance the current connection reached: the
+	// id in its /devtools/browser/<id> debugger URL, which changes on every
+	// Chrome launch. Empty until read (cleared when the connection is torn
+	// down), and left empty when the read fails, so it is retried.
+	browserID string
+	// cookiesRestoredTo is the browserID the saved cookies were last restored
+	// into. The cookie jar is browser-wide and outlives a connection, so a
+	// reconnect to the SAME Chrome (an interrupt) restores nothing: the live
+	// jar is newer, and restoring could undo a logout. A different browserID
+	// means Chrome restarted, and a restart loses every session cookie, so the
+	// saved ones are restored again. It is set only once the saved state was
+	// loaded, and captureAndPersist refuses to save until it matches the
+	// current browserID, so a jar that was never restored is never saved over
+	// the stored one.
+	cookiesRestoredTo string
 	// seedAttempted guards the localStorage seed script, which is per TARGET: it
 	// is cleared whenever the target is torn down (Close), so the next connection
-	// registers it again. Both are guarded by mu (set inside do(), which holds
-	// mu), so a concurrent first tool call injects exactly once. Each is
-	// ATTEMPTED once even if it fails, so a persistently bad blob cannot wedge
-	// every subsequent call behind a retry.
-	injectAttempted bool
-	seedAttempted   bool
+	// registers it again. Like the fields above it is guarded by mu (set inside
+	// do(), which holds mu), so a concurrent first tool call injects exactly
+	// once. It is set once the saved state was loaded, even if registering the
+	// seed then fails, so a persistently bad blob cannot wedge every subsequent
+	// call behind a retry; a failed Load is retried on the next call.
+	seedAttempted bool
 }
 
 // heldCred is one Fetched credential kept briefly in the §5.3 hold so repeated
@@ -269,23 +287,44 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 // maybeInject restores persisted state into the connection. It is called with
 // s.mu held (from do, right after ensureConnected) and runs directly on
 // s.browseCtx — NOT through s.do, which would re-lock mu. The cookie jar is
-// browser-wide and injected once per boot; the localStorage seed script belongs
-// to the target and is registered once per connection (Close clears
-// seedAttempted). A nil store disables it; an empty blob (first boot) injects
-// nothing. Failures are LOGGED with context and swallowed (repo rule: never
-// crash the turn on a best-effort restore — the login simply isn't present and
-// the model re-logs-in, spec §5.5).
+// browser-wide, so the saved cookies are restored once per Chrome INSTANCE
+// (see cookiesRestoredTo), and only those the live jar does not already hold;
+// the localStorage seed script belongs to the target and is registered once
+// per connection (Close clears seedAttempted). A nil store disables it; an
+// empty blob (first boot) injects nothing. Failures are LOGGED with context and
+// swallowed (repo rule: never crash the turn on a best-effort restore — the
+// login simply isn't present and the model re-logs-in, spec §5.5).
 func (s *Session) maybeInject(ctx context.Context) {
-	if s.store == nil || (s.injectAttempted && s.seedAttempted) {
+	if s.store == nil {
 		return
 	}
-	cookies := !s.injectAttempted
-	s.injectAttempted, s.seedAttempted = true, true
+	if s.browserID == "" {
+		id, err := s.readBrowserID(ctx)
+		if err != nil {
+			// Without the instance id a restart cannot be told from an interrupt,
+			// so cookies are neither restored nor (captureAndPersist) saved until
+			// a later call reads it.
+			slog.Warn("browser: could not identify the browser instance; saved cookies are not restored or saved until it can be",
+				"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+		} else {
+			s.browserID = id
+		}
+	}
+	cookies := s.browserID != "" && s.cookiesRestoredTo != s.browserID
+	if !cookies && s.seedAttempted {
+		return
+	}
 	data, err := s.store.Load(ctx)
 	if err != nil {
-		slog.Warn("browser: load persisted state failed; starting with a clean session",
+		// Nothing is marked: the next call loads again, and until it succeeds
+		// captureAndPersist will not save the unrestored jar over the stored one.
+		slog.Warn("browser: load persisted state failed; will retry on the next call",
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
 		return
+	}
+	s.seedAttempted = true
+	if cookies {
+		s.cookiesRestoredTo = s.browserID
 	}
 	blob, err := unmarshalBlob(data)
 	if err != nil {
@@ -299,15 +338,65 @@ func (s *Session) maybeInject(ctx context.Context) {
 	ictx, cancel := context.WithTimeout(s.browseCtx, shortTimeout)
 	defer cancel()
 	if cookies {
-		if err := injectCookies(ictx, blob); err != nil {
+		if err := restoreMissingCookies(ictx, blob); err != nil {
 			slog.Warn("browser: inject persisted cookies failed; the model may need to log in again",
-				"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+				"toolbox", s.logName, "gate", s.gateURL, "browser", s.browserID, "err", err.Error())
 		}
 	}
 	if err := registerLocalStorageSeed(ictx, blob); err != nil {
 		slog.Warn("browser: restore persisted localStorage failed; the model may need to log in again",
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
 	}
+}
+
+// errStateNotRestored refuses a capture while the saved state has not been
+// restored into the Chrome the connection reached, so a restarted browser's
+// empty jar is never saved over the stored login.
+var errStateNotRestored = errors.New("saved browser state is not yet restored into this browser instance; keeping the stored state rather than saving over it")
+
+// browserIDPrefix is the path of a browser-level DevTools websocket; the rest
+// of the path is the id Chrome mints at launch.
+const browserIDPrefix = "/devtools/browser/"
+
+// readBrowserID asks the gate which Chrome instance it fronts: the path of the
+// webSocketDebuggerUrl in its /json/version answer, which Chrome mints anew on
+// every launch and the gate passes through.
+func (s *Session) readBrowserID(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, shortTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.gateURL+"/json/version?t="+url.QueryEscape(s.token), nil)
+	if err != nil {
+		return "", fmt.Errorf("build browser version request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("read browser version: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("read browser version: gate answered %s", resp.Status)
+	}
+	var v struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return "", fmt.Errorf("decode browser version: %w", err)
+	}
+	return browserIDFromDebuggerURL(v.WebSocketDebuggerURL)
+}
+
+// browserIDFromDebuggerURL extracts the instance id from a browser-level
+// DevTools websocket URL (ws://host/devtools/browser/<id>?t=…).
+func browserIDFromDebuggerURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("parse browser debugger url: %w", err)
+	}
+	id, ok := strings.CutPrefix(u.Path, browserIDPrefix)
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return "", fmt.Errorf("browser debugger url %q has no browser id", u.Path)
+	}
+	return id, nil
 }
 
 // captureAndPersist captures the live cookie jar + current-origin localStorage,
@@ -322,6 +411,13 @@ func (s *Session) captureAndPersist(ctx context.Context) error {
 	}
 	var captured stateBlob
 	if err := s.do(ctx, shortTimeout, func(c context.Context) error {
+		// do ran maybeInject first. If the saved cookies are still not restored
+		// into this Chrome (its id could not be read, or the saved state could
+		// not be loaded), the live jar may be a restarted browser's empty one:
+		// saving it would erase the stored login. Keep the stored state.
+		if s.browserID == "" || s.cookiesRestoredTo != s.browserID {
+			return errStateNotRestored
+		}
 		return captureInto(c, &captured)
 	}); err != nil {
 		return fmt.Errorf("capture browser state: %w", err)
@@ -580,8 +676,10 @@ func (s *Session) teardownLocked() {
 	s.browseCtx = nil
 	s.connected = false
 	// The localStorage seed script went with the target; the next connection
-	// registers it again. Cookies are browser-wide and stay injected.
+	// registers it again. Cookies are browser-wide: the next connection reads
+	// which Chrome it reached, and restores them only if that is a new one.
 	s.seedAttempted = false
+	s.browserID = ""
 
 	// Drop every held credential and the blanked set: a closed session must
 	// leave no plaintext secret in memory. credMu is taken after mu here; no
