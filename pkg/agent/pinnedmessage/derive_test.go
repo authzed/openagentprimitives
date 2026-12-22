@@ -46,3 +46,13 @@ func TestDerive(t *testing.T) {
 		})
 	}
 }
+
+func TestDeriveDeclined(t *testing.T) {
+	assert.Nil(t, pinnedmessage.DeriveDeclined(false, "automation PR"), "no opening -> no projection")
+	assert.Equal(t,
+		&v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeCouldNotFinish, Reason: "automation PR"},
+		pinnedmessage.DeriveDeclined(true, "automation PR"))
+	assert.Equal(t,
+		&v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeCouldNotFinish},
+		pinnedmessage.DeriveDeclined(true, ""), "a gated-out reason still reads couldn't finish")
+}
