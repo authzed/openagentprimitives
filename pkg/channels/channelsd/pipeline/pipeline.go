@@ -1622,8 +1622,14 @@ func (p *Pipeline) Deliver(ctx context.Context, ev channelkinds.InboundEvent) (c
 		// it is the only object that can answer whether this session's inbound
 		// carried a human. An empty answer is the common case and means the
 		// session behaves exactly as it does today.
-		if opening, ok := outputbind.SessionOpening(ev.Channel, ev.ChannelKey, ev.DeliveryEvent, ev.RawDelivery); ok {
-			sessionOpening = opening
+		//
+		// Not asked for a destination that IS the session view: it has no thread
+		// to root, the prompt already opens the transcript it shows, and
+		// channelsd has no sender that could ever post the line.
+		if !chregistry.IsBrowserSurface(outCh.Spec.Kind) {
+			if opening, ok := outputbind.SessionOpening(ev.Channel, ev.ChannelKey, ev.DeliveryEvent, ev.RawDelivery); ok {
+				sessionOpening = opening
+			}
 		}
 	}
 

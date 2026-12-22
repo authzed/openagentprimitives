@@ -120,7 +120,8 @@ func (*Kind) ValidateSpec(ch *spiceboxv1alpha1.Channel) error {
 
 // RequiredSecretKeys: the browser kind needs no Secret keys. The
 // ephemeral Channel CR its host process creates still references a
-// Secret name for CRD-shape reasons, but no data keys are required.
+// Secret name for CRD-shape reasons, but no data keys are required; an
+// authored role=output one leaves the name empty.
 func (*Kind) RequiredSecretKeys(*spiceboxv1alpha1.Channel) []string { return nil }
 
 // PublicSecretKeys is nil: this kind declares no Secret shape, so it can
@@ -194,12 +195,10 @@ func (*Kind) WebAuthenticator(channelkinds.WebAuthDeps) channelkinds.WebAuthenti
 // WebhookReceiver returns nil: this kind has no inbound HTTP surface.
 func (*Kind) WebhookReceiver(channelkinds.Deps) channelkinds.WebhookReceiver { return nil }
 
-// Wizard refuses: the browser kind's host process builds the ephemeral
-// Channel CR itself, so there is no setup flow to run. The interface still
-// requires a non-nil implementation.
-func (*Kind) Wizard() channelkinds.Wizard {
-	return channelkinds.UnavailableWizard("browser kind has no interactive wizard; it is created by its host process")
-}
+// Wizard sets up a role=output Channel, the only browser Channel anyone
+// authors. For every other role it refuses: the host process builds the
+// ephemeral Channel CR itself. See outputWizard.
+func (*Kind) Wizard() channelkinds.Wizard { return outputWizard{} }
 
 // AudienceCapability returns CapabilitySingleUser for browser channels.
 func (k *Kind) AudienceCapability() channelkinds.Capability {

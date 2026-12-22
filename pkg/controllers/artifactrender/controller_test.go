@@ -1,7 +1,9 @@
 package artifactrender_test
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/controllers/artifactrender"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testfixtures"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
@@ -24,6 +27,7 @@ import (
 	"github.com/authzed/openagentprimitives/test/oaptest"
 
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/html"
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/mcpui"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/oap"
 )
 
@@ -260,6 +264,26 @@ func TestReconcile_PayloadRefScope(t *testing.T) {
 			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed, wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
 		},
 		{
+			name:   "the input its runner uploaded for this render: Ready, PayloadRefInScope=True",
+			owners: []metav1.OwnerReference{own}, key: "_render-input/ns1/sess/ar-scope",
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseReady,
+		},
+		{
+			name:   "the input uploaded for another render of the same session: Failed/PayloadRefOutOfScope",
+			owners: []metav1.OwnerReference{own}, key: "_render-input/ns1/sess/ar-other",
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed, wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
+		},
+		{
+			name:   "a sibling's uploaded input: Failed/PayloadRefOutOfScope",
+			owners: []metav1.OwnerReference{own}, key: "_render-input/ns1/victim/ar-scope",
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed, wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
+		},
+		{
+			name:   "its own session's artifact that is not a render input: Failed/PayloadRefOutOfScope",
+			owners: []metav1.OwnerReference{own}, key: "ns1/sess/tc-uid/out/report.html",
+			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed, wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
+		},
+		{
 			name:   "another namespace's artifact: Failed/PayloadRefOutOfScope",
 			owners: []metav1.OwnerReference{own}, key: "ns2/sess/out/secret.html",
 			wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed, wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadRefOutOfScope,
@@ -350,6 +374,18 @@ func TestReconcile_FinalizeOnlyDeletesInScopePayloadRef(t *testing.T) {
 		cond        *metav1.Condition
 		wantDeleted bool
 	}{
+		{
+			name: "the input uploaded for this render, session gone, verified earlier: deleted", owner: sessionOwner("sess", "uid-sess"),
+			key: "_render-input/ns1/sess/ar-fin", cond: &verified, wantDeleted: true,
+		},
+		{
+			name: "the input uploaded for another render: kept", owner: sessionOwner("sess", "uid-sess"),
+			key: "_render-input/ns1/sess/ar-other", sessionLive: true, wantDeleted: false,
+		},
+		{
+			name: "its own session's artifact that is not a render input: kept", owner: sessionOwner("sess", "uid-sess"),
+			key: "ns1/sess/tc-uid/stdout", sessionLive: true, wantDeleted: false,
+		},
 		{
 			name: "live owner, its own payload: deleted", owner: sessionOwner("sess", "uid-sess"),
 			key: "ns1/sess/workshop-draft-render/a.oap", sessionLive: true, wantDeleted: true,
@@ -531,6 +567,64 @@ func TestReconcile_BackfillsPayloadRefScopeOnPreexistingRender(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, !tc.wantDeleted, exists, "payload bytes present after finalize")
 			assert.True(t, apierrors.IsNotFound(c.Get(ctx, key, &spiceboxv1alpha1.ArtifactRender{})), "render must still be deleted")
+		})
+	}
+}
+
+// countingStore counts the bytes read out of it.
+type countingStore struct {
+	artifactstore.Store
+	read int64
+}
+
+func (s *countingStore) Get(ctx context.Context, ref artifactstore.Ref) (io.ReadCloser, error) {
+	rc, err := s.Store.Get(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.TeeReader(rc, (*byteCounter)(&s.read)), rc}, nil
+}
+
+type byteCounter int64
+
+func (c *byteCounter) Write(p []byte) (int, error) { *c += byteCounter(len(p)); return len(p), nil }
+
+// The size of a payloadRef object is whatever was stored, so the operator must
+// stop at the renderer's limit instead of loading it all to find out.
+func TestReconcile_PayloadRefSize(t *testing.T) {
+	limit := int(channelassets.MaxWidgetBytes)
+	cases := []struct {
+		name       string
+		size       int
+		wantPhase  spiceboxv1alpha1.ArtifactRenderPhase
+		wantReason string
+	}{
+		{name: "exactly the widget limit: Ready", size: limit, wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseReady},
+		{name: "one byte over: Failed/PayloadTooLarge", size: limit + 1, wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed, wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadTooLarge},
+		{name: "far over: Failed/PayloadTooLarge, and not read to the end", size: 4 * limit, wantPhase: spiceboxv1alpha1.ArtifactRenderPhaseFailed, wantReason: spiceboxv1alpha1.ReasonArtifactRenderPayloadTooLarge},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &countingStore{Store: blobstore.NewMem()}
+			ref, err := store.Put(ctx, artifactstore.RenderInputKey("ns1", "sess", "ar-size"), bytes.NewReader(make([]byte, tc.size)))
+			require.NoError(t, err)
+			cr := ownedRender("ar-size", string(ref), sessionOwner("sess", "uid-sess"))
+			cr.Spec.Kind = "mcpui"
+			c := fake.NewClientBuilder().WithScheme(testfixtures.NewScheme(t)).
+				WithObjects(cr, liveSession("sess")).WithStatusSubresource(cr).Build()
+			r := &artifactrender.Reconciler{Client: c, Store: store}
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "ar-size", Namespace: "ns1"}})
+			require.NoError(t, err)
+
+			got := &spiceboxv1alpha1.ArtifactRender{}
+			require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "ar-size", Namespace: "ns1"}, got))
+			assert.Equal(t, tc.wantPhase, got.Status.Phase, "status=%+v", got.Status)
+			assert.Equal(t, tc.wantReason, got.Status.FailureReason)
+			assert.LessOrEqual(t, store.read, int64(limit+1), "bytes read from the store")
 		})
 	}
 }

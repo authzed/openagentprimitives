@@ -268,3 +268,135 @@ func TestValidate_OwnerDerivationSkipsKindsThatNameAStarter(t *testing.T) {
 	assert.Empty(t, got.Status.DerivedSessionOwner,
 		"a kind that names a starting user needs no derived owner, and must not advertise one")
 }
+
+// browserOutput is the role=output half of an agent whose result is read in the
+// session view: no destination to configure and no credential to hold.
+func browserOutput(name string) *spiceboxv1alpha1.Channel {
+	return &spiceboxv1alpha1.Channel{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: spiceboxv1alpha1.ChannelSpec{
+			Kind:       "browser",
+			Role:       spiceboxv1alpha1.ChannelRoleOutput,
+			AgentClass: "demo-cls",
+		},
+	}
+}
+
+// TestValidate_ScheduleWithSessionViewOutput: a schedule whose output is a
+// browser Channel needs no Slack. Choosing it is an explicit act: the rows that
+// forget the output, or name two, are refused exactly as they were.
+//
+// The session view names no membership, so nothing can be derived as the owner
+// either. The refusal has to say that, or the author is sent to
+// fromOutputChannel, which can never resolve here.
+func TestValidate_ScheduleWithSessionViewOutput(t *testing.T) {
+	explicit := &spiceboxv1alpha1.ChannelOwnerPolicy{Explicit: "group:demo-maintainers#member"}
+	cases := []struct {
+		name       string
+		owner      *spiceboxv1alpha1.ChannelOwnerPolicy
+		outputs    []client.Object
+		wantStatus metav1.ConditionStatus
+		wantReason string
+		wantMsg    []string
+	}{
+		{
+			name:       "browser output + explicit owner: Valid",
+			owner:      explicit,
+			outputs:    []client.Object{browserOutput("view")},
+			wantStatus: metav1.ConditionTrue,
+			wantReason: spiceboxv1alpha1.ReasonChannelAllReferencesResolve,
+		},
+		{
+			name:       "explicit owner + no output: refused, the session view is never assumed",
+			owner:      explicit,
+			wantStatus: metav1.ConditionFalse,
+			wantReason: spiceboxv1alpha1.ReasonChannelOutputBindingUnresolvable,
+			wantMsg:    []string{"no role=output Channel"},
+		},
+		{
+			name:       "browser output beside a Slack output: refused as ambiguous",
+			owner:      explicit,
+			outputs:    []client.Object{browserOutput("view"), slackOutputSibling("C0DEMO123")},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: spiceboxv1alpha1.ReasonChannelOutputBindingUnresolvable,
+			wantMsg:    []string{"multiple role=output Channels"},
+		},
+		{
+			name:       "browser output + no owner: refused, naming spec.owner.explicit and why",
+			outputs:    []client.Object{browserOutput("view")},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: spiceboxv1alpha1.ReasonChannelSpecInvalid,
+			wantMsg:    []string{`output Channel "view"`, `kind "browser"`, "spec.owner.explicit"},
+		},
+		{
+			name:       "browser output + fromOutputChannel: refused, it would leave every session unowned",
+			owner:      &spiceboxv1alpha1.ChannelOwnerPolicy{Ownerless: &spiceboxv1alpha1.ChannelOwnerlessSource{FromOutputChannel: true}},
+			outputs:    []client.Object{browserOutput("view")},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: spiceboxv1alpha1.ReasonChannelSpecInvalid,
+			wantMsg:    []string{`output Channel "view"`, `kind "browser"`, "spec.owner.explicit"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := append([]client.Object{newValidAgentClass("demo-cls", nil), bentoInput(tc.owner), bentoCreds(t)}, tc.outputs...)
+			got := reconcileOwnerDerivation(t, objs...)
+			cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.ChannelConditionValid)
+			require.NotNil(t, cond, "Valid condition must be set")
+			assert.Equal(t, tc.wantStatus, cond.Status, "Valid status; msg=%q", cond.Message)
+			assert.Equal(t, tc.wantReason, cond.Reason, "Valid reason; msg=%q", cond.Message)
+			for _, want := range tc.wantMsg {
+				assert.Contains(t, cond.Message, want)
+			}
+		})
+	}
+}
+
+// TestValidate_SessionViewOutputOnAUserlessClass is the other half of the
+// pairing: the browser Channel itself, with no Secret to reference, on a class
+// nothing human talks to.
+func TestValidate_SessionViewOutputOnAUserlessClass(t *testing.T) {
+	got := reconcileOwnerDerivation(t,
+		newValidAgentClass("demo-cls", func(ac *spiceboxv1alpha1.AgentClass) { ac.Status.UserlessInput = true }),
+		browserOutput("ch"))
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.ChannelConditionValid)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status, "reason=%s msg=%q", cond.Reason, cond.Message)
+}
+
+// TestInfoLeakage_SessionViewOutputOnAUserlessClass: the session view's audience
+// is the session's starter, and a scheduled session has none, so the enforcing
+// gate denies every reply at runtime. The Channel has to say so before the first
+// run loses one.
+func TestInfoLeakage_SessionViewOutputOnAUserlessClass(t *testing.T) {
+	cases := []struct {
+		name       string
+		mode       string
+		userless   bool
+		wantStatus metav1.ConditionStatus
+		wantReason string
+	}{
+		{name: "enforcing + an input no human starts: not ready", mode: "enforcing", userless: true,
+			wantStatus: metav1.ConditionFalse, wantReason: spiceboxv1alpha1.ReasonUserlessAudienceUnresolvable},
+		{name: "enforcing + people start every session: ready", mode: "enforcing",
+			wantStatus: metav1.ConditionTrue, wantReason: spiceboxv1alpha1.ReasonInfoLeakageReady},
+		{name: "disabled + an input no human starts: ready", mode: "disabled", userless: true,
+			wantStatus: metav1.ConditionTrue, wantReason: spiceboxv1alpha1.ReasonInfoLeakageReady},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := reconcileOwnerDerivation(t,
+				newValidAgentClass("demo-cls", func(ac *spiceboxv1alpha1.AgentClass) {
+					ac.Status.UserlessInput = tc.userless
+					ac.Spec.Authz = &spiceboxv1alpha1.AuthzBlock{
+						InformationLeakage: &spiceboxv1alpha1.InformationLeakagePolicy{Mode: tc.mode},
+					}
+				}),
+				browserOutput("ch"))
+			cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.ChannelConditionInformationLeakageReady)
+			require.NotNil(t, cond)
+			assert.Equal(t, tc.wantStatus, cond.Status, "msg=%q", cond.Message)
+			assert.Equal(t, tc.wantReason, cond.Reason)
+		})
+	}
+}
