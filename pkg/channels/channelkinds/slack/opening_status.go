@@ -2,7 +2,7 @@
 //
 // Slack's implementation of channelkinds.OpeningMessageEditor: edits the
 // pinned opening message a triggered session posts at thread-root in place,
-// via chat.update, as the session's badge/body/link evolve. See
+// via chat.update, as the session's badge/body/link/reason evolve. See
 // channelkinds.OpeningMessageContent for the field contract.
 package slack
 
@@ -43,6 +43,11 @@ func openingBadgeLabel(b spiceboxv1alpha1.OpeningBadge) string {
 	}
 }
 
+// openingReasonMaxRunes caps the rendered decline reason. A pinned status is
+// a glance, not a report, and the cap keeps the whole section well inside
+// Slack's 3000-character limit whatever the agent wrote.
+const openingReasonMaxRunes = 500
+
 // renderOpeningText composes the badge label, the opening line, the
 // supporting body, and an optional deep link (Slack mrkdwn) into the single
 // string used both for the message's block section and its text fallback.
@@ -56,6 +61,15 @@ func renderOpeningText(content channelkinds.OpeningMessageContent) string {
 	if content.Body != "" {
 		sb.WriteString("\n\n")
 		sb.WriteString(content.Body)
+	}
+	if content.Reason != "" {
+		// Untrusted (channelkinds.OpeningMessageContent.Reason): the agent's
+		// own words, possibly echoing a pull request's. The full sweep —
+		// escaped & < > (no mention, ping or link span) and defused bare
+		// links — then capped, so a long reason cannot push the message past
+		// Slack's section limit.
+		sb.WriteString("\n\n")
+		sb.WriteString(capInertRunes(inertProse(content.Reason), openingReasonMaxRunes))
 	}
 	if content.Link != "" {
 		sb.WriteString("\n<")

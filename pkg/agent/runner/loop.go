@@ -1019,6 +1019,13 @@ func (l *Loop) Run(ctx context.Context) error {
 		// several of which exit the loop for good. Only-on-change: most turns
 		// write nothing. Best-effort: a stale badge is a display nit, never a
 		// reason to fail a working session.
+		// An unexpected stop_reason voids every Terminal this turn's tools set
+		// (see the advisory block below), so an agent_work_complete that
+		// bypassed trigger-status-concluded did NOT end the round: the agent
+		// keeps working, and its decline must not show over that work.
+		if stopAdvisory != "" {
+			l.clearTriggerDecline(ctx, sess)
+		}
 		besteffort.Log(slog.Default().Info, "recompute pinned message",
 			l.recomputeAndPatchPinnedMessage(ctx, sess, hasOpening),
 			"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name)

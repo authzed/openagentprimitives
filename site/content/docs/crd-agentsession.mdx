@@ -48,6 +48,16 @@ status update.
 | `spec.inputChannel.name` \* | `string` | Name is the Channel CR name (same namespace as the AgentSession). |
 | `spec.inputChannel.natsSubjectPrefix` \* | `string` | NATSSubjectPrefix is the full prefix shared by all of this session's NATS subjects (without trailing dot, e.g., "ap.session.default.foo"). Denormalized so the runner doesn't have to construct it. |
 | `spec.inputChannel.routingMode` | `string` | RoutingMode controls which inbound messages reach the agent. "" (the default, and all a bot-originated thread ever uses) routes every message in the conversation. "mention_only" routes only @-mention events and is set when the bot was summoned into a pre-existing thread: the listener drops non-mention replies and the sender appends an "@-mention to reply" hint. _(enum: \| mention_only)_ |
+| `spec.openingDetails` | `object` | OpeningDetails is the platform's structured account of why a session with an OpeningSummary started and under what terms: what a channel shows behind its opening's details control, ahead of the exact inline instructions. Written once by whatever creates the session; render every value as plain text. |
+| `spec.openingDetails.purpose` | `string` | Purpose is one line saying what the session is meant to achieve (a goal's outcome), for a surface with room for a single line, such as an alert that the session started. |
+| `spec.openingDetails.references` | `[]object` | References are identifiers (a goal ID, a run ID), shown last and small. |
+| `spec.openingDetails.references[].label` | `string` |  |
+| `spec.openingDetails.references[].text` \* | `string` |  |
+| `spec.openingDetails.sections` | `[]object` | Sections are shown in order. |
+| `spec.openingDetails.sections[].heading` \* | `string` |  |
+| `spec.openingDetails.sections[].items` \* | `[]object` |  |
+| `spec.openingDetails.sections[].items[].label` | `string` |  |
+| `spec.openingDetails.sections[].items[].text` \* | `string` |  |
 | `spec.openingSummary` | `string` | OpeningSummary optionally replaces the initial instruction bubble with a readable summary and a control to inspect the exact inline instructions. Intended for asynchronously created sessions. Render as plain text. |
 | `spec.outputChannel` | `object` | OutputChannel records the Channel the session's outbound messages route through. Nil means "same as InputChannel" — the existing single-Channel-per-session case (Slack role=both). |
 | `spec.outputChannel.capabilities` \* | `[]string` | Capabilities lists the format capabilities advertised by the kind (e.g., &#123;"text","markdown"&#125;). The runner consumes these to shape the respond_to_user tool's JSON schema. |
@@ -400,6 +410,7 @@ Status is controller-owned (observed state).
 | `status.pinnedMessage.badge` | `string` | Badge is the current status marker. The runner writes in_progress and, on conclusion, the outcome; channelsd derives the terminal unfinished/done. _(enum: in_progress \| clean \| problems_found \| could_not_finish \| unfinished \| done)_ |
 | `status.pinnedMessage.body` | `string` | Body is the agent-authored enrichment, last-write-wins; may be empty. |
 | `status.pinnedMessage.link` | `string` | Link is the delivered-result view link, set on conclusion; may be empty. |
+| `status.pinnedMessage.reason` | `string` | Reason is why the agent finished without answering its trigger, set only alongside the could_not_finish badge of a declined round. Kept apart from Body because it is AGENT-AUTHORED and UNTRUSTED: it can echo the trigger's own content (a pull request description), so every surface that shows it renders it inert — no mentions, links or markup. It has already passed the same leakage gate as update_opening_summary's body. |
 | `status.progress` | `object` | Progress accumulates turn, token and tool counts for the CURRENT pod; unlike RunDuration it resets when the pod is replaced. |
 | `status.progress.cacheCreationTokens` | `integer (int64)` | CacheCreationTokens is cumulative cache-write tokens (priced ~1.25x input). |
 | `status.progress.cacheReadTokens` | `integer (int64)` | CacheReadTokens is cumulative cache-read tokens (priced ~0.1x input). |
