@@ -569,7 +569,7 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref, cal
 func (t *browserTool) typeHumanCode(ctx context.Context, ref, code, callKey string) agenttool.Result {
 	var backendNodeID int64
 	var handled *agenttool.Result
-	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+	if runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
 		if authorized, noted := t.sess.takeAuthorizedHost(callKey); noted {
 			if here := hostInLock(c); here != authorized {
 				r := errResult("request_human_step: the page moved to another site while waiting for the code, so the code was not entered; nothing was typed. Navigate back and call request_human_step again")
@@ -1053,7 +1053,7 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	var backendNodeID int64
 	var inputIsPassword bool
 	var handled *agenttool.Result
-	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+	if runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			r := errResult("ref %s is stale; call read again", ref)
@@ -1092,7 +1092,7 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 
 	// Replace the field's contents with the (possibly substituted) text.
 	// InsertText fires the page's input events, so onchange/oninput handlers run.
-	if runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+	if runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
 		// Record the field for C5's blanking pass IFF a credential is about to
 		// land in it — under the browser lock and BEFORE the insert, so no other
 		// browser operation (an approval screenshot taken for a concurrent tool
@@ -1135,7 +1135,7 @@ func (t *browserTool) click(ctx context.Context, ref string) agenttool.Result {
 		return errResult("click requires a ref")
 	}
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			out = errResult("ref %s is stale; call read again", ref)
@@ -1177,7 +1177,7 @@ func (t *browserTool) press(ctx context.Context, key, callKey string) agenttool.
 		seq = key
 	}
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
 		// The keystroke lands on whatever page is showing, so it must be the
 		// host the press was authorized for: read the page's host in this same
 		// critical section and refuse if a redirect moved it.
@@ -1233,7 +1233,7 @@ func (t *browserTool) selectOption(ctx context.Context, ref, option string) agen
   throw new Error("no matching option");
 }`, optJSON)
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, shortTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			out = errResult("ref %s is stale; call read again", ref)
@@ -1282,7 +1282,7 @@ func (t *browserTool) submit(ctx context.Context, ref string) agenttool.Result {
   if (f.requestSubmit) { f.requestSubmit(); } else { f.submit(); }
 }`
 	var out agenttool.Result
-	runErr := t.sess.do(ctx, navigateTimeout, func(c context.Context) error {
+	runErr := t.sess.doPage(ctx, navigateTimeout, func(c context.Context) error {
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			out = errResult("ref %s is stale; call read again", ref)

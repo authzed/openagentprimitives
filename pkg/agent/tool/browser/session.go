@@ -296,10 +296,12 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 	return s.run(ctx, timeout, false, fn)
 }
 
-// doPage is do for an operation on the page the agent already has open (read,
-// find, follow, scroll, back, wait_for, screenshot). It refuses with
-// errPageLost when the connection was reset since the last navigate. The check
-// runs after ensureConnected because that is where a lost connection is found.
+// doPage is do for an operation on the page the agent already has open: the
+// observations (read, find, follow, scroll, back, wait_for, screenshot) and the
+// actions (type, the human-step code entry, click, press, select, submit). It
+// refuses with errPageLost when the connection was reset since the last
+// navigate, so an action never lands on the fresh blank tab. The check runs
+// after ensureConnected because that is where a lost connection is found.
 func (s *Session) doPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context) error) error {
 	return s.run(ctx, timeout, true, fn)
 }

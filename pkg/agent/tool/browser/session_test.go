@@ -112,6 +112,47 @@ func TestPageLostRefusesPageOperationsUntilNavigate(t *testing.T) {
 	assert.True(t, ran)
 }
 
+// TestPageLostRefusesActingOperationsUntilNavigate pins the same refusal for
+// the operations that act on the open page. A ref-taking action must say the
+// page was lost rather than that its ref is stale, and press, which takes no
+// ref, must not send its keystroke to the fresh blank tab.
+func TestPageLostRefusesActingOperationsUntilNavigate(t *testing.T) {
+	s := newSession("http://127.0.0.1:1", "tok")
+	live, liveCancel := context.WithCancel(context.Background())
+	t.Cleanup(liveCancel)
+	s.browseCtx = live
+	s.connected = true
+	s.pageLost = true
+	s.refs = map[string]refEntry{"e1": {backendNodeID: 10, role: "button"}}
+
+	for _, tc := range []struct {
+		op   string
+		args string
+	}{
+		{op: "press", args: `{"key":"Enter"}`},
+		{op: "click", args: `{"ref":"e1"}`},
+		{op: "type", args: `{"ref":"e1","text":"hello"}`},
+		{op: "select", args: `{"ref":"e1","option":"a"}`},
+		{op: "submit", args: `{"ref":"e1"}`},
+	} {
+		t.Run(tc.op+": refused with a call to navigate", func(t *testing.T) {
+			tool := &browserTool{name: "web_" + tc.op, op: tc.op, sess: s}
+			res, err := tool.Execute(context.Background(), []byte(tc.args), nil)
+			require.NoError(t, err)
+			assert.True(t, res.IsError)
+			assert.Contains(t, res.Content, "call navigate again")
+		})
+	}
+
+	t.Run("human-step code entry: refused with a call to navigate", func(t *testing.T) {
+		tool := &browserTool{name: "web_request_human_step", op: requestHumanStepOp, sess: s}
+		res := tool.typeHumanCode(context.Background(), "e1", "123456", "")
+		assert.True(t, res.IsError)
+		assert.Contains(t, res.Content, "call navigate again")
+		assert.NotContains(t, res.Content, "123456", "the code never reaches the result")
+	})
+}
+
 // TestConnectErrorDoesNotLeakToken pins that a failed connect, whose underlying
 // url.Error quotes the /json/version?t=<token> URL, never carries the gate token
 // into the error that becomes a tool result.
