@@ -98,8 +98,11 @@ type Session struct {
 	hold map[string]heldCred
 	// blanked is the set of DOM backend node IDs a credential was typed into,
 	// recorded by the type tool for Phase C Task C5's blanking pass to consume.
-	blanked    map[int64]bool
-	agentTyped map[int64]bool
+	blanked map[int64]bool
+	// agentTyped maps each node the agent typed plain text into to the exact
+	// text it typed, so a snapshot shows a field's value only while it is still
+	// that text (see snapValues).
+	agentTyped map[int64]string
 
 	// store persists captured session state (cookies + localStorage) across reap
 	// and wake for a `persistent` toolbox (Task C9). nil for an `ephemeral`
@@ -515,19 +518,23 @@ func (s *Session) clearBlanked() {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 	s.blanked = map[int64]bool{}
-	s.agentTyped = map[int64]bool{}
+	s.agentTyped = map[int64]string{}
 }
 
-// markAgentTyped records that the agent itself entered backendNodeID's value
-// as plain text (or chose its option), so a snapshot may show it. Cleared with
-// the blanked set on navigation.
-func (s *Session) markAgentTyped(backendNodeID int64) {
+// markAgentTyped records that the agent itself typed text into backendNodeID
+// as plain text, so a snapshot may show the field's value while it is exactly
+// that text. Recording WHAT was typed, not only that something was, is what
+// keeps a type that never landed from revealing the value it failed to
+// replace: a read-only field, a page that cancels the input, or a handler that
+// puts the old value back all leave a value the agent did not type, and that
+// value stays hidden. Cleared with the blanked set on navigation.
+func (s *Session) markAgentTyped(backendNodeID int64, text string) {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 	if s.agentTyped == nil {
-		s.agentTyped = map[int64]bool{}
+		s.agentTyped = map[int64]string{}
 	}
-	s.agentTyped[backendNodeID] = true
+	s.agentTyped[backendNodeID] = text
 }
 
 // snapValues returns copies of the blanked and agent-typed sets for a
@@ -535,12 +542,12 @@ func (s *Session) markAgentTyped(backendNodeID int64) {
 func (s *Session) snapValues() snapValues {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
-	v := snapValues{blanked: make(map[int64]bool, len(s.blanked)), agentTyped: make(map[int64]bool, len(s.agentTyped))}
+	v := snapValues{blanked: make(map[int64]bool, len(s.blanked)), agentTyped: make(map[int64]string, len(s.agentTyped))}
 	for id := range s.blanked {
 		v.blanked[id] = true
 	}
-	for id := range s.agentTyped {
-		v.agentTyped[id] = true
+	for id, text := range s.agentTyped {
+		v.agentTyped[id] = text
 	}
 	return v
 }

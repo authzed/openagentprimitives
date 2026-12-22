@@ -52,8 +52,10 @@ type snapNode struct {
 // field (a credential or a person's code was typed into it), and, for any
 // other text field holding a value, only one the agent itself entered.
 type snapValues struct {
-	blanked    map[int64]bool
-	agentTyped map[int64]bool
+	blanked map[int64]bool
+	// agentTyped is the exact text the agent typed into each node; a value is
+	// shown only while it still equals that text.
+	agentTyped map[int64]string
 }
 
 func snapshot(ctx context.Context, startBackendID int64, vis snapValues) ([]snapNode, map[string]refEntry, error) {
@@ -144,12 +146,17 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64, vis snapVa
 		// and number inputs, textareas, password fields, an editable combobox
 		// (an input with a datalist), a contenteditable region. Its value and
 		// the text rendered inside it are suppressed like a blanked field's,
-		// unless the agent typed it since the last navigation. A select is not
+		// unless the value is exactly the text the agent typed into it since the
+		// last navigation. Matching the text, not only the fact of a type, keeps
+		// a type that never landed (a read-only field, a page that rejected or
+		// reverted the input) from revealing the value it left there. A select is not
 		// editable: its value is one of the page's own fixed options, and is
 		// shown however it was chosen.
 		editable := axEditable(n)
+		value := axValueString(n.Value)
+		typed, wasTyped := vis.agentTyped[backendID]
 		hidden := editable && !insideEditable && !selfBlanked && !ancestorBlanked &&
-			axValueString(n.Value) != "" && !vis.agentTyped[backendID]
+			value != "" && (!wasTyped || value != typed)
 		if hidden {
 			effectiveBlanked = true
 		}

@@ -1085,7 +1085,7 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	if kinds.any() {
 		t.sess.markBlanked(backendNodeID)
 	} else {
-		t.sess.markAgentTyped(backendNodeID)
+		t.sess.markAgentTyped(backendNodeID, filled)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))
 }
@@ -1222,8 +1222,9 @@ func (t *browserTool) selectOption(ctx context.Context, ref, option string) agen
 			out = errResult("select failed: ref %s is not a <select>, or has no option matching %q", ref, option)
 			return nil
 		}
-		// The agent chose this option, so a snapshot may show it.
-		t.sess.markAgentTyped(e.backendNodeID)
+		// No agent-typed mark: a select is not editable, so its value is one of
+		// the page's own fixed options and a snapshot shows it however it was
+		// chosen.
 		t.sess.clearRefs()
 		out = okResult(fmt.Sprintf("selected %q on ref %s", option, ref))
 		return nil

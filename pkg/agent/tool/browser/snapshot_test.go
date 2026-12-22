@@ -77,11 +77,44 @@ func TestBuildSnapshotSuppressesBlankedSubtree(t *testing.T) {
 
 	// Not blanked, and the agent typed the value itself: everything renders,
 	// both values present.
-	lines2, _ := buildSnapshot(nodes, 0, snapValues{agentTyped: map[int64]bool{200: true}})
+	lines2, _ := buildSnapshot(nodes, 0, snapValues{agentTyped: map[int64]string{200: "ownsecret"}})
 	out2 := renderOutline(lines2)
 	assert.Contains(t, out2, "ownsecret")
 	assert.Contains(t, out2, "childsecret")
 	assert.Len(t, lines2, 3, "root + input + value-child all render when nothing is blanked")
+}
+
+// TestBuildSnapshotShowsAnEditableValueOnlyWhileItIsTheAgentsText: an
+// editable field's value is shown only while it equals the exact text the
+// agent typed into it. A type that never landed (a read-only field, a page
+// that rejected or reverted the input) leaves the page's own value, which stays
+// hidden even though the agent did type into the field.
+func TestBuildSnapshotShowsAnEditableValueOnlyWhileItIsTheAgentsText(t *testing.T) {
+	cases := []struct {
+		name       string
+		agentTyped map[int64]string
+		shown      bool
+	}{
+		{name: "never typed: value hidden", agentTyped: nil, shown: false},
+		{name: "typed text is the value: shown", agentTyped: map[int64]string{200: "ownsecret"}, shown: true},
+		{name: "typed text did not land: value hidden", agentTyped: map[int64]string{200: "x"}, shown: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := blankingTree()
+			nodes[1].Properties = []*accessibility.Property{{Name: accessibility.PropertyNameEditable, Value: axVal("plaintext")}}
+			lines, _ := buildSnapshot(nodes, 0, snapValues{agentTyped: tc.agentTyped})
+			out := renderOutline(lines)
+			assert.Contains(t, out, "Password", "the field itself always appears")
+			if tc.shown {
+				assert.Contains(t, out, "ownsecret")
+				assert.Contains(t, out, "childsecret")
+			} else {
+				assert.NotContains(t, out, "ownsecret")
+				assert.NotContains(t, out, "childsecret")
+			}
+		})
+	}
 }
 
 // TestRenderLineValueFormatting documents the three render forms on one line.

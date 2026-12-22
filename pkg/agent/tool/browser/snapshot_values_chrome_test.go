@@ -27,6 +27,14 @@ func TestReadShowsOnlyValuesTheAgentTyped(t *testing.T) {
 			`<select aria-label="Region" id="region"><option>North</option><option>SAVED-STATE-REGION</option></select>` +
 			`<script>document.getElementById('region').value='SAVED-STATE-REGION';</script>` +
 			`<div aria-label="Editor" contenteditable="true">RICH-PAGE-TEXT</div>` +
+			`<input aria-label="Locked" readonly value="READONLY-INPUT-VALUE">` +
+			`<textarea aria-label="LockedArea" readonly>READONLY-TEXTAREA-VALUE</textarea>` +
+			`<input aria-label="Rejecting" id="rejecting" value="REJECTED-INPUT-VALUE">` +
+			`<input aria-label="Reverting" id="reverting" value="REVERTED-INPUT-VALUE">` +
+			`<script>` +
+			`document.getElementById('rejecting').addEventListener('beforeinput',function(e){e.preventDefault();});` +
+			`var rv=document.getElementById('reverting');rv.addEventListener('input',function(){rv.value='REVERTED-INPUT-VALUE';});` +
+			`</script>` +
 			`<button type="submit">Save</button></form></body></html>`))
 	}))
 	fx.rt.Spec.Interaction = "act"
@@ -46,9 +54,20 @@ func TestReadShowsOnlyValuesTheAgentTyped(t *testing.T) {
 		require.False(t, run(t, toolBy(t, tools, "type"), map[string]any{"ref": ref, "text": field.text}).IsError)
 	}
 
+	// A type that never lands leaves the page's own value in place. Whether the
+	// call reports success or not, that value is not the agent's text and must
+	// stay hidden.
+	for _, name := range []string{"Locked", "LockedArea", "Rejecting", "Reverting"} {
+		ref := refByName(t, tools, name)
+		run(t, toolBy(t, tools, "type"), map[string]any{"ref": ref, "text": "x"})
+	}
+
 	page := run(t, toolBy(t, tools, "read"), map[string]any{})
 	require.False(t, page.IsError, page.Content)
-	for _, hidden := range []string{"RESTORED-FROM-STATE", "REMEMBERED-SECRET", "PAGE-TEXT-IN-TEXTAREA", "PAGE-FILLED-COMBO", "RICH-PAGE-TEXT"} {
+	for _, hidden := range []string{
+		"RESTORED-FROM-STATE", "REMEMBERED-SECRET", "PAGE-TEXT-IN-TEXTAREA", "PAGE-FILLED-COMBO", "RICH-PAGE-TEXT",
+		"READONLY-INPUT-VALUE", "READONLY-TEXTAREA-VALUE", "REJECTED-INPUT-VALUE", "REVERTED-INPUT-VALUE",
+	} {
 		assert.NotContains(t, page.Content, hidden, "a free-text value the agent did not type must not reach the model")
 	}
 	assert.Contains(t, page.Content, "AGENT-TYPED-NOTE", "what the agent typed itself is shown")
