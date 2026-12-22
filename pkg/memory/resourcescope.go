@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ScopeKindResource is the Scope.Kind for memory that lives on a RESOURCE
@@ -141,11 +142,49 @@ type PoolWriter interface {
 //
 // sessionScope is therefore not redundant with poolScope: it is what the
 // request is authenticated AS, while poolScope is what it addresses. The server
-// proves the session holds a grant on the pool before serving it, exactly as it
-// does for a write (httpsrv.destinationFor runs on every method).
+// proves the session holds a grant on the pool before serving it
+// (httpsrv.destinationFor runs on every method), but not the same proof as a
+// write: a POST is proved against the write grant for its kind (write_memory
+// for an observation, write_document for a document revision), while a read
+// is proved against ANY write grant on the pool, so a write_document-only
+// session can read the pool back to seed its signing chain.
 //
 // The signature takes a whole Query rather than just the pool so a caller can
 // filter — the provenance chain-head scan reads one Kind at a time.
 type PoolReader interface {
 	QueryPool(ctx context.Context, sessionScope, poolScope Scope, q Query) (QueryResult, error)
 }
+
+// DocumentSummary names one document in a resource pool and its latest
+// revision. It carries no text: a listing says what exists, and reading a
+// document is a separate call.
+type DocumentSummary struct {
+	Name      string    `json:"name"`
+	Revision  int       `json:"revision"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// DocumentReader reads documents from a resource pool. revision 0 means the latest.
+//
+// Addressed like PoolReader, and for the same reason: sessionScope is what the
+// request is authenticated as, poolScope is the resource whose documents are
+// read. Any slot grant the session holds on that resource is enough.
+//
+// GetDocument answers (Entry{}, false, nil) when there is no such document or
+// no such revision of it, so a caller can tell "not there" from a failure.
+type DocumentReader interface {
+	GetDocument(ctx context.Context, sessionScope, poolScope Scope, name string, revision int) (Entry, bool, error)
+	ListDocuments(ctx context.Context, sessionScope, poolScope Scope) ([]DocumentSummary, error)
+}
+
+// PermissionViewDocument is the permission that names a resource's document
+// AUDIENCE: whoever holds it on the resource may read the resource's
+// documents. Like PermissionViewMemory it is an audience permission, never
+// one a slot grant is minted under.
+const PermissionViewDocument = "view_document"
+
+// PermissionWriteDocument is the slottable permission a session needs to
+// append a document revision to a resource. It is distinct from
+// write_memory: appending observations does not confer document writes, nor
+// the reverse.
+const PermissionWriteDocument = "write_document"

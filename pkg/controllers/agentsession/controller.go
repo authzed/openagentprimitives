@@ -2627,6 +2627,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	resolvedSidecars := make([]spiceboxv1alpha1.ResolvedSidecarToolbox, 0, len(ac.Spec.SidecarToolboxes))
 	anyAwaitingSecret := false
+	// sidecarRetries collects the sidecar setup steps that failed transiently
+	// on a running session this pass. They do not end the pass: the rest of
+	// the reconcile, runner crash detection included, still runs, and the
+	// joined error is returned at the end so controller-runtime backs off.
+	var sidecarRetries []sidecarSetupRetry
 	// sidecarRequeue, when nonzero, is the requeue interval the reconcile ends
 	// with on behalf of a separate-pod sidecar that does NOT hold the runner: one
 	// still awaiting its secret-output (re-triggered so the sidecar pod is
@@ -2838,9 +2843,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				// fail with a DNS or routing error.
 				credSecretName := sidecarSecretName(rt.Ref)
 				if err := r.materializeSidecarSecret(ctx, &sess, &ac, *rt, credSecretName, argsHashKeyBytes); err != nil {
-					return r.markBootFailed(ctx, &sess,
-						sidecarMaterializeFailReason(err),
-						fmt.Sprintf("materialize cred secret for sidecar %q: %v", rt.Ref, err))
+					retry, res, ferr := r.sidecarStepFailed(ctx, &sess, rt.Ref,
+						fmt.Sprintf("materialize cred secret for sidecar %q", rt.Ref),
+						sidecarMaterializeFailReason(err), err)
+					if retry == nil {
+						return res, ferr
+					}
+					sidecarRetries = append(sidecarRetries, *retry)
+					keepObservedSidecarState(rt, sess.Status.ResolvedSidecarToolboxes)
+					continue
 				}
 				// This sidecar gets the workshop identity ONLY when isWorkshopSidecar
 				// (computed above, and shared with the NetworkPolicy call) — every
@@ -2851,9 +2862,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				}
 				podState, podErr := r.reconcileSidecarPod(ctx, &sess, *rt, soSecretName, credSecretName, priorSidecarHash[rt.Ref], sidecarIdentity, wsNamespace)
 				if podErr != nil {
-					return r.markBootFailed(ctx, &sess,
-						spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed,
-						fmt.Sprintf("reconcile sidecar pod for %q: %v", rt.Ref, podErr))
+					retry, res, ferr := r.sidecarStepFailed(ctx, &sess, rt.Ref,
+						fmt.Sprintf("reconcile sidecar pod for %q", rt.Ref),
+						spiceboxv1alpha1.ReasonAgentSessionSidecarBootFailed, podErr)
+					if retry == nil {
+						return res, ferr
+					}
+					sidecarRetries = append(sidecarRetries, *retry)
+					keepObservedSidecarState(rt, sess.Status.ResolvedSidecarToolboxes)
+					continue
 				}
 				podIP, replacing := podState.PodIP, podState.Replacing
 				// Record or clear the terminal-failure observation BEFORE the
@@ -2914,9 +2931,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			// In-pod sidecar: materialize the per-session cred Secret.
 			if err := r.materializeSidecarSecret(ctx, &sess, &ac, *rt, sidecarSecretName(rt.Ref), argsHashKeyBytes); err != nil {
-				return r.markBootFailed(ctx, &sess,
-					sidecarMaterializeFailReason(err),
-					fmt.Sprintf("materialize cred secret for sidecar %q: %v", rt.Ref, err))
+				retry, res, ferr := r.sidecarStepFailed(ctx, &sess, rt.Ref,
+					fmt.Sprintf("materialize cred secret for sidecar %q", rt.Ref),
+					sidecarMaterializeFailReason(err), err)
+				if retry == nil {
+					return res, ferr
+				}
+				sidecarRetries = append(sidecarRetries, *retry)
 			}
 		}
 
@@ -2947,6 +2968,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			sess.Status.ObservedPins = spiceboxv1alpha1.UpsertObservedPin(sess.Status.ObservedPins, op.Name, pin)
 		}
+	}
+
+	// Surface (or clear) the sidecar setup steps being retried. Outside the
+	// sidecar block, so a class that drops its last sidecar still clears a
+	// stale True.
+	if err := r.recordSidecarSetupRetries(ctx, &sess, sidecarRetries); err != nil {
+		return ctrl.Result{}, err
+	}
+	// endPass wraps the returns below that would otherwise end the pass without
+	// an error: while a sidecar setup step is being retried they return its
+	// error instead, so controller-runtime backs off and asks again — even for a
+	// session parked Idle, which nothing else would requeue.
+	endPass := func(res ctrl.Result, err error) (ctrl.Result, error) {
+		if err != nil || len(sidecarRetries) == 0 || isTerminalPhase(sess.Status.Phase) {
+			return res, err
+		}
+		return ctrl.Result{}, sidecarRetryError(sidecarRetries)
 	}
 
 	// Reap separate-pod sidecar pods owned by this session whose toolbox ref has
@@ -3016,13 +3054,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			var tb spiceboxv1alpha1.BrowserToolbox
 			if err := r.Client.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: ref.Ref}, &tb); err != nil {
 				if errors.IsNotFound(err) {
-					// A dangling ref is a terminal session-setup failure. The
-					// AgentClass validation (Task 4) makes this unreachable in steady
-					// state, but fail closed anyway — this Get is the only gate at
-					// session time.
-					return r.markBootFailed(ctx, &sess,
-						spiceboxv1alpha1.ReasonAgentSessionBrowserBootFailed,
-						fmt.Sprintf("BrowserToolbox %q missing in namespace %q", ref.Ref, sess.Namespace))
+					// A dangling ref fails a session that has not started yet:
+					// this Get is the only gate at session time. Once a runner
+					// is serving, the missing toolbox is usually a delete or a
+					// `kubectl replace --force` that the toolbox watch reported
+					// before the AgentClass controller marked the class
+					// Valid=False. browserReconcileFailed returns the error for
+					// a retry instead, and that retry stops at the class gate
+					// once the class is invalid, so the session keeps serving.
+					return r.browserReconcileFailed(ctx, &sess, ref.Ref, "get BrowserToolbox",
+						fmt.Errorf("BrowserToolbox %q missing in namespace %q: %w", ref.Ref, sess.Namespace, err))
 				}
 				return ctrl.Result{}, fmt.Errorf("get BrowserToolbox %q: %w", ref.Ref, err)
 			}
@@ -3518,7 +3559,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		if done {
 			sess.Status.ObservedGeneration = sess.Generation
-			return result, r.applyStatus(ctx, &sess)
+			return endPass(result, r.applyStatus(ctx, &sess))
 		}
 	}
 
@@ -3528,7 +3569,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// parked".
 	if isTerminalForPodLifecycle(sess.Status.Phase) {
 		sess.Status.ObservedGeneration = sess.Generation
-		return ctrl.Result{}, r.applyStatus(ctx, &sess)
+		return endPass(ctrl.Result{}, r.applyStatus(ctx, &sess))
 	}
 
 	// Start is idempotent, returning nil on AlreadyExists; the in-process factory
@@ -3563,7 +3604,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		r.setFalseCondition(&sess, spiceboxv1alpha1.AgentSessionConditionRunnerReady,
 			spiceboxv1alpha1.ReasonRunnerCreating, "runner spawned")
-		return ctrl.Result{}, r.applyStatus(ctx, &sess)
+		return endPass(ctrl.Result{}, r.applyStatus(ctx, &sess))
 	case err != nil:
 		return ctrl.Result{}, err
 	}
@@ -3637,7 +3678,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// condition and falls through, letting derivePhase below pick the real
 	// steady-state phase.
 	if res, proceed, err := r.reconcileCredentialUpdatePark(ctx, &sess); err != nil || !proceed {
-		return res, err
+		return endPass(res, err)
 	}
 
 	// Derive the canonical phase from the folded lifecycle log, once, at the end
@@ -3694,11 +3735,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	sess.Status.ObservedGeneration = sess.Generation
+	// A sidecar setup step retried this pass ends the pass with its error
+	// (endPass), so controller-runtime retries it with backoff; the rest of the
+	// pass, crash detection included, has already run.
 	// RequeueAfter is nonzero only while a secret-gated sidecar awaits its secret,
 	// so the sidecar pod is created as soon as the runner produces it, or while a
 	// sidecar sits terminally failed. Neither holds the runner — the sidecar step
 	// does not return early for them — so this only schedules the next look.
-	return ctrl.Result{RequeueAfter: sidecarRequeue}, r.applyStatus(ctx, &sess)
+	return endPass(ctrl.Result{RequeueAfter: sidecarRequeue}, r.applyStatus(ctx, &sess))
 }
 
 func (r *Reconciler) finalize(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {
@@ -4238,7 +4282,9 @@ func sidecarMaterializeFailReason(err error) string {
 // that the operator's OWN authorized_token grant for this credential — written
 // earlier in this same reconcile by reconcileCredentialGrants — still allows it.
 // There is no per-use recheck: the sidecar freezes the credential at pod-create
-// time, so ongoing revocation is pod-recreate.
+// time, so ongoing revocation is pod-recreate. When resolving fails and a
+// running session retries it, the check runs on the value already held instead
+// (recheckHeldSidecarCredential).
 func (r *Reconciler) materializeSidecarSecret(
 	ctx context.Context,
 	sess *spiceboxv1alpha1.AgentSession,
@@ -4302,7 +4348,8 @@ func (r *Reconciler) materializeSidecarSecret(
 	if k.Minted() {
 		minted, _, mErr := k.Resolve(ctx, credkind.Deps{Client: r.Client, Federation: r.Minter, GitHubApp: r.GitHubApp}, src)
 		if mErr != nil {
-			return fmt.Errorf("resolve minted credential for sidecar %q: %w", rt.Ref, mErr)
+			return r.recheckHeldSidecarCredential(ctx, sess, rt, src, name, argsHashKey,
+				fmt.Errorf("resolve minted credential for sidecar %q: %w", rt.Ref, mErr))
 		}
 		value = string(minted.AccessToken.UnderlyingValue())
 	} else {
@@ -4321,7 +4368,8 @@ func (r *Reconciler) materializeSidecarSecret(
 		}
 		resolved, rErr := credresolve.ResolveSecretValue(ctx, credReader, ident.Namespace, *cred)
 		if rErr != nil {
-			return fmt.Errorf("resolve credential %q for sidecar %q: %w", credName, rt.Ref, rErr)
+			return r.recheckHeldSidecarCredential(ctx, sess, rt, src, name, argsHashKey,
+				fmt.Errorf("resolve credential %q for sidecar %q: %w", credName, rt.Ref, rErr))
 		}
 		value = string(resolved.UnderlyingValue())
 	}
@@ -4329,23 +4377,100 @@ func (r *Reconciler) materializeSidecarSecret(
 	// One-time pre-handout use_token check. Gated on TokenChecker: if grants were
 	// never written, checking against them would be meaningless.
 	if r.TokenChecker != nil {
-		credID := externaltoken.CredID(src)
-		presented := externaltoken.ValueHash(argsHashKey, value)
-		allowed, cErr := r.TokenChecker.CheckUseToken(ctx, sess.Namespace, sess.Name, credID, presented, true)
-		if cErr != nil {
-			log.FromContext(ctx).Info("sidecar use_token check errored; failing closed",
-				"session", sess.Namespace+"/"+sess.Name, "sidecar", rt.Ref, "credID", credID, "err", cErr.Error())
-			return &sidecarTokenAuthzUnavailableError{err: fmt.Errorf(
-				"token-use authorization check for sidecar %q credID=%s errored: %w", rt.Ref, credID, cErr)}
-		}
-		if !allowed {
-			log.FromContext(ctx).Info("sidecar use_token check denied; not writing credential Secret",
-				"session", sess.Namespace+"/"+sess.Name, "sidecar", rt.Ref, "credID", credID)
-			return fmt.Errorf("sidecar %q credential has been revoked (credID=%s, no matching authorized_token grant)", rt.Ref, credID)
+		if err := r.checkSidecarUseToken(ctx, sess, rt.Ref, src, argsHashKey, value); err != nil {
+			return err
 		}
 	}
 
 	return r.writeSidecarSecret(ctx, sess, name, map[string]string{envVar: value})
+}
+
+// checkSidecarUseToken runs the use_token check for one sidecar credential
+// value against the operator's authorized_token grant. It returns nil when the
+// grant allows the value, a plain error naming the revocation on a definitive
+// deny, and a *sidecarTokenAuthzUnavailableError when the check itself errored.
+// The caller gates on r.TokenChecker being non-nil.
+func (r *Reconciler) checkSidecarUseToken(
+	ctx context.Context,
+	sess *spiceboxv1alpha1.AgentSession,
+	ref string,
+	src spiceboxv1alpha1.CredentialSource,
+	argsHashKey []byte,
+	value string,
+) error {
+	credID := externaltoken.CredID(src)
+	presented := externaltoken.ValueHash(argsHashKey, value)
+	allowed, cErr := r.TokenChecker.CheckUseToken(ctx, sess.Namespace, sess.Name, credID, presented, true)
+	if cErr != nil {
+		log.FromContext(ctx).Info("sidecar use_token check errored",
+			"session", sess.Namespace+"/"+sess.Name, "sidecar", ref, "credID", credID, "err", cErr.Error())
+		return &sidecarTokenAuthzUnavailableError{err: fmt.Errorf(
+			"token-use authorization check for sidecar %q credID=%s errored: %w", ref, credID, cErr)}
+	}
+	if !allowed {
+		log.FromContext(ctx).Info("sidecar use_token check denied",
+			"session", sess.Namespace+"/"+sess.Name, "sidecar", ref, "credID", credID)
+		return fmt.Errorf("sidecar %q credential has been revoked (credID=%s, no matching authorized_token grant)", ref, credID)
+	}
+	return nil
+}
+
+// recheckHeldSidecarCredential runs when resolving a sidecar's credential
+// failed with resolveErr. If that failure is one a running session retries
+// (see sidecarStepFailed), the sidecar keeps serving on the value it already
+// holds for as long as the retry lasts, so the use_token check that would
+// have run on a fresh value runs on the held one instead — the value in the
+// per-session Secret. A grant revoked while the issuer is down then still
+// ends the session at once, with the same error a deny of a fresh value
+// gives, instead of only when the mint recovers or the retry cap runs out.
+//
+// Otherwise resolveErr is returned unchanged and the retry stands. That
+// includes the recheck coming back indeterminate (the check, or reading the
+// held value, errored): failing the session on that would turn two
+// coincident blips into a hard failure, so it stays a retry, bounded by
+// sidecarTransientRetryCap like any other, with the recheck's error kept in
+// the returned message. It is not failed open past the cap.
+func (r *Reconciler) recheckHeldSidecarCredential(
+	ctx context.Context,
+	sess *spiceboxv1alpha1.AgentSession,
+	rt spiceboxv1alpha1.ResolvedSidecarToolbox,
+	src spiceboxv1alpha1.CredentialSource,
+	secretName string,
+	argsHashKey []byte,
+	resolveErr error,
+) error {
+	if r.TokenChecker == nil || !podAlreadyStarted(sess) || !isTransientSidecarError(resolveErr) {
+		return resolveErr
+	}
+	sec, err := r.getSecret(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: secretName})
+	if err != nil {
+		if errors.IsNotFound(err) {
+			// Nothing was handed out yet, so there is nothing held to recheck.
+			return resolveErr
+		}
+		log.FromContext(ctx).Info("reading the held sidecar credential to recheck its grant failed",
+			"session", sess.Namespace+"/"+sess.Name, "sidecar", rt.Ref, "secret", secretName, "err", err.Error())
+		return fmt.Errorf("%w (reading the held credential to recheck its grant also failed: %v)", resolveErr, err)
+	}
+	envVar := rt.Spec.UpstreamAuth.EnvVar
+	held, ok := sec.Data[envVar]
+	if !ok {
+		held = []byte(sec.StringData[envVar])
+	}
+	if len(held) == 0 {
+		return resolveErr
+	}
+	cErr := r.checkSidecarUseToken(ctx, sess, rt.Ref, src, argsHashKey, string(held))
+	if cErr == nil {
+		return resolveErr
+	}
+	var authzErr *sidecarTokenAuthzUnavailableError
+	if stderrors.As(cErr, &authzErr) {
+		// %v, not %w: wrapping the indeterminate error would make
+		// isTransientSidecarError fail the session on the first pass.
+		return fmt.Errorf("%w (the held credential's use_token recheck also errored: %v)", resolveErr, authzErr.err)
+	}
+	return cErr
 }
 
 // materializeCatalogToken reads a model-catalog token Secret from its system

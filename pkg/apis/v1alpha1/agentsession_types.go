@@ -1522,6 +1522,14 @@ type PinnedMessageStatus struct {
 	// Link is the delivered-result view link, set on conclusion; may be empty.
 	// +optional
 	Link string `json:"link,omitempty"`
+	// Reason is why the agent finished without answering its trigger, set only
+	// alongside the could_not_finish badge of a declined round. Kept apart from
+	// Body because it is AGENT-AUTHORED and UNTRUSTED: it can echo the
+	// trigger's own content (a pull request description), so every surface
+	// that shows it renders it inert — no mentions, links or markup. It has
+	// already passed the same leakage gate as update_opening_summary's body.
+	// +optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // CompletionBypass is one recorded override of this class's completion

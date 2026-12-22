@@ -14,7 +14,8 @@ package browser
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,6 +52,16 @@ type Session struct {
 	// refs is the latest snapshot's ref map, rebuilt atomically by read/find.
 	// A ref not present here is stale (the page changed since it was minted).
 	refs map[string]refEntry
+	// numbering gives a DOM node the same ref across snapshots of one page, so
+	// a ref never moves to a different element when the page changes. It is
+	// reset on navigation along with refs.
+	numbering refNumbering
+
+	// pageLost is set when a live connection is torn down (a Chrome or gate
+	// restart, Cancel, Close). The reconnect opens a fresh blank tab, so every
+	// page operation but navigate refuses until the agent navigates again,
+	// instead of reading an empty page as if it were the one it had open.
+	pageLost bool
 
 	// netMu guards the network-event capture below. It is SEPARATE from mu
 	// because the chromedp event listener fires on its own goroutine while mu is
@@ -72,7 +83,7 @@ type refEntry struct {
 // "http://<BrowserPodIP>:<GatePort>"; the connection is not made until the
 // first tool call.
 func newSession(gateURL, token string) *Session {
-	s := &Session{gateURL: gateURL, token: token, refs: map[string]refEntry{}}
+	s := &Session{gateURL: gateURL, token: token, refs: map[string]refEntry{}, numbering: newRefNumbering()}
 	s.newAllocator = func(parent context.Context) (context.Context, context.CancelFunc) {
 		// The gate rewrites /json/version's webSocketDebuggerUrl back to itself
 		// WITH the token, so chromedp stays on the authenticated gate rather than
@@ -130,18 +141,50 @@ func (s *Session) ensureConnected() error {
 			time.Sleep(connectRetryDelay)
 		}
 	}
-	return fmt.Errorf("connecting to browser gate %s: %w", s.gateURL, lastErr)
+	// The allocator URL carries the gate token as ?t=, and url.Error (and a
+	// websocket dial error on the rewritten debugger URL) quotes it. This error
+	// reaches the tool result, so the token is redacted and the original error
+	// is deliberately NOT wrapped: nothing up the chain can print it.
+	return errors.New(s.redact("connecting to browser gate " + s.gateURL + ": " + lastErr.Error()))
 }
+
+// redact replaces the gate token in msg.
+func (s *Session) redact(msg string) string {
+	if s.token == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, s.token, "REDACTED")
+}
+
+// errPageLost is what a page operation returns after the browser connection
+// was reset: the reconnect opened a fresh blank tab, and the refs the agent
+// holds describe a page that no longer exists.
+var errPageLost = errors.New("the browser connection was reset and the page was lost; call navigate again")
 
 // do runs fn against the browser tab, honoring the caller's ctx for
 // cancellation and applying a per-call timeout. It serializes all browser
 // operations and connects lazily. fn receives a context already bound to the
 // chromedp browser context, so it can invoke chromedp.Run / cdproto actions.
 func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx context.Context) error) error {
+	return s.run(ctx, timeout, false, fn)
+}
+
+// doPage is do for an operation on the page the agent already has open (read,
+// find, follow, scroll, back, wait_for, screenshot). It refuses with
+// errPageLost when the connection was reset since the last navigate. The check
+// runs after ensureConnected because that is where a lost connection is found.
+func (s *Session) doPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context) error) error {
+	return s.run(ctx, timeout, true, fn)
+}
+
+func (s *Session) run(ctx context.Context, timeout time.Duration, needPage bool, fn func(ctx context.Context) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureConnected(); err != nil {
 		return err
+	}
+	if needPage && s.pageLost {
+		return errPageLost
 	}
 	runCtx, cancel := context.WithTimeout(s.browseCtx, timeout)
 	defer cancel()
@@ -212,9 +255,18 @@ func (s *Session) setRefs(refs map[string]refEntry) {
 
 // clearRefs drops the ref map; any ref presented afterward is stale. Called on
 // every navigation (navigate / successful follow / back), because the page the
-// refs described is gone.
+// refs described is gone. The node table is reset too, but the ref counter is
+// not: a ref minted on the old page is never handed out again, so it reports
+// stale rather than resolving to an element on the new page.
 func (s *Session) clearRefs() {
 	s.refs = map[string]refEntry{}
+	s.numbering.reset()
+}
+
+// pageLoaded records a successful navigation: the agent has a real page open
+// again, so page operations are allowed.
+func (s *Session) pageLoaded() {
+	s.pageLost = false
 }
 
 // lookupRef returns the entry for ref, and whether it is present (i.e. not
@@ -233,8 +285,13 @@ func (s *Session) Close() {
 }
 
 // teardownLocked cancels every context the connection holds and marks the
-// session disconnected. Must be called with s.mu held.
+// session disconnected. Dropping a live connection loses the page, so its refs
+// are cleared and pageLost is set. Must be called with s.mu held.
 func (s *Session) teardownLocked() {
+	if s.connected {
+		s.clearRefs()
+		s.pageLost = true
+	}
 	if s.browseCl != nil {
 		s.browseCl()
 		s.browseCl = nil

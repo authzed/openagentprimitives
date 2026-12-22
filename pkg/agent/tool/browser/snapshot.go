@@ -22,11 +22,38 @@ type snapNode struct {
 	backendNodeID int64
 }
 
+// refNumbering hands out refs that stay attached to one DOM node across
+// snapshots of a page. A node keeps the ref it was first given for as long as
+// it is in the tree; a new node always gets a number no earlier snapshot used.
+// So a ref either resolves to the element it was minted for or is stale; it
+// never moves to a different element when the page changes underneath it.
+type refNumbering struct {
+	byBackend map[int64]string
+	next      int
+}
+
+func newRefNumbering() refNumbering {
+	return refNumbering{byBackend: map[int64]string{}}
+}
+
+// reset forgets every node, for a navigation. next is kept, so no ref from the
+// previous page is ever reused on the new one.
+func (rn *refNumbering) reset() {
+	rn.byBackend = map[int64]string{}
+}
+
+// mint returns the next unused ref.
+func (rn *refNumbering) mint() string {
+	rn.next++
+	return "e" + strconv.Itoa(rn.next)
+}
+
 // snapshot fetches a fresh full accessibility tree and builds the ordered
-// interesting-node list plus the per-snapshot ref map. startBackendID scopes the
-// walk to that node's subtree (0 = whole document). ctx must be bound to the
-// chromedp browser context (i.e. called from within Session.do).
-func snapshot(ctx context.Context, startBackendID int64) ([]snapNode, map[string]refEntry, error) {
+// interesting-node list plus the ref map. startBackendID scopes the rendered
+// lines to that node's subtree (0 = whole document). ctx must be bound to the
+// chromedp browser context (i.e. called from within Session.do), and rn is the
+// session's numbering, guarded by the same lock.
+func snapshot(ctx context.Context, rn *refNumbering, startBackendID int64) ([]snapNode, map[string]refEntry, error) {
 	var nodes []*accessibility.Node
 	err := runAction(ctx, func(c context.Context) error {
 		var e error
@@ -36,22 +63,23 @@ func snapshot(ctx context.Context, startBackendID int64) ([]snapNode, map[string
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading accessibility tree: %w", err)
 	}
-	lines, refs := buildSnapshot(nodes, startBackendID)
+	lines, refs := buildSnapshot(nodes, rn, startBackendID)
 	return lines, refs, nil
 }
 
-// buildSnapshot is the pure half of snapshot: it turns a flat AX node list into
-// the rendered-node list and ref map. Refs are assigned in document pre-order
-// over interesting, non-ignored nodes. It never panics on a nil node, a missing
-// child id, or a detached subtree.
+// buildSnapshot is the network-free half of snapshot: it turns a flat AX node
+// list into the rendered-node list and ref map. It never panics on a nil node,
+// a missing child id, or a detached subtree.
 //
-// The walk always starts at the document roots, so ref numbering is the same
-// whether or not the read is scoped: startBackendID (0 = whole document) only
-// limits which lines are rendered to that node's subtree, while the returned
-// ref map always covers the whole page. A scoped read therefore never remaps a
-// ref an earlier full read handed out to a different element. An unknown
-// startBackendID renders the whole document.
-func buildSnapshot(nodes []*accessibility.Node, startBackendID int64) ([]snapNode, map[string]refEntry) {
+// Refs come from rn, keyed by DOM backend node: a node seen by an earlier
+// snapshot of this page keeps its ref, and a new node gets a fresh number in
+// document pre-order. A node that is gone drops out of the map, so its ref
+// reports stale. A node with no backend id cannot be recognized again and is
+// numbered fresh every time. The walk always covers the whole document, so
+// startBackendID (0 = whole document) only limits which lines are rendered to
+// that node's subtree, while the returned ref map covers the whole page. An
+// unknown startBackendID renders the whole document.
+func buildSnapshot(nodes []*accessibility.Node, rn *refNumbering, startBackendID int64) ([]snapNode, map[string]refEntry) {
 	byID := make(map[accessibility.NodeID]*accessibility.Node, len(nodes))
 	var roots []*accessibility.Node
 	scopeFound := false
@@ -72,7 +100,9 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64) ([]snapNod
 	refs := make(map[string]refEntry)
 	lines := make([]snapNode, 0, len(nodes))
 	seen := make(map[accessibility.NodeID]bool, len(nodes))
-	counter := 0
+	// present is the node table after this snapshot: only nodes still in the
+	// tree, so the table never outgrows the page.
+	present := make(map[int64]string, len(nodes))
 	// scopeDepth is the depth the scope root was found at, so a scoped read
 	// renders its subtree from indentation zero.
 	scopeDepth := 0
@@ -92,9 +122,18 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64) ([]snapNod
 		childDepth := depth
 		if !n.Ignored {
 			if disp, ok := interestingRole(axRole(n)); ok {
-				counter++
-				ref := "e" + strconv.Itoa(counter)
-				refs[ref] = refEntry{backendNodeID: int64(n.BackendDOMNodeID), role: disp}
+				backend := int64(n.BackendDOMNodeID)
+				ref, known := rn.byBackend[backend]
+				// A second AX node on the same DOM node gets its own ref, and
+				// only the first is remembered for the next snapshot.
+				_, dup := present[backend]
+				if backend == 0 || !known || dup {
+					ref = rn.mint()
+				}
+				if backend != 0 && !dup {
+					present[backend] = ref
+				}
+				refs[ref] = refEntry{backendNodeID: backend, role: disp}
 				if !scoped || inScope {
 					lines = append(lines, snapNode{
 						ref:           ref,
@@ -114,6 +153,7 @@ func buildSnapshot(nodes []*accessibility.Node, startBackendID int64) ([]snapNod
 	for _, r := range roots {
 		walk(r, 0, false)
 	}
+	rn.byBackend = present
 	return lines, refs
 }
 
@@ -124,13 +164,16 @@ func renderOutline(lines []snapNode) string {
 	var b strings.Builder
 	for _, ln := range lines {
 		b.WriteString(strings.Repeat("  ", ln.depth))
-		fmt.Fprintf(&b, "[%s] %s %q\n", ln.ref, ln.role, capName(ln.name))
+		// The whole name, uncapped: paginate already bounds every page and
+		// hard-splits an over-long line, and a capped name here would hide the
+		// rest of a long paragraph from every call.
+		fmt.Fprintf(&b, "[%s] %s %q\n", ln.ref, ln.role, ln.name)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
 // capName bounds one node's accessible name to maxNameRunes, so a single huge
-// text node cannot dominate a tool result. A truncated name ends in an
+// text node cannot dominate a find result (read shows the whole name). A truncated name ends in an
 // ellipsis and says how long the original was.
 func capName(name string) string {
 	n := utf8.RuneCountInString(name)

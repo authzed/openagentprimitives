@@ -370,3 +370,27 @@ func TestChainToolRefreshers_AFailingRefresherKeepsItsAdvisoriesAndDoesNotDiscar
 	require.Len(t, res.Added, 1, "a failed member contributes no tools, as it would alone")
 	assert.Equal(t, "web_navigate", res.Added[0].Name())
 }
+
+// TestChainToolRefreshers_KeepsAppTools pins that the chain carries a member's
+// widget-callable AppTools through, not only its Added tools. Dropping them
+// leaves widgets calling a replaced sidecar's old pod.
+func TestChainToolRefreshers_KeepsAppTools(t *testing.T) {
+	var cancelled int
+	withApp := func(context.Context) (runner.ToolRefreshResult, error) {
+		return runner.ToolRefreshResult{
+			Added:    []tool.Tool{refreshFakeTool{name: "sidecar_tool", cancelled: &cancelled}},
+			AppTools: []tool.Tool{refreshFakeTool{name: "sidecar_widget_tool", cancelled: &cancelled}},
+		}, nil
+	}
+	empty := func(context.Context) (runner.ToolRefreshResult, error) {
+		return runner.ToolRefreshResult{}, nil
+	}
+
+	res, err := chainToolRefreshers(client.ObjectKey{Namespace: "default", Name: "s1"}, withApp, empty)(context.Background())
+
+	require.NoError(t, err)
+	require.Len(t, res.Added, 1)
+	assert.Equal(t, "sidecar_tool", res.Added[0].Name())
+	require.Len(t, res.AppTools, 1, "the refreshed app tools survive the chain")
+	assert.Equal(t, "sidecar_widget_tool", res.AppTools[0].Name())
+}

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/authz"
+	"github.com/authzed/openagentprimitives/pkg/memory"
 )
 
 // SlotPair is a (resourceType, permission) an AgentClass declares through
@@ -49,10 +50,25 @@ const memoryPermissionSuffix = "_memory"
 // is what must hold for a permission added later to inherit the guard.
 const slottableMemoryPermissionPrefix = "write_"
 
+// memoryAudiencePermissions names the audience permissions outright, in
+// addition to the suffix rule. view_document is why: a resource's document
+// audience is an audience exactly as view_memory is — who may read every
+// revision — but it does not end in `_memory`, so the suffix rule alone would
+// let a slot compose over it. view_memory is listed too so the set reads as
+// the whole list of known audiences, though the suffix rule already covers it.
+//
+// Deliberately a closed list of names rather than a wider pattern (`view_*`,
+// say): an ordinary permission must stay slottable unless it IS an audience.
+var memoryAudiencePermissions = map[string]struct{}{
+	memory.PermissionViewMemory:   {},
+	memory.PermissionViewDocument: {},
+}
+
 // isSlottableMemoryPermission reports whether permission may be composed as a
 // slot. It is true for anything outside the memory domain (the guard does not
-// apply) and for the write side within it; false for a memory AUDIENCE
-// permission such as view_memory.
+// apply) and for the write side within it (write_memory, write_document);
+// false for a memory AUDIENCE permission — view_memory, view_document, or any
+// other `_memory` permission without a `write_` prefix.
 //
 // Why this matters: ComposeSlots OWNS the permission line it composes — see
 // its doc comment — replacing whatever a fragment author wrote with
@@ -65,6 +81,9 @@ const slottableMemoryPermissionPrefix = "write_"
 // much: github_repo and github_repo_url both slot on `read` today, and a
 // blanket "only write_* is slottable" rule would refuse them.
 func isSlottableMemoryPermission(permission string) bool {
+	if _, audience := memoryAudiencePermissions[permission]; audience {
+		return false
+	}
 	if !strings.HasSuffix(permission, memoryPermissionSuffix) {
 		return true
 	}
@@ -80,7 +99,8 @@ func isSlottableMemoryPermission(permission string) bool {
 // subcommand's own PermissionCheck — it is expanded live, by LookupSubjects,
 // wherever the runner needs a pool's readership — so treating it like an
 // ordinary permission there would flag every toolkit that ships one
-// (github_pull_request#view_memory today) as dead schema.
+// (github_pull_request#view_memory today) as dead schema. view_document is an
+// audience in the same sense, and is reported as one.
 func IsMemoryAudiencePermission(permission string) bool {
 	return !isSlottableMemoryPermission(permission)
 }
@@ -161,10 +181,10 @@ func slotPermissionExpr(permission string, hasOwner bool) string {
 // Returns the slots it SKIPPED alongside the composed text, so a caller can
 // report them rather than leaving a declared slot silently inert.
 //
-// A slot naming a memory audience permission — one ending `_memory` without a
-// `write_` prefix — is refused with an ERROR rather than skipped or composed,
-// because a slot there would silently replace the audience definition. See
-// isSlottableMemoryPermission.
+// A slot naming a memory audience permission — view_document, or one ending
+// `_memory` without a `write_` prefix — is refused with an ERROR rather than
+// skipped or composed, because a slot there would silently replace the
+// audience definition. See isSlottableMemoryPermission.
 func ComposeSlots(src string, slots []SlotPair) (string, bool, []SlotPair, error) {
 	out := src
 	changed := false
@@ -173,9 +193,9 @@ func ComposeSlots(src string, slots []SlotPair) (string, bool, []SlotPair, error
 		if s.ResourceType == "" || s.Permission == "" {
 			continue
 		}
-		// A memory AUDIENCE permission (view_memory, and anything later paired
-		// with it) may never be slotted: this composer OWNS the permission line
-		// it writes, so a slot on view_memory would silently replace "who may
+		// A memory AUDIENCE permission (view_memory, view_document, and anything
+		// later paired with them) may never be slotted: this composer OWNS the
+		// permission line it writes, so a slot on view_memory would silently replace "who may
 		// read this pool" with the slot's grant+interact+owner expression, changing
 		// every entry's readership out from under the data with no error and no
 		// diff anyone reads. Unlike a reserved-definition slot (skipped, below),

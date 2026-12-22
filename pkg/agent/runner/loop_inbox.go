@@ -115,6 +115,15 @@ func (l *Loop) drainInbox(ctx context.Context, nextIndex int) (placed []memory.T
 		}
 		l.CurrentInboxIdx = it.Index // track most-recent inbox turn index for autofill wait
 	}
+	if len(placed) > 0 {
+		// New input means new work, so a previous round's trigger decline no
+		// longer describes the session: the pinned message must go back to
+		// "in progress" rather than show "couldn't finish" over it. Here for
+		// the same reason as beginDeliveryRound above — every drain path
+		// funnels through this placement point, including the resume drain
+		// after a restart replayed a persisted decline.
+		l.clearTriggerDecline(ctx, l.SessionContext)
+	}
 	return placed, nextIndex, nil
 }
 
