@@ -86,6 +86,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
 	"github.com/authzed/openagentprimitives/pkg/authz/relwrites"
 	"github.com/authzed/openagentprimitives/pkg/authz/slotspec"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/css"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/html"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelassets/image"
@@ -167,7 +168,6 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/tools/toolkitstream/claude" // registers claude-stream-json
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/spec"
 	"github.com/authzed/openagentprimitives/pkg/tools/toolspec/toolkit"
-	"github.com/authzed/openagentprimitives/pkg/web/uigrant"
 	"github.com/authzed/openagentprimitives/pkg/web/uiview"
 	"github.com/authzed/openagentprimitives/pkg/x/externalurl"
 	"github.com/authzed/openagentprimitives/pkg/x/safehttp"
@@ -1031,26 +1031,12 @@ func run(cfg *config) error {
 
 	// Build MCP tools. runtimeIdentity was resolved above.
 	mcpTools := []tool.Tool{}
-	// mcpAppTools accumulates MCP-UI app-visible-only tools across every
-	// MCPServer ref (mcpdispatch.Synthesize's split). These are wired onto
-	// Loop.AppTools below — a SEPARATE registry from mcpTools/l.Tools, never
-	// offered to the LLM and not callable in this phase (no transport yet).
-	mcpAppTools := []tool.Tool{}
-	// mcpAppOrigins captures, per MCPServer processed below, condition (2) of
-	// the three-way browser-tool grant (pkg/web/uigrant.Materialize): whether
-	// this origin has opted into app-visible calls and which of its tools it
-	// claims as app-visible. Fed into runner.MaterializeAppTools at the
-	// Loop.AppTools choke point below, alongside agentUIRequestedTools
-	// (condition 1) and class.Spec.AgentUI.GrantedTools (condition 3).
-	mcpAppOrigins := []uigrant.Origin{}
-	// appToolRateCfg accumulates each opted-in MCPServer's
-	// mcpUiAppTools.maxCallsPerMin, keyed by the REAL CR name (Origin()'s
-	// "mcpserver/<name>" — matches cr.Name, NOT the LLM-prefixed cr2.Name).
-	// Wired onto runner.NewAppToolRateLimiter below: a DEDICATED per-origin
-	// limiter on the app-tool call path, deliberately NOT a toolguard rule
-	// (which would also gate the origin's LLM-visible tools and strip its
-	// circuit breaker).
-	appToolRateCfg := map[string]int32{}
+	// appSources accumulates, per MCPServer and SidecarToolbox, its MCP-UI
+	// app-visible-only tools (never offered to the LLM), condition (2) of the
+	// three-way browser-tool grant (whether the origin opted in and which tools
+	// it claims), and its maxCallsPerMin. Fed to runner.MaterializeAppTools and
+	// runner.NewAppToolRateLimiter where the Loop is built.
+	var appSources runner.AppToolSources
 	for _, ref := range class.Spec.MCPServers {
 		if !mcpServerAllowed(sess.Status.EffectiveSettings, ref.Ref) {
 			slog.Default().Info("skipping MCP server not in effective allowlist",
@@ -1211,7 +1197,7 @@ func run(cfg *config) error {
 			return nil
 		}
 		// built is the LLM-visible set; res.AppTools is the app-visible-only
-		// set that is accumulated below into mcpAppTools for Loop.AppTools.
+		// set that is accumulated below into appSources for Loop.AppTools.
 		//
 		// The two are kept apart for what they are EXPOSED to — an app-only
 		// tool is absent from the model's tool list and reachable solely
@@ -1363,19 +1349,7 @@ func run(cfg *config) error {
 			})
 		}
 		mcpTools = append(mcpTools, built...)
-		mcpAppTools = append(mcpAppTools, res.AppTools...)
-		// ui is read once and shared by the origin below and the rate-limit
-		// config that follows it.
-		ui := cr.Spec.MCPUIAppTools
-		mcpAppOrigins = append(mcpAppOrigins, runner.AppToolOrigin(cr.Name, ui != nil && ui.Enabled, res.AppTools))
-		// Rate-limit config keys on cr.Name (the REAL fetched CR's metadata.name),
-		// NOT cr2.Name (the LLM-prefix override) — Origin() on the synthesized
-		// app-tools is keyed on cr.Name (mcpdispatch.WithOriginName(cr.Name)
-		// above), and the two can differ when the AgentClass author's ref name
-		// != the MCPServer CR's own name.
-		if ui != nil && ui.Enabled && ui.MaxCallsPerMin != nil && *ui.MaxCallsPerMin > 0 {
-			appToolRateCfg["mcpserver/"+cr.Name] = *ui.MaxCallsPerMin
-		}
+		appSources.AddMCPServer(&cr, res.AppTools)
 	}
 
 	// Build sidecar-toolbox tools.
@@ -1512,7 +1486,8 @@ func run(cfg *config) error {
 			}
 			return nil
 		}
-		sidecarTools = append(sidecarTools, built...)
+		sidecarTools = append(sidecarTools, built.LLMTools...)
+		appSources.AddSidecar(rt, built.AppTools)
 		bootSynthedSidecars[rt.Name] = rt.SidecarPodIP
 	}
 
@@ -1653,6 +1628,7 @@ func run(cfg *config) error {
 		Clock:            clock.RealClock{},
 		Client:           c,
 		Artifacts:        artifactSvc,
+		RenderInputs:     memHTTP,
 		AppendSystemNote: apdNote,
 		// A closure over the stamped value rather than the string itself,
 		// because the capability's contract is a getter: the address is
@@ -2250,16 +2226,16 @@ func run(cfg *config) error {
 	// appTools is the SINGLE choke point Loop.AppTools is assigned through:
 	// runner.MaterializeAppTools applies the fail-closed three-way grant
 	// (pkg/web/uigrant.Materialize) — what the AgentUI requested
-	// (agentUIRequestedTools), what each origin permits (mcpAppOrigins), and
-	// what the AgentClass granted (class.Spec.AgentUI) — before mcpAppTools
-	// ever reaches the registry a browser can call through. internal/cmd/runner and
+	// (agentUIRequestedTools), what each origin permits (appSources.Origins), and
+	// what the AgentClass granted (class.Spec.AgentUI) — before those tools
+	// ever reach the registry a browser can call through. internal/cmd/runner and
 	// test/e2e's in-process harness both call runner.MaterializeAppTools so
 	// the harness's enforcement cannot silently drift from production's.
 	appTools := appToolsByName(runner.MaterializeAppTools(slog.Default(), runner.AppToolsLogContext{
 		Session:    sessKey.Namespace + "/" + sessKey.Name,
 		AgentClass: ns + "/" + sess.Spec.Class,
 		AgentUI:    agentUIKey,
-	}, agentUIRequestedTools, mcpAppOrigins, class.Spec.AgentUI, mcpAppTools))
+	}, agentUIRequestedTools, appSources.Origins, class.Spec.AgentUI, appSources.Tools))
 
 	// Whether agent_work_complete completes this session or parks it Idle —
 	// see runner.Loop.DelegatedChild. Fatal rather than defaulted on an
@@ -2296,7 +2272,7 @@ func run(cfg *config) error {
 		// AppToolRateLimiter enforces mcpUiAppTools.maxCallsPerMin on the
 		// autonomous app-tool call path only (HandleAppToolCall) — deliberately
 		// NOT via toolguard, which would strip the origin's circuit breaker.
-		AppToolRateLimiter: runner.NewAppToolRateLimiter(appToolRateCfg, time.Now),
+		AppToolRateLimiter: runner.NewAppToolRateLimiter(appSources.CallsPerMin, time.Now),
 		System:             composedSystem,
 		UserPrompt:         userPrompt,
 		Budget:             runner.NewBudget(budgetCfg, runClock, sessionStartedAt),
@@ -2389,6 +2365,8 @@ func run(cfg *config) error {
 		// capability.RunnerEnv.Client/.Artifacts are wired from above.
 		Client:    c,
 		Artifacts: artifactSvc,
+		// Same client as RunnerEnv.RenderInputs above.
+		RenderInputs: memHTTP,
 
 		// ArtifactReader backs the attachment-hydration pass's native-block
 		// reads. Same value as capability.RunnerEnv.ArtifactReader above — not
@@ -3120,6 +3098,12 @@ func run(cfg *config) error {
 		Operations:       ops,
 		State:            sessionStateRegistry,
 		SecretOut:        secretOutStore,
+		// The class and the acting subject are a document revision's author,
+		// stamped by the tool from here rather than taken from the model.
+		// ActingSubject is the loop's method value, read at call time, so it
+		// names the requester of the turn the write happens on.
+		AgentClass:    sess.Spec.Class,
+		ActingSubject: loop.ActingSubject,
 		// SubmitResult and Memory are populated inside Loop.Run; the runner
 		// loop owns those bindings since they need to capture per-loop state.
 	})
@@ -3131,6 +3115,7 @@ func run(cfg *config) error {
 	// loads a non-nil loopRef also observes the SessionContext write (the atomic
 	// store establishes the happens-before). Must precede loop.Run below.
 	loopRef.Store(loop)
+	defer loop.LogUnsavedWidgets(rootCtx)
 
 	// Mid-session re-synthesis of secret-gated separate-pod sidecars. The
 	// headline flow is same-session: the agent runs a producer tool (CLI) that
@@ -3276,10 +3261,9 @@ func fetchRenderBytes(ctx context.Context, base, token, ns, sess, render string)
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, "", fmt.Errorf("runner: artifact endpoint status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	// Cap the read: the operator is trusted, but an unbounded ReadAll of a
-	// multi-MB render is needless memory pressure. 8 MiB comfortably covers any
-	// plausible artifact.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	// Over the limit is an error rather than a truncated read: a preview built
+	// from half a stylesheet looks finished and is wrong.
+	body, err := channelassets.ReadAtMost(resp.Body, channelassets.MaxArtifactBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("runner: read artifact body: %w", err)
 	}

@@ -1,0 +1,23 @@
+id: api-key
+title: API key
+description: A key or token from any service that has no entry of its own here, passed to the tool as it is.
+shape: bearer
+
+# The fallback for a service this library doesn't describe. Prefer a service's own
+# entry when there is one: it can check the key's format and explain where to get it.
+#
+# No tokenShape and no verify: nothing is known about the service, so a malformed or
+# revoked key is only discovered when the tool uses it.
+
+instructions: |
+  This agent needs a key for a service it reads or acts on.
+
+    1. In that service's settings, create an API key or access token for this
+       agent. Use a service or bot account if the service has them.
+    2. Grant it only what the agent needs, read-only where possible.
+    3. Provide the key here.
+
+prompt: |
+  The user must supply an API key or access token for the service this agent names.
+  Ask which service it is for, tell them to grant the least access that works, and
+  call store_credential. The format cannot be checked, so say so.

@@ -5422,6 +5422,20 @@ spec:
                         finalized under — the durable handle the browser session-view page
                         fetches by.
                       type: string
+                    key:
+                      description: |-
+                        Key identifies a widget its server updates in place: a later widget with
+                        the same key takes this entry's position instead of being added after it.
+                        It is a digest of the server's origin and the ui:// address, so one server
+                        can never replace another's widget. Empty (the default) means the widget
+                        did not ask for that, and it is kept alongside every other.
+                      type: string
+                    leadPage:
+                      description: |-
+                        LeadPage puts this widget above the conversation in the session view. The
+                        runner sets it only together with Key, and only when the server's CR sets
+                        mcpUiWidgets.leadPage.
+                      type: boolean
                     origin:
                       description: |-
                         Origin is the MCPServer CR name whose ui:// resource produced this
@@ -5437,6 +5451,13 @@ spec:
                         Empty on a widget persisted before this field existed, which the pin
                         reads as "unknown origin" and therefore leaves unpinned — the same
                         posture those widgets already had.
+                      type: string
+                    recordedAt:
+                      description: |-
+                        RecordedAt is when this entry was written. The operator deletes a
+                        replaced widget's render some time after this, not at once, so a page
+                        that was opening it still can. Set only together with Key.
+                      format: date-time
                       type: string
                     rendererKind:
                       description: |-
@@ -8008,6 +8029,15 @@ spec:
                     description: Link is the delivered-result view link, set on conclusion;
                       may be empty.
                     type: string
+                  reason:
+                    description: |-
+                      Reason is why the agent finished without answering its trigger, set only
+                      alongside the could_not_finish badge of a declined round. Kept apart from
+                      Body because it is AGENT-AUTHORED and UNTRUSTED: it can echo the
+                      trigger's own content (a pull request description), so every surface
+                      that shows it renders it inert — no mentions, links or markup. It has
+                      already passed the same leakage gate as update_opening_summary's body.
+                    type: string
                 type: object
               progress:
                 description: |-
@@ -8254,16 +8284,15 @@ spec:
                           type: string
                         mcpUiAppTools:
                           description: |-
-                            MCPUIAppTools is ACCEPTED BUT NOT CONSUMED: setting enabled: true changes
-                            nothing, and no error, log, or condition says so. It is typed identically
-                            to MCPServer's stanza so a toolbox can declare the intent to be an MCP-UI
-                            app-tool origin, but nothing reads it, so no sidecar tool is
-                            browser-callable. Recorded, not enforced — the same posture as this CRD's
-                            effectiveAllowedHosts.
+                            MCPUIAppTools opts this toolbox into MCP-UI "app"-visible tool calls,
+                            exactly as MCPServer's stanza of the same name does: a tool whose
+                            visibility is ["app"] is kept from the model and may be called by a widget
+                            this toolbox served, subject to the AgentUI and AgentClass grant. A widget
+                            cannot call another server's tools, nor another server's widget these.
 
-                            A toolbox tool named in AgentUI.spec.tools is therefore denied by the
-                            three-way grant's origin condition: the right fail-closed answer for an
-                            unwired origin, just not the one this field's name suggests.
+                            The tools a widget may call are decided when the runner starts. A
+                            separate-pod toolbox that first becomes ready later has none until the
+                            runner next starts.
 
                             Absent ⇒ disabled: the permanent, fail-closed default.
                           properties:
@@ -8273,17 +8302,33 @@ spec:
                               type: boolean
                             maxCallsPerMin:
                               description: |-
-                                MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                                MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                                viewing a session. Unset means 120; there is no unlimited value, so set a
+                                high number for a page that needs more.
                                 Enforced by a DEDICATED per-origin limiter on the app-tool call path
                                 (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                                 deliberately NOT a toolguard rule, which would also gate this
-                                MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                                unlimited.
+                                MCPServer's LLM-visible tools and strip its circuit breaker.
                               format: int32
                               minimum: 1
                               type: integer
                           required:
                           - enabled
+                          type: object
+                        mcpUiWidgets:
+                          description: |-
+                            MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                            toolbox's tools return. Absent: they appear in the conversation.
+                          properties:
+                            leadPage:
+                              description: |-
+                                LeadPage puts a widget this server updates in place at the top of the
+                                session view, with the conversation closed below it. Meant for a dashboard.
+                                A widget counts as updated in place when the server sets
+                                "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                                other widgets stay in the conversation. A change applies to widgets shown
+                                by runs that start after it.
+                              type: boolean
                           type: object
                         name:
                           description: Name is the toolbox's toolspec-level name.
@@ -11700,14 +11745,16 @@ spec:
                 type: string
               payload:
                 description: |-
-                  Payload is the raw input bytes. Exactly one of Payload (inline,
-                  ≤256 KiB) or PayloadRef (artifactstore) MUST be set.
+                  Payload is the raw input bytes, inline. Exactly one of Payload or
+                  PayloadRef MUST be set. Runners inline up to 256 KiB and upload anything
+                  larger; the API server refuses an object over about 1.5 MiB.
                 format: byte
                 type: string
               payloadRef:
                 description: |-
                   PayloadRef is an artifactstore.Ref the controller fetches the input bytes
-                  from, for payloads too large to inline. Deleted with the CR.
+                  from, for payloads too large to inline. It must name an input the operator
+                  stored for this render; any other ref is refused. Deleted with the CR.
                 type: string
               timeoutSeconds:
                 default: 30
@@ -15118,17 +15165,33 @@ spec:
                     type: boolean
                   maxCallsPerMin:
                     description: |-
-                      MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                      MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                      viewing a session. Unset means 120; there is no unlimited value, so set a
+                      high number for a page that needs more.
                       Enforced by a DEDICATED per-origin limiter on the app-tool call path
                       (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                       deliberately NOT a toolguard rule, which would also gate this
-                      MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                      unlimited.
+                      MCPServer's LLM-visible tools and strip its circuit breaker.
                     format: int32
                     minimum: 1
                     type: integer
                 required:
                 - enabled
+                type: object
+              mcpUiWidgets:
+                description: |-
+                  MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                  server's tools return. Absent: they appear in the conversation.
+                properties:
+                  leadPage:
+                    description: |-
+                      LeadPage puts a widget this server updates in place at the top of the
+                      session view, with the conversation closed below it. Meant for a dashboard.
+                      A widget counts as updated in place when the server sets
+                      "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                      other widgets stay in the conversation. A change applies to widgets shown
+                      by runs that start after it.
+                    type: boolean
                 type: object
               name:
                 description: Name is the toolspec-level server name; tool names are
@@ -17510,16 +17573,15 @@ spec:
                 type: string
               mcpUiAppTools:
                 description: |-
-                  MCPUIAppTools is ACCEPTED BUT NOT CONSUMED: setting enabled: true changes
-                  nothing, and no error, log, or condition says so. It is typed identically
-                  to MCPServer's stanza so a toolbox can declare the intent to be an MCP-UI
-                  app-tool origin, but nothing reads it, so no sidecar tool is
-                  browser-callable. Recorded, not enforced — the same posture as this CRD's
-                  effectiveAllowedHosts.
+                  MCPUIAppTools opts this toolbox into MCP-UI "app"-visible tool calls,
+                  exactly as MCPServer's stanza of the same name does: a tool whose
+                  visibility is ["app"] is kept from the model and may be called by a widget
+                  this toolbox served, subject to the AgentUI and AgentClass grant. A widget
+                  cannot call another server's tools, nor another server's widget these.
 
-                  A toolbox tool named in AgentUI.spec.tools is therefore denied by the
-                  three-way grant's origin condition: the right fail-closed answer for an
-                  unwired origin, just not the one this field's name suggests.
+                  The tools a widget may call are decided when the runner starts. A
+                  separate-pod toolbox that first becomes ready later has none until the
+                  runner next starts.
 
                   Absent ⇒ disabled: the permanent, fail-closed default.
                 properties:
@@ -17529,17 +17591,33 @@ spec:
                     type: boolean
                   maxCallsPerMin:
                     description: |-
-                      MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                      MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                      viewing a session. Unset means 120; there is no unlimited value, so set a
+                      high number for a page that needs more.
                       Enforced by a DEDICATED per-origin limiter on the app-tool call path
                       (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                       deliberately NOT a toolguard rule, which would also gate this
-                      MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                      unlimited.
+                      MCPServer's LLM-visible tools and strip its circuit breaker.
                     format: int32
                     minimum: 1
                     type: integer
                 required:
                 - enabled
+                type: object
+              mcpUiWidgets:
+                description: |-
+                  MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                  toolbox's tools return. Absent: they appear in the conversation.
+                properties:
+                  leadPage:
+                    description: |-
+                      LeadPage puts a widget this server updates in place at the top of the
+                      session view, with the conversation closed below it. Meant for a dashboard.
+                      A widget counts as updated in place when the server sets
+                      "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                      other widgets stay in the conversation. A change applies to widgets shown
+                      by runs that start after it.
+                    type: boolean
                 type: object
               name:
                 description: Name is the toolbox's toolspec-level name.
@@ -26728,6 +26806,7 @@ rules:
   - agentidentities
   - agentsessions
   - agentuis
+  - artifactrenders
   - channels
   - clusterskills
   - mcpservers
@@ -26770,17 +26849,6 @@ rules:
   verbs:
   - get
   - list
-  - watch
-- apiGroups:
-  - agentprimitives.authzed.com
-  resources:
-  - artifactrenders
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - agentprimitives.authzed.com

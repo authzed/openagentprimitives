@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	credregistry "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/registry"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
@@ -259,9 +260,17 @@ func DeclaredNameWarning(rc oap.RequiredChannel, created *spiceboxv1alpha1.Chann
 // It reports against the FIRST input declaration rather than the manifest as a
 // whole, because that entry is the one with nowhere to deliver — a concrete
 // line to look at, with the set-level rule explained in the reason.
+//
+// AN OUTPUT SATISFIES IT ONLY IF THE CONTROLLER WOULD ACCEPT IT, so the two
+// other ways outputbind refuses a pairing are refused here too: a second
+// role=output channel (ambiguous), and a kind with no outbound anchor, which
+// can be configured as an output but never posted to unprompted. The
+// session view is an ordinary answer to this rule: `{kind: browser, role:
+// output}` says the result is read there, and saying so is the point. A bundle
+// that merely forgot its output still fails.
 func lintDeliveryTarget(declared []oap.RequiredChannel) []oap.RequirementFinding {
 	firstInput := -1
-	hasOutput := false
+	var outputs []int
 	for i, rc := range declared {
 		switch effectiveRole(rc) {
 		case spiceboxv1alpha1.ChannelRoleInput:
@@ -269,11 +278,34 @@ func lintDeliveryTarget(declared []oap.RequiredChannel) []oap.RequirementFinding
 				firstInput = i
 			}
 		case spiceboxv1alpha1.ChannelRoleOutput:
-			hasOutput = true
+			outputs = append(outputs, i)
 		}
 	}
-	if firstInput < 0 || hasOutput {
+	if firstInput < 0 {
 		return nil
+	}
+	if len(outputs) > 1 {
+		return []oap.RequirementFinding{declarationFinding(
+			fmt.Sprintf("requires.channels[%d].role", outputs[1]),
+			fmt.Sprintf(
+				"%q is the second role %q channel beside the input channel %q. An input channel delivers into exactly one, so the Channel controller would leave it Valid=False with reason %s. Declared here: %s. Keep one.",
+				declared[outputs[1]].Name, spiceboxv1alpha1.ChannelRoleOutput, declared[firstInput].Name,
+				spiceboxv1alpha1.ReasonChannelOutputBindingUnresolvable, describeDeclaredRoles(declared)))}
+	}
+	if len(outputs) == 1 {
+		out := declared[outputs[0]]
+		kind, registered := registry.Get(out.Kind)
+		if !registered {
+			return nil // lintDeclarations already reports an unknown kind
+		}
+		if _, anchors := kind.(channelkinds.OutboundAnchorProvider); anchors {
+			return nil
+		}
+		return []oap.RequirementFinding{declarationFinding(
+			fmt.Sprintf("requires.channels[%d].kind", outputs[0]),
+			fmt.Sprintf(
+				"%q is kind %q, which cannot start a message of its own: it has nowhere to put the work that arrives on %q, so the Channel controller would leave that channel Valid=False with reason %s. Use a kind that can, such as slack, or browser to read the result in the session view.",
+				out.Name, out.Kind, declared[firstInput].Name, spiceboxv1alpha1.ReasonChannelOutputBindingUnresolvable))}
 	}
 	return []oap.RequirementFinding{declarationFinding(
 		fmt.Sprintf("requires.channels[%d].role", firstInput),
@@ -281,7 +313,7 @@ func lintDeliveryTarget(declared []oap.RequiredChannel) []oap.RequirementFinding
 			"%q declares role %q but this bundle declares no role %q channel, so the agent has somewhere for work to arrive and nowhere to deliver it. "+
 				"The Channel controller resolves an input channel's delivery target when the Channel is created, and matches role %q alone — so this Channel would go Valid=False with reason %s on a cluster where everything else installed fine. "+
 				"A role %q channel does NOT satisfy it: it is both origin and destination, so counting it as a delivery target would conflate serving itself with serving someone else's input (see pkg/channels/channelkinds/outputbind). "+
-				"Declared here: %s. Give the channel that delivers this agent's work role %q, or drop the input declaration.",
+				"Declared here: %s. Give the channel that delivers this agent's work role %q, declare {kind: browser, role: output} if it is read in the session view, or drop the input declaration.",
 			declared[firstInput].Name, spiceboxv1alpha1.ChannelRoleInput, spiceboxv1alpha1.ChannelRoleOutput,
 			spiceboxv1alpha1.ChannelRoleOutput, spiceboxv1alpha1.ReasonChannelOutputBindingUnresolvable,
 			spiceboxv1alpha1.ChannelRoleBoth, describeDeclaredRoles(declared), spiceboxv1alpha1.ChannelRoleOutput))}

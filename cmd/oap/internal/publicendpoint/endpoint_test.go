@@ -3,14 +3,17 @@ package publicendpoint
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -673,6 +677,13 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 		wantErr        string
 		endpointRemain bool
 		secretRemain   bool
+		// keptToken is what the credential key holds after rollback, for a
+		// row whose Secret is kept; a nil value is a key that is gone.
+		keptToken []byte
+		// warnsOfPreference is whether the report says the kept Secret's token
+		// will win over the environment next run. Only true of a Secret that
+		// still holds one.
+		warnsOfPreference bool
 	}{
 		{
 			name: "the controller wrote status to the endpoint: the endpoint and the Secret are both removed",
@@ -713,7 +724,34 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 				adoptCredential(t, ctx, c)
 				require.NoError(t, rotateCredential(ctx, c))
 			},
+			wantErr:           "no longer the value this install wrote",
+			secretRemain:      true,
+			keptToken:         []byte(rollbackRotatedToken),
+			warnsOfPreference: true,
+		},
+		{
+			name: "the token was emptied by hand: the Secret is kept, reported, and no stored token is claimed",
+			between: func(t *testing.T, ctx context.Context, c client.Client) {
+				var sec corev1.Secret
+				require.NoError(t, c.Get(ctx, rollbackSecretKey, &sec))
+				sec.Data[NgrokAuthTokenKey] = []byte{}
+				require.NoError(t, c.Update(ctx, &sec))
+			},
 			wantErr:      "no longer the value this install wrote",
+			secretRemain: true,
+			keptToken:    []byte{},
+		},
+		{
+			name: "the Secret was replaced by another object holding no token: the replacement is kept, reported, and no stored token is claimed",
+			between: func(t *testing.T, ctx context.Context, c client.Client) {
+				var sec corev1.Secret
+				require.NoError(t, c.Get(ctx, rollbackSecretKey, &sec))
+				require.NoError(t, c.Delete(ctx, &sec))
+				require.NoError(t, c.Create(ctx, &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: NgrokAuthTokenSecret, Namespace: cloud.WebdServiceNamespace},
+				}))
+			},
+			wantErr:      "another actor replaced it",
 			secretRemain: true,
 		},
 		{
@@ -727,14 +765,18 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 					Data:       map[string][]byte{NgrokAuthTokenKey: []byte(rollbackRunToken)},
 				}))
 			},
-			wantErr:      "another actor replaced it",
-			secretRemain: true,
+			wantErr:           "another actor replaced it",
+			secretRemain:      true,
+			keptToken:         []byte(rollbackRunToken),
+			warnsOfPreference: true,
 		},
 		{
-			name:           "the token is rotated between rollback's read and its delete: the delete is refused and the rotation kept",
-			duringRollback: rotateCredential,
-			wantErr:        "no longer the value this install wrote",
-			secretRemain:   true,
+			name:              "the token is rotated between rollback's read and its delete: the delete is refused and the rotation kept",
+			duringRollback:    rotateCredential,
+			wantErr:           "no longer the value this install wrote",
+			secretRemain:      true,
+			keptToken:         []byte(rollbackRotatedToken),
+			warnsOfPreference: true,
 		},
 		{
 			name: "the controller adopts the Secret between rollback's read and its delete: rollback re-reads and removes it",
@@ -780,6 +822,11 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantErr, "a refused cleanup is reported, never dropped")
 				assert.NotContains(t, err.Error(), rollbackRunToken, "the report never carries a credential")
 				assert.NotContains(t, err.Error(), rollbackRotatedToken, "the report never carries a credential")
+				if tc.secretRemain {
+					assert.Contains(t, err.Error(), NgrokAuthTokenSecret, "the report names the Secret it left")
+					assert.Equal(t, tc.warnsOfPreference, strings.Contains(err.Error(), "in preference to"),
+						"the report claims a stored token wins next run exactly when the Secret it left holds one")
+				}
 			}
 			assert.Equal(t, tc.endpointRemain, c.Get(ctx, rollbackEndpointKey, &v1alpha1.PublicEndpoint{}) == nil,
 				"whether webd's PublicEndpoint is still on the cluster")
@@ -787,9 +834,9 @@ func TestWebdOnDemandPlanRollbackAfterTheClusterMovedOn(t *testing.T) {
 			secretErr := c.Get(ctx, rollbackSecretKey, &sec)
 			require.Equal(t, tc.secretRemain, secretErr == nil,
 				"whether the tunnel credential Secret is still on the cluster")
-			if tc.secretRemain && tc.wantErr == "no longer the value this install wrote" {
-				assert.Equal(t, rollbackRotatedToken, string(sec.Data[NgrokAuthTokenKey]),
-					"the credential a person supplied is exactly as they left it")
+			if tc.secretRemain {
+				assert.Equal(t, tc.keptToken, sec.Data[NgrokAuthTokenKey],
+					"the Secret rollback left is exactly as the other writer left it")
 			}
 		})
 	}
@@ -882,6 +929,71 @@ func TestWebdOnDemandPlanRollbackOfASecretThisRunOnlyFilledIn(t *testing.T) {
 			}
 			assert.True(t, apierrors.IsNotFound(c.Get(ctx, rollbackEndpointKey, &v1alpha1.PublicEndpoint{})),
 				"the endpoint this run created is removed either way")
+		})
+	}
+}
+
+// TestWebdOnDemandPlanRollbackOfAFilledSecretThatKeepsConflicting. When every
+// attempt to take back a token this run filled in is refused as a conflict, the
+// Secret still holds that token, so the report must still say it is used in
+// preference to the environment next run. Each attempt edits the Secret before
+// its Update; the report has to describe the Secret as read, not that edit.
+func TestWebdOnDemandPlanRollbackOfAFilledSecretThatKeepsConflicting(t *testing.T) {
+	const otherKey = "fixture-other-key"
+	cases := []struct {
+		name string
+		data map[string][]byte
+	}{
+		{
+			name: "the Secret had no token key: the report still warns that the stored token wins next run",
+			data: map[string][]byte{otherKey: []byte("kept")},
+		},
+		{
+			name: "the Secret had an empty token key: the report still warns that the stored token wins next run",
+			data: map[string][]byte{NgrokAuthTokenKey: {}, otherKey: []byte("kept")},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(ngrokAuthTokenEnv, rollbackRunToken)
+			ctx := context.Background()
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: NgrokAuthTokenSecret, Namespace: cloud.WebdServiceNamespace, UID: "fixture-preexisting-uid",
+				},
+				Data: tc.data,
+			}
+			funcs := apiserverIdentity(nil)
+			update := funcs.Update
+			conflictSecretUpdates, conflicts := false, 0
+			funcs.Update = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, isSecret := obj.(*corev1.Secret); isSecret && conflictSecretUpdates {
+					conflicts++
+					return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, obj.GetName(),
+						errors.New("fixture: the object has been modified"))
+				}
+				return update(ctx, c, obj, opts...)
+			}
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).
+				WithObjects(externalURLConfigMap(demoDesktopURL), secret).
+				WithInterceptorFuncs(funcs).Build()
+			planned, err := PrepareWebdOnDemand(ctx, c, cloud.MustFor(cloud.KeyDesktop), nil)
+			require.NoError(t, err)
+			receipt, err := planned.Apply(ctx, &bytes.Buffer{}, c, cloud.MustFor(cloud.KeyDesktop), time.Millisecond)
+			require.Error(t, err, "nothing in this fixture publishes a URL")
+
+			conflictSecretUpdates = true
+			err = receipt.Rollback(ctx, c)
+
+			require.ErrorContains(t, err, "each of", "exhausted retries are reported, never dropped")
+			assert.Equal(t, credentialRollbackAttempts, conflicts, "every attempt reached the cluster")
+			assert.Contains(t, err.Error(), "in preference to",
+				"the Secret still holds this run's token, so the report says it wins next run")
+			assert.NotContains(t, err.Error(), rollbackRunToken, "the report never carries a credential")
+			var after corev1.Secret
+			require.NoError(t, c.Get(ctx, rollbackSecretKey, &after))
+			assert.Equal(t, rollbackRunToken, string(after.Data[NgrokAuthTokenKey]),
+				"the token this run filled in is still on the cluster")
 		})
 	}
 }
@@ -1059,6 +1171,10 @@ func TestAwaitWebdReady_TimesOutSayingWhatTheEndpointWasLeftDoing(t *testing.T) 
 		missingCredentialClaim = "has no credential"
 		inspectEndpoint        = "kubectl get publicendpoint " + WebdName
 		undone                 = "This install removes the endpoint it created"
+		// nothingLeftClaim is decided before rollback runs, and rollback can
+		// leave a credential behind, so the advice must never assert it.
+		nothingLeftClaim = "nothing left on the cluster"
+		rollbackDefers   = "if the rollback reports something it left in place, that is what remains"
 	)
 	notReady := func(phase, reason, message string) v1alpha1.PublicEndpointStatus {
 		return v1alpha1.PublicEndpointStatus{
@@ -1140,11 +1256,162 @@ func TestAwaitWebdReady_TimesOutSayingWhatTheEndpointWasLeftDoing(t *testing.T) 
 			pe := &v1alpha1.PublicEndpoint{ObjectMeta: metav1.ObjectMeta{Name: WebdName}, Status: tc.status}
 			c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(pe).Build()
 
-			err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, 50*time.Millisecond, tc.undoneOnFailure)
+			err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, publicEndpointPollInterval, 50*time.Millisecond, tc.undoneOnFailure)
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "public endpoint")
 			assert.Contains(t, err.Error(), "did not publish a URL within")
+			assert.NotContains(t, err.Error(), nothingLeftClaim)
+			assert.Equal(t, tc.undoneOnFailure, strings.Contains(err.Error(), rollbackDefers),
+				"a run that rolls back defers to what the rollback reports")
+			for _, want := range tc.contains {
+				assert.Contains(t, err.Error(), want)
+			}
+			for _, unwanted := range tc.notContains {
+				assert.NotContains(t, err.Error(), unwanted)
+			}
+		})
+	}
+}
+
+// getFunc is interceptor.Funcs' Get.
+type getFunc = func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error
+
+// throttledAfterFirstRead is a Get that goes through client-go's own rate
+// limiter, as every Get of a real client does. Its one token is spent on the
+// first read and the next is an hour away, so the second read is refused, or
+// held, for as long as any test waits.
+func throttledAfterFirstRead() getFunc {
+	limiter := flowcontrol.NewTokenBucketRateLimiter(1.0/3600, 1)
+	return func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if err := limiter.Wait(ctx); err != nil {
+			return fmt.Errorf("client rate limiter Wait returned an error: %w", err)
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}
+}
+
+// TestAwaitWebdReady_ReportsWhatEndedTheWait. Three things can end it short of
+// a URL, and each is a different thing for the operator to do next: the bound
+// ran out, a read failed, or they pressed Ctrl-C. All three can surface as an
+// error from Get, which is how the first was once reported as the second.
+func TestAwaitWebdReady_ReportsWhatEndedTheWait(t *testing.T) {
+	const refusal = "did not publish a URL within"
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "publicendpoints"}, WebdName, errors.New("fixture denial"))
+	failingWith := func(err error) getFunc {
+		return func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return err
+		}
+	}
+	// hangsAfterFirstRead answers once, then holds every read until its context
+	// ends, as a request in flight does. onHang runs when the hold begins.
+	hangsAfterFirstRead := func(onHang func()) getFunc {
+		reads := 0
+		return func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if reads++; reads == 1 {
+				return c.Get(ctx, key, obj, opts...)
+			}
+			onHang()
+			<-ctx.Done()
+			return &url.Error{Op: "Get", URL: "https://demo.test", Err: ctx.Err()}
+		}
+	}
+
+	cases := []struct {
+		name        string
+		timeout     time.Duration
+		get         func(cancel context.CancelFunc) getFunc
+		is          error
+		contains    []string
+		notContains []string
+	}{
+		{
+			name:        "the rate limiter cannot serve a read inside the bound: refusal quoting the last state read",
+			timeout:     200 * time.Millisecond,
+			get:         func(context.CancelFunc) getFunc { return throttledAfterFirstRead() },
+			contains:    []string{refusal, v1alpha1.ReasonPublicEndpointTunnelFailed, "fixture provider refusal", "the provider did not open"},
+			notContains: []string{"rate limiter", "context"},
+		},
+		{
+			name:        "the bound cuts a read short: refusal quoting the last state read",
+			timeout:     200 * time.Millisecond,
+			get:         func(context.CancelFunc) getFunc { return hangsAfterFirstRead(func() {}) },
+			contains:    []string{refusal, v1alpha1.ReasonPublicEndpointTunnelFailed, "fixture provider refusal", "the provider did not open"},
+			notContains: []string{"context"},
+		},
+		{
+			name:        "a forbidden read before the bound: the read error, at once",
+			timeout:     time.Hour,
+			get:         func(context.CancelFunc) getFunc { return failingWith(forbidden) },
+			is:          forbidden,
+			contains:    []string{"get PublicEndpoint " + WebdName, "fixture denial"},
+			notContains: []string{refusal},
+		},
+		{
+			name:    "a refused connection before the bound: the read error, at once",
+			timeout: time.Hour,
+			get: func(context.CancelFunc) getFunc {
+				return failingWith(&url.Error{Op: "Get", URL: "https://demo.test", Err: syscall.ECONNREFUSED})
+			},
+			is:          syscall.ECONNREFUSED,
+			contains:    []string{"get PublicEndpoint " + WebdName},
+			notContains: []string{refusal},
+		},
+		{
+			name:    "a read that timed out on its own before the bound: the read error, not the refusal",
+			timeout: time.Hour,
+			get: func(context.CancelFunc) getFunc {
+				return failingWith(&url.Error{Op: "Get", URL: "https://demo.test", Err: context.DeadlineExceeded})
+			},
+			is:          context.DeadlineExceeded,
+			contains:    []string{"get PublicEndpoint " + WebdName},
+			notContains: []string{refusal},
+		},
+		{
+			name:        "the user cancels during a read: the cancellation, not the refusal",
+			timeout:     time.Hour,
+			get:         func(cancel context.CancelFunc) getFunc { return hangsAfterFirstRead(cancel) },
+			is:          context.Canceled,
+			contains:    []string{"stopped waiting for PublicEndpoint " + WebdName},
+			notContains: []string{refusal},
+		},
+		{
+			name:    "the user cancels between reads: the cancellation, not the refusal",
+			timeout: time.Hour,
+			get: func(cancel context.CancelFunc) getFunc {
+				return func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					defer cancel()
+					return c.Get(ctx, key, obj, opts...)
+				}
+			},
+			is:          context.Canceled,
+			contains:    []string{"stopped waiting for PublicEndpoint " + WebdName},
+			notContains: []string{refusal},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pe := &v1alpha1.PublicEndpoint{
+				ObjectMeta: metav1.ObjectMeta{Name: WebdName},
+				Status: v1alpha1.PublicEndpointStatus{
+					Phase: v1alpha1.PublicEndpointPhaseFailed,
+					Conditions: []metav1.Condition{{
+						Type: v1alpha1.PublicEndpointConditionReady, Status: metav1.ConditionFalse,
+						Reason: v1alpha1.ReasonPublicEndpointTunnelFailed, Message: "fixture provider refusal",
+					}},
+				},
+			}
+			c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(pe).
+				WithInterceptorFuncs(interceptor.Funcs{Get: tc.get(cancel)}).Build()
+
+			err := awaitWebdReady(ctx, &bytes.Buffer{}, c, time.Millisecond, tc.timeout, false)
+
+			require.Error(t, err)
+			if tc.is != nil {
+				assert.ErrorIs(t, err, tc.is)
+			}
 			for _, want := range tc.contains {
 				assert.Contains(t, err.Error(), want)
 			}
@@ -1169,7 +1436,7 @@ func TestAwaitWebdReady_ReturnsAsSoonAsTheURLIsPublished(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kube.Scheme).WithObjects(ready).Build()
 
 	var out bytes.Buffer
-	require.NoError(t, awaitWebdReady(ctx, &out, c, time.Minute, false))
+	require.NoError(t, awaitWebdReady(ctx, &out, c, publicEndpointPollInterval, time.Minute, false))
 	assert.Contains(t, out.String(), "https://demo-tunnel.demo.test",
 		"the address is what the caller went and got; say it")
 }
@@ -1180,7 +1447,7 @@ func TestAwaitWebdReady_ReturnsAsSoonAsTheURLIsPublished(t *testing.T) {
 func TestAwaitWebdReady_RefusesAnUnboundedWait(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kube.Scheme).Build()
 
-	err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, 0, false)
+	err := awaitWebdReady(context.Background(), &bytes.Buffer{}, c, publicEndpointPollInterval, 0, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no bound")
 }

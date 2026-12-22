@@ -40,9 +40,10 @@ func assetHandler(av Deps) http.Handler {
 		if err != nil {
 			// The broken <img>/<link> is visible to the user, but the
 			// operator-side reason for it would otherwise be dropped entirely.
-			av.Logger().Error(err, "artifactview asset: FetchRender errored; returning 502",
+			av.Logger().Error(err, "artifactview asset: FetchRender errored",
 				"render", renderName, "session", ns+"/"+sess)
-			webui.RenderInlineError(w, http.StatusBadGateway, "Could not load asset", "The referenced artifact is temporarily unavailable. Please retry.")
+			status, msg := webui.ArtifactFetchFailure(err, "The referenced artifact is temporarily unavailable. Please retry.")
+			webui.RenderInlineError(w, status, "Could not load asset", msg)
 			return
 		}
 		if mime == "" {

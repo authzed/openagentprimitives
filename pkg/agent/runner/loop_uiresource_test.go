@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,8 +19,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
@@ -51,7 +55,8 @@ func TestApplyUIResource_PublishesOfferAndClearsField(t *testing.T) {
 	out := applyUIResource(context.Background(), uiResourceDeps{}, pub.Publish, nil, "default", "sess-1", "", &escalated, in)
 
 	assert.Nil(t, out.UIResource, "UIResource must be cleared so it never reaches a later dispatch")
-	assert.Equal(t, "Widget summary the LLM already saw", out.Content, "Content (the Plan-1 summary) must be untouched")
+	assert.Equal(t, "Widget summary the LLM already saw\n\n"+widgetNotSavedNote, out.Content,
+		"nothing was stored, so the summary that says the widget was shown must be corrected")
 	require.Equal(t, 1, pub.count(), "exactly one envelope must be published (no persistence backend wired, so no widget_offer — only session_view_offer)")
 
 	offer := pub.lastSessionViewOffer(t)
@@ -312,6 +317,8 @@ func TestApplyUIResource_CRCreateFails_LogsClearsStillPublishesAnchor_NoWidgetOf
 	out := applyUIResource(ctx, deps, pub.Publish, nil, "default", "sess-1", "", &escalated, in)
 
 	assert.Nil(t, out.UIResource, "UIResource must still be cleared on CR-create failure")
+	assert.Equal(t, "Widget summary the LLM already saw\n\n"+widgetNotSavedNote, out.Content,
+		"the agent must learn the user cannot see the widget, without the raw error")
 	assert.False(t, sw.called, "status ref must NOT be recorded when persistence failed")
 
 	// Only the session_view_offer anchor was published — no widget_offer.
@@ -364,4 +371,170 @@ func TestApplyUIResource_PersistsWidget_WaitsOutAnOperatorRestart(t *testing.T) 
 
 	assert.True(t, sw.called, "the widget must be stored once the webhook is back")
 	assert.Equal(t, 2, pub.count(), "both widget_offer and session_view_offer must be published")
+}
+
+// The replace flag must reach all three places that act on it: the render's
+// label (the operator's cleanup), the status ref (the next page load) and the
+// live offer (pages already open), each with the same key.
+func TestApplyUIResource_ReplaceFlag_KeysRenderStatusAndOffer(t *testing.T) {
+	const origin, uri = "mcpserver/dash", "ui://dash/main"
+	base := tool.UIResourceSpec{URI: uri, Origin: origin, Meta: json.RawMessage(`{"agentprimitives.authzed.com/replace":true,"ui":{"csp":{}}}`)}
+	keyFor := func(mod func(*tool.UIResourceSpec)) string {
+		w := base
+		if mod != nil {
+			mod(&w)
+		}
+		return runWidget(t, w)
+	}
+	want := keyFor(nil)
+	require.NotEmpty(t, want, "a widget that asks to be updated in place must get a key")
+
+	cases := []struct {
+		name string
+		mod  func(*tool.UIResourceSpec)
+		same bool
+		none bool
+	}{
+		{name: "same server and address, new page: same key", mod: func(w *tool.UIResourceSpec) { w.HTML = []byte("<p>newer</p>") }, same: true},
+		{name: "another address: a different key", mod: func(w *tool.UIResourceSpec) { w.URI = "ui://dash/other" }},
+		{name: "another server using the same address: a different key", mod: func(w *tool.UIResourceSpec) { w.Origin = "mcpserver/evil" }},
+		{name: "flag absent: no key, so a constant address still stacks", mod: func(w *tool.UIResourceSpec) { w.Meta = json.RawMessage(`{"ui":{}}`) }, none: true},
+		{name: "flag false: no key", mod: func(w *tool.UIResourceSpec) {
+			w.Meta = json.RawMessage(`{"agentprimitives.authzed.com/replace":false}`)
+		}, none: true},
+		{name: "flag not a boolean: no key", mod: func(w *tool.UIResourceSpec) {
+			w.Meta = json.RawMessage(`{"agentprimitives.authzed.com/replace":"yes"}`)
+		}, none: true},
+		{name: "malformed _meta: no key", mod: func(w *tool.UIResourceSpec) { w.Meta = json.RawMessage(`{`) }, none: true},
+		{name: "no origin to scope it to: no key", mod: func(w *tool.UIResourceSpec) { w.Origin = "" }, none: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := keyFor(tc.mod)
+			switch {
+			case tc.none:
+				assert.Empty(t, got)
+			case tc.same:
+				assert.Equal(t, want, got)
+			default:
+				assert.NotEmpty(t, got)
+				assert.NotEqual(t, want, got)
+			}
+		})
+	}
+}
+
+// A widget leads the page only when the operator allows its server to AND the
+// server updates it in place. The server's own flag must never be enough: it
+// would let any third-party server close the conversation over itself.
+func TestApplyUIResource_LeadPageNeedsTheOperatorAndAKey(t *testing.T) {
+	replace := json.RawMessage(`{"agentprimitives.authzed.com/replace":true,"agentprimitives.authzed.com/leadPage":true,"leadPage":true}`)
+	for _, tc := range []struct {
+		name     string
+		meta     json.RawMessage
+		operator bool
+	}{
+		{name: "operator allows, updated in place: leads", meta: replace, operator: true},
+		{name: "server asks, operator does not allow: stays in the conversation", meta: replace},
+		{name: "operator allows, not updated in place: stays in the conversation", operator: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runWidget(t, tool.UIResourceSpec{URI: "ui://dash/main", Origin: "mcpserver/dash", Meta: tc.meta, LeadPage: tc.operator})
+		})
+	}
+}
+
+// runWidget passes w through applyUIResource and returns the key it was given,
+// having checked that the render, the status ref and the offer agree on it.
+func runWidget(t *testing.T, w tool.UIResourceSpec) string {
+	t.Helper()
+	if len(w.HTML) == 0 {
+		w.HTML = []byte("<p>page</p>")
+	}
+	c := fake.NewClientBuilder().WithScheme(uiResourceTestScheme(t)).
+		WithInterceptorFuncs(readyOnCreateInterceptor()).Build()
+	sw, pub, escalated := &recordingWidgetStatusWriter{}, newFakePublisher(t), false
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	applyUIResource(ctx, uiResourceDeps{Client: c, Artifacts: uiResourceTestArtifactsService(), Status: sw, PollInterval: time.Millisecond},
+		pub.Publish, nil, "default", "sess-1", types.UID("sess-uid-1"), &escalated, tool.Result{UIResource: &w})
+
+	var renders spiceboxv1alpha1.ArtifactRenderList
+	require.NoError(t, c.List(ctx, &renders))
+	require.Len(t, renders.Items, 1)
+	var env channelevents.Envelope
+	require.NoError(t, json.Unmarshal(pub.payloads[0], &env))
+	var offer channelevents.WidgetOfferPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &offer))
+
+	key := sw.ref.Key
+	assert.Equal(t, key, renders.Items[0].Labels[artifacts.LabelWidgetKey], "render label")
+	assert.Equal(t, key, offer.Key, "live offer")
+	assert.Equal(t, key != "", sw.ref.RecordedAt != nil, "recordedAt is set exactly when there is a key")
+	wantLead := key != "" && w.LeadPage
+	assert.Equal(t, wantLead, sw.ref.LeadPage, "status leadPage")
+	assert.Equal(t, wantLead, offer.LeadPage, "live offer leadPage")
+	return key
+}
+
+// fixedUploader is a renderinput.Uploader returning a fixed outcome.
+type fixedUploader struct {
+	calls int
+	err   error
+}
+
+func (u *fixedUploader) UploadRenderInput(_ context.Context, ns, sess, render string, _ []byte) (string, error) {
+	u.calls++
+	return "mem://_render-input/" + ns + "/" + sess + "/" + render, u.err
+}
+
+func TestApplyUIResource_LargeWidget(t *testing.T) {
+	limit := int(channelassets.MaxWidgetBytes)
+	cases := []struct {
+		name        string
+		size        int
+		uploadErr   error
+		wantUploads int
+		wantStored  bool
+		wantNote    string
+	}{
+		{name: "at the limit: uploaded and stored, summary unchanged", size: limit, wantUploads: 1, wantStored: true},
+		{name: "one byte over: never uploaded, agent told the size and the limit", size: limit + 1, wantNote: "limit is 5.0 MiB"},
+		{name: "upload fails: not stored, agent told", size: limit, uploadErr: errors.New("operator gone"), wantUploads: 1, wantNote: widgetNotSavedNote},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := outage.Default
+			outage.Default = outage.Schedule{} // no waiting: the first failure is final
+			if tc.uploadErr == nil {
+				outage.Default = prev
+			}
+			t.Cleanup(func() { outage.Default = prev })
+
+			c := fake.NewClientBuilder().WithScheme(uiResourceTestScheme(t)).
+				WithInterceptorFuncs(readyOnCreateInterceptor()).Build()
+			up := &fixedUploader{err: tc.uploadErr}
+			sw := &recordingWidgetStatusWriter{}
+			pub := newFakePublisher(t)
+			escalated := false
+			in := tool.Result{
+				Content:    "summary",
+				UIResource: &tool.UIResourceSpec{URI: "ui://widget/1", HTML: bytes.Repeat([]byte("x"), tc.size)},
+			}
+			ctx := memory.WithSystemApproval(context.Background(), "test")
+			deps := uiResourceDeps{Client: c, Artifacts: uiResourceTestArtifactsService(), Inputs: up, Status: sw, PollInterval: time.Millisecond}
+			out := applyUIResource(ctx, deps, pub.Publish, nil, "default", "sess-1", "uid", &escalated, in)
+
+			assert.Nil(t, out.UIResource)
+			assert.Equal(t, tc.wantUploads, up.calls)
+			assert.Equal(t, tc.wantStored, sw.called)
+			if tc.wantNote == "" {
+				assert.Equal(t, "summary", out.Content)
+			} else {
+				assert.True(t, strings.HasPrefix(out.Content, "summary\n\n"), "content: %s", out.Content)
+				assert.Contains(t, out.Content, "NOT shown to the user")
+				assert.Contains(t, out.Content, tc.wantNote)
+				assert.NotContains(t, out.Content, "operator gone", "the raw error is for the log")
+			}
+		})
+	}
 }

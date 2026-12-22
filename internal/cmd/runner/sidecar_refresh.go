@@ -314,7 +314,8 @@ func newSidecarToolRefresher(
 				return res, fmt.Errorf("sidecar refresh: %w", err)
 			}
 			synthed[rt.Name] = rt.SidecarPodIP
-			res.Added = append(res.Added, built...)
+			res.Added = append(res.Added, built.LLMTools...)
+			res.AppTools = append(res.AppTools, built.AppTools...)
 		}
 		return res, nil
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 )
 
@@ -39,6 +40,9 @@ func (f *widgetFakeDeps) Logger() logr.Logger    { return f.logger }
 func (f *widgetFakeDeps) SandboxBaseURL() string { return f.sandboxBaseURL }
 func (f *widgetFakeDeps) ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error) {
 	return nil, nil
+}
+func (f *widgetFakeDeps) WaitingCause(ctx context.Context, ns, sess string) (string, error) {
+	return "", nil
 }
 func (f *widgetFakeDeps) SignWidgetToken(ns, sess, artifactID string) (string, error) {
 	return "tok-" + artifactID, nil
@@ -381,7 +385,7 @@ func TestLive_ForwardsWidgetOfferEnvelope_WithMintedHostURL(t *testing.T) {
 	_ = readLive(t, conn) // initial snapshot
 
 	evt := publishUntilDelivered(t, conn, pubConn, ns, name,
-		channelevents.KindWidgetOffer, channelevents.WidgetOfferPayload{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui"})
+		channelevents.KindWidgetOffer, channelevents.WidgetOfferPayload{ArtifactID: "artifact-w1", Tool: "render_chart", RendererKind: "mcpui", Key: "k1", LeadPage: true})
 	require.Equal(t, "event", evt.Type)
 	require.NotNil(t, evt.Event)
 	assert.Equal(t, channelevents.KindWidgetOffer, evt.Event.Kind)
@@ -390,6 +394,8 @@ func TestLive_ForwardsWidgetOfferEnvelope_WithMintedHostURL(t *testing.T) {
 	require.NoError(t, json.Unmarshal(evt.Event.Payload, &pl))
 	assert.Equal(t, "artifact-w1", pl.ArtifactID)
 	assert.Equal(t, "render_chart", pl.Tool)
+	assert.Equal(t, "k1", pl.Key, "an open page needs the key to swap the widget it already shows")
+	assert.True(t, pl.LeadPage, "an open page needs to know the widget may lead")
 	assert.Equal(t, "https://sandbox.example/mcpui-host?ct=minted-artifact-w1", pl.HostURL,
 		"the live path must mint a ready-to-frame host URL, not forward a bare artifact id")
 }
@@ -433,4 +439,27 @@ func TestLive_WidgetOffer_MintFailure_ForwardsWithoutHostURL(t *testing.T) {
 	var pl channelevents.WidgetOfferPayload
 	require.NoError(t, json.Unmarshal(evt.Event.Payload, &pl))
 	assert.Equal(t, "artifact-w1", pl.ArtifactID)
+}
+
+// A page at the widget limit must reach the browser whole: the host page embeds
+// it in its bootstrap JSON, so a cap anywhere on that path would cut it short.
+func TestMcpuiHost_WidgetAtTheSizeLimit_ArrivesWhole(t *testing.T) {
+	page := "<html>" + strings.Repeat("x", int(channelassets.MaxWidgetBytes)-len("<html></html>")) + "</html>"
+	d := widgetHappyDeps()
+	d.fetchWidget = func(context.Context, string, string, string) ([]byte, WidgetMeta, error) {
+		return []byte(page), WidgetMeta{}, nil
+	}
+	rr := httptest.NewRecorder()
+	mcpuiHostHandler(d).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/mcpui-host?ct=goodtoken", nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	_, rest, ok := strings.Cut(rr.Body.String(), `id="ap-bootstrap">`)
+	require.True(t, ok, "bootstrap element present")
+	raw, _, ok := strings.Cut(rest, "</script>")
+	require.True(t, ok, "bootstrap element closed")
+	var boot struct {
+		HTML string `json:"html"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &boot))
+	assert.True(t, boot.HTML == page, "the widget must be byte-identical (got %d bytes, want %d)", len(boot.HTML), len(page))
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	"github.com/authzed/openagentprimitives/pkg/agent/modality"
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/approval/summarizer"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/identityadvisor"
 	"github.com/authzed/openagentprimitives/pkg/agent/runner/userprofilegate"
@@ -86,7 +87,7 @@ type Loop struct {
 	// for agents with no opted-in app-tools. See
 	// pkg/agent/tool/mcp.SynthesizeResult.AppTools.
 	AppTools map[string]tool.Tool
-	// AppToolRateLimiter caps autonomous app-tool calls per MCPServer origin
+	// AppToolRateLimiter caps autonomous app-tool calls per origin
 	// (mcpUiAppTools.maxCallsPerMin); app-tool path only, not toolguard. Nil
 	// means unlimited (no configured origin, or a caller/test that doesn't
 	// wire one).
@@ -187,8 +188,15 @@ type Loop struct {
 	// — racing ToolRefresher's mid-turn reassignment (l.Tools =
 	// applyToolRefresh(...)) on the Run goroutine. Every other l.Tools reader runs
 	// on the loop goroutine, sequential with ToolRefresher, so only lookupTool
-	// RLocks. l.AppTools is unguarded: read-only after setup.
+	// RLocks. It guards the l.AppTools field the same way: a refresh replaces the
+	// map, never edits it, and readers go through appToolRegistry.
 	toolsMu sync.RWMutex
+
+	// widgetsMu serializes recording a widget in status.activeWidgets between
+	// the loop goroutine and saveWidgetRefresh. widgetSaves holds the
+	// refreshed pages being saved or waiting to be.
+	widgetsMu   sync.Mutex
+	widgetSaves widgetSaves
 
 	// PublishTurnActivity, when non-nil, publishes a planless KindTurnActivity
 	// envelope at active⇄paused transitions so channelsd's silence watchdog can
@@ -893,6 +901,9 @@ type Loop struct {
 	// anchor.
 	Client    k8sclient.Client
 	Artifacts *artifacts.Service
+	// RenderInputs uploads a widget page too large to sit inside its CR. Same
+	// value as capability.RunnerEnv.RenderInputs; nil leaves the page inline.
+	RenderInputs renderinput.Uploader
 
 	// ArtifactReader fetches stored attachment bytes for the hydration pass
 	// (hydrateAttachments, attachments.go). May be nil (kubectl-driven sessions
@@ -1172,8 +1183,12 @@ type Loop struct {
 	turnStartPending bool
 	// turnOpener is the author of the inbound that opened the current turn;
 	// a mid-turn drain advances turnRef only when every human in it is this
-	// person. Empty when unknown. Loop goroutine only.
+	// person. Empty when unknown. Written on the loop goroutine only;
+	// ActingSubject also reads it from a meta tool's Execute, which Run joins.
 	turnOpener identity.Subject
+	// runAsSubject is the subject the session runs as when no person asked for
+	// the turn (runAsSubjectFor). Set once by ResolveAuthSubjects.
+	runAsSubject identity.CanonicalUserID
 
 	// speakerProfileMu guards the four speakerProfile* fields below together —
 	// one cohesive piece of per-turn memoization state, read and written as a unit

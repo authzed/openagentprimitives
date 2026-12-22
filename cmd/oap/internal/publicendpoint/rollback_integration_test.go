@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,6 +50,17 @@ import (
 // this rollback exists for.
 const providerRefusal = "fixture provider refusal"
 
+// registerRefusingProvider registers the stand-in provider at most once per
+// process. The registry panics on a duplicate name and has no way to take one
+// back, and it should not grow one for a test, so a second test using it — or
+// this one under -count=2 — reuses the registration. The stand-in is the same
+// every time, so there is nothing to reset between uses.
+var registerRefusingProvider = sync.OnceFunc(func() {
+	registry.Register(tunnelProviderNgrok, func(registry.Options) localtunnel.Tunnel {
+		return &stub.Tunnel{StartErr: errors.New(providerRefusal)}
+	})
+})
+
 // startEndpointController runs the real PublicEndpoint reconciler against env,
 // with the provider the CLI names on the CR resolved to one that refuses.
 //
@@ -59,9 +71,7 @@ const providerRefusal = "fixture provider refusal"
 // does not link the real provider, so the name is free.
 func startEndpointController(t *testing.T, env *testenv.Env) {
 	t.Helper()
-	registry.Register(tunnelProviderNgrok, func(registry.Options) localtunnel.Tunnel {
-		return &stub.Tunnel{StartErr: errors.New(providerRefusal)}
-	})
+	registerRefusingProvider()
 
 	mgr, err := ctrl.NewManager(env.Cfg, ctrl.Options{
 		Scheme:         env.Scheme,

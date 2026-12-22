@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/agent/goals"
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/documentrevision"
+	"github.com/authzed/openagentprimitives/pkg/memory/sentinel"
 	"github.com/authzed/openagentprimitives/pkg/platform/preferences"
 )
 
@@ -130,6 +133,25 @@ func TestClientMethods(t *testing.T) {
 		assert.Equal(t, q.Tags, sent.Tags)
 		assert.Equal(t, q.Scope, sent.Scope)
 		assert.Empty(t, got.Entries)
+	})
+
+	t.Run("Query with a projection POSTs to _query: the keyed route cannot carry one", func(t *testing.T) {
+		q := memory.Query{
+			Scope:           memory.Scope{Kind: "session", ID: "ns/n"},
+			Kinds:           []string{"turn"},
+			OmitContentKeys: []string{"text"},
+		}
+		cap := run(t, func(_ *captured, w http.ResponseWriter, _ *http.Request) {
+			require.NoError(t, json.NewEncoder(w).Encode(memory.QueryResult{}))
+		}, func(c *Client) error {
+			_, err := c.Query(ctx, q)
+			return err
+		})
+		assert.Equal(t, http.MethodPost, cap.method)
+		assert.Equal(t, "/memory/_query/ns/n", cap.path)
+		var sent memory.Query
+		require.NoError(t, json.Unmarshal(cap.body, &sent))
+		assert.Equal(t, []string{"text"}, sent.OmitContentKeys)
 	})
 
 	t.Run("SendSignal: POST /memory/_signal/<ns>/<n> with Signal body", func(t *testing.T) {
@@ -376,4 +398,24 @@ func TestStatusCodeExposesARefusalsStatus(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, code)
 	_, ok = StatusCode(fmt.Errorf("plain"))
 	assert.False(t, ok, "a non-HTTP error has no status")
+}
+
+// TestStatusCodeSurvivesSentinelReconstruction: a refusal the client rebuilds
+// as a sentinel still reports the status it arrived with, so a caller asking
+// "was this a 409?" gets the same answer whether or not the server named a
+// sentinel.
+func TestStatusCodeSurvivesSentinelReconstruction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(sentinel.Header, "document_revision_gap")
+		http.Error(w, "memory: document revision is not the next one: revision 3 needs revision 2", http.StatusConflict)
+	}))
+	t.Cleanup(srv.Close)
+	_, err := New(srv.URL, "tok").PutToPool(context.Background(),
+		memory.Scope{Kind: "session", ID: "ns/n"}, memory.Scope{Kind: "resource", ID: "dossier:d-1"},
+		memory.Entry{Kind: "document_revision", ID: "docrev-x-3"})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, documentrevision.ErrDocumentRevisionGap), "the sentinel is rebuilt")
+	code, ok := StatusCode(err)
+	assert.True(t, ok, "and the status is not lost in the rebuild")
+	assert.Equal(t, http.StatusConflict, code)
 }

@@ -23,4 +23,8 @@ registry here, because the binary picks exactly one.
   error when the object is already gone.
 - `Get`/`Exists` return `ErrNotFound` for an unresolvable ref; callers should
   match on it rather than on message text.
+- **Render inputs have their own key area.** A runner's upload is stored at
+  `_render-input/<ns>/<session>/<render>` (`RenderInputKey`), which only the
+  operator's upload route writes. `RequireRenderInput` is the check that lets a
+  runner-created render name that object and nothing else.
 - `List` pages with an opaque continue token; `""` for `next` means last page.

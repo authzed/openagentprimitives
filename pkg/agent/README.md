@@ -20,6 +20,7 @@ component reads about a session (`agentcaps`, `restartmarker`).
 | [`outage`](./outage/)               | Waits out an API server that cannot complete a write, such as while the operator serving an admission webhook restarts.                                           |
 | [`postsession`](./postsession/)     | End-of-session reporters, registered as `SessionEnd` pipeline hooks.                                                                                              |
 | [`preview`](./preview/)             | Isolated secondary-LLM helpers for artifact previews.                                                                                                             |
+| [`renderinput`](./renderinput/)     | Creates an ArtifactRender with its input attached: inline up to 256 KiB, uploaded to the operator above that.                                                     |
 | [`restartmarker`](./restartmarker/) | Signs and verifies `AgentSession.status.pendingRestart`, the fork/takeover marker channelsd writes and the operator acts on.                                      |
 | [`runner`](./runner/)               | The turn loop itself: replay, dispatch, approvals, status, lifecycle sequencing, pipeline wiring.                                                                 |
 | [`secretout`](./secretout/)         | Per-session out-of-band store for tool-produced secret values. The model only ever sees opaque handles.                                                           |

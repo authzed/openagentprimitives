@@ -31,8 +31,8 @@ renderer registered under spec.kind
 | `spec.csp.resourceDomains` | `[]string` | ResourceDomains lists the origins the widget loads scripts, styles, and images from (maps to script-src/style-src/img-src). |
 | `spec.filename` | `string` | Filename is a delivery hint for the channel's file-upload primitive. Renderers may rewrite (e.g. force ".html" extension). |
 | `spec.kind` \* | `string` | Kind names the renderer plug-in (matches the registered Kind() value). Pattern: lowercase, dash-separated. Example: "html". |
-| `spec.payload` | `string (byte)` | Payload is the raw input bytes. Exactly one of Payload (inline, ≤256 KiB) or PayloadRef (artifactstore) MUST be set. |
-| `spec.payloadRef` | `string` | PayloadRef is an artifactstore.Ref the controller fetches the input bytes from, for payloads too large to inline. Deleted with the CR. |
+| `spec.payload` | `string (byte)` | Payload is the raw input bytes, inline. Exactly one of Payload or PayloadRef MUST be set. Runners inline up to 256 KiB and upload anything larger; the API server refuses an object over about 1.5 MiB. |
+| `spec.payloadRef` | `string` | PayloadRef is an artifactstore.Ref the controller fetches the input bytes from, for payloads too large to inline. It must name an input the operator stored for this render; any other ref is refused. Deleted with the CR. |
 | `spec.timeoutSeconds` | `integer (int32)` | TimeoutSeconds is the agent-requested per-render budget. Operator caps at 300; default 30. _(default: 30; min 1; max 300)_ |
 
 <small>\* required</small>
