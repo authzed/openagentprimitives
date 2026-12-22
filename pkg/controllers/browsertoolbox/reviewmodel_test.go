@@ -36,7 +36,7 @@ func classWithLimits(name, toolbox, provider, operatorDefault string, limits *sp
 	}
 	if provider != "" {
 		ac.Status.EffectiveSettings = &spiceboxv1alpha1.EffectiveSettings{
-			Model: spiceboxv1alpha1.ModelConfig{Provider: provider, Name: "main-model"},
+			Model:       spiceboxv1alpha1.ModelConfig{Provider: provider, Name: "main-model"},
 			Authz:       spiceboxv1alpha1.EffectiveAuthz{BrowserActionReviewModel: operatorDefault},
 			ModelLimits: limits,
 		}
