@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Masterminds/semver/v3"
 	digest "github.com/opencontainers/go-digest"
 	"sigs.k8s.io/yaml"
 )
@@ -46,7 +47,9 @@ type Manifest struct {
 // Agent is the bundled agent's own identity and version.
 type Agent struct {
 	Name string `json:"name"`
-	// The bundle's own version: recorded as install provenance, never compared.
+	// The bundle's own version: recorded as install provenance. Only the
+	// desktop install-link path compares it, to refuse a link that would
+	// downgrade an installed agent.
 	Version     string `json:"version"`
 	DisplayName string `json:"displayName,omitempty"`
 	Description string `json:"description,omitempty"`
@@ -264,6 +267,9 @@ func (m *Manifest) Validate() error {
 	if m.Agent.Version == "" {
 		return fmt.Errorf("agent.version is required")
 	}
+	if err := ValidateAgentVersion(m.Agent.Version); err != nil {
+		return err
+	}
 	for i, im := range m.Requires.Images {
 		if im.Ref == "" {
 			return fmt.Errorf("requires.images[%d]: ref is required", i)
@@ -304,4 +310,16 @@ func formatMajor(v string) (int, error) {
 		return 0, fmt.Errorf("oapFormatVersion %q: major must be an integer", v)
 	}
 	return n, nil
+}
+
+// ValidateAgentVersion requires agent.version to be a semantic version
+// (MAJOR.MINOR.PATCH, optionally with prerelease and build metadata), with
+// the one leading "v" the semver library accepts. Versions must be ordered:
+// an install link refuses to replace an agent with an older release of
+// itself, and a version that cannot be compared would slip past that check.
+func ValidateAgentVersion(v string) error {
+	if _, err := semver.StrictNewVersion(strings.TrimPrefix(v, "v")); err != nil {
+		return fmt.Errorf("agent.version %q is not a semantic version (MAJOR.MINOR.PATCH, e.g. 1.2.0): %w", v, err)
+	}
+	return nil
 }

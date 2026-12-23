@@ -131,7 +131,7 @@ func TestBundleValidate(t *testing.T) {
 	bad := &Bundle{
 		Manifest: &Manifest{
 			OapFormatVersion: "1",
-			Agent:            Agent{Name: "x", Version: "1"},
+			Agent:            Agent{Name: "x", Version: "1.0.0"},
 			Questions: []Question{{
 				Name: "who", Type: QString,
 				Binding: []Binding{{Target: "AgentIdentity/missing#spec.description"}},
@@ -208,7 +208,7 @@ func TestBundleValidate_RejectsDisallowedKinds(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			b := &Bundle{
-				Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "x", Version: "1"}},
+				Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "x", Version: "1.0.0"}},
 				Manifests: []byte(tc.manifest),
 			}
 			err := b.Validate()
@@ -233,7 +233,7 @@ func TestBundleValidate_AllowsAgentGraphAndConfigMaps(t *testing.T) {
 	stream += "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: prompt\ndata:\n  x: y\n"
 
 	b := &Bundle{
-		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "x", Version: "1"}},
+		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "x", Version: "1.0.0"}},
 		Manifests: []byte(stream),
 	}
 	require.NoError(t, b.Validate(), "every agent-graph kind + ConfigMap must be allowed")
@@ -248,7 +248,7 @@ func TestBundleValidate_AllowsAgentUI(t *testing.T) {
 	agentUI := "apiVersion: agentprimitives.authzed.com/v1alpha1\nkind: AgentUI\nmetadata:\n  name: demo-ui\nspec:\n  slots:\n  - name: main\n"
 
 	b := &Bundle{
-		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "x", Version: "1"}},
+		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "x", Version: "1.0.0"}},
 		Manifests: []byte(agentClass + "---\n" + agentUI),
 	}
 
@@ -303,7 +303,7 @@ func TestBundleValidate_KindlessDocumentSkipped(t *testing.T) {
 	stray := "---\n# left over from rendering the manifests stream\nsomeKey: someValue\n"
 
 	b := &Bundle{
-		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "demo-agent", Version: "1"}},
+		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "demo-agent", Version: "1.0.0"}},
 		Manifests: []byte(agentClass + stray),
 	}
 

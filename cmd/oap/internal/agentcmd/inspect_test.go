@@ -163,7 +163,7 @@ func TestAgentLint_OKAndFailure(t *testing.T) {
 	// agent.name is omitted (inherited from the AgentClass "x" below); the
 	// dangling Channel/missing binding target is what must fail the lint.
 	require.NoError(t, os.WriteFile(filepath.Join(bad, "oap.yaml"), []byte(
-		"oapFormatVersion: \"1\"\nagent:\n  version: \"1\"\nquestions:\n  - name: c\n    type: string\n    prompt: c?\n    binding:\n      - target: \"Channel/missing#spec.slack.channelID\"\n"), 0o644))
+		"oapFormatVersion: \"1\"\nagent:\n  version: \"1.0.0\"\nquestions:\n  - name: c\n    type: string\n    prompt: c?\n    binding:\n      - target: \"Channel/missing#spec.slack.channelID\"\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(bad, "manifests", "a.yaml"), []byte(
 		"apiVersion: agentprimitives.authzed.com/v1alpha1\nkind: AgentClass\nmetadata:\n  name: x\n"), 0o644))
 	lintBad := newAgentLintCmd(&apcmd.Globals{})
