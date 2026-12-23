@@ -81,6 +81,14 @@ type AgentSessionSpec struct {
 	// +kubebuilder:validation:MaxLength=2000
 	OpeningSummary string `json:"openingSummary,omitempty"`
 
+	// OpeningDetails is the platform's structured account of why a session
+	// with an OpeningSummary started and under what terms: what a channel
+	// shows behind its opening's details control, ahead of the exact inline
+	// instructions. Written once by whatever creates the session; render every
+	// value as plain text.
+	// +optional
+	OpeningDetails *SessionOpeningDetails `json:"openingDetails,omitempty"`
+
 	// AgentIdentity overrides AgentClass.spec.agentIdentity; a per-bundle
 	// agentIdentity still wins over this.
 	// +optional
@@ -1377,6 +1385,44 @@ const (
 	OpeningBadgeUnfinished     OpeningBadge = "unfinished"
 	OpeningBadgeDone           OpeningBadge = "done"
 )
+
+// SessionOpeningDetails is a channel-neutral, display-ready description of why
+// a session started: headed sections of labeled lines, then the identifiers a
+// reader needs to look the run up. A channel kind renders it as it likes and
+// never interprets it.
+type SessionOpeningDetails struct {
+	// Purpose is one line saying what the session is meant to achieve (a
+	// goal's outcome), for a surface with room for a single line, such as an
+	// alert that the session started.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1000
+	Purpose string `json:"purpose,omitempty"`
+	// Sections are shown in order.
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	Sections []SessionOpeningDetailSection `json:"sections,omitempty"`
+	// References are identifiers (a goal ID, a run ID), shown last and small.
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	References []SessionOpeningDetailItem `json:"references,omitempty"`
+}
+
+// SessionOpeningDetailSection is one headed group of lines.
+type SessionOpeningDetailSection struct {
+	// +kubebuilder:validation:MaxLength=80
+	Heading string `json:"heading"`
+	// +kubebuilder:validation:MaxItems=12
+	Items []SessionOpeningDetailItem `json:"items"`
+}
+
+// SessionOpeningDetailItem is one labeled line. Label may be empty.
+type SessionOpeningDetailItem struct {
+	// +optional
+	// +kubebuilder:validation:MaxLength=80
+	Label string `json:"label,omitempty"`
+	// +kubebuilder:validation:MaxLength=1000
+	Text string `json:"text"`
+}
 
 // PinnedMessageStatus is the runner's projection of a triggered session's
 // opening-message content, consumed by channelsd to edit that message in place.

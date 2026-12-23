@@ -90,11 +90,12 @@ func (s *slackSender) EditOpeningMessage(ctx context.Context, sess channelkinds.
 		return fmt.Errorf("slack EditOpeningMessage: missing channel_id/ts")
 	}
 	text := renderOpeningText(content)
-	block := slackapi.NewSectionBlock(slackapi.NewTextBlockObject("mrkdwn", text, false, false), nil, nil)
-	blocks := []slackapi.Block{block}
+	blocks := []slackapi.Block{slackapi.NewSectionBlock(slackapi.NewTextBlockObject("mrkdwn", text, false, false), nil, nil)}
 	if content.Instructions != "" {
-		// Keep the inspection control when the pinned status is rewritten.
-		blocks = openingBlocks(text, sess.Namespace+"/"+sess.Name)
+		// A summary-mode opening is re-rendered whole, keeping Show details.
+		view := openingView{Title: content.OpeningText, Body: content.Body, Badge: content.Badge, Link: content.Link}
+		text = openingFallbackText(view)
+		blocks = openingBlocks(view, sess.Namespace+"/"+sess.Name)
 	}
 	if _, _, _, err := s.client.UpdateMessageContext(ctx, content.Ref.ChannelID, content.Ref.TS,
 		slackapi.MsgOptionText(text, false),

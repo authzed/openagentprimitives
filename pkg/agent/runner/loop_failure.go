@@ -71,25 +71,57 @@ func (l *Loop) fail(ctx context.Context, reason, message string) error {
 	return nil
 }
 
-// fireSessionEnd runs the SessionEnd pipeline point so the SessionCleanup hook
+// fireIdleSessionEnd is fireSessionEnd for the idle exit, which every
+// channel-attached session leaves through whether or not its work finished.
+// workComplete is true only where the agent actually concluded its work
+// (agent_work_complete, or a resumed round that closed through it); the
+// blocked, recovery, timeout and refusal exits pass false. See idleExitCause.
+func (l *Loop) fireIdleSessionEnd(ctx context.Context, workComplete bool) {
+	l.emitActivity(ctx, true, l.idleExitCause(workComplete))
+	l.runSessionEnd(ctx, "idle")
+}
+
+// idleExitCause is the pause cause the idle exit publishes.
+//
+// The idle exit is not the agent waiting on an answer: PauseCauseReply is
+// OnAwaitYield's (await_user_message), and a surface reading it opens a "reply
+// to the agent" affordance. Sharing it here would open one at the end of every
+// turn, over the agent's closing statement.
+//
+// A goal run takes no further message, so its idle exit is the end of the run,
+// and "parked, open for the next message" (PauseCauseIdle) is not true of it.
+// Only a finished one is complete; a run that stopped without finishing (an
+// approval that expired, a turn with no tool call, a wait that timed out, a
+// refused delivery) ended.
+func (l *Loop) idleExitCause(workComplete bool) string {
+	switch {
+	case !l.GoalRun:
+		return channelevents.PauseCauseIdle
+	case workComplete:
+		return channelevents.PauseCauseComplete
+	default:
+		return channelevents.PauseCauseEnded
+	}
+}
+
+// fireSessionEnd runs the SessionEnd pipeline point for a completed or failed
+// session; the idle exit goes through fireIdleSessionEnd, which picks its pause
+// cause. reason is one of completed|failed.
+func (l *Loop) fireSessionEnd(ctx context.Context, reason string) {
+	if reason == "failed" {
+		l.emitActivity(ctx, true, channelevents.PauseCauseFailed)
+	}
+	l.runSessionEnd(ctx, reason)
+}
+
+// runSessionEnd runs the SessionEnd pipeline point so the SessionCleanup hook
 // (finalize-audit + wired-if-present external-state removal) executes on every
 // terminal path: completion, idle, AND failure. It is CLEANUP, not a gate — the
 // Outcome verdict is discarded (a Deny/Halt from a cleanup hook would be
 // meaningless) and the executor still applies the hook's audit. Best-effort: a
 // failure is logged but MUST NOT alter the terminal status the caller is about
 // to write. reason is one of completed|idle|failed.
-func (l *Loop) fireSessionEnd(ctx context.Context, reason string) {
-	switch reason {
-	case "idle":
-		// The idle exit is the agent having FINISHED, not the agent waiting on an
-		// answer: PauseCauseReply is OnAwaitYield's (await_user_message), and a
-		// surface reading it opens a "reply to the agent" affordance. Sharing it
-		// here would open one at the end of every turn, over the agent's closing
-		// statement.
-		l.emitActivity(ctx, true, channelevents.PauseCauseIdle)
-	case "failed":
-		l.emitActivity(ctx, true, channelevents.PauseCauseFailed)
-	}
+func (l *Loop) runSessionEnd(ctx context.Context, reason string) {
 	host := newRunnerHost(l, hostSession{
 		Namespace: l.SessionKey.Namespace,
 		Name:      l.SessionKey.Name,

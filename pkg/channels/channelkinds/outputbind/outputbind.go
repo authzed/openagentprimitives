@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 )
@@ -160,8 +161,52 @@ func SessionOpening(inputCh *spiceboxv1alpha1.Channel, channelKey, event string,
 // decided once, at creation, and the annotation is its record. Asking the kind
 // again by name would offer a session the tools for an opening it never got.
 //
+// A session created with spec.openingSummary (a goal run) has one too: the
+// summary is posted as its opening and kept current the same way, so the agent
+// gets the same tool to write the opening's body.
+//
 // A blank value counts as absent, matching SessionOpening, which never returns
 // one.
 func HasSessionOpening(sess *spiceboxv1alpha1.AgentSession) bool {
-	return sess != nil && strings.TrimSpace(sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening]) != ""
+	if sess == nil {
+		return false
+	}
+	return strings.TrimSpace(sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening]) != "" ||
+		strings.TrimSpace(sess.Spec.OpeningSummary) != ""
+}
+
+// OpeningPresentation is the inspectable opening of a session created with
+// spec.openingSummary and inline instructions (a goal run), as one value every
+// surface renders: the summary, the agent's current line under it
+// (status.pinnedMessage.body), the platform's details, and the exact
+// instructions. Nil for any other session. Both the relay that posts the
+// opening and a transcript that replays it build it here, so a reader sees the
+// same opening either way.
+func OpeningPresentation(sess *spiceboxv1alpha1.AgentSession) *channelevents.SessionOpening {
+	if sess == nil || sess.Spec.OpeningSummary == "" || sess.Spec.Prompt.Inline == "" {
+		return nil
+	}
+	o := &channelevents.SessionOpening{Summary: sess.Spec.OpeningSummary, Instructions: sess.Spec.Prompt.Inline}
+	if p := sess.Status.PinnedMessage; p != nil {
+		o.Body = p.Body
+	}
+	if d := sess.Spec.OpeningDetails; d != nil {
+		details := &channelevents.SessionOpeningDetails{Purpose: d.Purpose, References: openingItems(d.References)}
+		for _, s := range d.Sections {
+			details.Sections = append(details.Sections, channelevents.SessionOpeningDetailSection{Heading: s.Heading, Items: openingItems(s.Items)})
+		}
+		o.Details = details
+	}
+	return o
+}
+
+func openingItems(in []spiceboxv1alpha1.SessionOpeningDetailItem) []channelevents.SessionOpeningDetailItem {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]channelevents.SessionOpeningDetailItem, len(in))
+	for i, it := range in {
+		out[i] = channelevents.SessionOpeningDetailItem{Label: it.Label, Text: it.Text}
+	}
+	return out
 }

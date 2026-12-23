@@ -83,6 +83,12 @@ const (
 	// PauseCauseIdle, where the agent also finished but the session stays open
 	// for the next message, and from failed.
 	PauseCauseComplete = "complete"
+	// PauseCauseEnded marks a session that is over without having finished its
+	// work: a goal run (which takes no further message) whose idle exit was not
+	// agent_work_complete — an approval expired undecided, a turn ended with no
+	// tool call, a wait timed out, or a delivery was refused. Distinct from
+	// complete (it did not finish) and from failed (nothing errored).
+	PauseCauseEnded = "ended"
 	// PauseCauseStopped marks a terminal, interrupted session — the agent's pod
 	// was stopped before it could complete in-flight work.
 	PauseCauseStopped = "stopped"

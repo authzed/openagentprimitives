@@ -40,6 +40,10 @@ func pausedBannerText(cause string) string {
 		return "⏸️ Waiting for your reply"
 	case channelevents.PauseCauseRetry:
 		return "⏸️ Paused — provider error; click *Retry* above"
+	case channelevents.PauseCauseComplete:
+		return "✅ Finished"
+	case channelevents.PauseCauseEnded:
+		return "⏹️ Ended without finishing"
 	case channelevents.PauseCauseFailed:
 		return "⏹️ Stopped — the agent hit an error"
 	case channelevents.PauseCauseStopped:
