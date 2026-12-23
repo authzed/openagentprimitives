@@ -1,0 +1,110 @@
+export const meta = {
+  title: 'Audit & response: prove it, revoke it',
+  section: 'Security',
+  group: 'Layers',
+  order: 360,
+  description:
+    'A session’s audit records are append-only and signed in a hash chain that oap audit verify checks against keys the cluster recorded, and a credential, a tool or a whole session can be revoked while it runs.',
+}
+
+# Audit & response: prove it, revoke it
+
+<div className="doc-lede">
+  Whoever gets an agent to misbehave would like the record to say otherwise, and when something goes wrong
+  you need to cut it off before the session ends. In OAP a session’s audit records are
+  <strong>append-only and signed in a hash chain</strong>, checked against keys the cluster recorded, so
+  <code>oap audit verify</code> can show an edit or a deletion. A credential, a tool or a whole session can be
+  revoked while it runs.
+</div>
+
+## The threat
+
+The runner writes most of its own session’s record: the transcript, its authorization decisions, its
+approvals. A compromised runner is the first party that would want an entry gone or reworded, and anyone who
+reaches the memory store’s database could try the same afterwards. A log that can be edited quietly proves
+nothing. During the session, the risk is time: a leaked credential or a tool server you no longer trust stays
+in use until something pulls it from the running process.
+
+## How OAP answers it
+
+### Audit kinds are append-only
+
+More than thirty memory kinds are declared append-only, among them transcript turns, authorization decisions,
+approvals, plan-gate records, tool sessions, tool catalogs, trigger deliveries and lifecycle events. **The
+memory facade refuses a write that changes an existing entry and refuses to delete one; re-writing identical
+bytes is a no-op.** Deleting a session’s memory scope removes only its mutable kinds, and `oap memory put` and
+`oap memory delete` are refused for these. The transcript holds every tool call the model makes, including the
+meta tools that skip the authorization pipeline; calls that get an authorization check also leave a decision
+record.
+
+### Each entry is signed and chained
+
+Every append-only entry carries a publisher, a key ID, a sequence number, the digest of that publisher’s
+previous entry in the scope, and an **Ed25519 signature over a digest of the entry that includes all four**.
+Each publisher keeps its own chain per scope. Because the sequence number and the back-link are signed, an
+entry cannot be edited, renumbered or moved without breaking its signature, a deleted entry leaves a gap, and
+two entries at one sequence number are a fork. **When the session succeeds or fails, the operator writes
+each publisher’s last sequence number and digest to `AgentSession.status.auditChainHeads`**, and a tail cut
+after that falls short of the recorded head.
+
+### Keys the cluster recorded
+
+**The AgentSession reconciler mints a key pair per session, keeps the private seed in the session’s Secret,
+and writes the public key to `status.auditPublicKey`.** The runner mounts the seed to sign. An admission
+webhook refuses a runner’s write to the key or the chain heads on status, so the session cannot choose the
+key it is checked against. channelsd, authzd and the operator each mint a key in memory at startup and
+register the public half. The operator keeps those in the `publisher-keys` ConfigMap, accepts a key only
+under an ID that is a hash of the key, and never replaces one already registered.
+
+### Verified on write, and again on your machine
+
+**The operator’s memory facade checks every new append-only entry before storing it: it must be signed under a
+registered key, and a session’s token may write only as that session.** A facade with no verifier logs and
+allows; the operator always installs one. The write check covers the signature and the author; a chain’s order
+is checked by `oap audit verify`.
+
+**`oap audit verify <session>` reads the scope’s entries through the operator’s admin route, takes the keys
+from the AgentSession and the ConfigMap, and runs every chain check locally.** It exits non-zero on any hard
+finding, on a chain head it cannot decode, or when it could not read the whole scope. Unsigned entries are
+reported as a warning.
+
+### Revocation reaches running sessions
+
+Three kinds of revocation go out on the bus to every runner in scope. **A changed or removed credential drops
+every in-process copy, so the next use re-reads the Secret and fails if it is gone.** A deleted MCP server or
+SidecarToolbox, or an MCP server or toolkit removed from a settings allowlist, is denied on its next tool call.
+A session hold, placed with `oap session hold` or by the operator itself, cancels the runner at once, and the
+operator parks the session and deletes its pods on its own pass even if the message never arrives. An applied
+revocation is written to the session’s signed lifecycle log and re-applied if the runner restarts. A SpiceDB
+grant is withdrawn by deleting its relationship; there is no bus message, and checks see the
+removal once SpiceDB’s snapshot catches up (see below).
+
+<Diagram name="security-audit-chain" />
+
+## What it doesn't cover
+
+- **The chain shows tampering after the fact.** It does not stop a write, and it only shows what
+  `oap audit verify` is run against.
+- **Whoever holds a key can sign.** A compromised runner can append false entries as its own session, though
+  it cannot change earlier ones. A cluster administrator, or anything holding the operator’s ClusterRole, can
+  read the session Secret and rewrite AgentSession status; with direct access to the memory database as well,
+  it can replace a chain with one that verifies. Restrict who can `get` those Secrets: see
+  [What the cluster operator owns](/docs/security-limits#operator).
+- **The log has blind spots.** A tail cut before the session ends reads as clean, a failed authorization-decision
+  write does not stop the call, a component token can register a key and sign as that component, and
+  `oap audit verify` cannot run once the AgentSession is deleted; see [Known gaps](/docs/security-limits#audit).
+- **Revocation is delivered at most once.** A runner that misses the message keeps the credential or tool until it
+  restarts, except under a hold, which the operator enforces itself. A revocation for a deleted MCP server or
+  SidecarToolbox is not retried once its publish fails; see [ASI03](/docs/owasp-top10#asi03).
+- **Some withdrawals wait.** A sidecar’s credential changes only when its pod is recreated
+  ([Known gaps](/docs/security-limits#sidecar-credentials)), and a removed grant can still answer a routine check
+  for a short time, as [Authorization](/docs/security-authorization) explains.
+
+## Go deeper
+
+- [The tamper-evident audit log](/docs/audit-log) — append-only, signed and hash-chained.
+- [Revocation](/docs/revocation) — pulling a credential, grant or session while it runs.
+- [Audit log & budget](/docs/admin-audit) — browsing the same records in the admin console.
+- [`oap audit`](/docs/oap-audit) — the verify command and its output.
+- [`oap session`](/docs/oap-session) — `hold` and the other session commands.
+- [SessionHold](/docs/crd-sessionhold) — the resource behind a forensic hold.

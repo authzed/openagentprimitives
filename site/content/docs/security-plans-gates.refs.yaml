@@ -1,0 +1,208 @@
+page: security/security-plans-gates
+updated: 2026-12-11T00:00:00Z
+refs:
+  - id: tool-approval-what
+    claim:
+      "The single-call card shows the agent's justification as Why and, as What,
+      a summary from a separate model call that sees the tool's schema and
+      arguments but not the chat or the justification; with no summary it falls
+      back to the permission and resource."
+    symbol: pkg/agent/runner/approval/summarizer/summarizer.go#Provider
+  - id: tool-approval-fields
+    claim:
+      "The tool_approval card's rows are Why (justification), What (summary or
+      computed fallback), Tool and Permission."
+    file: pkg/agent/runner/host_approval.go
+    lines: 1483-1564
+  - id: approval-timeout
+    claim:
+      "authz.approvalTimeout defaults to 10 minutes; a tool_call ask that times
+      out is denied."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#AuthzBlock.ResolvedApprovalTimeout
+  - id: tier-pricing
+    claim:
+      "A phase is priced by its worst stateImpact: all-readonly auto-approves
+      only within the session budget and with no slot or consent request;
+      readwrite and external need a human; an unrecognized impact prices as
+      external; a phase with no permissions is never tier 0."
+    file: pkg/authz/plangate/tier.go
+    lines: 80-142
+  - id: tier0-clears-itself
+    claim:
+      "Tier-0 phases are recorded as approved at freeze time, and every slot
+      request counts as ungranted, so a phase asking for a resource always costs
+      a person."
+    file: pkg/agent/runner/pipeline_wiring.go
+    lines: 1697-1770
+  - id: auto-approve-default
+    claim: "The session-cumulative tier-0 budget defaults to 8 permissions."
+    symbol: pkg/agent/runner/plangate_settings.go#PlanGateMaxAutoApprove
+  - id: freeze
+    claim:
+      "Freezing validates permissions against the live surface and slot types
+      against the class's declared slots, and drops the agent's phase ids."
+    symbol: pkg/authz/plangate/freeze.go#FreezeFrom
+  - id: authority-key
+    claim:
+      "Approval is keyed on the phase's authority (permissions, slot type and
+      id, budget, entry count, prerequisites); labels and justifications are
+      excluded."
+    symbol: pkg/authz/plangate/plan.go#Phase.AuthorityKey
+  - id: plan-digest
+    claim:
+      "The plan digest covers authority only, so re-wording keeps it and any
+      widening changes it."
+    symbol: pkg/authz/plangate/plan.go#Plan.Digest
+  - id: carry-over
+    claim:
+      "A re-plan that widens nothing relative to an approved phase carries the
+      approval forward; denials are checked first."
+    symbol: pkg/authz/plangate/carryover.go#CarriesOver
+  - id: delta-card
+    claim:
+      "A widening re-plan's card shows only the handles and slots added since
+      the last approval."
+    symbol: pkg/authz/hooks/plangate.go#PlanGate.addedSinceApproved
+  - id: phase-key-captured
+    claim:
+      "The phase's authority key is captured when the card is built, so the
+      approval records what the approver saw, not a later rewrite."
+    file: pkg/authz/hooks/plangate.go
+    lines: 1116-1146
+  - id: denied-no-reask
+    claim:
+      "A denied phase is refused without a new card; the agent is told to
+      propose a different approach with update_plan."
+    file: pkg/authz/hooks/plangate.go
+    lines: 1041-1050
+  - id: gate-order
+    claim: "The plan gate (order 19) runs before tool-call authz (order 20)."
+    file: pkg/authz/hooks/order.go
+    lines: 45-72
+  - id: ceiling-budget-approval
+    claim:
+      "A governed call must be in the active phase's ceiling, the phase's budget
+      must not be spent, and the phase must be approved."
+    file: pkg/authz/hooks/plangate.go
+    lines: 342-428
+  - id: denial-reason
+    claim:
+      "An out-of-ceiling call is refused with a pointer to select_phase when
+      another phase holds the permission, else to update_plan."
+    symbol: pkg/authz/hooks/plangate.go#PlanGate.denialReason
+  - id: amendment
+    claim:
+      "An out-of-ceiling call carrying a justification raises an amendment card
+      for that one permission."
+    symbol: pkg/authz/hooks/plangate.go#PlanGate.raiseAmendment
+  - id: delegable-slots
+    claim:
+      "A plan approval binds only the slot permissions the approver holds on the
+      exact instance, for types whose standing is required."
+    symbol: pkg/agent/runner/host_approval.go#runnerHost.approverCanDelegateSlots
+  - id: grant-only-for-named
+    claim:
+      "Plan approval writes grants only for named instances; nothing else
+      narrows the session to them, so another instance simply has no grant."
+    symbol: pkg/agent/runner/host_approval.go#runnerHost.narrowToApproved
+  - id: grant-expiry
+    claim:
+      "A slot grant expires after the session's sessionExpiration from when it
+      is written, or 24 hours when that is zero."
+    symbol: pkg/authz/slot_grant.go#SlotGrantExpiry
+  - id: card-trust-split
+    claim:
+      "The plan card's What is computed from the frozen plan and surface, phases
+      are titled by index, lines carry their impact tier, and Why is the agent's
+      untrusted text capped at 2,000 characters."
+    file: pkg/authz/plangate/card.go
+    lines: 16-125
+  - id: agents-words-label
+    claim:
+      "The plan card renders the agent's text under the label 'Why (the agent's
+      words)'."
+    symbol: pkg/agent/runner/host_approval.go#planGateFields
+  - id: lead-strongest-tier
+    claim:
+      "The plan card's headline names the strongest stateImpact tier on the
+      card."
+    symbol: pkg/authz/hooks/plangate.go#planGateTierPhrase
+  - id: plan-gate-default
+    claim:
+      "planGate.mode defaults to disabled; logging records out-of-ceiling calls
+      without refusing them and publishes no card."
+    file: pkg/apis/v1alpha1/agentclass_types.go
+    lines: 1677-1697
+  - id: min-plan-gate-mode
+    claim: "minPlanGateMode is a floor a class may not go below."
+    symbol: pkg/apis/v1alpha1/settings_common_types.go#MinPlanGateMode
+  - id: plan-card-approvers
+    claim:
+      "Plan phase and amendment cards go to the session's approve set, with no
+      resource-owner intersection, and expire after approvalTimeout."
+    file: pkg/agent/runner/host_approval.go
+    lines: 2052-2120
+  - id: session-only-standing
+    claim:
+      "For a slot type not declared required (session-only, the default, e.g.
+      git repositories), the approver's yes is the authority and no SpiceDB
+      standing is checked."
+    file: pkg/agent/runner/host_approval.go
+    lines: 2306-2325
+  - id: goal-standing-approval
+    claim:
+      "A goal run can clear a phase from its goal's standing authority without
+      a new card; the approval is recorded, and a group run's is also bound."
+    file: pkg/authz/hooks/plangate.go
+    lines: 376-420
+  - id: trifecta-legs
+    claim:
+      "Leg A: a bound input carries untrusted content. Leg B: a bound input's
+      readers are narrower than the child's audience. Leg C: readwrite or
+      external; readonly is excluded. Transcript content is not a leg."
+    file: pkg/authz/trifecta/legs.go
+    lines: 20-46
+  - id: trifecta-no-bound-inputs
+    claim:
+      "With nothing bound, legs A and B are false; leg B holds when someone in
+      the child's audience is not among a tag's readers."
+    symbol: pkg/authz/trifecta/legs.go#Derive
+  - id: trifecta-only-three
+    claim: "Only all three legs refuse; every pair is permitted."
+    symbol: pkg/authz/trifecta/evaluate.go#Evaluate
+  - id: trifecta-bound-tags
+    claim: "The standing legs are read from the data-slot grants bound onto this session."
+    file: internal/cmd/runner/main.go
+    lines: 2701-2711
+  - id: trifecta-call-impact
+    claim: "Leg C is decided from the call in front of the gate, readwrite or external; an unresolvable tool is an error."
+    symbol: pkg/agent/runner/trifecta_legs.go#Loop.trifectaCallImpact
+  - id: trifecta-hook
+    claim:
+      "The hook checks the closure-denied flag first and refuses on it in any
+      installed mode; otherwise logging records the verdict and allows, enforcing
+      refuses three legs, and an unresolvable leg refuses only when enforcing."
+    symbol: pkg/authz/hooks/trifecta.go#Trifecta.Eval
+  - id: trifecta-mode
+    claim:
+      "authz.trifecta.mode is its own setting (disabled, logging, enforcing),
+      not derived from toolCalls.mode, with no default."
+    symbol: pkg/apis/v1alpha1/agentclass_types.go#TrifectaConfig
+  - id: trifecta-mode-read
+    claim: "The runner reads the trifecta mode from the class, not from toolCalls.mode."
+    file: internal/cmd/runner/main.go
+    lines: 2693-2696
+  - id: trifecta-not-installed-disabled
+    claim: "With the mode empty or disabled the trifecta hook is not registered at all."
+    file: pkg/agent/runner/hooks_dataplane.go
+    lines: 136-142
+  - id: closure-denied-source
+    claim:
+      "The operator stamps closureDenied on every member of a delegation closure
+      when a session in it has a denied information-leakage decision."
+    file: internal/cmd/operator/closure_denial_stamp.go
+    lines: 16-28
+  - id: closure-denied-stamped-on-tree
+    claim: "The stamp is written to the root and every descendant."
+    file: pkg/authz/plangate/hold/closure_denial_stamp.go
+    lines: 95-110
