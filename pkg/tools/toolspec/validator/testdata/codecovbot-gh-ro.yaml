@@ -1,0 +1,16 @@
+# A copy of the `spec` of the codecovbot-gh-ro SpiceboxToolspec shipped in
+# examples/codecovbot/manifests/toolspecs.yaml. Tests may not read examples/,
+# so TestCodecovbotGhRO runs against this copy, and `mage check:toolspecCopies`
+# (run in CI) fails when the two differ.
+name: codecovbot-gh-ro
+version: "1"
+intent: "Read repository-scoped PR/run/artifact provenance; no API writes."
+toolkit: {name: gh, revision: "2026-05-01"}
+allowSubcommands: [api]
+constraints:
+  - cel: "!call.hasFlag('method') && !call.hasFlag('field') && !call.hasFlag('raw-field') && !call.hasFlag('input') && !call.hasFlag('hostname') && !call.positional['endpoint'].matches('(^|/)[.][.]?(/|$)') && call.positional['endpoint'].matches('^repos/[^/]+/[^/]+(/pulls/[0-9]+(/commits)?|/actions/(runs|workflows)(/[A-Za-z0-9_.-]+)*([?][A-Za-z0-9_=&.-]+)?)?$')"
+    message: "Only repository-scoped PR/Actions GET metadata. No request method, body, hostname, arbitrary URL or traversal."
+  - cel: "config.allowedRepos.exists(r, glob.match('https://github.com/' + r, call.resourceId))"
+    message: "Repository must be explicitly configured."
+sensitive:
+  env: [GITHUB_TOKEN]

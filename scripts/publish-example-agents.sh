@@ -41,10 +41,21 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Bundles that cannot be installed from a registry, so are not published.
+# examples/codecovbot builds its image from source outside the bundle, which the
+# installer supplies with --build-context from a repository checkout; a packed
+# bundle carries no build sources, so a registry copy could never install.
+unpublished=(examples/codecovbot)
+
 # Root bundles only: an oap.yaml under another bundle's dependencies/ is
 # embedded into its parent by `oap agent package`, not published on its own.
 bundles=()
-while IFS= read -r dir; do bundles+=("$dir"); done < <(cd "$repo_root" && find examples -name oap.yaml -not -path '*/dependencies/*' -exec dirname {} \; | sort)
+while IFS= read -r dir; do
+  for skip in "${unpublished[@]}"; do
+    if [ "$dir" = "$skip" ]; then continue 2; fi
+  done
+  bundles+=("$dir")
+done < <(cd "$repo_root" && find examples -name oap.yaml -not -path '*/dependencies/*' -exec dirname {} \; | sort)
 plain=()
 if [ -n "${PLAIN_HTTP:-}" ]; then plain=(--plain-http); fi
 if [ "${#bundles[@]}" -eq 0 ]; then

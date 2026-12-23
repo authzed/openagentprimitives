@@ -31,6 +31,9 @@ jobs:
           go-version-file: go.mod
       - run: go install github.com/magefile/mage@v1.17.2 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: mage test:unit
+      # Tests may not read examples/, so some run against testdata copies of
+      # shipped toolspecs; this fails when a copy drifts from its original.
+      - run: mage check:toolspecCopies
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s images/promptinjection-detector -p 'test_*.py'
 
   integration:
@@ -148,3 +151,26 @@ jobs:
           go-version-file: go.mod
       - run: go install github.com/magefile/mage@v1.17.2 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: mage build:toolchains
+
+  # The coverage tool the codecovbot example runs is its own Go module, so no
+  # test:* target reaches it: `go test ./...` from the repository root stops at
+  # a nested go.mod. This job is what runs its tests, and builds its image the
+  # way the example's bundle does.
+  codecovbot-tool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: images/codecovbot-tool/go.mod
+          cache-dependency-path: images/codecovbot-tool/go.sum
+      - run: go test -race ./...
+        working-directory: images/codecovbot-tool
+      - run: go vet ./...
+        working-directory: images/codecovbot-tool
+      - run: >-
+          docker build -t codecovbot-tool:2.0.0
+          -f examples/codecovbot/image/Dockerfile
+          --build-context tool=images/codecovbot-tool
+          examples/codecovbot/image
