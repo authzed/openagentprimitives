@@ -192,3 +192,63 @@ func TestProviderFor_EveryBuiltInIDIsUnambiguous(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultModel_FastTier(t *testing.T) {
+	cases := []struct {
+		provider string
+		want     string
+	}{
+		{provider: "anthropic", want: "claude-haiku-5-5"},
+		{provider: "", want: "claude-haiku-5-5"}, // unset means the default provider
+		{provider: "openai", want: "gpt-5.4-mini"},
+		{provider: "openrouter", want: ""}, // its table has no small model
+		{provider: "no-such-provider", want: ""},
+	}
+	for _, tc := range cases {
+		m, ok := models.DefaultModel(tc.provider, models.TierFast)
+		if m != tc.want || ok != (tc.want != "") {
+			t.Errorf("DefaultModel(%q, fast) = %q, %v; want %q", tc.provider, m, ok, tc.want)
+		}
+		if tc.want == "" {
+			continue
+		}
+		p := tc.provider
+		if p == "" {
+			p = "anthropic"
+		}
+		if got, known := models.ProviderFor(m); !known || got != p {
+			t.Errorf("fast model %q of %q is not listed in %q's table", m, p, p)
+		}
+	}
+}
+
+// TestResolve_HonorsLimits: a task's model is the first of its own setting,
+// the operator default and the provider's tier model that the limits permit,
+// else the session's own model.
+func TestResolve_HonorsLimits(t *testing.T) {
+	cases := []struct {
+		name          string
+		own, operator string
+		provider      string
+		session       string
+		limits        models.Limits
+		want          string
+		wantSrc       models.Source
+		wantOK        bool
+	}{
+		{name: "own setting wins", own: "own-model", operator: "op-model", provider: "anthropic", session: "s", want: "own-model", wantSrc: models.SourceOwn, wantOK: true},
+		{name: "denied own: the operator default", own: "own-model", operator: "op-model", provider: "anthropic", session: "s", limits: models.Limits{Denied: []string{"own-model"}}, want: "op-model", wantSrc: models.SourceDefault, wantOK: true},
+		{name: "own and default outside the catalog: the tier model in it", own: "own-model", operator: "op-model", provider: "anthropic", session: "s", limits: models.Limits{Catalog: true, Allowed: []string{"claude-haiku-5-5"}}, want: "claude-haiku-5-5", wantSrc: models.SourceTier, wantOK: true},
+		{name: "an empty catalog permits nothing: the session's model", provider: "anthropic", session: "s", limits: models.Limits{Catalog: true}, want: "s", wantSrc: models.SourceSession, wantOK: true},
+		{name: "no tier model and nothing set: the session's model", provider: "openrouter", session: "s", want: "s", wantSrc: models.SourceSession, wantOK: true},
+		{name: "nothing at all: none", provider: "openrouter", wantOK: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, src, ok := models.Resolve(tc.own, tc.operator, tc.provider, tc.session, models.TierFast, tc.limits)
+			if got != tc.want || src != tc.wantSrc || ok != tc.wantOK {
+				t.Errorf("Resolve = %q, %q, %v; want %q, %q, %v", got, src, ok, tc.want, tc.wantSrc, tc.wantOK)
+			}
+		})
+	}
+}

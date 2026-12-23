@@ -83,6 +83,11 @@ const (
 	OrderInfoLeakRead     = 40
 	OrderInfoLeakAudience = 50
 
+	// OrderBrowserActionReview runs after every gate above, so an action that
+	// is not allowed at all is never put to a person, and an approval asked for
+	// here is about an action that would otherwise run.
+	OrderBrowserActionReview = 60
+
 	// OrderIdentityChoiceGate is the SessionStart runner hook that resolves the
 	// session identity for identityMode=ask|dynamic. It runs BEFORE ColdStartScope
 	// (identity must resolve before scope review): a userPassthrough handoff halts

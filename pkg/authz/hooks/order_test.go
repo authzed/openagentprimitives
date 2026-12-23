@@ -18,6 +18,30 @@ func TestHookOrder_PreToolCall(t *testing.T) {
 	assert.Less(t, hooks.OrderToolCallAuthz, hooks.OrderScope, "ToolCallAuthz before Scope")
 }
 
+// The browser action review asks a person about a browser action, so it must
+// run after every gate that could refuse the call outright: an action that is
+// not allowed at all is never put to a person. Strictly greater also keeps its
+// order unique, so it never ties with a gate whose relative order is then
+// left to registration order.
+func TestHookOrder_BrowserActionReviewRunsAfterEveryGate(t *testing.T) {
+	gates := map[string]int{
+		"McpTrust":           hooks.OrderMcpTrust,
+		"Revocation":         hooks.OrderRevocation,
+		"ToolGuard":          hooks.OrderToolGuard,
+		"ContentGuard":       hooks.OrderContentGuard,
+		"UndispatchableCall": hooks.OrderUndispatchableCall,
+		"PlanGate":           hooks.OrderPlanGate,
+		"Trifecta":           hooks.OrderTrifecta,
+		"ToolCallAuthz":      hooks.OrderToolCallAuthz,
+		"Scope":              hooks.OrderScope,
+		"InfoLeakRead":       hooks.OrderInfoLeakRead,
+		"InfoLeakAudience":   hooks.OrderInfoLeakAudience,
+	}
+	for name, order := range gates {
+		assert.Less(t, order, hooks.OrderBrowserActionReview, "%s before BrowserActionReview", name)
+	}
+}
+
 func TestHookOrder_PostToolCall(t *testing.T) {
 	assert.Less(t, hooks.OrderScope, hooks.OrderInfoLeakRead, "Scope before InfoLeakRead")
 	assert.Less(t, hooks.OrderInfoLeakRead, hooks.OrderInfoLeakAudience, "InfoLeakRead before InfoLeakAudience")

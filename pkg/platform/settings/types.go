@@ -118,6 +118,10 @@ type EffectiveSettings struct {
 	// ModelRouting is the resolved OpenRouter dynamic-routing preference, nil
 	// unless the catalog entry's provider is "openrouter".
 	ModelRouting *v1.OpenRouterRouting
+	// ModelLimits are deniedModels and the model catalog as they apply to the
+	// resolved model's provider, for a model a task picks later (the browser
+	// action review model). Always set by Resolve.
+	ModelLimits *v1.EffectiveModelLimits
 	// Budget is the folded per-session cap; a zero dimension is unenforced.
 	Budget v1.BudgetConfig
 	// Authz are the human-in-the-loop windows; always populated (built-in
@@ -205,6 +209,11 @@ type EffectiveAuthz struct {
 	// an absent setting resolves to mention, the narrowest value, rather than
 	// to a nil every reader has to interpret.
 	Metaagent *v1.MetaagentConfig
+
+	// BrowserActionReviewModel is the operator default for the model that
+	// reviews browser actions on the resolved model's provider; "" when no
+	// tier sets one for it.
+	BrowserActionReviewModel string
 }
 
 // Violation is a single resolution finding. Fatal violations drive

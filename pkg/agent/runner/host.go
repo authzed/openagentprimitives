@@ -313,6 +313,13 @@ func (h *runnerHost) writeAudit(ctx context.Context, r pipeline.AuditRecord) err
 		// parse; both mean "this read reached the model and nothing recorded
 		// what it read".
 		"unattributable_result", "audience_taint_skipped_unparseable",
+		// The browser action review's record of every acting call it judged:
+		// cleared by the deterministic judge or the model, or asked about,
+		// with why.
+		"browser_action_review",
+		// A call refused because no one in the session can approve it
+		// (pipeline.NoApproversDeny), with the approval kind and the reason.
+		"approval_no_approvers",
 		"session_end":
 		rec := infoleakageaudit.AuditRecord{
 			At:      hostNow(),

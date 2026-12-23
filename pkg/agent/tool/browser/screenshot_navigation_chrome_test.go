@@ -56,12 +56,9 @@ func navigationRedactFixture(t *testing.T) (tools []agenttool.Tool, sess *Sessio
 	ff := &fakeFetcher{}
 	hs := &fakeHumanStep{codeOutcome: HumanStepCodeOutcome{Approved: true, Code: "123456", DecidedBy: "approver"}}
 	var err error
-	tools, err = Synthesize(fx.rt, fx.gateURL, chromeToken, false, ff.fetch(), hs, nil)
+	tools, err = Synthesize(fx.rt, fx.gateURL, chromeToken, false, ff.fetch(), hs, nil, true)
 	require.NoError(t, err)
 	require.NotEmpty(t, tools)
-	for _, tl := range tools {
-		tl.(*browserTool).offerCode = true
-	}
 	sess = tools[0].(*browserTool).sess
 	t.Cleanup(func() { sess.Close() })
 	return tools, sess, fx.siteBase

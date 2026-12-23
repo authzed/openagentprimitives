@@ -37,14 +37,10 @@ func browserCodeFixture(t *testing.T, hs *fakeHumanStep) (tools []agenttool.Tool
 	fx := startFixture(t, codePage())
 	fx.rt.Spec.Interaction = "act"
 	var err error
-	tools, err = Synthesize(fx.rt, fx.gateURL, chromeToken, false, nil, hs, nil)
+	// Offered, as on a session whose channel can carry a typed code back.
+	tools, err = Synthesize(fx.rt, fx.gateURL, chromeToken, false, nil, hs, nil, true)
 	require.NoError(t, err)
 	require.NotEmpty(t, tools)
-	// kind="code" is not offered by default (no channel collects a typed code
-	// yet); these tests exercise the gated path itself.
-	for _, tl := range tools {
-		tl.(*browserTool).offerCode = true
-	}
 	sess = tools[0].(*browserTool).sess
 	t.Cleanup(func() { sess.Close() })
 	return tools, sess, fx.siteBase
@@ -77,6 +73,8 @@ func TestRequestHumanStepCode_RoundTripNoLeak(t *testing.T) {
 	require.False(t, res.IsError, "the code round-trip must succeed: %s", res.Content)
 
 	assert.Equal(t, 1, hs.codeCalls, "the code card must have blocked through the requester once")
+	require.NotEmpty(t, hs.codeHost, "the code card must name the site the code goes to")
+	assert.Contains(t, siteBase, hs.codeHost, "the named site is the page's own host")
 	assert.Equal(t, 0, hs.confirmCalls, "the code path must not use the confirm path")
 
 	// 1) The tool RESULT is a status only — never the code.

@@ -54,6 +54,9 @@ type Session struct {
 	gateURL string
 	token   string
 
+	// review records the acting calls reviewed before they run (review.go).
+	review reviewState
+
 	// authorizedHosts records, per call (op + arguments), the hosts NamedArgs
 	// read when those calls were authorized, most recent last. A call with no
 	// element tying it to a page (press, a human's code) takes the most recent
@@ -338,6 +341,13 @@ func (s *Session) run(ctx context.Context, timeout time.Duration, needPage bool,
 	// into the chromedp run, which is parented on the long-lived browser ctx.
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
+	// A reviewed acting call re-checks, inside this same critical section and
+	// before acting, that the page still shows what was reviewed (review.go).
+	if check := actionCheckFrom(ctx); check != nil {
+		if err := check(runCtx); err != nil {
+			return err
+		}
+	}
 	return fn(runCtx)
 }
 
@@ -639,6 +649,13 @@ func (s *Session) markSecretField(c context.Context, backendNodeID int64) error 
 	if err != nil {
 		return err
 	}
+	s.recordSecretField(loader, backendNodeID)
+	return nil
+}
+
+// recordSecretField is markSecretField once the document is known, for a
+// caller that already holds the browser lock and has read the loader ID.
+func (s *Session) recordSecretField(loader cdp.LoaderID, backendNodeID int64) {
 	s.markBlanked(backendNodeID)
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
@@ -649,7 +666,6 @@ func (s *Session) markSecretField(c context.Context, backendNodeID int64) error 
 		s.filledByDoc[loader] = map[int64]bool{}
 	}
 	s.filledByDoc[loader][backendNodeID] = true
-	return nil
 }
 
 // filledNodesIn returns the backend node IDs a secret was typed into while

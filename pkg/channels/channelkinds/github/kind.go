@@ -76,6 +76,10 @@ func (Kind) SupportsMonitoring() bool { return false }
 // render an offer on.
 func (Kind) SupportsLiveViewOffer() bool { return false }
 
+// SupportsFreeTextAnswer is false: this surface collects no typed answer on
+// an interaction card.
+func (Kind) SupportsFreeTextAnswer() bool { return false }
+
 // NewMonitoringSender: github is input-only and never delivers monitoring
 // messages.
 func (Kind) NewMonitoringSender(_ channelkinds.Deps) channelkinds.MonitoringSender { return nil }

@@ -375,6 +375,40 @@ describe("AgentUIView — a pending interaction shows in a 'Needs your decision'
     expect(decisionCalls[0].url).toBe("/sessions/api/demo-ns/demo-session/decision");
     expect(decisionCalls[0].body).toEqual({ category: "plan_amendment", requestRef: "req-1", actionId: "approve" });
   });
+
+  it("a code typed into the card is posted as responseText", async () => {
+    const codeRequest: InteractionRequestInner = {
+      ...pendingRequest,
+      category: "login_human_step",
+      requestRef: "req-code",
+      responseInput: { placeholder: "6-digit code", required: true },
+    };
+    mockSignals = { ...INITIAL_SESSION_SIGNALS, pendingInteractions: [codeRequest] };
+    const decisionCalls: { url: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (u.endsWith("/decision")) {
+          decisionCalls.push({ url: u, body: JSON.parse(String(init?.body ?? "{}")) });
+          return { ok: true, json: async () => ({ ok: true }) } as Response;
+        }
+        return { ok: true, json: async () => ({ bindings: {} }) } as Response;
+      }),
+    );
+
+    renderView(viewProps);
+    fireEvent.change(screen.getByPlaceholderText("6-digit code"), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+    await waitFor(() => expect(decisionCalls).toHaveLength(1));
+    expect(decisionCalls[0].body).toEqual({
+      category: "login_human_step",
+      requestRef: "req-code",
+      actionId: "approve",
+      responseText: "123456",
+    });
+  });
 });
 
 // channelsd can REJECT a decision — the click lacked standing, the request
