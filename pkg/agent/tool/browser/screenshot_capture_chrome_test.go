@@ -181,6 +181,12 @@ func TestCaptureRedacted_SeesAFieldMarkedWhileItWaited(t *testing.T) {
 	require.True(t, ok)
 	rect := fieldScreenshotRect(t, sess, entry.backendNodeID)
 	require.Empty(t, sess.blankedNodes(), "nothing is blanked yet")
+	var loader cdp.LoaderID
+	require.NoError(t, sess.do(context.Background(), shortTimeout, func(c context.Context) error {
+		var err error
+		loader, err = mainFrameLoaderID(c)
+		return err
+	}))
 
 	// Stand in for a type operation: hold the session lock, start a capture
 	// (which must wait), then mark the field and release.
@@ -197,7 +203,7 @@ func TestCaptureRedacted_SeesAFieldMarkedWhileItWaited(t *testing.T) {
 		done <- result{shot, err}
 	}()
 	time.Sleep(300 * time.Millisecond) // let the capture reach the lock
-	sess.markBlanked(entry.backendNodeID)
+	sess.recordSecretField(loader, entry.backendNodeID)
 	sess.mu.Unlock()
 
 	res := <-done

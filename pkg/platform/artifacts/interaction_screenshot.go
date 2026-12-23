@@ -55,6 +55,16 @@ func MarkInteractionScreenshot(cr *spiceboxv1alpha1.ArtifactRender, requestRef s
 	cr.Annotations[AnnotationInteractionScreenshotRequest] = requestRef
 }
 
+// IsInteractionScreenshot reports whether cr is a redacted page screenshot
+// taken for an interaction request, of any session or request. Such an image
+// is private to the people who can decide that request: it is never a
+// session deliverable, never attachable to a reply, and never published to a
+// channel. Every path that treats a session's renders as deliverables checks
+// this first.
+func IsInteractionScreenshot(cr *spiceboxv1alpha1.ArtifactRender) bool {
+	return cr != nil && cr.Annotations[AnnotationInteractionScreenshotRequest] != ""
+}
+
 // InteractionScreenshotSelector selects the renders labeled for requestRef.
 // IsInteractionScreenshotFor must still be checked on each.
 func InteractionScreenshotSelector(requestRef string) client.MatchingLabels {

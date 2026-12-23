@@ -636,7 +636,9 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code, callKey stri
 		// and BEFORE the insert, so no other browser operation (an approval
 		// screenshot of a concurrent tool call) can see the field filled but not
 		// yet blanked. A failed insert only over-redacts.
-		t.sess.markBlanked(backendNodeID)
+		if err := t.sess.markSecretField(c, backendNodeID); err != nil {
+			return err
+		}
 		return replaceFieldText(c, backendNodeID, code)
 	}); runErr != nil {
 		// runErr carries only the CDP transport error, never the code value.
@@ -1147,7 +1149,9 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 		// call of the same turn) can observe the credential in the field before
 		// it is marked. A failed insert only over-redacts.
 		if kinds.any() {
-			t.sess.markBlanked(backendNodeID)
+			if err := t.sess.markSecretField(c, backendNodeID); err != nil {
+				return err
+			}
 		}
 		return replaceFieldText(c, backendNodeID, filled)
 	}); runErr != nil {
