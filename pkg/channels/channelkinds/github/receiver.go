@@ -290,7 +290,7 @@ func (receiver) Translate(ctx context.Context, ch *spiceboxv1alpha1.Channel, r c
 	// event and from nothing else: its pull_request deliveries are verified
 	// and uninteresting, so one Channel never reviews a pull request twice.
 	if ch.Spec.GitHub != nil && ch.Spec.GitHub.Trigger != nil {
-		return translateWorkflow(ch, r)
+		return translateWorkflow(ctx, ch, r)
 	}
 	if r.Headers.Get("X-GitHub-Event") != "pull_request" {
 		return nil, nil // ping and every other event type: verified, not interesting

@@ -206,6 +206,38 @@ func (c *Client) FindByName(ctx context.Context, token string, repo Repo, sha, n
 	return nil, fmt.Errorf("github %s: more than %d pages of check runs named %q on one commit; refusing to pick one", path, findByNameMaxPages, name)
 }
 
+// QueuedByName lists the QUEUED runs named name on commit sha whose external id
+// mine accepts. It is how a caller finds notices it left on a commit without
+// knowing exactly which one (a commit superseded by a newer push), so it reads
+// every page, the same bounded way FindByName does.
+func (c *Client) QueuedByName(ctx context.Context, token string, repo Repo, sha, name string, mine func(externalID string) bool) ([]Run, error) {
+	path := "/repos/" + repo.String() + "/commits/" + sha + "/check-runs"
+	var queued []Run
+	for page := 1; page <= findByNameMaxPages; page++ {
+		var resp struct {
+			Runs []struct {
+				ID         int64  `json:"id"`
+				Name       string `json:"name"`
+				ExternalID string `json:"external_id"`
+				Status     string `json:"status"`
+			} `json:"check_runs"`
+		}
+		query := "?check_name=" + url.QueryEscape(name) + "&filter=all&per_page=100&page=" + strconv.Itoa(page)
+		if err := c.do(ctx, http.MethodGet, path+query, token, nil, &resp); err != nil {
+			return nil, err
+		}
+		for _, r := range resp.Runs {
+			if r.Name == name && r.Status == "queued" && r.ID > 0 && mine(r.ExternalID) {
+				queued = append(queued, Run{ID: r.ID, Status: r.Status})
+			}
+		}
+		if len(resp.Runs) < 100 {
+			return queued, nil
+		}
+	}
+	return nil, fmt.Errorf("github %s: more than %d pages of check runs named %q on one commit", path, findByNameMaxPages, name)
+}
+
 // FindByIdentity finds one immutable CI-cohort run, including earlier runs at
 // the same SHA. A same-name run belonging to another cohort is never reused.
 func (c *Client) FindByIdentity(ctx context.Context, token string, repo Repo, sha, name, externalID string) (*Run, error) {

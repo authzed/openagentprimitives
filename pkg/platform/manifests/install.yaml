@@ -8030,6 +8030,15 @@ spec:
                     description: Link is the delivered-result view link, set on conclusion;
                       may be empty.
                     type: string
+                  reason:
+                    description: |-
+                      Reason is why the agent finished without answering its trigger, set only
+                      alongside the could_not_finish badge of a declined round. Kept apart from
+                      Body because it is AGENT-AUTHORED and UNTRUSTED: it can echo the
+                      trigger's own content (a pull request description), so every surface
+                      that shows it renders it inert — no mentions, links or markup. It has
+                      already passed the same leakage gate as update_opening_summary's body.
+                    type: string
                 type: object
               progress:
                 description: |-
@@ -12179,6 +12188,10 @@ spec:
                     description: |-
                       SkipDrafts drops draft pull requests. Nil means true: drafts are
                       skipped unless the Channel opts in with an explicit `skipDrafts: false`.
+                      With a workflow_run trigger a draft is held rather than dropped: its
+                      finished CI waits, behind a queued check run, until the pull request is
+                      marked ready for review (rechecked about every 15 minutes, for up to 7
+                      days after CI finished), and is then reviewed without a new CI run.
 
                       A *bool with no default marker, NOT a bool with +kubebuilder:default=true.
                       That combination is unsettable: `false` is the zero value, omitempty

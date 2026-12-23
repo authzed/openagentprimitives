@@ -31,6 +31,13 @@ context under a private key, that only the authorization layer can mint. A calle
 is refused *before* the backend is called. There's no code path where a forgotten check quietly defaults to
 open: the door fails closed, on reads and writes alike.
 
+## Documents on a resource
+
+A [resource document](/docs/resource-documents) follows the same rules with two permissions of its own on the
+resource's type: `view_document` says who may be shown its text, and `write_document` is the slot that lets an
+agent write a revision. A write is accepted only on top of the revision the agent read, and the information-leakage
+gate treats `view_document` as the audience of whatever a read or listing returns.
+
 ## Sharing is a grant, not a copy
 
 When one session should see another's memory, you don't copy data between them — you **grant** it. `oap memory

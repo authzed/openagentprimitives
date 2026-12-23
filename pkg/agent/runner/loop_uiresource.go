@@ -53,8 +53,12 @@ type uiResourceDeps struct {
 	// the list before writing it.
 	Mu sync.Locker
 	// Claim, when set, is asked under Mu whether a saved widget with this key
-	// may still be shown. It may not when a later one already is.
-	Claim func(key string) bool
+	// may still be shown. It may not when a later one already is. When it may,
+	// record is called, still under Mu, once the widget is in the session's
+	// status, and not when that write fails, so a failed save does not make an
+	// earlier request's page look out of date. Each call is one request, so a
+	// caller that numbers requests takes one number per call.
+	Claim func(key string) (record func(), ok bool)
 }
 
 // uiResourcePollInterval / uiResourceRenderTimeout mirror artifact_prepare's
@@ -137,11 +141,16 @@ func applyUIResource(
 				deps.Mu.Lock()
 				defer deps.Mu.Unlock()
 			}
-			if key != "" && deps.Claim != nil && !deps.Claim(key) {
-				// Its render is deleted like any other replaced one.
-				logger.Info("widget_offer: a later page is already shown; this one is dropped",
-					"session", sessionRef, "artifactID", artifactID)
-				return r
+			record := func() {}
+			if key != "" && deps.Claim != nil {
+				rec, ok := deps.Claim(key)
+				if !ok {
+					// Its render is deleted like any other replaced one.
+					logger.Info("widget_offer: a later page is already shown; this one is dropped",
+						"session", sessionRef, "artifactID", artifactID)
+					return r
+				}
+				record = rec
 			}
 			if deps.Status != nil {
 				// Origin travels with the ref because the browser has to be
@@ -160,7 +169,11 @@ func applyUIResource(
 				if serr := deps.Status.AppendActiveWidget(ctx, ref); serr != nil {
 					logger.Info("widget_offer: recording status.activeWidgets failed",
 						"session", sessionRef, "artifactID", artifactID, "err", serr.Error())
+				} else {
+					record()
 				}
+			} else {
+				record()
 			}
 			if publish != nil {
 				if perr := signer.PublishOut(publish, ns, name, channelevents.KindWidgetOffer,
@@ -214,7 +227,8 @@ func (l *Loop) uiDeps() uiResourceDeps {
 	deps := uiResourceDeps{Client: l.Client, Artifacts: l.Artifacts, Inputs: l.RenderInputs, Mu: &l.widgetsMu}
 	// The agent showing a widget counts as the latest request for it, so a
 	// viewer's earlier refresh still waiting or saving does not undo it.
-	deps.Claim = func(key string) bool { return l.widgetSaves.claim(key, l.widgetSaves.ticket()) }
+	// One ticket for the check and the record: claim is called once per widget.
+	deps.Claim = func(key string) (func(), bool) { return l.widgetSaves.claim(key, l.widgetSaves.ticket()) }
 	if l.Status != nil {
 		deps.Status = l.Status
 	}
@@ -298,6 +312,8 @@ func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, se
 // It is opt-in because the address alone does not say which is meant. Servers
 // commonly return one constant address for every call of a tool, so replacing on
 // the address would make a second chart silently delete the first.
+//
+// examples/dashboard-export emits it; see that plugin's AGENTS.md before changing it.
 const metaReplaceKey = "agentprimitives.authzed.com/replace"
 
 // widgetKey returns the v1alpha1.WidgetRef.Key for widget, or "" when it did

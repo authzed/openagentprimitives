@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github/checkruns"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -244,4 +246,82 @@ func TestWorkflowGateHTTPPullsByHeadAsksTheBaseRepository(t *testing.T) {
 	require.Equal(t, "synthetic/unit", prs[0].Repository.FullName)
 	require.Equal(t, "abc", prs[0].PullRequest.Head.SHA)
 	require.Len(t, asked, 2)
+}
+
+type recordedWrite struct {
+	method, path string
+	body         map[string]any
+}
+
+// checkRunStandIn serves a commit's check-run listing and records writes.
+func checkRunStandIn(t *testing.T, listing string) (*httptest.Server, *[]recordedWrite) {
+	t.Helper()
+	var writes []recordedWrite
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, listing)
+			return
+		}
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		writes = append(writes, recordedWrite{method: r.Method, path: r.URL.Path, body: body})
+		fmt.Fprint(w, `{"id":99}`)
+	}))
+	t.Cleanup(server.Close)
+	return server, &writes
+}
+
+// The writes admission owes a pull request's checks: a queued notice only
+// where the cohort has no run, a closure of exactly the queued cohort notices
+// on a superseded commit, and a closure that still lands when no notice was
+// ever left.
+func TestApplyCohortChecks(t *testing.T) {
+	const empty = `{"total_count":0,"check_runs":[]}`
+	for _, tc := range []struct {
+		name    string
+		listing string
+		check   cohortCheck
+		verify  func(t *testing.T, writes []recordedWrite)
+	}{
+		{name: "queue, no run yet: creates a queued run tagged with the cohort", listing: empty,
+			check: cohortCheck{SHA: "abc", Cohort: "c1", Queue: true, Title: "Waiting for ready for review", Summary: "s"},
+			verify: func(t *testing.T, writes []recordedWrite) {
+				require.Len(t, writes, 1)
+				assert.Equal(t, http.MethodPost, writes[0].method)
+				assert.Equal(t, "queued", writes[0].body["status"])
+				assert.Equal(t, cohortExternalID("c1"), writes[0].body["external_id"])
+				assert.Equal(t, "abc", writes[0].body["head_sha"])
+			}},
+		{name: "queue, the cohort already has a run: left alone",
+			listing: `{"total_count":1,"check_runs":[{"id":5,"name":"bot","head_sha":"abc","external_id":"workflow-cohort:c1","status":"in_progress"}]}`,
+			check:   cohortCheck{SHA: "abc", Cohort: "c1", Queue: true, Title: "t", Summary: "s"},
+			verify:  func(t *testing.T, writes []recordedWrite) { assert.Empty(t, writes) }},
+		{name: "close every queued notice on a superseded commit: only queued cohort runs",
+			listing: `{"total_count":3,"check_runs":[` +
+				`{"id":5,"name":"bot","external_id":"workflow-cohort:c1","status":"queued"},` +
+				`{"id":6,"name":"bot","external_id":"workflow-cohort:c2","status":"in_progress"},` +
+				`{"id":7,"name":"bot","external_id":"","status":"queued"}]}`,
+			check: cohortCheck{SHA: "abc", Conclusion: "neutral", Title: "Superseded by a newer push", Summary: "s"},
+			verify: func(t *testing.T, writes []recordedWrite) {
+				require.Len(t, writes, 1)
+				assert.Equal(t, http.MethodPatch, writes[0].method)
+				assert.Contains(t, writes[0].path, "/check-runs/5")
+				assert.Equal(t, "neutral", writes[0].body["conclusion"])
+			}},
+		{name: "close a cohort that never got a notice: a completed run is created, visibly", listing: empty,
+			check: cohortCheck{SHA: "abc", Cohort: "c1", Conclusion: "action_required", Title: "Review not started: still a draft", Summary: "s"},
+			verify: func(t *testing.T, writes []recordedWrite) {
+				require.Len(t, writes, 1)
+				assert.Equal(t, http.MethodPost, writes[0].method)
+				assert.Equal(t, "completed", writes[0].body["status"])
+				assert.Equal(t, "action_required", writes[0].body["conclusion"])
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, writes := checkRunStandIn(t, tc.listing)
+			err := applyCohortChecks(context.Background(), checkruns.New(checkruns.WithBaseURL(server.URL)), "token", "acme/widget", "bot", []cohortCheck{tc.check})
+			require.NoError(t, err)
+			tc.verify(t, *writes)
+		})
+	}
 }

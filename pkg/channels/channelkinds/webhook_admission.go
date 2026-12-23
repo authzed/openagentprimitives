@@ -2,6 +2,7 @@ package channelkinds
 
 import (
 	"context"
+	"time"
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
@@ -41,6 +42,13 @@ type WebhookAdmission struct {
 	Reason string
 	// Ready are the sessions this delivery starts now. Usually none or one.
 	Ready []AdmittedWebhook
+	// HoldUntil, on an undecided result, asks the queue not to give the
+	// delivery up before this time, even past its ordinary limit: the
+	// receiver is waiting on something it knows takes longer (a draft pull
+	// request being marked ready) and will finish the delivery itself, with a
+	// visible answer, when its own limit passes. Zero leaves the ordinary
+	// limit in force. The queue's retention still applies.
+	HoldUntil time.Time
 }
 
 // AdmittedWebhook is one session an admitted delivery starts. It carries the

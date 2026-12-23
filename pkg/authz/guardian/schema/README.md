@@ -72,3 +72,18 @@ permissions never inherit it. The GitHub URL resource admits explicitly granted
 `service` principals there, enabling scheduled runs to bind repository-memory
 defaults without granting repository ownership or code-write rights.
 `view_memory` remains an independent, unslottable audience permission.
+
+Nothing writes a `memory_writer` tuple automatically, on purpose: it is standing
+for an unattended principal, so an administrator grants it, one repository and
+one service at a time. The object id is the repository's canonical URL
+(`https://github.com/<owner>/<repo>`, lowercase, no `.git`), base64url-encoded
+without padding. With `oap spicedb proxy` running in another terminal:
+
+```bash
+id=$(printf %s 'https://github.com/acme/widget' | base64 | tr '+/' '-_' | tr -d '=\n')
+zed relationship create "github_repo_url:$id" memory_writer service:coverage-scheduler
+```
+
+`service:coverage-scheduler` is the service subject the unattended session runs
+as (its input Channel's `authzSubject`). Revoke it with
+`zed relationship delete` and the same arguments.

@@ -67,6 +67,16 @@ func (l *Loop) heldInbox(ctx context.Context) ([]memory.Turn, error) {
 // turning a missed wake into a Failed phase would replace a delayed reply with a
 // dead session. The held turn still drains on the user's next message.
 func (l *Loop) idleWithWakeRecheck(ctx context.Context, reason string) error {
+	// Settle the pinned message before parking: nothing recomputes it once the
+	// runner is gone, and an Idle triggered session left at in_progress reads
+	// "done" — wrong for a round whose agent declined its trigger. Usually a
+	// no-op (the per-turn recompute already wrote it); it writes when that
+	// write failed, or when a restarted runner replayed a decline it never
+	// projected. Retried and logged, never a reason not to park.
+	if err := l.recomputeAndPatchPinnedMessage(ctx, l.SessionContext, l.HasSessionOpening); err != nil {
+		slog.Default().Info("pinned message could not be settled before the Idle park; the opening message may show a stale status",
+			"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "err", err.Error())
+	}
 	if err := l.Status.WriteIdle(ctx, reason); err != nil {
 		return err
 	}

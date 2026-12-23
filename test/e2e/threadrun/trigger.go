@@ -69,6 +69,9 @@ func setupTrigger(t *testing.T, h *e2e.Harness, b bt.Bundle) *spiceboxv1alpha1.C
 		// only here so the bundles that predate it run exactly as they did.
 		h.SetWebdBaseURL(admittedWebdBaseURL)
 	}
+	if b.Trigger.PushedDuringReview != "" {
+		h.FakeGitHub.SetPushedDuringReview(b.Trigger.PushedDuringReview)
+	}
 	wireGitHubAppIdentities(t, h)
 	return &ch
 }
@@ -239,6 +242,11 @@ func checkTriggerStatus(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 		assert.Contains(t, run.DetailsURL, want,
 			"the link from the status to the full result must carry this; a tool result "+
 				"saying the report was published reads the same whether or not it was")
+	}
+	if pushed := b.Trigger.PushedDuringReview; pushed != "" {
+		assert.Nil(t, h.FakeGitHub.CheckRunIn(owner, repo, pushed, b.Trigger.StatusName),
+			"%s was pushed while %s was being reviewed; the review's verdict must not land on a commit it never read",
+			pushed, b.Trigger.HeadSHA)
 	}
 
 	creates, updates := h.FakeGitHub.CheckRunCalls()

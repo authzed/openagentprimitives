@@ -134,6 +134,8 @@ type wizard struct {
 	convert         converter
 	workflowCatalog workflowCatalog
 	workflowMinter  githubapp.Minter
+	workflowEvents  installationEvents
+	appConfig       appConfigReader
 }
 
 // requiredGithubAnswers reads and validates the ten answers Result needs,
@@ -556,6 +558,10 @@ func existingAppSteps(settingsURL, webhookURL, manifestJSON string, saved savedM
 	b.WriteString("register is yours, so if its webhook URL does not match\n")
 	b.WriteString("the one below, this Channel reports the drift and leaves\n")
 	b.WriteString("the App alone rather than repointing it.\n\n")
+	b.WriteString("ONE APP SERVES ONE CHANNEL: GitHub sends an App's events\n")
+	b.WriteString("to a single webhook URL, which names a single Channel. An\n")
+	b.WriteString("App whose webhook already names another Channel is refused\n")
+	b.WriteString("here; register a separate App for this one.\n\n")
 	b.WriteString("Read its details off its settings page:\n\n")
 	b.WriteString("  1. " + settingsURL + "\n")
 	b.WriteString("  2. Open the App. Its ID and slug are the two values\n")

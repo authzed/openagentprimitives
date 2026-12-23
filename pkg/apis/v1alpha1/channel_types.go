@@ -310,6 +310,10 @@ type GitHubChannelConfig struct {
 
 	// SkipDrafts drops draft pull requests. Nil means true: drafts are
 	// skipped unless the Channel opts in with an explicit `skipDrafts: false`.
+	// With a workflow_run trigger a draft is held rather than dropped: its
+	// finished CI waits, behind a queued check run, until the pull request is
+	// marked ready for review (rechecked about every 15 minutes, for up to 7
+	// days after CI finished), and is then reviewed without a new CI run.
 	//
 	// A *bool with no default marker, NOT a bool with +kubebuilder:default=true.
 	// That combination is unsettable: `false` is the zero value, omitempty

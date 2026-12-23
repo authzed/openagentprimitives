@@ -144,6 +144,10 @@ func (t *claimTriggerStatusTool) Execute(ctx context.Context, _ json.RawMessage,
 	}
 	claim, err := surface.Claim(ctx)
 	if err != nil {
+		// Whatever an earlier claim recorded is not what this one would have
+		// been for: drop it, so the conclusion locates the trigger afresh
+		// rather than answering on a commit an earlier round claimed.
+		recordClaimed(ctx, sess, "", t.Name())
 		return failed(t.Name(), fmt.Sprintf("could not claim %s: %v", surface.Surface(), err)), nil
 	}
 	if claim.Concluded {
@@ -151,8 +155,13 @@ func (t *claimTriggerStatusTool) Execute(ctx context.Context, _ json.RawMessage,
 		// to carry an answer. This result tells the model to say nothing
 		// further and end the round; without recording it, the completion gate
 		// would then refuse to let it, over an answer the surface already
-		// holds.
+		// holds. Recording it also drops any open claim and records none:
+		// nothing was opened, and a round ending here must not leave a target
+		// for a later round's conclusion to inherit. A re-review asked for in
+		// the thread concludes without one, locating the trigger afresh.
 		recordConcluded(ctx, sess, claim.Outcome, t.Name())
+	} else {
+		recordClaimed(ctx, sess, claim.Target, t.Name())
 	}
 
 	out, err := json.Marshal(struct {
@@ -305,6 +314,7 @@ func (t *concludeTriggerStatusTool) Execute(ctx context.Context, args json.RawMe
 		detailsURL = ""
 	}
 	var publication *deliveries.Item
+	frameworkLink := false
 	if in.ArtifactID != "" {
 		item, link, err := t.cfg.preparedResultLink(ctx, sess, in.ArtifactID)
 		if err != nil {
@@ -324,11 +334,19 @@ func (t *concludeTriggerStatusTool) Execute(ctx context.Context, args json.RawMe
 		}
 	} else if detailsURL == "" {
 		detailsURL = t.cfg.deliveredResultLink(ctx, sess)
+		// Nobody asked for this link, so a surface that cannot publish one
+		// for this conclusion may leave it off rather than refuse to close.
+		frameworkLink = detailsURL != ""
 	}
 	if err := surface.Conclude(ctx, channelkinds.TriggerConclusion{
-		Outcome:    outcome,
-		Summary:    summary,
-		DetailsURL: detailsURL,
+		Outcome:            outcome,
+		Summary:            summary,
+		DetailsURL:         detailsURL,
+		DetailsURLOptional: frameworkLink,
+		// What this round's claim was for, so a trigger that moved while the
+		// work ran is answered where the work was done. Empty when nothing
+		// was claimed, and the surface then locates the trigger itself.
+		Target: claimedTarget(sess),
 	}); err != nil {
 		// The surface declined to let this round replace the answer it already
 		// carries. Not a failed call — retrying would be refused the same way —
@@ -479,6 +497,37 @@ func recordConcluded(ctx context.Context, sess *tool.SessionContext, outcome cha
 		logger.Info(toolName+": failed to record the trigger conclusion; the completion gate may report this trigger as unanswered",
 			"session", sess.Namespace+"/"+sess.Name, "outcome", string(outcome), "err", err.Error())
 	}
+}
+
+// recordClaimed leaves the target of the claim just made where
+// conclude_trigger_status reads it back.
+//
+// Best-effort and never silent, like recordConcluded: the claim IS on the
+// surface by now. Losing the record costs the conclusion its target, and it
+// then falls back to locating the trigger afresh — the behavior before targets
+// existed, which is wrong only when the trigger moves mid-round.
+func recordClaimed(ctx context.Context, sess *tool.SessionContext, target, toolName string) {
+	logger := log.FromContext(ctx)
+	store, ok := triggerstatus.TryFrom(sess)
+	if !ok {
+		logger.Info(toolName+": this session carries no trigger-status state, so its conclusion will re-locate the trigger rather than answer for what was claimed",
+			"session", sess.Namespace+"/"+sess.Name, "target", target)
+		return
+	}
+	if err := store.RecordClaimed(ctx, target); err != nil {
+		logger.Info(toolName+": failed to record the claimed target; the conclusion will re-locate the trigger rather than answer for what was claimed",
+			"session", sess.Namespace+"/"+sess.Name, "target", target, "err", err.Error())
+	}
+}
+
+// claimedTarget is the open claim's target, or "" when this session claimed
+// nothing or carries no trigger-status state.
+func claimedTarget(sess *tool.SessionContext) string {
+	store, ok := triggerstatus.TryFrom(sess)
+	if !ok {
+		return ""
+	}
+	return store.Claimed()
 }
 
 // ---------------------------------------------------------------------
