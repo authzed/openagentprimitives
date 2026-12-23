@@ -152,7 +152,7 @@ func writeOwned(ctx context.Context, c client.Client, sess, original *spiceboxv1
 		// One attempt, locked on what the caller read. The conflict is returned
 		// unwrapped-in-kind (still apierrors.IsConflict) so the caller can tell
 		// "redo from a fresh read" from a real failure.
-		if err := patchOwned(ctx, c, original, nonConditionPatch, set, removed); err != nil {
+		if err := patchOwned(ctx, c, original, original, nonConditionPatch, set, removed); err != nil {
 			return fmt.Errorf("locked AgentSession status write %s/%s: %w", sess.Namespace, sess.Name, err)
 		}
 		return nil
@@ -167,7 +167,7 @@ func writeOwned(ctx context.Context, c client.Client, sess, original *spiceboxv1
 		if err := c.Get(ctx, key, &fresh); err != nil {
 			return fmt.Errorf("reload AgentSession %s/%s for condition write: %w", sess.Namespace, sess.Name, err)
 		}
-		return patchOwned(ctx, c, &fresh, nonConditionPatch, set, removed)
+		return patchOwned(ctx, c, &fresh, original, nonConditionPatch, set, removed)
 	})
 }
 
@@ -175,11 +175,14 @@ func writeOwned(ctx context.Context, c client.Client, sess, original *spiceboxv1
 // condition changes (set, removed) applied on top of prior's conditions, plus
 // the caller's non-condition diff when there is one. prior is what the lock is
 // taken on — a fresh reload for WriteOwned, the caller's own read for
-// WriteOwnedLocked — and is not modified.
-func patchOwned(ctx context.Context, c client.Client, prior *spiceboxv1alpha1.AgentSession, nonConditionPatch []byte, set []metav1.Condition, removed []string) error {
+// WriteOwnedLocked — and is not modified. original is the caller's read in
+// both modes: it is what tells a transition time the writer moved on purpose
+// from one meta.SetStatusCondition merely kept (see carryRestampedTransition).
+func patchOwned(ctx context.Context, c client.Client, prior, original *spiceboxv1alpha1.AgentSession, nonConditionPatch []byte, set []metav1.Condition, removed []string) error {
 	target := prior.DeepCopy()
 	for i := range set {
 		meta.SetStatusCondition(&target.Status.Conditions, set[i])
+		carryRestampedTransition(target.Status.Conditions, original, set[i])
 	}
 	for _, t := range removed {
 		meta.RemoveStatusCondition(&target.Status.Conditions, t)
@@ -205,6 +208,23 @@ func patchOwned(ctx context.Context, c client.Client, prior *spiceboxv1alpha1.Ag
 		return fmt.Errorf("combine AgentSession status patches %s/%s: %w", prior.Namespace, prior.Name, err)
 	}
 	return c.Status().Patch(ctx, target, client.RawPatch(types.MergePatchType, combined))
+}
+
+// carryRestampedTransition persists a transition time the writer moved on
+// purpose. meta.SetStatusCondition keeps the stored LastTransitionTime
+// whenever the status is unchanged, and a writer that builds its conditions
+// through it never moves the time on such a change — so a time later than the
+// one in original, on an unchanged status, is a deliberate re-stamp (a
+// session arriving in line again: Admitted False/Reclaimed → False/Queued at
+// now) and is copied onto the stored condition.
+func carryRestampedTransition(stored []metav1.Condition, original *spiceboxv1alpha1.AgentSession, cur metav1.Condition) {
+	old := meta.FindStatusCondition(original.Status.Conditions, cur.Type)
+	if old == nil || old.Status != cur.Status || !cur.LastTransitionTime.After(old.LastTransitionTime.Time) {
+		return
+	}
+	if c := meta.FindStatusCondition(stored, cur.Type); c != nil && c.Status == cur.Status {
+		c.LastTransitionTime = cur.LastTransitionTime
+	}
 }
 
 // diffOwnedConditions returns the owner's conditions that were added or changed
