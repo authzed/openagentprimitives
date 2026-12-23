@@ -216,3 +216,67 @@ func TestCancelInterruptibleTools_SkipsStatefulCallsReadonly(t *testing.T) {
 	assert.True(t, roCalled, "Cancel called on the readonly interruptible tool")
 	assert.False(t, rwCalled, "Cancel NOT called on the stateful tool even though it implements Cancellable")
 }
+
+func TestStopAware(t *testing.T) {
+	t.Run("stop after the wait registered: the wait ends with the stop cause", func(t *testing.T) {
+		var r interruptRegistry
+		ctx, release := r.stopAware(context.Background())
+		defer release()
+		require.NoError(t, ctx.Err())
+		r.requestStop(StopRequest{RequestID: "s1"})
+		require.Error(t, ctx.Err())
+		assert.ErrorIs(t, context.Cause(ctx), errStoppedByUser)
+	})
+	t.Run("stop before the wait registered: the wait starts already ended", func(t *testing.T) {
+		var r interruptRegistry
+		r.requestStop(StopRequest{RequestID: "s1"})
+		ctx, release := r.stopAware(context.Background())
+		defer release()
+		assert.ErrorIs(t, context.Cause(ctx), errStoppedByUser,
+			"an approval that registers after the stop must not wait out its deadline")
+	})
+	t.Run("released wait: no longer tracked", func(t *testing.T) {
+		var r interruptRegistry
+		_, release := r.stopAware(context.Background())
+		release()
+		assert.Empty(t, r.stopWaiters)
+	})
+	t.Run("taken stop: later waits are not ended by it", func(t *testing.T) {
+		var r interruptRegistry
+		r.requestStop(StopRequest{RequestID: "s1"})
+		_, ok := r.takeStop()
+		require.True(t, ok)
+		ctx, release := r.stopAware(context.Background())
+		defer release()
+		assert.NoError(t, ctx.Err(), "a stop applies to the round it ended, not the next one")
+	})
+}
+
+func TestPendingStop_CancelsOnArrival(t *testing.T) {
+	cases := []struct {
+		name       string
+		register   func(r *interruptRegistry, c context.CancelCauseFunc)
+		wantCancel bool
+	}{
+		{"model call registered after the stop: cancelled",
+			func(r *interruptRegistry, c context.CancelCauseFunc) { r.setProvider(c) }, true},
+		{"cancellable read registered after the stop: cancelled",
+			func(r *interruptRegistry, c context.CancelCauseFunc) { r.registerTool("tu", ro("read"), c) }, true},
+		{"stateful tool registered after the stop: left to run",
+			func(r *interruptRegistry, c context.CancelCauseFunc) { r.registerTool("tu", rw("apply"), c) }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var r interruptRegistry
+			r.requestStop(StopRequest{RequestID: "s1"})
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			tc.register(&r, cancel)
+			if tc.wantCancel {
+				assert.ErrorIs(t, context.Cause(ctx), errInterruptedByUser)
+			} else {
+				assert.NoError(t, ctx.Err())
+			}
+		})
+	}
+}

@@ -103,6 +103,8 @@ func glyphChip(g channelinteractions.Glyph) string {
 		return "hourglass_flowing_sand"
 	case channelinteractions.GlyphWarning:
 		return "warning"
+	case channelinteractions.GlyphStop:
+		return "octagonal_sign"
 	default:
 		return ""
 	}
