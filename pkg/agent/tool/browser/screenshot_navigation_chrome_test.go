@@ -165,7 +165,16 @@ func TestCaptureRedacted_NavigationKeepsVisibleFieldRedacted(t *testing.T) {
 			t.Run(f.name+", "+n.name, func(t *testing.T) {
 				tools, sess, siteBase := navigationRedactFixture(t)
 				require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": siteBase + "/"}).IsError)
-				f.fill(t, tools, refByName(t, tools, "SecretField"))
+				secretRef := refByName(t, tools, "SecretField")
+				entry, ok := sess.lookupRef(secretRef)
+				require.True(t, ok)
+				// The field is absolutely positioned and the page does not
+				// scroll, so its box before the navigation is where its glyphs
+				// are after it. Counting only there keeps antialiased page
+				// text elsewhere from reading as a leak.
+				border := borderBoxScreenshotRect(t, sess, entry.backendNodeID)
+				require.False(t, border.Empty())
+				f.fill(t, tools, secretRef)
 
 				n.nav(t, tools, sess, siteBase)
 				if n.fieldStillShown {
@@ -180,7 +189,7 @@ func TestCaptureRedacted_NavigationKeepsVisibleFieldRedacted(t *testing.T) {
 				require.NoError(t, err, "the capture must succeed")
 				img, err := png.Decode(bytes.NewReader(shot))
 				require.NoError(t, err)
-				assert.Zero(t, redPixels(img, img.Bounds()), "no glyph pixel of the typed secret may be visible in the screenshot")
+				assert.Zero(t, redPixels(img, border), "no glyph pixel of the typed secret may be visible in the field's box %v", border)
 			})
 		}
 	}
