@@ -570,18 +570,86 @@ func TestTriggerStatusTools_ConcludeAnswersForWhatWasClaimed(t *testing.T) {
 		assert.Equal(t, reviewed, conclude(t, k, sess).Target)
 	})
 
-	t.Run("an already-answered claim's target reaches a re-review's conclusion", func(t *testing.T) {
-		// A person asked in the thread for the review to be redone: the claim
-		// reports the answer already there, and the new answer replaces it on
-		// the same commit.
-		k := registerTriggerFake(t, "faketrigger-target-rereview")
-		k.claim = channelkinds.TriggerClaim{
-			Ref: "run 2", Concluded: true, Outcome: channelkinds.TriggerOutcomeProblemsFound, Target: reviewed,
-		}
-		sess := tsStatefulSession(tsClient(t, k.name))
+	// Every way a round ends drops its claim, so a later round that concludes
+	// without claiming locates the trigger afresh instead of answering on the
+	// commit an earlier round claimed. Each case: round 1 claims the reviewed
+	// commit and ends some way other than concluding; round 2 concludes
+	// without claiming.
+	roundEnds := []struct {
+		name string
+		end  func(t *testing.T, k *triggerFake, sess *tool.SessionContext)
+	}{
+		{
+			name: "a redelivery the claim finds already answered: no target for the next conclusion",
+			end: func(t *testing.T, k *triggerFake, sess *tool.SessionContext) {
+				k.claim = channelkinds.TriggerClaim{
+					Ref: "run 2", Concluded: true, Outcome: channelkinds.TriggerOutcomeProblemsFound, Target: reviewed,
+				}
+				claim(t, k, sess)
+			},
+		},
+		{
+			name: "a declined round: no target for the next conclusion",
+			end: func(t *testing.T, _ *triggerFake, sess *tool.SessionContext) {
+				store, ok := triggerstatus.TryFrom(sess)
+				require.True(t, ok)
+				require.NoError(t, store.RecordDeclined(context.Background(), "automation PR"))
+			},
+		},
+		{
+			name: "a failed claim: the earlier round's target is dropped, not reused",
+			end: func(t *testing.T, k *triggerFake, sess *tool.SessionContext) {
+				k.claimErr = errors.New("status 502")
+				res, err := meta.NewClaimTriggerStatus(tsConfig(k.name)).
+					Execute(context.Background(), json.RawMessage(`{}`), sess)
+				require.NoError(t, err)
+				require.True(t, res.IsError, "result: %s", res.Content)
+			},
+		},
+	}
+	for i, tc := range roundEnds {
+		t.Run(tc.name, func(t *testing.T) {
+			k := registerTriggerFake(t, fmt.Sprintf("faketrigger-target-roundend-%d", i))
+			k.claim = channelkinds.TriggerClaim{Ref: "run 1", Target: reviewed}
+			sess := tsStatefulSession(tsClient(t, k.name))
+
+			claim(t, k, sess)
+			tc.end(t, k, sess)
+			assert.Empty(t, conclude(t, k, sess).Target,
+				"a round that ended must not leave its target for the next round's conclusion")
+		})
+	}
+
+	t.Run("a redelivery's dropped claim stays dropped across a restart", func(t *testing.T) {
+		k := registerTriggerFake(t, "faketrigger-target-redelivery-restart")
+		k.claim = channelkinds.TriggerClaim{Ref: "run 4", Target: reviewed}
+		var notes [][]byte
+		sess := tsSession(tsClient(t, k.name))
+		sess.State = state.NewRegistry(state.Deps{AppendSystemNote: func(_ context.Context, n map[string]any) error {
+			raw, err := json.Marshal(n)
+			if err != nil {
+				return err
+			}
+			notes = append(notes, raw)
+			return nil
+		}})
 
 		claim(t, k, sess)
-		assert.Equal(t, reviewed, conclude(t, k, sess).Target)
+		k.claim = channelkinds.TriggerClaim{
+			Ref: "run 4", Concluded: true, Outcome: channelkinds.TriggerOutcomeClean, Target: reviewed,
+		}
+		claim(t, k, sess)
+
+		restarted := tsSession(tsClient(t, k.name))
+		reg := state.NewRegistry(state.Deps{})
+		restarted.State = reg
+		for _, raw := range notes {
+			matched, err := state.DispatchSystemNote(reg, raw)
+			require.NoError(t, err)
+			require.True(t, matched)
+		}
+		assert.Empty(t, conclude(t, k, restarted).Target,
+			"the replayed record must not bring the redelivered claim's target back")
 	})
 
 	t.Run("a round that concludes without claiming does not inherit the last round's target", func(t *testing.T) {

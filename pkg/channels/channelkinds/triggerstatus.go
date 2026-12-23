@@ -157,10 +157,13 @@ type TriggerStatusOptions struct {
 
 // TriggerSurface is one session's handle on its trigger's status.
 //
-// Both calls are IDEMPOTENT and self-locating: neither takes an identifier,
-// because an implementation derives every identifier from the binding it was
-// built with. Conclude in particular must not depend on Claim having run — a
-// session that never claimed, or a caller concluding on behalf of one that
+// Both calls are IDEMPOTENT and locate the trigger themselves: the caller
+// never supplies an identifier, because an implementation derives every
+// identifier from the binding it was built with. The one thing a caller may
+// hand back is the Target a Claim reported, so Conclude answers for what was
+// claimed even after the trigger moved; with no Target, Conclude locates the
+// trigger itself. Conclude in particular must not depend on Claim having run —
+// a session that never claimed, or a caller concluding on behalf of one that
 // died, has to be able to write the answer anyway.
 type TriggerSurface interface {
 	// Surface names what is being reported on, in the reader's terms ("this

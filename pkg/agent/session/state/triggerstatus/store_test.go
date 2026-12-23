@@ -136,6 +136,35 @@ func TestStore_ReplayRebuildsAnOpenClaim(t *testing.T) {
 	assert.Equal(t, channelkinds.TriggerOutcomeClean, outcome)
 }
 
+// TestStore_EveryRoundEndClosesTheClaimAcrossARestart: a new round must start
+// with no claim, however the last one ended, and a restarted runner must agree.
+// Otherwise a later round that concludes without claiming lands its verdict on
+// the commit an earlier round claimed.
+func TestStore_EveryRoundEndClosesTheClaimAcrossARestart(t *testing.T) {
+	cases := []struct {
+		name string
+		end  func(context.Context, *triggerstatus.Store) error
+	}{
+		{"an answer closes the claim", func(ctx context.Context, s *triggerstatus.Store) error {
+			return s.RecordConcluded(ctx, channelkinds.TriggerOutcomeClean)
+		}},
+		{"a decline closes the claim", func(ctx context.Context, s *triggerstatus.Store) error {
+			return s.RecordDeclined(ctx, "automation PR")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &notesRecorder{}
+			live := triggerstatus.NewStore(state.Deps{AppendSystemNote: rec.append})
+			require.NoError(t, live.RecordClaimed(context.Background(), "first-round-commit"))
+			require.NoError(t, tc.end(context.Background(), live))
+
+			assert.Empty(t, live.Claimed(), "the round is over")
+			assert.Empty(t, replay(t, rec).Claimed(), "and stays over after a restart")
+		})
+	}
+}
+
 // TestStore_ReplayRefusesANoteCarryingNothing: no writer emits a note with
 // neither an outcome nor a claim, so one is corrupt, and replaying it as
 // "unanswered" would contradict the log.

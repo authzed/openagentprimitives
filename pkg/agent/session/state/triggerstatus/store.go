@@ -93,7 +93,10 @@ func (*Store) Kind() string { return KindName }
 // It also closes the open claim (Claimed returns "" afterwards). An answer ends
 // the round that claimed, and a later round that concludes without claiming
 // first must fall back to the trigger's current target, not inherit a target
-// from a round that is already over.
+// from a round that is already over. Every way a round ends drops the claim —
+// this, a claim that finds the trigger already answered (the caller records
+// that here too), and a decline (RecordDeclined) — so a new round always
+// starts with none.
 func (s *Store) RecordConcluded(ctx context.Context, o channelkinds.TriggerOutcome) error {
 	if _, err := channelkinds.ParseTriggerOutcome(string(o)); err != nil {
 		return fmt.Errorf("record trigger conclusion: %w", err)
@@ -233,6 +236,10 @@ func (s *Store) ReplayNote(payload json.RawMessage) error {
 // reason is what may be SHOWN, after the caller's leakage gate; it may be
 // empty when the gate refused the agent's words, and the decline still stands.
 //
+// A decline ends the round, so it also closes the open claim, in the same
+// note: a later round that concludes without claiming first must locate the
+// trigger afresh rather than answer on the commit this round claimed.
+//
 // Persisted, like a conclusion, so it survives a runner restart: the pinned
 // message is re-derived from this record, and a decline that lived only in
 // memory would be lost to any restart between the bypass and the status write.
@@ -246,8 +253,9 @@ func (s *Store) ReplayNote(payload json.RawMessage) error {
 func (s *Store) RecordDeclined(ctx context.Context, reason string) error {
 	reason = strings.TrimSpace(reason)
 	s.mu.Lock()
-	unchanged := s.declined && s.declineReason == reason
+	unchanged := s.declined && s.declineReason == reason && s.claimed == ""
 	s.declined, s.declineReason = true, reason
+	s.claimed = ""
 	snap := s.noteLocked()
 	s.mu.Unlock()
 	if unchanged {

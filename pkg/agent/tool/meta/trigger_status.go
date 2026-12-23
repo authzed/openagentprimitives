@@ -139,6 +139,10 @@ func (t *claimTriggerStatusTool) Execute(ctx context.Context, _ json.RawMessage,
 	}
 	claim, err := surface.Claim(ctx)
 	if err != nil {
+		// Whatever an earlier claim recorded is not what this one would have
+		// been for: drop it, so the conclusion locates the trigger afresh
+		// rather than answering on a commit an earlier round claimed.
+		recordClaimed(ctx, sess, "", t.Name())
 		return failed(t.Name(), fmt.Sprintf("could not claim %s: %v", surface.Surface(), err)), nil
 	}
 	if claim.Concluded {
@@ -146,13 +150,14 @@ func (t *claimTriggerStatusTool) Execute(ctx context.Context, _ json.RawMessage,
 		// to carry an answer. This result tells the model to say nothing
 		// further and end the round; without recording it, the completion gate
 		// would then refuse to let it, over an answer the surface already
-		// holds.
+		// holds. Recording it also drops any open claim and records none:
+		// nothing was opened, and a round ending here must not leave a target
+		// for a later round's conclusion to inherit. A re-review asked for in
+		// the thread concludes without one, locating the trigger afresh.
 		recordConcluded(ctx, sess, claim.Outcome, t.Name())
+	} else {
+		recordClaimed(ctx, sess, claim.Target, t.Name())
 	}
-	// After recordConcluded, which closes any claim: an already-answered
-	// trigger is still what a re-review asked for in the thread is about to
-	// answer again, and its conclusion must land on this same target.
-	recordClaimed(ctx, sess, claim.Target, t.Name())
 
 	out, err := json.Marshal(struct {
 		Surface          string `json:"surface"`
