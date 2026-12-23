@@ -139,6 +139,47 @@ func TestWizard_HappyPath_BuildsSecretAndChannel(t *testing.T) {
 	assert.NotEmpty(t, out.Notes, "post-apply guidance")
 }
 
+// TestWizard_AttachmentsCapability_OptsTheChannelIn pins that checking the
+// attachments capability yields a Channel on which attachments actually work.
+//
+// Inbound files are gated on the AgentClass capability AND the Channel's own
+// spec.attachments.enabled (pipeline.processAttachments). The capability patch
+// writes the first; a Channel left without the second refuses every file with
+// "attachment reading is not turned on here" until somebody patches it by hand.
+// Unchecked, the field stays absent, which is the Channel's "disabled".
+func TestWizard_AttachmentsCapability_OptsTheChannelIn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		checked bool
+	}{
+		{name: "checked", checked: true},
+		{name: "unchecked", checked: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := defaultInput(newAgentClass("demo-agent", "default"))
+			answers := typedAgentAnswers(t, "my-channel")
+			require.NotContains(t, strings.Split(answers[keyCapabilities], ","), "attachments",
+				"attachments is opt-in, so the pre-checked set must not carry it")
+			if tc.checked {
+				answers[keyCapabilities] += ",attachments"
+			}
+
+			out, err := resolvedAgentRun(t, newWizardWithStub(okAuth(), nil), in, answers)
+			require.NoError(t, err, "wizard run")
+			require.NotNil(t, out.ChannelManifest, "ChannelManifest")
+
+			if !tc.checked {
+				assert.Nil(t, out.ChannelManifest.Spec.Attachments,
+					"an unchecked capability must leave the Channel's attachments gate closed")
+				return
+			}
+			require.NotNil(t, out.ChannelManifest.Spec.Attachments,
+				"the attachments capability was checked, so the Channel must opt in too")
+			assert.True(t, out.ChannelManifest.Spec.Attachments.Enabled, "spec.attachments.enabled")
+		})
+	}
+}
+
 // TestWizard_UsesTheAgentClassActuallyChosen pins that the ANSWER decides the
 // binding, not the enum's own pre-selection.
 //
