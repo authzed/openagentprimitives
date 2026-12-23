@@ -23,6 +23,11 @@ const (
 	// (or timeout) resolves an interaction; surfaces render it as an
 	// in-place edit of the original prompt.
 	KindInteractionApplied Kind = "interaction_applied"
+	// KindInteractionResponse carries a decider's typed answer from channelsd to
+	// the runner, for a category that declares its response transient. Inbound
+	// only, and deliberately not one of the kinds the outbound relay handles:
+	// see InteractionResponsePayload.
+	KindInteractionResponse Kind = "interaction_response"
 	// KindInteractionDecision is published by a surface (channel kind
 	// listener, webchat route, view interact, hosted decision page) when
 	// the user picks an action.
@@ -437,6 +442,45 @@ type InteractionAppliedPayload struct {
 	// ResponseRef is the surface-opaque handle for editing the clicker's
 	// artifact (Slack: response_url). Round-tripped from the decision.
 	ResponseRef string `json:"responseRef,omitempty"`
+	// ResponseSupplied reports that the decider typed a free-text answer along
+	// with their decision, for a category that declares the answer transient
+	// (channelinteractions.ResponseTransient: a login code, say). It records the
+	// FACT only. The answer itself is never a field of this payload: an applied
+	// envelope is retained for a re-interacting reader, written to the
+	// interaction history, and handed to every channel surface, and none of
+	// those may hold it. The answer travels once, on a KindInteractionResponse
+	// message to the runner, and a reader of this payload that needs it and
+	// did not receive that message must treat the answer as lost.
+	ResponseSupplied bool `json:"responseSupplied,omitempty"`
+}
+
+// InteractionResponsePayload is the body of a KindInteractionResponse envelope:
+// the free-text answer a decider typed for a category that declares its
+// response transient. It is the ONLY carrier of that answer past the decision
+// pipe. channelsd publishes it on the session's inbound subject, which only
+// the session's runner subscribes to, immediately before the applied envelope
+// that resolves the same request; nothing retains it, relays it to a surface,
+// or logs its Text.
+type InteractionResponsePayload struct {
+	AgentSessionRef SessionRef `json:"agentSessionRef"`
+	// Category and RequestRef identify the request this answers; both required.
+	Category   string `json:"category"`
+	RequestRef string `json:"requestRef"`
+	// Text is the answer. Required: an empty answer is simply not sent.
+	Text string `json:"text"`
+}
+
+func (p InteractionResponsePayload) Validate() error {
+	if p.Category == "" {
+		return fmt.Errorf("interaction response: category must not be empty")
+	}
+	if p.RequestRef == "" {
+		return fmt.Errorf("interaction response: requestRef must not be empty")
+	}
+	if p.Text == "" {
+		return fmt.Errorf("interaction response: text must not be empty")
+	}
+	return nil
 }
 
 func (p InteractionAppliedPayload) Validate() error {
@@ -471,6 +515,18 @@ type InteractionDecisionPayload struct {
 	// ResponseRef is the surface-opaque handle for editing this clicker's own
 	// artifact (Slack: response_url); round-tripped onto the applied echo.
 	ResponseRef string `json:"responseRef,omitempty"`
+	// ResponseText is a FREE-TEXT answer the decider typed, distinct from the
+	// closed ActionID (which only ever names a declared button): the surface
+	// collects it and sends it here alongside the chosen action.
+	//
+	// What becomes of it is the category's declaration
+	// (channelinteractions.Category.Response), not this payload's. The decision
+	// pipe lifts it off the payload before anything else sees the decision, so
+	// no rejection, log line or record built from a decision can carry it. A
+	// category that declares no response has it discarded; one that declares it
+	// transient has it delivered to the runner on a KindInteractionResponse
+	// message and nowhere else. Empty for every button-only decision.
+	ResponseText string `json:"responseText,omitempty"`
 }
 
 func (p InteractionDecisionPayload) Validate() error {

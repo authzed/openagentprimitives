@@ -51,7 +51,7 @@ func onePasswordIdentity(name, tokenSecret string) *spiceboxv1alpha1.AgentIdenti
 				Name: "logins", Type: "directCredentials",
 				DirectCredentials: &spiceboxv1alpha1.DirectCredentialsSource{
 					Source:    directcred.SourceOnePassword,
-					SecretRef: spiceboxv1alpha1.SecretKeyRef{Name: tokenSecret, Key: "token"},
+					SecretRef: spiceboxv1alpha1.DirectCredentialSecretRef{Name: tokenSecret, Key: "token"},
 					Vault:     "Engineering",
 				},
 			}},

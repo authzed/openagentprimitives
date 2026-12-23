@@ -11,6 +11,7 @@ The author checks the API server cannot express. Each package registers a
 | [`artifactrender/`](artifactrender/) | Binds a runner-created render to its own session (one owner, by UID) and refuses a runner `spec.payloadRef` unless it is that render's own uploaded input |
 | [`settings/`](settings/)             | Denies specs that contradict the effective tiered settings, or that are not self-consistent                                                               |
 | [`skill/`](skill/)                   | Name / frontmatter validation and the provenance check, for `Skill` and `ClusterSkill`                                                                    |
+| [`browsertoolbox/`](browsertoolbox/) | **Mutating.** Records who marked each `BrowserToolbox` site unattended, from the authenticated requester                                                  |
 
 ## Why a webhook and not CEL
 
