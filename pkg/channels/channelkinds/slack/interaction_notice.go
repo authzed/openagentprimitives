@@ -163,6 +163,20 @@ func buildInteractionBlocks(
 	cat channelinteractions.Category,
 	sessRef string,
 ) []slackapi.Block {
+	return buildInteractionBlocksWith(p, cat, sessRef, nil)
+}
+
+// buildInteractionBlocksWith is buildInteractionBlocks with extra buttons this
+// kind composed itself, placed after the payload's own actions in the same
+// row. The public note uses it for the buttons it offers the conversation —
+// none of which come from a payload action, so none can be encoded by
+// interactionActionElements.
+func buildInteractionBlocksWith(
+	p channelevents.InteractionRequestPayload,
+	cat channelinteractions.Category,
+	sessRef string,
+	extraActions []slackapi.BlockElement,
+) []slackapi.Block {
 	var children []slackapi.Block
 
 	// Body + NextStep. NextStep is bold and on its own line on every surface:
@@ -229,7 +243,7 @@ func buildInteractionBlocks(
 				inertExcerpt(label)+":\n```\n"+inertExcerpt(p.Excerpt.Content)+"\n```", false, false), nil, nil))
 	}
 
-	if elements := interactionActionElements(p, sessRef); len(elements) > 0 {
+	if elements := append(interactionActionElements(p, sessRef), extraActions...); len(elements) > 0 {
 		children = append(children, slackapi.NewActionBlock("interaction_actions", elements...))
 	}
 

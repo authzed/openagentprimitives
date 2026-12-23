@@ -61,7 +61,7 @@ func init() {
 		// resurface is ever added.
 		Resurface: channelinteractions.ResurfaceNone,
 		// DMOnly: the owner may not be present in whatever channel/thread the
-		// held session was attached to — same reasoning as permission_request.
+		// held session was attached to.
 		Surface: channelinteractions.SurfaceDMOnly,
 	})
 }

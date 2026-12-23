@@ -156,7 +156,7 @@ func TestRunInteractionTicker(t *testing.T) {
 }
 
 // TestRunInteractionTicker_LaunchCancel covers the launch/cancel map wiring:
-// launchExpiryTicker tracks a cancel handle keyed by RequestRef, cancelExpiryTicker
+// launchExpiryTicker tracks a cancel handle keyed by RequestRef, stopExpiryTicker
 // stops it and drops the entry, and double-cancel / missing-key / guarded-no-op
 // launches are all safe. The map is mutex-guarded; the -race suite enforces no
 // data race between the request and applied paths.
@@ -165,7 +165,7 @@ func TestRunInteractionTicker_LaunchCancel(t *testing.T) {
 	s := &interactionSender{client: fc}
 
 	// Cancel before any launch (unknown key) is a safe no-op.
-	assert.NotPanics(t, func() { s.cancelExpiryTicker("never-launched") })
+	assert.True(t, s.stopExpiryTicker("never-launched", logr.Discard()), "stopping a ticker that was never launched is a no-op")
 
 	s.launchExpiryTicker(deliveryRef{ChannelID: "C1", TS: "100.1"}, "req-1", time.Now(), "some body", logr.Discard())
 	s.tickMu.Lock()
@@ -173,14 +173,14 @@ func TestRunInteractionTicker_LaunchCancel(t *testing.T) {
 	s.tickMu.Unlock()
 	require.True(t, tracked, "launch must track the cancel handle under RequestRef")
 
-	s.cancelExpiryTicker("req-1")
+	assert.True(t, s.stopExpiryTicker("req-1", logr.Discard()), "an idle ticker stops at once")
 	s.tickMu.Lock()
 	_, stillTracked := s.tickCancel["req-1"]
 	s.tickMu.Unlock()
 	assert.False(t, stillTracked, "cancel must drop the map entry")
 
 	// Double-cancel: safe no-op.
-	assert.NotPanics(t, func() { s.cancelExpiryTicker("req-1") })
+	assert.True(t, s.stopExpiryTicker("req-1", logr.Discard()), "a second stop is a no-op")
 
 	// Guarded no-op launches: empty TS or empty RequestRef must not track anything
 	// (and must not leak a goroutine).
@@ -197,7 +197,7 @@ func TestRunInteractionTicker_LaunchCancel(t *testing.T) {
 // TestRunInteractionTicker_DoubleLaunchSupersedes covers Fix 2's mutex-ordering
 // change in launchExpiryTicker: the "supersede an existing ticker" branch now
 // grabs prev under s.tickMu and calls prev.cancel() AFTER Unlock() (never holds
-// tickMu across cancel(), matching cancelExpiryTicker's own policy comment).
+// tickMu across cancel(), matching stopExpiryTicker's own rule).
 // Launching twice for the SAME RequestRef while the first ticker's goroutine is
 // still alive must leave exactly one map entry — the second (newer) handle —
 // and the first goroutine's self-cleanup (which races the second launch) must
@@ -248,5 +248,5 @@ func TestRunInteractionTicker_DoubleLaunchSupersedes(t *testing.T) {
 	assert.Same(t, h2, got, "the superseded ticker's self-cleanup must not clobber the newer handle installed by the second launch")
 
 	// Clean up the still-running second ticker so it doesn't leak past this test.
-	s.cancelExpiryTicker("req-double")
+	s.stopExpiryTicker("req-double", logr.Discard())
 }

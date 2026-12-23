@@ -602,6 +602,13 @@ type Deps struct {
 	// pointer here would make every sender's nil check lie.
 	AgentUIMinter AgentUIMinter
 
+	// InteractionReviewer answers, at click time, whether a person may be
+	// shown a pending interaction's full card. A listener asks it before
+	// revealing a request that a public message only pointed at. Optional —
+	// nil means eligibility cannot be established, and a listener must then
+	// reveal nothing (fail closed) and tell the clicker so.
+	InteractionReviewer InteractionReviewer
+
 	// ApproverFanoutLimit caps how many resolved approvers one approval prompt
 	// notifies (after union + dedupe across the request's subject-sets). It
 	// bounds notification noise only — it does NOT bound who may approve:
@@ -755,6 +762,42 @@ type AuthzReader interface {
 	// invoking user's permission. fullyConsistent=true so a freshly-
 	// joined participant is reflected immediately.
 	CheckInteract(ctx context.Context, ns, name string, canonical identity.CanonicalUserID, fullyConsistent bool) (bool, error)
+}
+
+// InteractionReviewer answers whether somebody may see a pending interaction's
+// full card WITHOUT deciding it. Implemented by channelsd's decision pipe over
+// the very checks a decision click goes through, so "may see the private
+// detail" and "may decide" can never be two different sets of people.
+type InteractionReviewer interface {
+	ReviewInteraction(ctx context.Context, q InteractionReviewQuery) (InteractionReviewAnswer, error)
+}
+
+// InteractionReviewQuery names the pending request and who is asking to see it.
+type InteractionReviewQuery struct {
+	Session    channelevents.SessionRef
+	Category   string
+	RequestRef string
+	// Clicker is the person as the surface saw them — a CLAIM, re-derived and
+	// re-checked by the reviewer exactly as a decision's Decider is.
+	Clicker channelevents.ExternalIdentity
+}
+
+// InteractionReviewAnswer is the reviewer's verdict.
+type InteractionReviewAnswer struct {
+	// Allowed is true only when the clicker could decide this request right
+	// now. False with a Class and Reason otherwise.
+	Allowed bool
+	// Class and Reason say why a refused clicker was refused, in the same
+	// vocabulary a rejected decision uses ("not_authorized",
+	// "already_resolved", "expired", …).
+	Class, Reason string
+	// OriginalDecider and OriginalOutcome name who already resolved the
+	// request and how, when Class is "already_resolved" and that is known.
+	OriginalDecider *channelevents.ExternalIdentity
+	OriginalOutcome string
+	// Request is the request as durably recorded, when a record exists; nil
+	// for a category that stores none. Set only when Allowed.
+	Request *channelevents.InteractionRequestPayload
 }
 
 // Capability ranks how completely a channel kind can resolve an audience

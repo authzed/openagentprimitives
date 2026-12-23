@@ -120,7 +120,7 @@ func TestDecisionApplied_OutcomeTextIsInertOnEveryNotificationSink(t *testing.T)
 				fc := &fakeSlackClient{}
 				s := &interactionSender{client: fc, delivery: newInteractionDeliveryStore()}
 				s.delivery.record("r-interrupt",
-					deliveryRef{ChannelID: "DOWNER", TS: "1.1"}, deliveryRef{})
+					soloPrompt(deliveryRef{ChannelID: "DOWNER", TS: "1.1"}), deliveryRef{})
 				_, err := s.Send(context.Background(), sessionWithChannel("C_OUT", "1700000000.000001"),
 					interactionEnvelope(t, channelevents.KindInteractionApplied,
 						appliedFromInterruptBridge(interruptReasonLure, "")))
@@ -138,7 +138,7 @@ func TestDecisionApplied_OutcomeTextIsInertOnEveryNotificationSink(t *testing.T)
 				s := &interactionSender{client: fc, delivery: newInteractionDeliveryStore()}
 				// Only a note ref: isolates the public-note edit as the one
 				// UpdateMessageContext call, on the surface everyone sees.
-				s.delivery.record("r-interrupt", deliveryRef{}, deliveryRef{ChannelID: "CHAN", TS: "2.2"})
+				s.delivery.record("r-interrupt", nil, deliveryRef{ChannelID: "CHAN", TS: "2.2"})
 				_, err := s.Send(context.Background(), sessionWithChannel("C_OUT", "1700000000.000001"),
 					interactionEnvelope(t, channelevents.KindInteractionApplied,
 						appliedFromInterruptBridge(interruptReasonLure, "")))

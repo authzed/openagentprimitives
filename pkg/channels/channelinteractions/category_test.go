@@ -90,6 +90,13 @@ func TestCategorySurfaceValidation(t *testing.T) {
 	okDM.Surface = SurfaceDMOnly
 	require.NoError(t, okDM.Validate(), "SurfaceDMOnly is valid")
 
+	publicCard := base
+	publicCard.CardIsPublic = true
+	require.NoError(t, publicCard.Validate(), "a prompt may declare its card public")
+
+	publicNotice := Category{Name: "surface_notice", Notice: true, Tone: ToneRoutine, Resurface: ResurfaceNone, CardIsPublic: true}
+	require.Error(t, publicNotice.Validate(), "a notice has no decision to offer from a public message")
+
 	bad := base
 	bad.Surface = SurfaceType("carrier_pigeon")
 	require.Error(t, bad.Validate(), "unknown Surface must be rejected")

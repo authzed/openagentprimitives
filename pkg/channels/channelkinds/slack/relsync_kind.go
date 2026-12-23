@@ -402,7 +402,11 @@ func (k *SyncKind) FetchScope(ctx context.Context, creds relsync.SourceParams, s
 // An error on any page — including the first — returns nothing
 // accumulated so far: FetchScope's caller must never see a partial
 // membership list, only a whole one or an error.
-func fetchAllConversationMembers(ctx context.Context, cli slackDirectoryClient, fp, channelID string) ([]string, error) {
+//
+// cli is the narrow conversationMembersLister rather than the whole directory
+// client because approval delivery pages membership through this same
+// function (interaction_presence.go) and needs nothing else from it.
+func fetchAllConversationMembers(ctx context.Context, cli conversationMembersLister, fp, channelID string) ([]string, error) {
 	var ids []string
 	cursor := ""
 	for {
