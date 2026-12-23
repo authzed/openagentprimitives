@@ -8,3 +8,4 @@ kind: Kustomization
 resources:
   - agentsession-finalizer-policy.yaml
   - agentsession-start-hold-policy.yaml
+  - agentsession-channelsd-mint-policy.yaml

@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 )
 
@@ -100,12 +101,26 @@ func TestMint_AdmissionSweep(t *testing.T) {
 			objs := []client.Object{ch}
 			name := makeSessionName(ch, key)
 			if tc.existing {
+				// Another replica's mint of this conversation, landed after this
+				// replica's correlation List (hiddenFromCorrelation below).
 				objs = append(objs, &spiceboxv1alpha1.AgentSession{
-					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ch.Namespace},
-					Spec:       spiceboxv1alpha1.AgentSessionSpec{Class: "ac1"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name: name, Namespace: ch.Namespace,
+						Labels: map[string]string{
+							spiceboxv1alpha1.LabelChannelName: ch.Name,
+							spiceboxv1alpha1.LabelChannelKey:  channelkey.LabelValue(key),
+						},
+						Annotations: map[string]string{
+							spiceboxv1alpha1.AnnotationChannelsdMintedFor: spiceboxv1alpha1.ChannelsdMintMarkFor(ch.Name, channelkey.LabelValue(key)),
+						},
+					},
+					Spec: spiceboxv1alpha1.AgentSessionSpec{Class: "ac1"},
 				})
 			}
 			p, az, _, _, cli := newPipeline(t, objs...)
+			if tc.existing {
+				p.K8s = hiddenFromCorrelation(cli, name)
+			}
 			ev := tc.event(ch)
 			if tc.setup != nil {
 				tc.setup(az)

@@ -259,3 +259,87 @@ func TestAgentSessionStartHoldPolicyCEL(t *testing.T) {
 		})
 	}
 }
+
+// TestAgentSessionChannelsdMintPolicyCEL pins the shipped channelsd-mint
+// admission policy's logic: its matchCondition selects exactly the writes that
+// touch channelsd's creator mark (present on a create; added, changed or
+// removed on an update), and its validation admits only channelsd's and the
+// operator's service accounts.
+func TestAgentSessionChannelsdMintPolicyCEL(t *testing.T) {
+	const name = "agentsession-channelsd-mint.agentprimitives.authzed.com"
+	pol := bundledDoc(t, "ValidatingAdmissionPolicy", name)
+	binding := bundledDoc(t, "ValidatingAdmissionPolicyBinding", name)
+
+	policyName, _, _ := unstructured.NestedString(binding.Object, "spec", "policyName")
+	assert.Equal(t, name, policyName, "the binding must bind this policy")
+	actions, _, _ := unstructured.NestedStringSlice(binding.Object, "spec", "validationActions")
+	assert.Equal(t, []string{"Deny"}, actions, "the binding must deny, not merely warn or audit")
+	failurePolicy, _, _ := unstructured.NestedString(pol.Object, "spec", "failurePolicy")
+	assert.Equal(t, "Fail", failurePolicy, "the policy must fail closed")
+
+	conds, _, err := unstructured.NestedSlice(pol.Object, "spec", "matchConditions")
+	require.NoError(t, err)
+	require.Len(t, conds, 1)
+	match := conds[0].(map[string]any)["expression"].(string)
+	vals, _, err := unstructured.NestedSlice(pol.Object, "spec", "validations")
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	validation := vals[0].(map[string]any)["expression"].(string)
+
+	const mark = "agentprimitives.authzed.com/channelsd-minted-for"
+	obj := func(annotations map[string]any) map[string]any {
+		md := map[string]any{"name": "s"}
+		if annotations != nil {
+			md["annotations"] = annotations
+		}
+		return map[string]any{"metadata": md}
+	}
+	marked := func(v string) map[string]any { return obj(map[string]any{mark: v, "other": "x"}) }
+	req := func(op string) map[string]any {
+		return map[string]any{"operation": op, "userInfo": map[string]any{"username": "alice"}}
+	}
+
+	matchCases := []struct {
+		name   string
+		op     string
+		object map[string]any
+		old    any
+		want   bool
+	}{
+		{name: "CREATE with the mark: evaluated", op: "CREATE", object: marked("c1/abc"), want: true},
+		{name: "CREATE with the mark empty: evaluated", op: "CREATE", object: marked(""), want: true},
+		{name: "CREATE with other annotations only: not evaluated", op: "CREATE", object: obj(map[string]any{"other": "x"}), want: false},
+		{name: "CREATE with no annotations: not evaluated", op: "CREATE", object: obj(nil), want: false},
+		{name: "UPDATE adding it: evaluated", op: "UPDATE", object: marked("c1/abc"), old: obj(nil), want: true},
+		{name: "UPDATE removing it: evaluated", op: "UPDATE", object: obj(map[string]any{"other": "x"}), old: marked("c1/abc"), want: true},
+		{name: "UPDATE removing every annotation: evaluated", op: "UPDATE", object: obj(nil), old: marked("c1/abc"), want: true},
+		{name: "UPDATE changing its value: evaluated", op: "UPDATE", object: marked("c1/def"), old: marked("c1/abc"), want: true},
+		{name: "UPDATE keeping it: not evaluated", op: "UPDATE", object: marked("c1/abc"), old: marked("c1/abc"), want: false},
+		{name: "UPDATE never having it: not evaluated", op: "UPDATE", object: obj(map[string]any{"other": "y"}), old: obj(nil), want: false},
+	}
+	for _, tc := range matchCases {
+		t.Run("match: "+tc.name, func(t *testing.T) {
+			got := evalBool(t, match, map[string]any{"object": tc.object, "oldObject": tc.old, "request": req(tc.op)})
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	userCases := []struct {
+		name     string
+		username string
+		want     bool
+	}{
+		{name: "channelsd SA: admitted", username: "system:serviceaccount:agentprimitives-system:spicebox-channelsd", want: true},
+		{name: "operator SA: admitted", username: "system:serviceaccount:agentprimitives-system:spicebox-operator", want: true},
+		{name: "webd SA: refused", username: "system:serviceaccount:agentprimitives-system:spicebox-webd", want: false},
+		{name: "a session runner SA: refused", username: "system:serviceaccount:default:demo-session-runner-sa", want: false},
+		{name: "a human user: refused", username: "alice", want: false},
+		{name: "a same-named SA in another namespace: refused", username: "system:serviceaccount:team-a:spicebox-channelsd", want: false},
+	}
+	for _, tc := range userCases {
+		t.Run("validation: "+tc.name, func(t *testing.T) {
+			r := map[string]any{"operation": "CREATE", "userInfo": map[string]any{"username": tc.username}}
+			assert.Equal(t, tc.want, evalBool(t, validation, map[string]any{"request": r}))
+		})
+	}
+}
