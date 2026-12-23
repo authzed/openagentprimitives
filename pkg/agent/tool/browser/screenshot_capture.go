@@ -35,23 +35,35 @@ type ScreenshotProvider interface {
 	ScreenshotCapturer() BrowserScreenshotCapturer
 }
 
-// CaptureRedacted captures the viewport and paints over every credential-filled
-// (blanked) field. It is FAIL-CLOSED: if any blanked field's box cannot be
-// resolved it returns an error and NO bytes, so the caller ships no screenshot
-// rather than one that might reveal a typed secret.
+// CaptureRedacted captures the viewport and paints over every field a secret
+// was typed into while the current document was loaded. It is FAIL-CLOSED: if
+// the document cannot be identified, or any such field's box cannot be
+// resolved, it returns an error and NO bytes, so the caller ships no
+// screenshot rather than one that might reveal a typed secret. A lost browser
+// connection is an error too (doPage): the reconnect opened a blank tab, which
+// is not the page the request is about.
+//
+// The fields come from Session.filledByDoc, not the blanked set: navigate,
+// follow and back clear the blanked set, but a fragment or history navigation
+// keeps the document (and the typed value) on screen, and a back-forward cache
+// restore brings it back.
 //
 // It is safe beside a concurrent credential type on the same session: see the
-// blanked-set read below.
+// read below.
 func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
 	var shot []byte
 	var boxes []image.Rectangle
-	runErr := s.do(ctx, snapshotTimeout, func(c context.Context) error {
-		// Read the blanked set under the browser lock. Every credential insert
-		// marks its field inside its own locked section, before inserting, so
-		// a field holding a typed credential when this capture runs is always
-		// in the set. Read before the lock, a credential typed by a concurrent
+	runErr := s.doPage(ctx, snapshotTimeout, func(c context.Context) error {
+		// Read the filled fields under the browser lock. Every secret insert
+		// records its field inside its own locked section, before inserting,
+		// so a field holding a typed secret when this capture runs is always
+		// recorded. Read before the lock, a credential typed by a concurrent
 		// tool call between the read and the capture would be missed.
-		blanked := s.blankedNodes()
+		loader, err := mainFrameLoaderID(c)
+		if err != nil {
+			return fmt.Errorf("redact: %w", err)
+		}
+		blanked := s.filledNodesIn(loader)
 		// Device pixel ratio: CaptureScreenshot pixels are DPR * CSS pixels,
 		// while GetBoxModel returns CSS pixels, so boxes must be scaled.
 		var dpr float64 = 1
@@ -98,6 +110,16 @@ func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
 		}
 		if !sameRects(before, after) {
 			return fmt.Errorf("redact: a credential field moved during the capture")
+		}
+		// A page script can also swap the document during the capture (a
+		// history.back() into the back-forward cache restores one with its
+		// typed values). Fail closed if the document changed.
+		now, err := mainFrameLoaderID(c)
+		if err != nil {
+			return fmt.Errorf("redact: %w", err)
+		}
+		if now != loader {
+			return fmt.Errorf("redact: the page changed documents during the capture")
 		}
 		return nil
 	})
