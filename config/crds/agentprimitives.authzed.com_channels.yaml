@@ -254,11 +254,6 @@ spec:
                       and keys live in the credentialsRef Secret, never in spec.
                     type: string
                   events:
-                    default:
-                    - opened
-                    - synchronize
-                    - reopened
-                    - ready_for_review
                     description: Events are the pull_request actions that become a
                       review.
                     items:
@@ -275,6 +270,10 @@ spec:
                     description: |-
                       SkipDrafts drops draft pull requests. Nil means true: drafts are
                       skipped unless the Channel opts in with an explicit `skipDrafts: false`.
+                      With a workflow_run trigger a draft is held rather than dropped: its
+                      finished CI waits, behind a queued check run, until the pull request is
+                      marked ready for review (rechecked about every 15 minutes, for up to 7
+                      days after CI finished), and is then reviewed without a new CI run.
 
                       A *bool with no default marker, NOT a bool with +kubebuilder:default=true.
                       That combination is unsettable: `false` is the zero value, omitempty
@@ -319,6 +318,29 @@ spec:
                       switched to a different branch: PRs still open against it are deferred
                       until their base is changed.
                     type: boolean
+                  trigger:
+                    description: Trigger is opt-in; absent preserves legacy pull_request
+                      behavior.
+                    properties:
+                      actions:
+                        items:
+                          type: string
+                        type: array
+                      event:
+                        type: string
+                      readiness:
+                        type: string
+                      workflows:
+                        additionalProperties:
+                          items:
+                            type: string
+                          type: array
+                        description: Workflows maps owner/repository to required workflow
+                          paths.
+                        type: object
+                    required:
+                    - event
+                    type: object
                 required:
                 - appSlug
                 type: object

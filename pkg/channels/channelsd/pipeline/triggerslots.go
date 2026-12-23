@@ -171,7 +171,7 @@ func (p *Pipeline) BindTriggerSlots(
 	var kindInstances []channelkinds.TriggerSlotInstance
 	if k, ok := chregistry.Get(ev.Channel.Spec.Kind); ok {
 		if sp, ok := k.WebhookReceiver(channelkinds.Deps{}).(channelkinds.TriggerSlotProvider); ok {
-			instances, ierr := sp.TriggerSlotInstances(ev.Channel, ev.DeliveryEvent, ev.RawDelivery)
+			instances, ierr := sp.TriggerSlotInstances(ev.Channel, triggerEvent(ev), triggerBody(ev))
 			if ierr != nil {
 				logger.Info("trigger slot binding: kind instance derivation failed; only expression-backed slots may bind",
 					"session", sess.Namespace+"/"+sess.Name, "kind", ev.Channel.Spec.Kind, "err", ierr.Error())
@@ -187,7 +187,7 @@ func (p *Pipeline) BindTriggerSlots(
 	for _, req := range reqs {
 		var rawIDs []string
 		if req.Expr != nil {
-			id, err := authz.EvalTriggerInstance(req.Expr, ev.DeliveryEvent, ev.RawDelivery)
+			id, err := authz.EvalTriggerInstance(req.Expr, triggerEvent(ev), triggerBody(ev))
 			if err != nil {
 				logger.Info("trigger slot binding: expression did not yield an id; slot not bound",
 					"session", sess.Namespace+"/"+sess.Name, "kind", ev.Channel.Spec.Kind, "resourceType", req.ResourceType, "err", err.Error())

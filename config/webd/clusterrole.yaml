@@ -168,3 +168,9 @@ rules:
   - apiGroups: ["agentprimitives.authzed.com"]
     resources: ["accesstokens/status"]
     verbs: ["update", "patch"]
+
+  # Persist only authenticated deferred webhook evidence. A dedicated resource
+  # avoids granting the browser-facing pod arbitrary ConfigMap creation.
+  - apiGroups: ["agentprimitives.authzed.com"]
+    resources: ["webhookadmissions"]
+    verbs: ["create", "get"]

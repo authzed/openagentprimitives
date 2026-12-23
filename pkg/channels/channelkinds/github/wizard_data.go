@@ -16,6 +16,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github/appprovision"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/wizardkeys"
@@ -167,6 +169,11 @@ func (w *wizard) Inputs(ctx context.Context, in channelkinds.WizardInput) ([]oap
 	}
 
 	qs := []oap.Question{classQ}
+	workflowQs, err := workflowQuestions(in)
+	if err != nil {
+		return nil, err
+	}
+	qs = append(qs, workflowQs...)
 
 	// ASKED ONLY WHEN IT IS STILL AN OPEN QUESTION. A run whose flags already
 	// carry the App's credentials has demonstrated the answer — it has the
@@ -256,6 +263,10 @@ func (w *wizard) Handoff(_ context.Context, in channelkinds.WizardInput) (*chann
 	// that a method writes nothing to the receiver, and an exception that is
 	// safe only because of how the one caller happens to behave is the kind
 	// that stops being safe silently.
+	workflow, err := workflowMode(in)
+	if err != nil {
+		return nil, err
+	}
 	namespace, workingDir, convert := in.Namespace, in.WorkingDir, w.convert
 	if convert == nil {
 		convert = appprovision.NewHTTPClient()
@@ -272,6 +283,7 @@ func (w *wizard) Handoff(_ context.Context, in channelkinds.WizardInput) (*chann
 			// and a handoff that left it empty would create the App and never
 			// come back.
 			params.RedirectURL = callbackURL
+			params.WorkflowRun = workflow
 			manifest, err := appprovision.BuildManifest(params)
 			if err != nil {
 				return channelkinds.HandoffStart{}, fmt.Errorf("build the github app manifest: %w", err)
@@ -369,7 +381,7 @@ func (w *wizard) Handoff(_ context.Context, in channelkinds.WizardInput) (*chann
 		// meant for the next question.
 		SatisfiedBy: map[string]string{keyPrivateKeyPath: keyPrivateKeyPEM},
 		FallbackGuidance: func(answers map[string]string) (string, error) {
-			return fallbackSteps(namespace, workingDir, answers)
+			return fallbackSteps(namespace, workingDir, answers, workflow)
 		},
 	}, nil
 }
@@ -385,7 +397,91 @@ func (w *wizard) Handoff(_ context.Context, in channelkinds.WizardInput) (*chann
 //
 // Nothing to do on the automated route, where the exchange returned the key
 // itself, or on a run that seeded it.
-func (w *wizard) Resolve(_ context.Context, _ channelkinds.WizardInput, answers map[string]string) (map[string]string, error) {
+func (w *wizard) Resolve(ctx context.Context, in channelkinds.WizardInput, answers map[string]string) (map[string]string, error) {
+	resolved, err := w.resolvePrivateKey(answers)
+	if err != nil {
+		return nil, err
+	}
+	merged := make(map[string]string, len(answers)+len(resolved))
+	for k, v := range answers {
+		merged[k] = v
+	}
+	for k, v := range resolved {
+		merged[k] = v
+	}
+	if err := w.requireUnsharedApp(ctx, in, merged); err != nil {
+		return nil, err
+	}
+	if err := w.validateWorkflowSelection(ctx, in, merged); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
+// appConfigReader reads an App's own configuration (its webhook URL).
+type appConfigReader interface {
+	ReadAppConfig(ctx context.Context, p appprovision.ReadAppConfigParams) (*appprovision.AppConfig, error)
+}
+
+// requireUnsharedApp refuses to point a Channel at a brought App whose webhook
+// already delivers to a different Channel.
+//
+// An App has exactly one webhook URL, and the route resolves the Channel from
+// that URL's path, so two Channels cannot share an App: every delivery goes
+// to whichever Channel the URL names, and the other never hears anything.
+// Installing the second one anyway would leave it silently deaf (or, for an
+// App this tool registered, have the channel controller repoint the webhook
+// and deafen the first). An App whose webhook names this same Channel is a
+// re-install, and one whose webhook is not a Channel route at all is left to
+// the webhook drift check.
+func (w *wizard) requireUnsharedApp(ctx context.Context, in channelkinds.WizardInput, answers map[string]string) error {
+	if !bringsExistingApp(answers) {
+		return nil
+	}
+	appID, key := strings.TrimSpace(answers[keyAppID]), answers[keyPrivateKeyPEM]
+	channelName := strings.TrimSpace(answers[wizardkeys.KeyChannelName])
+	if appID == "" || strings.TrimSpace(key) == "" || channelName == "" || in.Namespace == "" {
+		// Not this step's refusal to make: Result names what is missing.
+		return nil
+	}
+	reader := w.appConfig
+	if reader == nil {
+		reader = appprovision.NewHTTPClient()
+	}
+	cfg, err := reader.ReadAppConfig(ctx, appprovision.ReadAppConfigParams{AppID: appID, PrivateKeyPEM: []byte(key)})
+	if err != nil {
+		return fmt.Errorf("github wizard: read the App's webhook URL to check it is not already serving another Channel: %w", err)
+	}
+	ns, name, ok := webhookRouteTarget(cfg.WebhookURL)
+	if !ok || (ns == in.Namespace && name == channelName) {
+		return nil
+	}
+	return fmt.Errorf("github wizard: GitHub App %s already delivers its webhooks to Channel %s/%s (%s). "+
+		"An App has one webhook URL, so it cannot serve two Channels: register a separate GitHub App for Channel %s/%s",
+		appID, ns, name, cfg.WebhookURL, in.Namespace, channelName)
+}
+
+// webhookRouteTarget names the Channel a webhook URL's path routes to, when
+// the path is this project's GitHub webhook route (possibly under a prefix).
+func webhookRouteTarget(raw string) (namespace, channel string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Path == "" {
+		return "", "", false
+	}
+	prefix := channelevents.WebhookPathFor("github", "", "")
+	prefix = strings.TrimSuffix(prefix, "/")
+	_, rest, found := strings.Cut(u.Path, prefix)
+	if !found {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func (w *wizard) resolvePrivateKey(answers map[string]string) (map[string]string, error) {
 	if strings.TrimSpace(answers[keyPrivateKeyPEM]) != "" {
 		return nil, nil
 	}
@@ -469,7 +565,35 @@ func (w *wizard) Result(in channelkinds.WizardInput, answers map[string]string) 
 		metav1.SetMetaDataAnnotation(&out.ChannelManifest.ObjectMeta,
 			channelkinds.AnnotationAppProvisionedBy, channelkinds.AppProvisionedByOAP)
 	}
+	cfg, err := effectiveHandlerConfig(in, answers)
+	if err != nil {
+		return channelkinds.WizardOutput{}, err
+	}
+	// githubOutput's config is the base and the handler config is layered over
+	// it, so what a pull-request Channel is created with stays decided in one
+	// place. Stacked-PR deferral is that function's choice for a Channel whose
+	// existing spec does not already answer it; a workflow-triggered Channel
+	// reviews no pull_request delivery, so the setting has nothing to act on
+	// there and is left unset.
+	base := out.ChannelManifest.Spec.GitHub
+	cfg.AppSlug = base.AppSlug
+	if cfg.Trigger == nil && cfg.SkipStacked == nil {
+		cfg.SkipStacked = base.SkipStacked
+	}
+	out.ChannelManifest.Spec.GitHub = cfg
 	out.Summary = githubSummary(resolved, externalBaseURL)
+	if cfg.Trigger != nil {
+		owner, err := workflowSessionOwner(in, answers)
+		if err != nil {
+			return channelkinds.WizardOutput{}, err
+		}
+		out.ChannelManifest.Spec.Owner = owner
+		selected, err := json.Marshal(cfg.Trigger.Workflows)
+		if err != nil {
+			return channelkinds.WizardOutput{}, fmt.Errorf("describe installed workflow selections: %w", err)
+		}
+		out.Summary = append(out.Summary, channelkinds.SummaryNote{Label: "Trigger", Value: "workflow_run.completed (all_completed)"}, channelkinds.SummaryNote{Label: "Required workflows", Value: string(selected)})
+	}
 	return out, nil
 }
 
@@ -630,7 +754,7 @@ func manifestParams(namespace string, answers map[string]string) (appprovision.P
 // permissions, the events — which nobody can guess, plus a copy on disk,
 // because this text is the whole product of that detour and the terminal it
 // is printed into scrolls away.
-func fallbackSteps(namespace, workingDir string, answers map[string]string) (string, error) {
+func fallbackSteps(namespace, workingDir string, answers map[string]string, workflowMode ...bool) (string, error) {
 	if appCredsAnswered(answers) {
 		return installationSteps(installURLFor(answers[keySlug])), nil
 	}
@@ -647,6 +771,9 @@ func fallbackSteps(namespace, workingDir string, answers map[string]string) (str
 	params, err := manifestParams(namespace, answers)
 	if err != nil {
 		return "", err
+	}
+	if len(workflowMode) > 0 {
+		params.WorkflowRun = workflowMode[0]
 	}
 	manifestJSON, err := appprovision.BuildManifest(params)
 	if err != nil {

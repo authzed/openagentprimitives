@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
 
@@ -149,6 +151,17 @@ func (s TriggerProviderState) Merge(other TriggerProviderState) TriggerProviderS
 // call somewhere else, nothing below this line is testable against anything
 // but the real provider.
 type TriggerStatusOptions struct {
+	// Reader, when set, lets a surface re-read live cluster state at the
+	// moment it writes — a kind whose trigger can be superseded (a newer
+	// configuration, a newer target generation) checks that before it
+	// publishes a verdict. Optional: a surface built without one skips that
+	// check and is otherwise unchanged. TriggerSurface itself still performs
+	// no I/O with it; only the returned surface's own calls do.
+	//
+	// Declared as the interface and left nil when there is nothing to read
+	// with. Never assign a typed-nil pointer here.
+	Reader client.Reader
+
 	// ProviderAPIBaseURL overrides the provider's API host (a test's
 	// stand-in server, or a self-hosted instance). Empty means the
 	// implementation's real default. Production leaves it empty.
@@ -329,6 +342,12 @@ type TriggerConclusion struct {
 	// app, to readers who did not choose to trust the agent.
 	DetailsURL string
 
+	// DetailsURLOptional says DetailsURL was filled in by the framework (the
+	// last result the session delivered), not named by whoever concluded. An
+	// implementation that would refuse a conclusion only because it carries a
+	// link may drop an optional one instead. A link the caller named is never
+	// optional: dropping it would record a delivery that was not published.
+	DetailsURLOptional bool
 	// Target is a TriggerClaim.Target from this same surface: the answer is
 	// written for that claim's target. Optional — empty means "whatever the
 	// trigger points at now", which is what a caller that never claimed (an

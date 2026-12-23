@@ -26,6 +26,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github/appprovision"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/wizardkeys"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/githubapp"
 )
 
 // The answer keys this wizard declares or derives. Stable strings: a caller
@@ -130,7 +131,11 @@ type converter interface {
 // on a value no Inputs call ever touched, so per-run state on the receiver is
 // exactly what channelkinds.Wizard.Result rules out.
 type wizard struct {
-	convert converter
+	convert         converter
+	workflowCatalog workflowCatalog
+	workflowMinter  githubapp.Minter
+	workflowEvents  installationEvents
+	appConfig       appConfigReader
 }
 
 // requiredGithubAnswers reads and validates the ten answers Result needs,
@@ -553,6 +558,10 @@ func existingAppSteps(settingsURL, webhookURL, manifestJSON string, saved savedM
 	b.WriteString("register is yours, so if its webhook URL does not match\n")
 	b.WriteString("the one below, this Channel reports the drift and leaves\n")
 	b.WriteString("the App alone rather than repointing it.\n\n")
+	b.WriteString("ONE APP SERVES ONE CHANNEL: GitHub sends an App's events\n")
+	b.WriteString("to a single webhook URL, which names a single Channel. An\n")
+	b.WriteString("App whose webhook already names another Channel is refused\n")
+	b.WriteString("here; register a separate App for this one.\n\n")
 	b.WriteString("Read its details off its settings page:\n\n")
 	b.WriteString("  1. " + settingsURL + "\n")
 	b.WriteString("  2. Open the App. Its ID and slug are the two values\n")

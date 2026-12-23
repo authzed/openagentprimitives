@@ -2,13 +2,18 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
@@ -59,7 +64,46 @@ func (Kind) TriggerSurface(
 	if err != nil {
 		return nil, fmt.Errorf("github: Channel %s/%s: %w", ch.Namespace, ch.Name, err)
 	}
-	return newCheckRunSurface(ch, checkruns.Repo{Owner: owner, Name: repo}, number, secrets, opts.ProviderAPIBaseURL)
+	surface, err := newCheckRunSurface(ch, checkruns.Repo{Owner: owner, Name: repo}, number, secrets, opts.ProviderAPIBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := surface.bindCohort(ch, b, opts); err != nil {
+		return nil, err
+	}
+	return surface, nil
+}
+
+// bindCohort pins the surface to the workflow cohort a binding names, when it
+// names one. A session started by a set of completed workflow runs answers for
+// the exact revision those runs tested, on a check run of its own, rather than
+// for whatever the pull request's head is by the time it concludes.
+//
+// The cohort is stated twice on such a binding — in its key and in its
+// external facts — and both were written by this kind's own admission. They
+// are required to agree, and a binding that carries only part of the set is
+// refused rather than read as an ordinary pull-request binding: falling back
+// would address the head commit's run, which is another session's.
+func (s *checkRunSurface) bindCohort(ch *spiceboxv1alpha1.Channel, b *spiceboxv1alpha1.ChannelBinding, opts channelkinds.TriggerStatusOptions) error {
+	revision, cohort := b.External["trigger_revision"], b.External["trigger_cohort"]
+	_, keyCohort, hasCohort := strings.Cut(b.Key, "@")
+	if !hasCohort && revision == "" && cohort == "" {
+		return nil
+	}
+	if !hasCohort || !checkCohortPattern.MatchString(cohort) || cohort != keyCohort || !checkRevisionPattern.MatchString(revision) {
+		return fmt.Errorf("github: CI-cohort binding needs matching cohort key and immutable revision")
+	}
+	s.revision, s.cohort = revision, cohort
+	if opts.Reader == nil {
+		return nil
+	}
+	reader, channel, binding, apiBaseURL := opts.Reader, client.ObjectKeyFromObject(ch), *b, minterBaseURL(opts.ProviderAPIBaseURL)
+	s.revalidate = func(ctx context.Context, token string) error {
+		return revalidateWorkflowCohort(ctx, reader, channel, &binding, &httpWorkflowProvider{
+			token: token, baseURL: apiBaseURL, client: &http.Client{Timeout: 30 * time.Second},
+		})
+	}
+	return nil
 }
 
 // newCheckRunSurface builds the surface for one pull request's check run.
@@ -130,6 +174,17 @@ type checkRunSurface struct {
 	number int
 	name   string
 
+	// revision and cohort are set together by bindCohort, for a session a
+	// workflow cohort started: the commit its runs tested, and the identity of
+	// that set of runs, which is the check run's external id. Both empty for a
+	// pull-request binding, which answers on the head commit's run.
+	revision string
+	cohort   string
+	// revalidate reports whether the cohort is still the current one for its
+	// pull request. Nil when the binding names no cohort, or the caller gave
+	// no reader to check it with.
+	revalidate func(ctx context.Context, token string) error
+
 	appID          string
 	privateKey     []byte
 	installationID string
@@ -147,8 +202,8 @@ func (s *checkRunSurface) Surface() string {
 	return fmt.Sprintf("the GitHub check run on %s#%d", s.repo, s.number)
 }
 
-// Claim opens the check run for this pull request's current head, or reports
-// the answer already on it.
+// Claim opens the check run for the immutable cohort revision when configured,
+// or the current PR head for a legacy binding, and reuses only that identity.
 //
 // The ordering matters and is not cosmetic. It reads first: a completed run for
 // this commit means the pull request was already reviewed at this SHA and the
@@ -194,6 +249,10 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 		HeadSHA:   sha,
 		Status:    "in_progress",
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
+		// Set at creation for a cohort binding, and only then: it is what
+		// marks the run as a workflow cohort's from its first moment, so a
+		// pull-request session sharing this App never mistakes it for its own.
+		ExternalID: s.claimExternalID(),
 	})
 	if err != nil {
 		return channelkinds.TriggerClaim{}, fmt.Errorf("github: open check run on %s#%d: %w", s.repo, s.number, err)
@@ -271,6 +330,39 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 	if err != nil {
 		return err
 	}
+	if s.revalidate != nil {
+		if err := s.revalidate(ctx, token); err != nil {
+			// Only an established supersession is reported as one. A provider
+			// or API server failure says nothing about currency: nothing is
+			// written, and the caller is told to retry.
+			if !errors.Is(err, errCohortSuperseded) {
+				return fmt.Errorf("github: could not verify the cohort is still current; nothing was written, retry: %w", err)
+			}
+			// Superseded by a configuration edit alone: the same CI evidence
+			// would be admitted again, so the check run says so and what
+			// brings the review back, instead of being left as it was. The
+			// verdict itself is still not published under the old one.
+			if errors.Is(err, errCohortConfigChanged) {
+				log.FromContext(ctx).Info("github: closing a workflow cohort's check run superseded by a configuration change; asks for a CI rerun",
+					"repository", s.repo.String(), "pullRequest", s.number, "cohort", s.cohort, "outcome", string(c.Outcome), "err", err.Error())
+				return s.closeConfigChanged(ctx, token, sha, existing, c.Outcome, err)
+			}
+			// A verdict is published only for a cohort that is still current.
+			// A superseded claim may still be closed, as could_not_finish and
+			// without a link, so it does not show "in progress" for ever. A
+			// link the framework filled in on its own is dropped for that
+			// closure; one the caller named is refused, so no delivery is
+			// recorded for a link that was never published.
+			if c.Outcome == channelkinds.TriggerOutcomeCouldNotFinish && c.DetailsURLOptional {
+				c.DetailsURL = ""
+			}
+			if c.Outcome != channelkinds.TriggerOutcomeCouldNotFinish || c.DetailsURL != "" {
+				return fmt.Errorf("github: cohort no longer current: %w", err)
+			}
+			log.FromContext(ctx).Info("github: closing a superseded workflow cohort's check run as could_not_finish, without a report",
+				"repository", s.repo.String(), "pullRequest", s.number, "cohort", s.cohort, "err", err.Error())
+		}
+	}
 	if c.Outcome == channelkinds.TriggerOutcomeCouldNotFinish && existing != nil && existing.Completed() &&
 		blocksRequiredCheck(existing.Conclusion) {
 		kept := &channelkinds.TriggerAnswerKeptError{Kept: outcomeFromConclusion(existing.Conclusion)}
@@ -289,7 +381,7 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 		// The commit this answer is about, recorded by the kind. A later round
 		// reads it back to diff against what was already reviewed — a fact the
 		// agent used to have to carry and restate.
-		ExternalID: sha,
+		ExternalID: s.externalID(sha),
 		Output: &checkruns.Output{
 			Title:   titleFor(c.Outcome),
 			Summary: boundSummary(c.Summary),
@@ -309,12 +401,59 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 	return nil
 }
 
-// locate mints a token, resolves the pull request's current head, and finds
-// this kind's own check run on it. Shared by Claim, Defer and an untargeted
-// Conclude so all three address a commit by the same route. Resolving the head
-// twice is not enough to make Claim and Conclude agree, though — the head moves
-// whenever someone pushes — which is why Claim reports the commit it found and
-// a targeted Conclude goes back to exactly that one (locateAt).
+// configChangedTitle and configChangedSummary are what a cohort's check run
+// says when an edit to its input Channel or AgentClass superseded it.
+const (
+	configChangedTitle   = "Configuration changed: rerun CI to review"
+	configChangedSummary = "The review of this commit was started under an input Channel or AgentClass configuration that has since changed, " +
+		"so its result was not published. Re-run the workflows (or push a new commit) to start a review under the current configuration."
+)
+
+// closeConfigChanged closes a cohort's check run superseded by a
+// configuration edit as action_required, so a required check stays blocked
+// until a review under the current configuration runs. A completed result
+// that already blocks (findings from this cohort) is kept rather than
+// replaced. It answers nil only when the caller was closing the run anyway
+// (could_not_finish); a verdict it did not publish is reported as an error.
+func (s *checkRunSurface) closeConfigChanged(ctx context.Context, token, sha string, existing *checkruns.Run, outcome channelkinds.TriggerOutcome, cause error) error {
+	if existing != nil && existing.Completed() && blocksRequiredCheck(existing.Conclusion) {
+		// The same answer the ordinary path gives, so a caller closing the
+		// run out (the operator) reads it as answered and stops retrying.
+		kept := &channelkinds.TriggerAnswerKeptError{Kept: outcomeFromConclusion(existing.Conclusion)}
+		if kept.Kept != channelkinds.TriggerOutcomeProblemsFound {
+			kept.Detail = fmt.Sprintf("a blocking `%s` conclusion", existing.Conclusion)
+		}
+		return fmt.Errorf("github: check run on %s#%d not changed after a configuration change: %w", s.repo, s.number, kept)
+	}
+	write := checkruns.Write{
+		Status:      "completed",
+		Conclusion:  "action_required",
+		CompletedAt: time.Now().UTC().Format(time.RFC3339),
+		ExternalID:  s.externalID(sha),
+		Output:      &checkruns.Output{Title: configChangedTitle, Summary: configChangedSummary},
+	}
+	var err error
+	if existing != nil {
+		err = s.api.Update(ctx, token, s.repo, existing.ID, write)
+	} else {
+		write.Name, write.HeadSHA = s.name, sha
+		_, err = s.api.Create(ctx, token, s.repo, write)
+	}
+	if err != nil {
+		return fmt.Errorf("github: close check run on %s#%d after a configuration change: %w", s.repo, s.number, err)
+	}
+	if outcome == channelkinds.TriggerOutcomeCouldNotFinish {
+		return nil
+	}
+	return fmt.Errorf("github: cohort no longer current, so the %s result was not published; the check run on %s#%d now asks for a CI rerun: %w", outcome, s.repo, s.number, cause)
+}
+
+// locate mints a token and resolves this binding's check-run identity, for
+// Claim, Defer and an untargeted Conclude. Cohort bindings always use their
+// authenticated revision and cohort, even after a new push or rerun. Pull
+// request bindings resolve the current head, and since the head moves whenever
+// someone pushes, Claim reports the commit it found and a targeted Conclude
+// goes back to exactly that one (locateAt).
 func (s *checkRunSurface) locate(ctx context.Context) (token, sha string, existing *checkruns.Run, err error) {
 	return s.locateAt(ctx, "")
 }
@@ -342,14 +481,22 @@ func (s *checkRunSurface) locateAt(ctx context.Context, target string) (token, s
 	// redacts, and unwrapping it early would give that up for the whole surface.
 	token = string(minted.AccessToken.UnderlyingValue())
 
-	sha = target
-	if sha == "" {
-		sha, err = s.api.PullRequestHeadSHA(ctx, token, s.repo, s.number)
-		if err != nil {
-			return "", "", nil, fmt.Errorf("github: read head commit of %s#%d: %w", s.repo, s.number, err)
+	switch {
+	case s.cohort != "":
+		// A cohort's commit is fixed by its binding, so it is already the
+		// commit any Claim on this surface reported; a Target adds nothing.
+		sha = s.revision
+		existing, err = s.api.FindByIdentity(ctx, token, s.repo, sha, s.name, cohortExternalID(s.cohort))
+	default:
+		sha = target
+		if sha == "" {
+			sha, err = s.api.PullRequestHeadSHA(ctx, token, s.repo, s.number)
+			if err != nil {
+				return "", "", nil, fmt.Errorf("github: read head commit of %s#%d: %w", s.repo, s.number, err)
+			}
 		}
+		existing, err = s.api.FindByName(ctx, token, s.repo, sha, s.name, isCohortExternalID)
 	}
-	existing, err = s.api.FindByName(ctx, token, s.repo, sha, s.name)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("github: read check runs on %s#%d: %w", s.repo, s.number, err)
 	}
@@ -543,4 +690,46 @@ func boundSummary(s string) string {
 		return s
 	}
 	return string([]rune(s)[:maxSummaryRunes]) + fmt.Sprintf(summaryTruncationMarker, maxSummaryRunes, n)
+}
+
+// cohortExternalIDPrefix marks a check run as belonging to a workflow cohort.
+//
+// Two Channels may share one GitHub App — one reviewing pull requests, one
+// started by finished workflows — and the App's slug names both their check
+// runs, so on one commit the name alone cannot say whose a run is. The
+// external id can. A pull-request run's is empty until it concludes and the
+// commit it answers for afterwards; a cohort run's carries this prefix from
+// the moment it is created. A bare digest would not do: a cohort is 64 hex
+// characters, and so is a commit in a SHA-256 repository.
+const cohortExternalIDPrefix = "workflow-cohort:"
+
+// cohortExternalID is the external id a cohort's check run carries.
+func cohortExternalID(cohort string) string { return cohortExternalIDPrefix + cohort }
+
+// isCohortExternalID reports whether a check run's external id marks it as
+// some workflow cohort's. It is what the pull-request path hands the lookup as
+// "not mine"; the cohort path needs no such test, because it finds its run by
+// the exact id and so can only ever reach its own.
+func isCohortExternalID(externalID string) bool {
+	return strings.HasPrefix(externalID, cohortExternalIDPrefix)
+}
+
+// claimExternalID is the external id a newly claimed run is created with:
+// the cohort marker for a cohort binding, nothing for a pull request's, which
+// records its commit only when it concludes.
+func (s *checkRunSurface) claimExternalID() string {
+	if s.cohort == "" {
+		return ""
+	}
+	return cohortExternalID(s.cohort)
+}
+
+// externalID is what a concluded run records as its external id: the cohort
+// marker for a cohort binding, so its own lookup finds this run again, and
+// otherwise the commit the answer is about.
+func (s *checkRunSurface) externalID(sha string) string {
+	if s.cohort != "" {
+		return cohortExternalID(s.cohort)
+	}
+	return sha
 }
