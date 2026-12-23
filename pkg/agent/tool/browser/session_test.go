@@ -112,6 +112,22 @@ func TestPageLostRefusesPageOperationsUntilNavigate(t *testing.T) {
 	assert.True(t, ran)
 }
 
+// TestCaptureRedactedRefusedWhenPageLost pins that an approval screenshot taken
+// after the browser connection was reset fails, so the request says the page
+// could not be captured instead of linking a picture of the fresh blank tab.
+func TestCaptureRedactedRefusedWhenPageLost(t *testing.T) {
+	s := newSession("http://127.0.0.1:1", "tok")
+	live, liveCancel := context.WithCancel(context.Background())
+	t.Cleanup(liveCancel)
+	s.browseCtx = live
+	s.connected = true
+	s.pageLost = true
+
+	shot, err := s.CaptureRedacted(context.Background())
+	require.ErrorIs(t, err, errPageLost)
+	assert.Nil(t, shot, "a refused capture must return no bytes")
+}
+
 // TestPageLostRefusesActingOperationsUntilNavigate pins the same refusal for
 // the operations that act on the open page. A ref-taking action must say the
 // page was lost rather than that its ref is stale, and press, which takes no

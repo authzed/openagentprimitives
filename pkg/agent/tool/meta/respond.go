@@ -611,6 +611,12 @@ func (t *respondTool) resolveAttachments(ctx context.Context, sess *tool.Session
 			// exactly what the ownership check exists to keep off a channel.
 			return nil, fmt.Errorf("respond_to_user: attached handle %q names a render that %s does not own — ask that agent for the handle again with reply_to_subagent", h, ownerName)
 		}
+		// Checked after ownership, for own and delegated handles alike: an
+		// approval screenshot shows the signed-in page and is meant only for
+		// the people who can decide its request, never the whole conversation.
+		if artifacts.IsInteractionScreenshot(&cr) {
+			return nil, fmt.Errorf("respond_to_user: attached handle %q is a page screenshot taken for an approval request; it is private to that request's approvers and cannot be attached — drop it", h)
+		}
 		if cr.Status.Phase != spiceboxv1alpha1.ArtifactRenderPhaseReady {
 			return nil, fmt.Errorf("respond_to_user: attached handle %q is not ready (phase=%q) — call artifact_await until status=ready, or drop it", h, cr.Status.Phase)
 		}

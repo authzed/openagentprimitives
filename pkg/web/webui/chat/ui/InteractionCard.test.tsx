@@ -1,7 +1,7 @@
 import * as React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent, within } from "@testing-library/react";
-import { InteractionCard } from "./InteractionCard";
+import { InteractionCard, screenshotLink } from "./InteractionCard";
 import type { InteractionAppliedInner, InteractionRequestInner } from "./types";
 
 afterEach(cleanup);
@@ -641,5 +641,47 @@ describe("InteractionCard resolved-state collapsing", () => {
     );
     expect(container.querySelector("details")).toBeNull();
     expect(screen.getByText("Phase 1")).toBeTruthy();
+  });
+});
+
+describe("screenshotLink", () => {
+  // The chat is served by webd itself, so a screenshot link is good only on
+  // the page's own origin.
+  const here = window.location.origin;
+  it.each([
+    [`${here}/interaction-screenshot?request=r1&session=ns%2Fs`, true],
+    ["https://evil.example/interaction-screenshot?request=r1&session=ns%2Fs", false],
+    ["http://webd.example:8080/interaction-screenshot?request=r1&session=ns%2Fs", false],
+    ["javascript:alert(1)//interaction-screenshot", false],
+    ["https://evil.example/elsewhere?request=r1", false],
+    ["/interaction-screenshot?request=r1", false],
+    ["", false],
+    [undefined, false],
+  ])("%s -> rendered=%s", (raw, rendered) => {
+    expect(screenshotLink(raw as string | undefined) !== "").toBe(rendered);
+  });
+});
+
+describe("InteractionCard screenshot link", () => {
+  const url = `${window.location.origin}/interaction-screenshot?request=req-1&session=default%2Fsess-1`;
+
+  it("renders the screenshot as a link that sends no referrer, never as an image", () => {
+    const { container } = render(
+      <InteractionCard request={{ ...baseRequest, category: "plan_phase", screenshotUrl: url }} onDecision={vi.fn()} />,
+    );
+    const link = screen.getByText("View the page screenshot").closest("a")!;
+    expect(link.getAttribute("href")).toBe(url);
+    expect(link.getAttribute("rel")).toContain("noreferrer");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("renders nothing for a URL that is not the screenshot route", () => {
+    render(
+      <InteractionCard
+        request={{ ...baseRequest, category: "plan_phase", screenshotUrl: "https://evil.example/x" }}
+        onDecision={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("View the page screenshot")).toBeNull();
   });
 });

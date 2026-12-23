@@ -104,6 +104,15 @@ func (t *artifactAwaitTool) Execute(ctx context.Context, raw json.RawMessage, se
 				IsError: true, Trusted: true,
 			}, nil
 		}
+		// An approval screenshot is owned by the session but is not one of its
+		// artifacts: recording it would let artifact_offer_view hand the
+		// approver-only image to the conversation.
+		if artifacts.IsInteractionScreenshot(&fresh) {
+			return tool.Result{
+				Content: fmt.Sprintf("artifact_await: handle %q is a page screenshot taken for an approval request; it is private to that request's approvers and is not a session artifact", args.Handle),
+				IsError: true, Trusted: true,
+			}, nil
+		}
 		switch fresh.Status.Phase {
 		case spiceboxv1alpha1.ArtifactRenderPhaseReady:
 			rev, err := t.cfg.Artifacts.FinalizeRevision(ctx, memory.Scope{Kind: "session", ID: sess.Namespace + "/" + sess.Name}, &fresh)

@@ -130,3 +130,45 @@ func TestArtifactAwait_RefusesAnotherSessionsRender(t *testing.T) {
 	assert.True(t, terr != nil || len(tree) == 0,
 		"a refused await must not write a revision into the caller's scope (tree=%v err=%v)", tree, terr)
 }
+
+// An approval screenshot is owned by the session but is private to the
+// request's approvers. artifact_await must refuse it rather than record it as
+// a session artifact, which artifact_offer_view could then show to the
+// conversation.
+func TestArtifactAwait_RejectsInteractionScreenshot(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme), "AddToScheme")
+	svc := newAwaitSvc()
+	headID := svc.NewArtifactID()
+
+	shot := &spiceboxv1alpha1.ArtifactRender{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ar-sess1-shot-abc", Namespace: "default", UID: types.UID("cr-uid-shot"),
+			Labels: map[string]string{artifacts.LabelArtifactID: headID},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "AgentSession", Name: "sess1", UID: types.UID("sess-uid-1"),
+			}},
+		},
+		Spec: spiceboxv1alpha1.ArtifactRenderSpec{Kind: artifacts.InteractionScreenshotRendererKind},
+		Status: spiceboxv1alpha1.ArtifactRenderStatus{
+			Phase: spiceboxv1alpha1.ArtifactRenderPhaseReady, OutputMIME: "image/png",
+			OutputSize: 1234, OutputFilename: artifacts.InteractionScreenshotFilename,
+		},
+	}
+	artifacts.MarkInteractionScreenshot(shot, "req-1")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(shot).WithStatusSubresource(shot).Build()
+	tl := meta.NewArtifactAwait(meta.ArtifactAwaitConfig{Client: c, Artifacts: svc, PollInterval: 5 * time.Millisecond})
+
+	args, err := json.Marshal(map[string]any{"handle": "ar-sess1-shot-abc"})
+	require.NoError(t, err)
+	res, _ := tl.Execute(memory.WithSystemApproval(context.Background(), "test"), args,
+		&tool.SessionContext{Namespace: "default", Name: "sess1", AgentSessionUID: types.UID("sess-uid-1")})
+
+	require.True(t, res.IsError, "awaiting an approval screenshot must be refused: %s", res.Content)
+	assert.Contains(t, res.Content, "private to that request's approvers")
+	tree, terr := svc.RevisionTree(memory.WithSystemApproval(context.Background(), "test"),
+		memory.Scope{Kind: "session", ID: "default/sess1"}, headID)
+	assert.True(t, terr != nil || len(tree) == 0,
+		"a refused await must not record the screenshot as a session artifact (tree=%v err=%v)", tree, terr)
+}
