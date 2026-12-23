@@ -1270,8 +1270,27 @@ func (l *Loop) infoLeakReadDeps() hooks.InfoLeakReadDeps {
 		Check:           l.SpiceDBCheck,
 		AppendTaint:     l.TaintMemoryAppend,
 		MintPtTag:       l.PtTagMint,
-		UntrustedSource: l.LookupToolUntrustedSource,
+		UntrustedSource: l.toolUntrustedSource,
 	}
+}
+
+// toolUntrustedSource answers the integrity axis for a tool: may its result
+// carry content the agent must not treat as instructions?
+//
+// The tool itself is asked first (tool.UntrustedSourceTool). A browser tool
+// is untrusted by construction and has no CRD declaration to read it from —
+// it carries no SEP-1913 metadata and no toolResourceMap entry — so a lookup
+// keyed only on the MCPServer/SidecarToolbox declarations reported every
+// browsed page as clean. The declarations are the fallback, for the tools
+// whose trust is a property the upstream states rather than one the tool
+// kind fixes.
+func (l *Loop) toolUntrustedSource(toolName string) bool {
+	if t, ok := l.lookupTool(toolName); ok {
+		if u, ok := t.(tool.UntrustedSourceTool); ok && u.UntrustedSource() {
+			return true
+		}
+	}
+	return l.LookupToolUntrustedSource != nil && l.LookupToolUntrustedSource(toolName)
 }
 
 // infoLeakAudienceDeps constructs the InfoLeakAudienceDeps for the InfoLeakAudience hook.
