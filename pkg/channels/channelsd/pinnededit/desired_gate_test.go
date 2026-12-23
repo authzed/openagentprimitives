@@ -50,6 +50,13 @@ func TestDesired_IdleStatusGate(t *testing.T) {
 			triggeredSess("Idle", "fake", "", nil), v1alpha1.OpeningBadgeInProgress},
 		{"running triggered -> in_progress (gate fires only on Idle)",
 			triggeredSess("Running", "github", "", nil), v1alpha1.OpeningBadgeInProgress},
+		// The runner projects in_progress for every triggered session before it
+		// concludes, so this — not a nil projection — is what an Idle session
+		// that never answered its trigger actually carries.
+		{"idle triggered humanless with the runner's in_progress -> gate forces Done",
+			triggeredSess("Idle", "github", "", &v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeInProgress, Body: "Reviewing"}), v1alpha1.OpeningBadgeDone},
+		{"running triggered with the runner's in_progress -> in_progress",
+			triggeredSess("Running", "github", "", &v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeInProgress}), v1alpha1.OpeningBadgeInProgress},
 		{"idle triggered with a recorded outcome -> recorded outcome wins",
 			triggeredSess("Idle", "github", "", &v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeProblemsFound}), v1alpha1.OpeningBadgeProblemsFound},
 	}

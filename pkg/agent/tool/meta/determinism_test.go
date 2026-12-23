@@ -229,6 +229,8 @@ var determinismUncovered = map[string]string{
 	"derive_tag":                "result is a single string: the new tag id, its nonce, and wrap instructions; no collection",
 	"return_result":             "result is an ack with no collection. Its refusal is the gate agent_work_complete shares, and that unmet list is ordered by the class's own completionRequirements slice, never by a map",
 	"record_observation":        "result is an ack naming the stored entry's server-assigned id and its (already-proved) destination scope; no collection",
+	"write_document":            "result is an ack naming the resource, the document and the new revision number; its refusal is one sentence carrying one number; no collection",
+	"read_document":             "result is one revision's scalar fields (or an exists:false marker); no collection",
 	"get_preferences":           "the result's collections (Snapshot.Keys, each key's Enum) are exactly what PreferencesReader.Current (or ForRef, for a named user) returned already resolved and ordered — preferences.Resolve walks the class's own declared schema slice for Keys/Enum and explicitly sorts Violations; this tool ranges no map of its own before marshaling",
 	"set_preference":            "result is an ack naming one key's resolved value/source, or a not-saved/locked message; its one list-shaped error (unknown key) enumerates Snapshot.Keys in the same schema-declared order as get_preferences, never a map",
 
@@ -264,6 +266,10 @@ func determinismScenarios(t *testing.T) map[string]determinismScenario {
 		"query_memory": {
 			exec:       execQueryMemory,
 			nonVacuous: requireNamedArraysOfAtLeastTwo("entries"),
+		},
+		"list_documents": {
+			exec:       execListDocuments,
+			nonVacuous: requireNamedArraysOfAtLeastTwo("documents"),
 		},
 		"introspect_tool": {exec: execIntrospectUnknown, nonVacuous: requireListsAtLeastTwoNames},
 		"load_skill":      {exec: execLoadSkillUnknown, nonVacuous: requireListsAtLeastTwoNames},
@@ -461,6 +467,24 @@ func execSearchMemory(t *testing.T) tool.Result {
 	res, err := tl.Execute(determinismCtx(), json.RawMessage(`{"text":"anything"}`), sess)
 	require.NoError(t, err, "search_memory must not fail the call itself")
 	require.False(t, res.IsError, "search_memory fixture must succeed: %s", res.Content)
+	return res
+}
+
+// execListDocuments lists a pool whose backend answers in map order, so the
+// tool's own ordering is the only thing that can make two calls agree.
+func execListDocuments(t *testing.T) tool.Result {
+	t.Helper()
+	pool := newFakeDocumentPool()
+	pool.seed(t, "lore", "one")
+	pool.seed(t, "glossary", "one", "two")
+	pool.seed(t, "notes", "one")
+	pool.seed(t, "faq", "one")
+	sess := determinismSession(t)
+	sess.Mem = pool
+
+	res, err := meta.NewListDocuments().Execute(determinismCtx(), json.RawMessage(`{"resource":"dossier:d-1"}`), sess)
+	require.NoError(t, err)
+	require.False(t, res.IsError, "list_documents fixture must succeed: %s", res.Content)
 	return res
 }
 

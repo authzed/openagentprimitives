@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -389,6 +390,14 @@ func agentOutput(namespace, role string, a wizardAnswers) (channelkinds.WizardOu
 	}
 
 	checked := a.all(keyCapabilities)
+	// The attachments capability is one of two switches a file has to pass:
+	// the Channel's own spec.attachments.enabled is the other, and with it
+	// absent every file is refused however the AgentClass is set. Checking the
+	// box is the decision for both; unchecked, the field stays absent, which
+	// is the Channel's "disabled".
+	if slices.Contains(checked, attachmentsCapability) {
+		channel.Spec.Attachments = &spiceboxv1alpha1.ChannelAttachmentsSpec{Enabled: true}
+	}
 	return channelkinds.WizardOutput{
 		SecretManifest:  secret,
 		ChannelManifest: channel,

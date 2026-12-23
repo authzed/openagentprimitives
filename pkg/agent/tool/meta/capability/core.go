@@ -43,6 +43,9 @@ func (coreCapability) Offer(o OfferContext) ([]tool.Tool, *SkipReason) {
 	cfg := meta.CompletionConfig{
 		Requirements: o.Env.CompletionRequirements,
 		RecordBypass: o.Env.RecordCompletionBypass,
+		// The bypass reason can land on the pinned opening message, so it is
+		// screened by the same gate update_opening_summary's body is.
+		LeakageGate: o.Env.LeakageGate,
 	}
 
 	// Replaced, not supplemented, so there is exactly one way to finish and no

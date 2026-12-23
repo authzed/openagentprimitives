@@ -54,3 +54,53 @@ func TestOpeningUpdateRetainsInstructionButton(t *testing.T) {
 	require.True(t, hasActionBlockWithID(blocks.BlockSet, sessionInstructionsActionID))
 	require.Equal(t, "plain_text", blocks.BlockSet[0].(*slackapi.SectionBlock).Text.Type)
 }
+
+// The decline reason is the agent's own words and can echo a pull request's,
+// so nothing in it may take effect on the pinned message: no channel-wide ping,
+// no mention, no link span, no bare auto-link — in the section text or the
+// notification fallback. The words still read.
+func TestSlackSender_EditOpeningMessage_RendersTheDeclineReasonInert(t *testing.T) {
+	c := &fakeSlackClient{}
+	s := newSender(c)
+	reason := "Skipped <!channel> <@U123ADMIN> see <https://attacker.example/x|the fix> or https://attacker.example/y"
+
+	err := s.EditOpeningMessage(context.Background(),
+		channelkinds.SessionInfo{Namespace: "default", Name: "gh-sess"},
+		channelkinds.OpeningMessageContent{
+			Ref:         channelkinds.MessageRef{ChannelID: "C_OUT", TS: "111.222"},
+			OpeningText: "Picked up PR demo-org/demo-repo#4",
+			Badge:       spiceboxv1alpha1.OpeningBadgeCouldNotFinish,
+			Reason:      reason,
+		})
+	require.NoError(t, err)
+	require.Len(t, c.updateCalls, 1)
+
+	_, vals, err := slackapi.UnsafeApplyMsgOptions("t", "C_OUT", "http://x/", c.updateCalls[0].opts...)
+	require.NoError(t, err)
+	section := renderOpeningText(channelkinds.OpeningMessageContent{
+		OpeningText: "Picked up PR demo-org/demo-repo#4",
+		Badge:       spiceboxv1alpha1.OpeningBadgeCouldNotFinish,
+		Reason:      reason,
+	})
+	for name, got := range map[string]string{"fallback text": vals.Get("text"), "section": section} {
+		assert.Contains(t, got, "Couldn", name)
+		assert.Contains(t, got, "Skipped", name)
+		for _, live := range []string{"<!channel>", "<@U123ADMIN>", "<https://attacker.example/x|", " https://attacker.example/y"} {
+			assert.NotContains(t, got, live, "%s: %q must not render live", name, live)
+		}
+	}
+}
+
+// A long reason is capped so the section stays well inside Slack's limit.
+func TestRenderOpeningText_CapsTheDeclineReason(t *testing.T) {
+	long := make([]rune, 5000)
+	for i := range long {
+		long[i] = 'x'
+	}
+	got := renderOpeningText(channelkinds.OpeningMessageContent{
+		OpeningText: "Picked up PR",
+		Badge:       spiceboxv1alpha1.OpeningBadgeCouldNotFinish,
+		Reason:      string(long),
+	})
+	assert.Less(t, len([]rune(got)), openingReasonMaxRunes+100)
+}

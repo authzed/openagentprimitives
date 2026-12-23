@@ -207,6 +207,14 @@ func resolveSlotValueKeying(
 				fmt.Sprintf("authz.slots[%s]: %v", s.ResourceType, err)
 		}
 
+		// A write_document slot on a type with no view_document would write
+		// documents nobody may read. Same reason and message shape as the
+		// standing refusal above, for the same reader: the class author.
+		if err := checkDocumentAudience(s.ResourceType, s.EffectivePermissions(), mcpServers, toolkits, sidecarToolboxes); err != nil {
+			return nil, spiceboxv1alpha1.ReasonSlotDeclarationInvalid,
+				fmt.Sprintf("authz.slots[%s]: %v", s.ResourceType, err)
+		}
+
 		// A triggerInstance that fails to compile would otherwise surface only
 		// at delivery time — per webhook, fail-closed, and silent (see
 		// AuthzSlot.TriggerInstance's doc comment) — rather than once, here, at
