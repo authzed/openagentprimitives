@@ -242,9 +242,9 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 	// Reap the session's pods now that the hold is durably recorded:
 	// reapSessionPods deletes the bundle SpiceboxSessions, the runner pod, and
 	// any detector/cosidecar pods, while leaving the workspace PVC and the
-	// AgentSession itself in place (mirrors reconcileSleep's identical
-	// "park the session, drop its compute" call, sleep.go:79). Idempotent —
-	// a repeat pass over an already-reaped session is a clean no-op.
+	// AgentSession itself in place (mirrors the identical "park the session,
+	// drop its compute" call in reconcileSleep). Idempotent — a repeat pass
+	// over an already-reaped session is a clean no-op.
 	if _, err := r.reapSessionPods(ctx, sess); err != nil {
 		return ctrl.Result{}, false, err // already logged inside reapSessionPods; retry
 	}

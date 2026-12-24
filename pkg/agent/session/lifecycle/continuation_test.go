@@ -24,6 +24,7 @@ func TestContinuationDisposition(t *testing.T) {
 		{"awaiting-credentials resumes (append+reprompt)", State{Phase: PhaseAwaitingCredentials}, DispResume},
 		{"mid-decision queues, never drops", State{Phase: PhaseAwaitingDecision}, DispQueue},
 		{"awaiting-start-approval queues (parked pre-start; the pipeline's parked intercept answers)", State{Phase: PhaseAwaitingStartApproval}, DispQueue},
+		{"awaiting-budget-extension queues (only an owner's grant wakes it)", State{Phase: PhaseAwaitingBudgetExtension}, DispQueue},
 		{"zero-value normalizes to pending → resume", State{}, DispResume},
 
 		{"archived-succeeded resumes the same session", State{Phase: PhaseSucceeded, Archived: true}, DispResume},

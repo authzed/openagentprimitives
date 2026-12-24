@@ -13,7 +13,7 @@ raw transport facts and decides nothing.
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Core**                    | `pipeline.go` (`NewPipeline`, `Deliver`, `ResubmitAuthorized`)                                                                                                             |
 | **Session correlation**     | `backfill.go`, `thread_owner.go`, `resolved_cache.go`, `statusapply.go`, `startup_status.go`                                                                               |
-| **Interaction legs**        | `interaction_request.go` (`HandleInteractionRequest` / `HandleInteractionApplied`), `interaction_decision.go` (`HandleInteractionDecision`)                                |
+| **Interaction legs**        | `interaction_request.go` (`HandleInteractionRequest` / `HandleInteractionApplied`), `interaction_decision.go` (`HandleInteractionDecision`), `interaction_retire.go`       |
 | **Bound decision handlers** | `permission_interaction.go`, `tool_approval_interaction.go`, `provider_retry_interaction.go`, `queued_interrupt.go`, `approval_decision.go`, `identity_choice_decision.go` |
 | **Credentials**             | `credential_request.go`, `credential_linked.go`, `credential_update.go`, `identitylink.go`, `portal_access.go`                                                             |
 | **Resurface**               | `resurface.go`, `resurface_request.go`                                                                                                                                     |

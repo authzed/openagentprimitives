@@ -241,6 +241,60 @@ func userFacingStopReason(stopReason string) string {
 	}
 }
 
+// failBudget ends a run that tripped its budget. maxDuration parks the session
+// and asks its owners for more time when there is an offer to make and someone
+// to ask; every other cap, and any failure to ask, is terminal.
+func (l *Loop) failBudget(ctx context.Context, checkReason string) error {
+	if checkReason == BudgetReasonDuration && l.BudgetExtensionOffer > 0 && l.ChannelAttached && !l.Status.IsLocal() {
+		ask, err := l.askForBudgetExtension(ctx)
+		if err == nil {
+			return l.parkForBudgetExtension(ctx, ask)
+		}
+		slog.Default().Info("could not ask for a time budget extension; failing the session",
+			"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name, "err", err.Error())
+	}
+	return l.fail(ctx, budgetFailReason(checkReason), checkReason)
+}
+
+// askForBudgetExtension publishes the session's next extension request and
+// returns its number. The number is read once and handed on, so the published
+// ref, the lifecycle event and status.budgetExtensionAsks all name one ask.
+func (l *Loop) askForBudgetExtension(ctx context.Context) (int32, error) {
+	var sess spiceboxv1alpha1.AgentSession
+	if err := l.Status.Get(ctx, &sess); err != nil {
+		return 0, fmt.Errorf("read the session's extension request count: %w", err)
+	}
+	sess.Status.BudgetExtensionAsks++
+	host := newRunnerHost(l, hostSession{
+		Namespace: l.SessionKey.Namespace,
+		Name:      l.SessionKey.Name,
+		Class:     l.AgentName,
+	})
+	if err := host.publishBudgetExtensionRequest(ctx, spiceboxv1alpha1.BudgetExtensionRequestRef(&sess),
+		l.Budget.runClock.Elapsed(), l.Budget.MaxDuration(), l.BudgetExtensionOffer,
+		hostNow().Add(spiceboxv1alpha1.BudgetExtensionDeadline)); err != nil {
+		return 0, err
+	}
+	return sess.Status.BudgetExtensionAsks, nil
+}
+
+// parkForBudgetExtension records the published ask and parks the session. Like
+// failProviderError's park it fires no SessionEnd, because the session may
+// continue. It must emit no terminal or idle lifecycle event after the ask:
+// that would move the phase off AwaitingBudgetExtension.
+func (l *Loop) parkForBudgetExtension(ctx context.Context, ask int32) error {
+	slog.Default().Info("maxDuration reached; parked until an owner decides on more time",
+		"session", l.SessionKey.Namespace+"/"+l.SessionKey.Name,
+		"maxDuration", l.Budget.MaxDuration().String(), "offer", l.BudgetExtensionOffer.String(), "ask", ask)
+	l.emitLifecycleEvent(ctx, lifecyclecore.BudgetExtensionAsked{Ask: ask})
+	l.emitActivity(ctx, true, channelevents.PauseCauseBudget)
+	if err := l.Status.WriteAwaitingBudgetExtension(ctx, ask,
+		"used its time budget; waiting for an owner to extend it"); err != nil {
+		return fmt.Errorf("loop AwaitingBudgetExtension write (ask=%d): %w", ask, err)
+	}
+	return nil
+}
+
 // budgetFailReason maps a Budget.Check result to the AgentSession Failed
 // condition reason: expiration is its own reason; everything else is a generic
 // budget breach.

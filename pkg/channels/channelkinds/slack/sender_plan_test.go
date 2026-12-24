@@ -485,6 +485,7 @@ func TestPausedBannerText(t *testing.T) {
 		{channelevents.PauseCauseReply, "Waiting for your reply"},
 		{channelevents.PauseCauseRetry, "Retry"},
 		{channelevents.PauseCauseFailed, "Stopped"},
+		{channelevents.PauseCauseBudget, "waiting for a time budget extension"},
 		{"", "Paused"},
 		{"bogus_future_cause", "Paused"},
 	}

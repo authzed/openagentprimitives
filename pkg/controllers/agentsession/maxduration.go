@@ -20,9 +20,10 @@
 // live class and session budget every pass, so after a class's maxDuration is
 // lowered it no longer describes the cap the running runner holds, and
 // comparing against it would fail every healthy session already past the new
-// value. A session with no enforcedMaxDuration (no cap, or a runner from
-// before the field existed) is skipped rather than measured against the live
-// cap for the same reason.
+// value. A session with no enforcedMaxDuration (no cap, a runner from before the
+// field existed, or one just granted more time whose new runner has not
+// reported yet, see resumeWithGrant) is skipped rather than measured against
+// the live cap for the same reason.
 //
 // It runs early in Reconcile, ahead of the AgentClass and settings gates: its
 // inputs are all on the session's own status, and a wedged runner is exactly

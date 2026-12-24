@@ -116,6 +116,39 @@ type DecisionResolved struct {
 type ProviderError struct{ baseEvent }
 type RetryRequested struct{ baseEvent }
 type RetryTTLExpired struct{ baseEvent }
+
+// --- time-budget extension ---
+
+// Each of these four carries Ask, the 1-based number of the ask it belongs to
+// (status.budgetExtensionAsks). Within one turn the signed log orders every
+// runner ask ahead of every operator answer, so position alone cannot say which
+// ask an answer closes.
+
+// BudgetExtensionAsked parks a session that reached its budget.maxDuration and
+// is asking its owners for more. Emitted by the runner.
+type BudgetExtensionAsked struct {
+	baseEvent
+	Ask int32
+}
+
+// BudgetExtensionGranted, BudgetExtensionDeclined and BudgetExtensionTimedOut
+// are the three ways an ask ends, all emitted by the operator and accepted only
+// from PhaseAwaitingBudgetExtension for an Ask no older than the newest one. A
+// grant returns the session to Pending; a refusal or an unanswered ask fails it
+// BudgetExceeded.
+type BudgetExtensionGranted struct {
+	baseEvent
+	Ask int32
+}
+type BudgetExtensionDeclined struct {
+	baseEvent
+	Ask int32
+}
+type BudgetExtensionTimedOut struct {
+	baseEvent
+	Ask int32
+}
+
 type WakeRequested struct{ baseEvent }
 type ArchiveSweep struct{ baseEvent }
 
@@ -130,9 +163,10 @@ type Expired struct{ baseEvent }
 // (status.runDuration) has passed the maxDuration its runner reports enforcing
 // (status.enforcedMaxDuration) by more than the operator's grace. The runner
 // enforces maxDuration itself, at turn boundaries and by cancelling in-flight
-// LLM and tool calls when the cap is reached, so this fires only when the
-// runner has stopped doing so: wedged somewhere that cancellation cannot reach.
-// Emitted by the operator's run-duration backstop. Like Expired it is not
+// LLM and tool calls when the cap is reached, so the operator emits this only
+// for a runner that did not see its stop through: one wedged somewhere that
+// cancellation cannot reach (the run-duration backstop), or one that logged
+// BudgetExtensionAsked and died before it finished parking. Like Expired it is not
 // phase-guarded; the terminal-sticky guard protects finished sessions.
 type RunDurationExceeded struct{ baseEvent }
 
@@ -149,9 +183,10 @@ type GoalRunConcluded struct{ baseEvent }
 // anchored and its pods are reaped, and never woken into a new turn.
 type GoalRunFailed struct{ baseEvent }
 
-// Sleep scales an Idle channel session's compute to zero: the operator reaps all
-// its pods but keeps the AgentSession Idle and wakeable. Only Idle sleeps; the
-// fold is a no-op on any other phase (a stale sweep). Analogous to ArchiveSweep.
+// Sleep scales a parked session's compute to zero: the operator reaps all its
+// pods but keeps the AgentSession Idle and wakeable, or waiting on its
+// time-budget ask. The fold is a no-op on any other phase (a stale sweep).
+// Analogous to ArchiveSweep.
 type Sleep struct{ baseEvent }
 
 // AwaitYieldEntered / AwaitResumed are the within-Running await_user_message

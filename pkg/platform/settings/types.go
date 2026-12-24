@@ -60,7 +60,17 @@ type Inputs struct {
 	// root's budget, so the tree's total spend is not bounded by RootBudget
 	// alone. True pooled accounting (a shared, decrementing budget across the
 	// whole tree) is follow-on work. Nil for a root session.
+	//
+	// The root's maxDuration here already includes the run time the root was
+	// granted. A child gets no extension offer of its own, and its
+	// GrantedDuration is ignored.
 	RootBudget *v1.BudgetConfig
+
+	// GrantedDuration is the run time the session's owners have granted on top
+	// of budget.maxDuration (v1.GrantedBudgetExtension). It raises the resolved
+	// cap past the class and session budgets, but never past a namespace or
+	// cluster limit.
+	GrantedDuration time.Duration
 
 	// ForSession is true when resolving for an about-to-run AgentSession. It
 	// controls whether an unresolvable model is fatal (true) or a deferred,
@@ -120,6 +130,11 @@ type EffectiveSettings struct {
 	ModelRouting *v1.OpenRouterRouting
 	// Budget is the folded per-session cap; a zero dimension is unenforced.
 	Budget v1.BudgetConfig
+	// BudgetExtensionOffer is the further run time the owners may be asked to
+	// grant once Budget.MaxDuration is reached; zero means there is nothing to
+	// offer (no cap, or the cap is at a namespace or cluster limit). It is not
+	// part of the CRD snapshot, so ToStatus drops it.
+	BudgetExtensionOffer time.Duration
 	// Authz are the human-in-the-loop windows; always populated (built-in
 	// defaults apply when no tier sets one).
 	Authz EffectiveAuthz

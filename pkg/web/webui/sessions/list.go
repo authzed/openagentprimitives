@@ -52,8 +52,9 @@ type sessionRow struct {
 	// Phase is human copy, not status.phase. The raw phase is control-plane
 	// vocabulary and must not reach the browser.
 	Phase string `json:"phase"`
-	// AwaitingHuman is true for the four Awaiting* phases. It drives the row's
-	// marker AND the shell's cross-session approval notice.
+	// AwaitingHuman is true for the phases phaseLabel reports as parked on a
+	// person's answer. It drives the row's marker AND the shell's cross-session
+	// approval notice.
 	AwaitingHuman bool `json:"awaitingHuman"`
 	// Ended is true for Succeeded/Failed — this row reports PHASE only, never
 	// the wake ladder. agentui.ResolveSession applies the same phase test but
@@ -411,10 +412,11 @@ func shouldWriteClassTitle(alreadyCached string, ok bool, class string) bool {
 
 // phaseLabel maps status.phase to the row's user-facing copy — the raw phase
 // is control-plane vocabulary and must never reach the browser.
-// awaitingHuman is true for exactly the four Awaiting* phases; ended for
-// exactly Succeeded/Failed. Idle and WakeEligible are different facts: this
-// reports the phase only (Idle -> "Asleep"), while the selected session's own
-// origin disclosure reports the wake ladder's branch.
+// awaitingHuman is true for AwaitingApproval, AwaitingDecision,
+// AwaitingCredentials, AwaitingIdentityChoice and AwaitingBudgetExtension;
+// ended for exactly Succeeded/Failed. Idle and WakeEligible are different
+// facts: this reports the phase only (Idle -> "Asleep"), while the selected
+// session's own origin disclosure reports the wake ladder's branch.
 func phaseLabel(phase string) (label string, awaitingHuman, ended bool) {
 	switch phase {
 	case "", spiceboxv1alpha1.AgentSessionPhasePending, spiceboxv1alpha1.AgentSessionPhaseRunning:
@@ -426,6 +428,8 @@ func phaseLabel(phase string) (label string, awaitingHuman, ended bool) {
 		return "Waiting for you", true, false
 	case spiceboxv1alpha1.AgentSessionPhaseAwaitingRetry:
 		return "Retrying", false, false
+	case spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension:
+		return "Waiting for a time budget extension", true, false
 	case spiceboxv1alpha1.AgentSessionPhaseIdle:
 		return "Asleep", false, false
 	case spiceboxv1alpha1.AgentSessionPhaseSucceeded, spiceboxv1alpha1.AgentSessionPhaseFailed:

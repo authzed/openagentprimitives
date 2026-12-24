@@ -10,6 +10,7 @@ const kindMeta: Record<string, { label: string; cls: string }> = {
   tool_call: { label: "Tool call", cls: "border-warning/40 text-warning" },
   leakage: { label: "Leakage", cls: "border-state/40 text-state" },
   content_inspection: { label: "Content", cls: "border-warning/40 text-warning" },
+  budget_extension: { label: "Time budget", cls: "border-warning/40 text-warning" },
 };
 
 // fmtAge renders how long an approval has been waiting, from its RequestedAt

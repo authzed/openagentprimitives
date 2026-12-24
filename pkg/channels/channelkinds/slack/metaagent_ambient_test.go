@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 )
 
 // countingClient records how many List calls reach the API server.
@@ -126,4 +127,28 @@ func TestResolvedMetaagentTrigger_readsTheResolvedValue(t *testing.T) {
 	assert.Equal(t, spiceboxv1alpha1.MetaagentTriggerMention,
 		resolvedMetaagentTrigger(withTrigger("enabled")),
 		"an unrecognized value must NARROW to mention, never widen to inline")
+}
+
+// A session parked on its time budget is still the thread's session: an owner's
+// answer resumes it.
+func TestActiveSessionForThread_sessionParkedOnItsTimeBudgetIsActive(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, spiceboxv1alpha1.AddToScheme(scheme))
+	sess := &spiceboxv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: "s1", Namespace: "default", Labels: map[string]string{
+			spiceboxv1alpha1.LabelChannelName: "ch",
+			spiceboxv1alpha1.LabelChannelKey:  channelkey.LabelValue("thread:C1:1.0"),
+		}},
+		Status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension},
+	}
+
+	l := &slackListener{}
+	l.deps.K8sClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(sess).Build()
+	l.deps.Channel = &spiceboxv1alpha1.Channel{
+		ObjectMeta: metav1.ObjectMeta{Name: "ch", Namespace: "default"},
+	}
+
+	got := l.activeSessionForThread(context.Background(), "C1", "1.0")
+	require.NotNil(t, got)
+	assert.Equal(t, "s1", got.Name)
 }

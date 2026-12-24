@@ -16,6 +16,12 @@ const (
 	PhaseAwaitingRetry       Phase = "AwaitingRetry"
 	PhaseSucceeded           Phase = "Succeeded"
 	PhaseFailed              Phase = "Failed"
+	// PhaseAwaitingBudgetExtension parks a session that has used its
+	// budget.maxDuration while its owners are asked for more time. No inbound
+	// message wakes it: BudgetExtensionGranted is its way back to work. Its
+	// string value MUST stay byte-identical to
+	// v1alpha1.AgentSessionPhaseAwaitingBudgetExtension.
+	PhaseAwaitingBudgetExtension Phase = "AwaitingBudgetExtension"
 	// PhaseHeld is a forensic hold: the session is parked with its workspace
 	// preserved, pending a human decision to release it. Distinct from Failed
 	// (which is terminal and un-releasable) and from Idle (which any inbound
@@ -72,6 +78,9 @@ type State struct {
 	Archived bool
 	// RetryAttempts counts AwaitingRetry entries (capped; budget exhaustion transitions to Failed[RetryBudgetExhausted]).
 	RetryAttempts int
+	// BudgetExtensionAsk is the highest time-budget ask number folded so far; an
+	// answer to an older one does not move the session.
+	BudgetExtensionAsk int32
 	// Gated counts hook-denied tool calls surfaced to status (no-silent-errors).
 	Gated int
 	// ScopeReviewPending is true while a cold-start scope_review decision blocks turn-0.
@@ -80,9 +89,10 @@ type State struct {
 	// alive and phase stays Running (distinct from Idle, where the pod exits). Projects to
 	// the durable operator-classified-but-runner-written awaitingUserInputSince scalar.
 	AwaitingUserInput bool
-	// Slept marks an Idle session whose pods have been reaped (scaled to zero).
-	// Set by the Sleep event, cleared by WakeRequested. The session stays Idle
-	// and wakeable; the reconciler re-provisions pods lazily on wake.
+	// Slept marks a parked session, Idle or AwaitingBudgetExtension, whose pods
+	// have been reaped (scaled to zero). Set by the Sleep event, cleared by
+	// WakeRequested and BudgetExtensionGranted. The session stays parked; the
+	// reconciler re-provisions pods lazily when it resumes.
 	Slept bool
 	// EffectiveIdentityMode is set by IdentityChoiceResolved; empty until then.
 	EffectiveIdentityMode string
@@ -112,7 +122,7 @@ func (s State) OrDefault() State {
 // append-only by requestID).
 func (s State) Equal(o State) bool {
 	if s.Phase != o.Phase || s.Region != o.Region || s.FailureReason != o.FailureReason ||
-		s.RetryAttempts != o.RetryAttempts || s.Gated != o.Gated || s.ScopeReviewPending != o.ScopeReviewPending ||
+		s.RetryAttempts != o.RetryAttempts || s.BudgetExtensionAsk != o.BudgetExtensionAsk || s.Gated != o.Gated || s.ScopeReviewPending != o.ScopeReviewPending ||
 		s.AwaitingUserInput != o.AwaitingUserInput || s.Slept != o.Slept ||
 		s.EffectiveIdentityMode != o.EffectiveIdentityMode || s.Archived != o.Archived {
 		return false

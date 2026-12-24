@@ -735,6 +735,7 @@ const PAUSE_STATUS: Record<string, { text: string; error?: boolean }> = {
   awaiting_leakage_approval: { text: "Waiting for approval to share data" },
   awaiting_identity_choice: { text: "Waiting for a choice of identity" },
   awaiting_retry: { text: "Stopped by a provider error, waiting for a retry", error: true },
+  awaiting_budget_extension: { text: "Waiting for a time budget extension" },
   failed: { text: "The agent hit an error", error: true },
 };
 

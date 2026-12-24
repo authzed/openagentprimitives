@@ -548,6 +548,9 @@ func (r *Reconciler) reconcilePassthroughIdentity(
 		if err := r.applyEvent(ctx, sess, lifecyclecore.CredsLinked{}); err != nil {
 			return ctrl.Result{}, false, err
 		}
+		// Here rather than only before the runner starts, so the bundles below
+		// are not provisioned for a session that goes back to waiting.
+		resumeBudgetExtensionPark(sess)
 	}
 	// Detect a replaced/removed passthrough credential and invalidate the
 	// broker cache so a running session picks it up on its next tool call.

@@ -31,9 +31,10 @@ var (
 	// is alive (Running/AwaitingDecision-adjacent) or the operator respawns it
 	// from a parked phase (Idle/AwaitingRetry/AwaitingCredentials).
 	DispResume Disposition = dispResume
-	// DispQueue: a decision is mid-flight (AwaitingDecision). Append the
-	// inbound so it is not dropped; the runner consumes it once the decision
-	// resolves. Never route it into a tool or drop it silently.
+	// DispQueue: a decision is outstanding (AwaitingDecision, or a parked
+	// pre-start or time-budget ask). Append the inbound so it is not dropped;
+	// the runner consumes it once the decision resolves. Never route it into a
+	// tool or drop it silently.
 	DispQueue Disposition = dispQueue
 	// DispNewInheriting: the session is finished (Succeeded) or failed in a
 	// way a clean retry can recover from. The continuation belongs in a fresh
@@ -108,6 +109,10 @@ func ContinuationDisposition(s State) Disposition {
 	case PhaseAwaitingDecision:
 		// A human-in-the-loop decision is outstanding. Queue the message; the
 		// runner reads it after the decision resolves.
+		return DispQueue
+	case PhaseAwaitingBudgetExtension:
+		// Parked until an owner answers the time-budget ask. Queue the message
+		// for the runner that a grant brings back; it must not wake the session.
 		return DispQueue
 	case PhaseAwaitingStartApproval:
 		// Parked pre-start on an admin's start-approval decision. Queue-shaped

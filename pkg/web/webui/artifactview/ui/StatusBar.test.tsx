@@ -10,6 +10,7 @@ describe("stateText", () => {
     expect(stateText(false, "")).toBe("Working");
     expect(stateText(true, "awaiting_approval")).toBe("Awaiting approval");
     expect(stateText(true, "awaiting_reply")).toBe("Awaiting your reply");
+    expect(stateText(true, "awaiting_budget_extension")).toBe("Waiting for a time budget extension");
     expect(stateText(true, "failed")).toBe("Failed");
     expect(stateText(true, "complete")).toBe("Done");
     expect(stateText(true, "weird")).toBe("Paused");

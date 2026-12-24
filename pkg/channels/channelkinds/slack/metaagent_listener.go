@@ -85,7 +85,8 @@ func (l *slackListener) handleMetaagentMention(ctx context.Context, ev *slackeve
 			spiceboxv1alpha1.AgentSessionPhaseRunning,
 			spiceboxv1alpha1.AgentSessionPhaseIdle,
 			spiceboxv1alpha1.AgentSessionPhaseAwaitingApproval,
-			spiceboxv1alpha1.AgentSessionPhaseAwaitingDecision:
+			spiceboxv1alpha1.AgentSessionPhaseAwaitingDecision,
+			spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension:
 			if active == nil || s.CreationTimestamp.After(active.CreationTimestamp.Time) {
 				active = s
 			}

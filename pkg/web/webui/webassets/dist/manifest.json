@@ -1,7 +1,7 @@
 {
   "admin": {
     "scripts": [
-      "/assets/admin.VEWryj-b.js"
+      "/assets/admin.1dbb-nFO.js"
     ],
     "css": [
       "/assets/mount.B-VEejt3.css"
@@ -15,7 +15,7 @@
   },
   "artifact-view": {
     "scripts": [
-      "/assets/artifact-view.Cr6_KIMJ.js"
+      "/assets/artifact-view.uImBhjFG.js"
     ],
     "css": [
       "/assets/mount.B-VEejt3.css"
@@ -77,7 +77,7 @@
   },
   "session-view": {
     "scripts": [
-      "/assets/session-view.wpI3ssa5.js"
+      "/assets/session-view.DI0LYAt8.js"
     ],
     "css": [
       "/assets/mount.B-VEejt3.css"

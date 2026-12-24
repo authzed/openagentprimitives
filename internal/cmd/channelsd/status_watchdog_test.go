@@ -110,6 +110,7 @@ func TestWaitFromStatus(t *testing.T) {
 		{"idle phase → visible (the agent posted a reply)", sessWithPhase(spiceboxv1alpha1.AgentSessionPhaseIdle), watchdog.WaitVisible},
 		{"awaiting-retry → visible (retry button shown)", sessWithPhase(spiceboxv1alpha1.AgentSessionPhaseAwaitingRetry), watchdog.WaitVisible},
 		{"awaiting-credentials → visible (link flow shown)", sessWithPhase(spiceboxv1alpha1.AgentSessionPhaseAwaitingCredentials), watchdog.WaitVisible},
+		{"awaiting-budget-extension → visible (prompt and paused note shown)", sessWithPhase(spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension), watchdog.WaitVisible},
 		{"succeeded → visible (terminal)", sessWithPhase(spiceboxv1alpha1.AgentSessionPhaseSucceeded), watchdog.WaitVisible},
 		{
 			"runner-ready=false/awaiting-detector → visible (startup wait; suppress 'taking longer')",

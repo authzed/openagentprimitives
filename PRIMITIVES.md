@@ -31,6 +31,14 @@ An agent is a reviewable template (**AgentClass**) and a running instance
   interface + `registry`, with `apnative/` and `fake/`), `tool/` (`sandbox/`,
   `mcp/`, `sidecartoolbox/`, `synthesize/`, `operations/`, `meta/`,
   `authfail/`), `modality/`, `preview/`, `secretout/`
+- **Time budget extensions:** a channel session that reaches
+  `budget.maxDuration` parks in `AwaitingBudgetExtension` and asks its approvers
+  to extend or stop it; a grant raises the cap and respawns the runner, while
+  `Stop` or 24 hours without an answer fails the session. The `budget_extension`
+  category is in `pkg/channels/channelinteractions/categories/`, the decision
+  handler in `pkg/channels/channelsd/pipeline/`, and the park, resume and
+  timeout in `pkg/controllers/agentsession/`. See
+  `docs/operating/session-time-budget.md`.
 - **Skills (reusable capability bundles):** CRDs `skill_types.go`,
   `skillsource_types.go`, `clusterskill_types.go`,
   `clusterskillsource_types.go`; controllers
