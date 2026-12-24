@@ -933,6 +933,7 @@ func run(rootCtx context.Context, cfg *config) error {
 	// Channel/Secret fetch logic.
 	sw := newSessionWatcher(cli, sr, wd)
 	sw.recoverInteractions = pl.RecoverInteractionResolutions
+	sw.retireInteractions = pl.RetireUnansweredInteractions
 	sw.publish = func(subject string, data []byte) error { return nc.Publish(subject, data) }
 	go sw.Run(rootCtx)
 
@@ -1222,6 +1223,12 @@ func run(rootCtx context.Context, cfg *config) error {
 	// (annotateWake). Slice B migrated provider_error_retry off its bespoke
 	// KindProviderErrorRetryRequested listener path onto this generic path.
 	pipeline.BindProviderRetryHandler(pl)
+
+	// Bind the budget_extension decision handler: the interaction_decision pipe
+	// validates standing (DecideApprovers — the session approve-set) before
+	// invoking it; decideBudgetExtension records the answer on the session's
+	// status for the operator to act on.
+	pipeline.BindBudgetExtensionHandler(pl)
 
 	// Bind the queued_messages decision handler: the interaction_decision pipe
 	// already validates standing (DecideParticipant — any user with interact
