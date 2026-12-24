@@ -425,6 +425,11 @@ type Loop struct {
 	// positive. Tests only (see SetBudgetStatefulDrainForTest).
 	budgetStatefulDrain time.Duration
 
+	// BudgetExtensionOffer is the extra run-time to ask the owners for when the
+	// session reaches maxDuration (see failBudget). 0 ⇒ never ask: the session
+	// fails instead.
+	BudgetExtensionOffer time.Duration
+
 	// ChannelAttached, when true, makes the loop:
 	//   - refetch the memory tail before each LLM call
 	//   - treat IdleExit terminals as "phase=Idle" (call idleWithWakeRecheck)
