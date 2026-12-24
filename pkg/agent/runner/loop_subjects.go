@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"cmp"
 	"log/slog"
+	"slices"
 	"strings"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -30,7 +32,11 @@ import (
 // string, so readonly/readwrite/external tool calls deny at the dispatch site
 // (toolcheck refuses to build a check with no acting subject, in words). The
 // only sanctioned bypass is AgentClass.spec.authz.toolCalls.mode="disabled".
+//
+// It also records the session's run-as subject (runAsSubjectFor), which
+// attribution needs whether or not the authz layer is on.
 func (l *Loop) ResolveAuthSubjects(sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass) {
+	l.runAsSubject = runAsSubjectFor(sess, class, l.GroupGoalRun)
 	if l.AuthzCli == nil {
 		return
 	}
@@ -91,6 +97,28 @@ func (l *Loop) ResolveAuthSubjects(sess *spiceboxv1alpha1.AgentSession, class *s
 	if l.authSubject.IsZero() {
 		l.authSubject = serviceSubjectFor(sess, class)
 	}
+}
+
+// runAsSubjectFor returns the subject the session runs as when no person asked
+// for the turn at hand: a group goal run is itself; any other session is the
+// person who started it, else the non-human subject its input declared
+// (serviceSubjectFor). Empty when there is none.
+//
+// Unlike authSubject it never follows a turn's author, and it reads nothing a
+// later inbound rewrites: the current-requester annotation is restamped on
+// every inbound, so a runner respawned by a schedule tick would read the last
+// person who spoke there and name them for a turn they did not ask for.
+func runAsSubjectFor(sess *spiceboxv1alpha1.AgentSession, class *spiceboxv1alpha1.AgentClass, groupGoalRun bool) identity.CanonicalUserID {
+	if sess == nil {
+		return identity.CanonicalUserID{}
+	}
+	if groupGoalRun && sess.Spec.GoalExecution != nil {
+		return sessionSelfSubject(sess)
+	}
+	if starter := spiceboxv1alpha1.ResolveStartedByCanonical(sess); !starter.IsZero() {
+		return starter
+	}
+	return serviceSubjectFor(sess, class)
 }
 
 // groupGoalRunSubjectMode is the subject mode of a group goal run: the run
@@ -279,6 +307,36 @@ func (l *Loop) advanceRequester(author identity.Subject) {
 // to feed BindDefaults at session start.
 func (l *Loop) AuthSubject() string { return l.authSubject.String() }
 
+// ActingSubject returns the subject an action taken now is attributed to, as a
+// full subject reference ("user:…", "service:…", "agentsession:…"): the
+// requester of the current turn where there is one, otherwise the subject the
+// session runs as (runAsSubjectFor). Empty when neither is known. It feeds
+// tool.SessionContext.ActingSubject, the subject half of a document revision's
+// author.
+//
+// The turn's requester is turnOpener, the author of the inbound that opened
+// the turn (see turnref.go). A drain that opens a turn with no human in it — a
+// schedule tick, an operator notice — clears it, so a write on that turn names
+// the session's run-as subject rather than whoever spoke last. A mid-turn
+// drain (an await resume, an interrupt) never changes it, and an approval, a
+// tool result or a delegated child's answer resolves inside the tool call and
+// drains nothing, so a person's request stays theirs across all of those.
+//
+// Neither lastInboundAuthor ("who spoke last") nor authSubject (which follows
+// the requester only in some authorization modes and keeps the last one across
+// an authorless turn) answers "who asked for this turn".
+//
+// Concurrency: read with no lock, which is sound for the reason it is in
+// CurrentSpeakerCanInteract — both fields are written only by the Run
+// goroutine (runAsSubject before Run starts), and a meta tool's Execute runs
+// on a goroutine dispatchToolUses joins before Run continues.
+func (l *Loop) ActingSubject() string {
+	if !l.turnOpener.Empty() {
+		return l.turnOpener.String()
+	}
+	return l.runAsSubject.SubjectRef().String()
+}
+
 // authorForStarter returns the per-turn Author subject for the session's
 // initial-prompt (index-0) turn. StartedByCanonical is stored BARE (no "user:"
 // prefix — see internal/cmd/runner/main.go's startedByCanonical()), so this prepends the
@@ -350,4 +408,50 @@ func highestUserTurnIndex(prior []memory.Turn) int {
 		}
 	}
 	return idx
+}
+
+// lastInboundSpeaker reconstructs, from a resumed transcript, the
+// lastInboundAuthor / lastInboundAuthorless pair the previous runner held: it
+// replays the same writes the turn-0 placement and drainInbox made, in the
+// same order.
+//
+// It reads the CONSUMED "inbox" turns (those with an inbox_done marker), not
+// the placed "user" turns, because a placed user turn cannot tell an
+// authorless notice from a tool_result (both are user-role with no Author),
+// while an inbox turn is only ever an inbound message or a notice. Inbox turns
+// drained in ascending Index order, so the highest consumed one is the newest.
+// Turn 0 (the initial prompt) is placed directly by Run, never via the inbox,
+// so it is read from the user turn at Index 0.
+//
+// One deliberate difference from the live runner: drainInbox decides
+// lastInboundAuthorless per drained BATCH (a notice queued behind Bob's
+// message still names Bob), and the transcript records no batch boundaries,
+// so the replay decides it from the newest consumed turn alone. The two can
+// only disagree in one direction: a resumed runner shows no "Requested by"
+// row where the live one would have named the batch's human. It never names
+// someone the live runner would not.
+func lastInboundSpeaker(prior []memory.Turn) (author identity.Subject, authorless bool) {
+	done := map[int]bool{}
+	var consumed []memory.Turn
+	for _, t := range prior {
+		switch {
+		case t.Role == "inbox_done":
+			done[t.Index] = true
+		case t.Role == "user" && t.Index == 0:
+			author = t.Author
+		}
+	}
+	for _, t := range prior {
+		if t.Role == "inbox" && done[t.Index] {
+			consumed = append(consumed, t)
+		}
+	}
+	slices.SortFunc(consumed, func(a, b memory.Turn) int { return cmp.Compare(a.Index, b.Index) })
+	for _, t := range consumed {
+		if !t.Author.Empty() {
+			author = t.Author
+		}
+		authorless = t.Author.Empty()
+	}
+	return author, authorless
 }

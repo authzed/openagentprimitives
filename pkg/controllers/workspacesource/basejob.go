@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -32,6 +33,17 @@ const (
 	// never rebuilt in Phase 2, so this label is how the controller detects
 	// that the spec has since moved on and the base no longer reflects it.
 	BaseGenerationLabel = "agentprimitives.authzed.com/workspacesource-generation"
+
+	// RefreshSinceAnnotation stamps a refresh Job with the
+	// status.lastRefreshedAt it was created to advance. The Job is created by
+	// stable name and deleted once its success is recorded; if that delete
+	// fails, the Job is still there, still succeeded, when the next refresh
+	// comes due. This annotation is how the controller tells that leftover
+	// from a Job that ran for the refresh now due: the leftover names an
+	// older lastRefreshedAt than the one on status. It compares a value the
+	// controller wrote with a value the controller wrote, so no clock is
+	// involved.
+	RefreshSinceAnnotation = "agentprimitives.authzed.com/workspacesource-refresh-since"
 )
 
 // jobDeadlineSeconds bounds a stuck materialize or refresh Job so it trips
@@ -182,10 +194,34 @@ func BuildMaterializeJob(ws *spiceboxv1alpha1.WorkspaceSource, baseClaim, servic
 // it runs the driver's SyncCommands (a pull, not a re-clone) against the same
 // base PVC mounted at /base. Unlike BuildMaterializeJob it carries no
 // generation label — a refresh re-pulls the current origin state regardless
-// of spec generation, it doesn't re-materialize a specific one.
+// of spec generation, it doesn't re-materialize a specific one. It does carry
+// RefreshSinceAnnotation, naming the refresh it runs for.
 func BuildRefreshJob(ws *spiceboxv1alpha1.WorkspaceSource, baseClaim, serviceAccount, image string, cmds []workspacekinds.Command) *batchv1.Job {
-	return buildBaseJob(ws, RefreshJobName(ws), map[string]string{
+	job := buildBaseJob(ws, RefreshJobName(ws), map[string]string{
 		"app.kubernetes.io/component":                 "workspace-refresh",
 		"agentprimitives.authzed.com/workspacesource": ws.Name,
 	}, "refresh", baseClaim, serviceAccount, image, cmds)
+	if since := refreshSince(ws); since != "" {
+		job.Annotations = map[string]string{RefreshSinceAnnotation: since}
+	}
+	return job
+}
+
+// refreshSince renders status.lastRefreshedAt as the RefreshSinceAnnotation
+// value: the refresh a Job created now would be advancing. Empty when the base
+// has never been refreshed.
+func refreshSince(ws *spiceboxv1alpha1.WorkspaceSource) string {
+	if ws.Status.LastRefreshedAt == nil {
+		return ""
+	}
+	return ws.Status.LastRefreshedAt.UTC().Format(time.RFC3339)
+}
+
+// refreshJobIsLeftover reports whether a refresh Job ran for a refresh that
+// status has already moved past, rather than for the one now due. A Job with
+// no RefreshSinceAnnotation predates the annotation and is taken as current,
+// which is how every refresh Job was treated before it existed.
+func refreshJobIsLeftover(job *batchv1.Job, ws *spiceboxv1alpha1.WorkspaceSource) bool {
+	since, ok := job.Annotations[RefreshSinceAnnotation]
+	return ok && since != refreshSince(ws)
 }

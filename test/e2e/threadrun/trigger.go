@@ -57,6 +57,9 @@ func setupTrigger(t *testing.T, h *e2e.Harness, b bt.Bundle) *spiceboxv1alpha1.C
 	if b.Trigger.HeadSHA != "" {
 		h.FakeGitHub.SetHeadSHA(b.Trigger.HeadSHA)
 	}
+	if b.Trigger.PushedDuringReview != "" {
+		h.FakeGitHub.SetPushedDuringReview(b.Trigger.PushedDuringReview)
+	}
 	wireGitHubAppIdentities(t, h)
 	return &ch
 }
@@ -183,6 +186,12 @@ func checkTriggerStatus(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 			assert.Contains(t, run.Output.Summary, want,
 				"the summary a human reads on the pull request must carry this")
 		}
+	}
+
+	if pushed := b.Trigger.PushedDuringReview; pushed != "" {
+		assert.Nil(t, h.FakeGitHub.CheckRunIn(owner, repo, pushed, b.Trigger.StatusName),
+			"%s was pushed while %s was being reviewed; the review's verdict must not land on a commit it never read",
+			pushed, b.Trigger.HeadSHA)
 	}
 
 	creates, updates := h.FakeGitHub.CheckRunCalls()

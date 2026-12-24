@@ -63,3 +63,10 @@ func TestAll_RegistersTriggerDelivery(t *testing.T) {
 	_, ok := memory.LookupKind("trigger_delivery")
 	assert.True(t, ok, "trigger_delivery must be registered via the kinds/all blank import")
 }
+
+// A binary missing this registration answers every document write with 400
+// "unknown Kind".
+func TestAll_RegistersDocumentRevision(t *testing.T) {
+	_, ok := memory.LookupKind("document_revision")
+	assert.True(t, ok, "document_revision must be registered via the kinds/all blank import")
+}

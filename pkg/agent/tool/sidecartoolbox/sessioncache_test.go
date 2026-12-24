@@ -101,7 +101,8 @@ func TestSynthesize_SidecarToolsShareOneMCPSession(t *testing.T) {
 	cache := probe.NewSessionCache()
 	t.Cleanup(func() { _ = cache.Close() })
 
-	tools, err := sidecartoolbox.Synthesize(selectionSidecar(t, srv.URL), selectionLive(), cache)
+	toolsRes, err := sidecartoolbox.Synthesize(selectionSidecar(t, srv.URL), selectionLive(), cache)
+	tools := toolsRes.LLMTools
 	require.NoError(t, err, "Synthesize")
 
 	sel := callTool(t, tools, "k8s_select", map[string]any{"value": "adobe"})
@@ -124,7 +125,8 @@ func TestSynthesize_NilSessionCache_OpensSessionPerCall(t *testing.T) {
 	srv, sessionCount := mcptest.NewSelectionServer()
 	t.Cleanup(srv.Close)
 
-	tools, err := sidecartoolbox.Synthesize(selectionSidecar(t, srv.URL), selectionLive(), nil)
+	toolsRes, err := sidecartoolbox.Synthesize(selectionSidecar(t, srv.URL), selectionLive(), nil)
+	tools := toolsRes.LLMTools
 	require.NoError(t, err, "Synthesize")
 
 	sel := callTool(t, tools, "k8s_select", map[string]any{"value": "adobe"})

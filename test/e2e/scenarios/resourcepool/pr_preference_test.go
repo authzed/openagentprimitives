@@ -298,7 +298,7 @@ func poolAudience(t *testing.T, h *e2e.Harness, objType, objID string) []string 
 	lookup := func(ctx context.Context, resource, permission string) ([]string, error) {
 		return h.SpiceDB.LookupSubjects(ctx, resource+"#"+permission)
 	}
-	got, err := hooks.PoolDestination(lookup, objType, objID).Audience(context.Background())
+	got, err := hooks.PoolDestination(lookup, objType, objID, memory.PermissionViewMemory).Audience(context.Background())
 	require.NoError(t, err, "audience of %s:%s", objType, objID)
 	return got
 }

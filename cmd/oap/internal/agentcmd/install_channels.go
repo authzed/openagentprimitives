@@ -99,14 +99,14 @@ type channelWiring struct {
 	// strat is the cluster kind this install landed in, read back from the
 	// AP_CLUSTER_KIND `oap install` stamped (cloud.Stamped). It decides ONE
 	// thing here: whether a declared webhook channel opens a tunnel before the
-	// pass — see ensureWebhookAddress.
+	// pass — see prepareWebhookAddress.
 	//
 	// NIL IS A REAL STATE, not a wiring bug, which is why check() does not
 	// refuse it. `oap agent install` runs routinely under a namespace-scoped
 	// kubeconfig that cannot read a Deployment in agentprimitives-system, and
 	// a channels pass that refused to run there would fail every such install
 	// over a question only the desktop's tunnel needs answered. The read's
-	// failure is surfaced where it happens (wireDeclaredChannels warns), so
+	// failure is surfaced where it happens (clusterKindOrWarn warns), so
 	// the nil that arrives here has already been spoken about.
 	strat cloud.Strategy
 
@@ -159,6 +159,11 @@ type preparedChannelPass struct {
 // created by the command; constructing a fresh driver here would strand input
 // already buffered by an earlier node.
 func installChannelWiring(kb *kube.Bundle, in io.Reader, out io.Writer, driver tui.Driver, theme *tui.Theme) channelWiring {
+	if theme == nil {
+		// An unattended install has no presentation, but it still announces and
+		// summarizes the channels that needed no answers.
+		theme = tui.NewTheme(tui.Caps{})
+	}
 	return channelWiring{kube: kb, in: in, out: out, driver: driver, theme: theme}
 }
 
@@ -391,58 +396,51 @@ func writeIndented(b *strings.Builder, prefix, s string) {
 	}
 }
 
-// wireDeclaredChannels is the whole channel half of one install: work out what
-// the bundle's declarations still need, drive them, and print the summary.
-//
-// It runs AFTER install.Install, because a channel's wizard binds the Channel
-// to an AgentClass and verifies that the class exists in the namespace — which
-// it does not until the bundle's CRs have landed. What must NOT wait until
-// here is judging the declaration itself: checkDeclaredChannels does that
-// before the first cluster write.
-//
-// The summary is printed whatever happened, before the error is returned, so a
-// partial failure still leaves the operator with what succeeded and with the
-// command that finishes the rest.
-func wireDeclaredChannels(
-	ctx context.Context,
-	b *oap.Bundle,
-	kb *kube.Bundle,
-	agentClass, instanceName string,
-	out io.Writer,
-	in io.Reader,
-	driver tui.Driver,
-	theme *tui.Theme,
-) error {
-	if b == nil || b.Manifest == nil || len(b.Manifest.Requires.Channels) == 0 {
-		return nil
-	}
-	w := installChannelWiring(kb, in, out, driver, theme)
-	// Checked before the planner rather than only inside wireChannels: a nil
-	// client reaching PlanChannels is the offline path, and a TYPED-nil one
-	// panics there instead of reporting anything at all.
-	if err := w.check(); err != nil {
-		return err
-	}
-	w.strat = clusterKindOrWarn(ctx, kb, out)
-
-	if err := w.ensureWebhookAddress(ctx, b.Manifest.Requires.Channels); err != nil {
-		return err
-	}
-	plans, err := w.planDeclaredChannels(ctx, b, agentClass, instanceName)
-	if err != nil {
-		return err
-	}
-	rep, wireErr := wireChannels(ctx, w, plans)
-	fmt.Fprint(out, rep.String())
-	return wireErr
-}
-
-// planDeclaredChannels is the read-only half of channel setup. Direct installs
-// materialize their endpoint immediately before calling it; graph installs
-// prepare endpoint execution separately and refresh the machine-derived URL
-// only after that execution has completed.
+// planDeclaredChannels is the read-only half of channel setup. It plans from
+// the cluster as it stands, so the external URL it seeds is whatever webd
+// advertises now; when a tunnel is about to replace that address, the prepared
+// pass refreshes the one machine-derived answer after the endpoint is Ready —
+// see refreshedAfterEndpoint.
 func (w channelWiring) planDeclaredChannels(ctx context.Context, b *oap.Bundle, agentClass, instanceName string) ([]channelplan.ChannelPlan, error) {
 	return channelplan.PlanChannels(ctx, w.kube.Controller, b, w.kube.Namespace, agentClass, instanceName)
+}
+
+// refreshedAfterEndpoint returns the plans a pass executes from: copies of the
+// read-only plans, with the external base URL re-read from the cluster when
+// this run waited for the tunnel to publish one.
+//
+// It runs AFTER the endpoint is Ready, and that order is the point. The plan
+// made before the tunnel existed seeded the address the cluster answered on
+// then — a loopback one, which a webhook provider refuses outright. The
+// controller writes webd's external-URL ConfigMap before it reports Ready, so
+// re-reading here is what hands the wizard the tunnel's address instead.
+//
+// The copies keep execution from mutating the plan the graph was approved on.
+func (w channelWiring) refreshedAfterEndpoint(ctx context.Context, plans []channelplan.ChannelPlan, agentClass string, waitedForURL bool) ([]channelplan.ChannelPlan, error) {
+	runtimePlans := make([]channelplan.ChannelPlan, len(plans))
+	for i := range plans {
+		runtimePlans[i] = plans[i]
+		runtimePlans[i].Seeded = maps.Clone(plans[i].Seeded)
+		runtimePlans[i].SeededFrom = maps.Clone(plans[i].SeededFrom)
+		runtimePlans[i].NotSeeded = maps.Clone(plans[i].NotSeeded)
+	}
+	if !waitedForURL {
+		return runtimePlans, nil
+	}
+	for i := range runtimePlans {
+		refreshed, err := channelplan.PlanOne(ctx, w.kube.Controller, runtimePlans[i].Required, w.kube.Namespace, agentClass)
+		if err != nil {
+			return nil, err
+		}
+		url := refreshed.Seeded[wizardkeys.KeyExternalBaseURL]
+		if url == "" {
+			return nil, fmt.Errorf("PublicEndpoint %s is Ready, but webd has not published its external URL", publicendpoint.WebdName)
+		}
+		runtimePlans[i].Seeded[wizardkeys.KeyExternalBaseURL] = url
+		runtimePlans[i].SeededFrom[wizardkeys.KeyExternalBaseURL] = refreshed.SeededFrom[wizardkeys.KeyExternalBaseURL]
+		delete(runtimePlans[i].NotSeeded, wizardkeys.KeyExternalBaseURL)
+	}
+	return runtimePlans, nil
 }
 
 type physicalChannelNames struct {
@@ -537,12 +535,19 @@ func (w channelWiring) prepareDeclaredChannels(
 	prepared := make(map[string]*preparedChannelRun, len(plans))
 	var credentialPreflights []install.ChannelCredentialPreflight
 	for _, p := range plans {
-		if p.Conflict != nil || p.AlreadyWired || !p.WiringKnown || w.driver == nil {
+		if p.Conflict != nil || p.AlreadyWired || !p.WiringKnown {
 			continue
 		}
 		kind, ok := registry.Get(p.Required.Kind)
 		if !ok {
 			continue
+		}
+		if w.driver == nil {
+			// A kind that refused is left to wireOne, which reports every
+			// channel this pass did not prepare.
+			if ready, err := w.needsNobody(ctx, kind, p); err != nil || !ready {
+				continue
+			}
 		}
 		w.announce(p)
 		var credentialPreflight *install.ChannelCredentialPreflight
@@ -554,9 +559,7 @@ func (w channelWiring) prepareDeclaredChannels(
 			credentialPreflight = &preflight
 			credentialPreflights = append(credentialPreflights, preflight)
 		}
-		run, _, err := channelwizard.PrepareRun(ctx, kind.Wizard(), channelkinds.WizardInput{
-			Namespace: w.kube.Namespace, Seeded: p.Seeded, WorkingDir: ".", OperatorShell: true,
-		}, p.Required.Kind, tui.NewState(), p.Required.Role, channelWizardSeeds(p), map[string]bool{
+		run, _, err := channelwizard.PrepareRun(ctx, kind.Wizard(), w.wizardInput(p), p.Required.Kind, tui.NewState(), p.Required.Role, channelWizardSeeds(p), map[string]bool{
 			wizardkeys.KeyExternalBaseURL: endpoint.NeedsReadyURL(),
 		}, w.runOptions(p))
 		if err != nil {
@@ -597,27 +600,9 @@ func (w channelWiring) prepareDeclaredChannels(
 			if err != nil {
 				return err
 			}
-			runtimePlans := make([]channelplan.ChannelPlan, len(plans))
-			for i := range plans {
-				runtimePlans[i] = plans[i]
-				runtimePlans[i].Seeded = maps.Clone(plans[i].Seeded)
-				runtimePlans[i].SeededFrom = maps.Clone(plans[i].SeededFrom)
-				runtimePlans[i].NotSeeded = maps.Clone(plans[i].NotSeeded)
-			}
-			if endpoint.NeedsReadyURL() {
-				for i := range runtimePlans {
-					refreshed, err := channelplan.PlanOne(resolveCtx, w.kube.Controller, runtimePlans[i].Required, w.kube.Namespace, agentClass)
-					if err != nil {
-						return err
-					}
-					url := refreshed.Seeded[wizardkeys.KeyExternalBaseURL]
-					if url == "" {
-						return fmt.Errorf("PublicEndpoint %s is Ready, but webd has not published its external URL", publicendpoint.WebdName)
-					}
-					runtimePlans[i].Seeded[wizardkeys.KeyExternalBaseURL] = url
-					runtimePlans[i].SeededFrom[wizardkeys.KeyExternalBaseURL] = refreshed.SeededFrom[wizardkeys.KeyExternalBaseURL]
-					delete(runtimePlans[i].NotSeeded, wizardkeys.KeyExternalBaseURL)
-				}
+			runtimePlans, err := w.refreshedAfterEndpoint(resolveCtx, plans, agentClass, endpoint.NeedsReadyURL())
+			if err != nil {
+				return err
 			}
 			for _, p := range runtimePlans {
 				run := prepared[p.Required.Name]
@@ -682,9 +667,9 @@ func (w channelWiring) prepareDeclaredChannels(
 // because what succeeded is as much a fact as what did not, and the caller
 // prints it either way.
 //
-// This cluster's public address is NOT opened here. Direct installs open it
-// before planning; graph installs open it in their graph-wide resolution phase
-// and refresh only the machine-derived URL before reaching this function.
+// This cluster's public address is NOT opened here. The install opens it in
+// its graph-wide resolution phase and refreshes only the machine-derived URL
+// before reaching this function.
 func wireChannels(ctx context.Context, w channelWiring, plans []channelplan.ChannelPlan) (wireReport, error) {
 	rep := wireReport{}
 	if len(plans) == 0 {
@@ -749,52 +734,32 @@ func clusterKindOrWarn(ctx context.Context, kb *kube.Bundle, out io.Writer) clou
 // install that was about to work.
 //
 // It is a bound rather than an absence of one because the OTHER outcome is
-// permanent: a cluster with no tunnel credential never reaches Ready at all.
+// open-ended: a tunnel the provider will not open is retried by the endpoint's
+// controller for as long as the endpoint exists, and never reaches Ready.
 const publicEndpointReadyTimeout = 3 * time.Minute
 
-// ensureWebhookAddress opens this cluster's tunnel when — and only when — the
-// declarations this pass is about to wire include one that receives inbound
-// HTTP, and the cluster kind's policy is to open one on demand.
+// prepareWebhookAddress decides whether this cluster's tunnel is opened for
+// this pass — when, and only when, the declarations it is about to wire include
+// one that receives inbound HTTP, and the cluster kind's policy is to open one
+// on demand. It creates neither the Secret nor the PublicEndpoint: planning is
+// read-only, and the returned value keeps any token private until the graph
+// executes.
 //
 // THE TRIGGER IS THE DECLARATION, NOT THE CHANNEL, and it is the bundle's own
 // declarations this reads rather than the plans made from them. The address
-// has to exist before the wizard runs, because that is when it is registered
-// with the provider; by the time a Channel exists the App already carries
-// whatever URL it was given. A direct install opens it before its plan so the
-// plan seeds the published URL. Graph planning must be read-only, so its
-// prepared path defers that one machine-derived answer until execution.
+// has to exist before the wizard's answers are resolved, because that is when
+// it is registered with the provider; by the time a Channel exists the App
+// already carries whatever URL it was given.
 //
 // THE KIND IS ASKED, NEVER NAMED. `registry.NeedsWebhook` is the same
 // WebhookReceiver seam webd mounts its routes from, so a channel kind added
 // later inherits the tunnel without a line here changing. A `kind == "github"`
 // here would be a second, drifting answer to a question the kind already
 // answers.
-func (w channelWiring) ensureWebhookAddress(ctx context.Context, declared []oap.RequiredChannel) error {
-	// A cluster whose kind this run could not read (see channelWiring.strat)
-	// opens nothing. The read's failure was already surfaced where it happened;
-	// re-deciding it here from a nil would be guessing.
-	if w.strat == nil {
-		return nil
-	}
-	if w.strat.InstallProfile().PublicEndpointPolicy() != cloud.PublicEndpointOnDemand {
-		return nil
-	}
-	if !slices.ContainsFunc(declared, func(rc oap.RequiredChannel) bool {
-		return registry.NeedsWebhook(rc.Kind)
-	}) {
-		return nil
-	}
-
-	timeout := w.endpointReadyTimeout
-	if timeout <= 0 {
-		timeout = publicEndpointReadyTimeout
-	}
-	return publicendpoint.EnsureWebdOnDemandReady(ctx, w.out, w.kube.Controller, w.strat, timeout, w.tunnelTokenPrompt())
-}
-
-// prepareWebhookAddress makes the on-demand endpoint decision without
-// creating its Secret or PublicEndpoint. The returned value keeps any token
-// private until the graph executes.
+//
+// A cluster whose kind this run could not read (see channelWiring.strat) opens
+// nothing. The read's failure was already surfaced where it happened;
+// re-deciding it here from a nil would be guessing.
 func (w channelWiring) prepareWebhookAddress(ctx context.Context, declared []oap.RequiredChannel) (publicendpoint.WebdOnDemandPlan, error) {
 	if w.strat == nil || w.strat.InstallProfile().PublicEndpointPolicy() != cloud.PublicEndpointOnDemand {
 		return publicendpoint.WebdOnDemandPlan{}, nil
@@ -998,7 +963,9 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 		return o
 	}
 
-	// NOBODY IS AT STDIN: skip, say so, and exit 0 (spec §2.2). A scripted
+	// NOBODY IS AT STDIN AND THE KIND STILL HAS SOMETHING TO ASK: skip, say
+	// so, and exit 0 (spec §2.2). A channel the bundle itself answers in full
+	// has nothing to ask, so needsNobody lets it through. A scripted
 	// install cannot host a browser handoff or answer a bot token, so failing
 	// would fail every unattended install of every channel-declaring bundle —
 	// a red CI job whose only remedy is to stop declaring channels. The
@@ -1035,14 +1002,21 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 	// hint to the KIND, and the kinds that do not read it behave as above.
 	// Deciding before the flow starts is what makes both unreachable, and
 	// leaves this command's own sentence as the only thing the operator reads.
-	// See drive and runOptions.
+	// See needsNobody, drive and runOptions.
 	//
 	// LAST OF THE GUARDS, deliberately. Everything above is a verdict a prompt
 	// could not have changed: a name held by somebody else's Channel, a wiring
 	// question the planner could not answer, a kind this build does not link.
 	// Ordering this first would relabel all three as "skipped" and exit 0 on
 	// them, which is the failure mode this whole distinction exists to avoid.
-	if w.driver == nil {
+	ready := w.driver != nil || w.prepared[p.Required.Name] != nil
+	if !ready {
+		var err error
+		if ready, err = w.needsNobody(ctx, kind, p); err != nil {
+			o.warnings = append(o.warnings, fmt.Sprintf("the %s setup flow could not be inspected: %v", p.Required.Kind, err))
+		}
+	}
+	if !ready {
 		o.status = channelSkipped
 		o.reason = errors.New("this install cannot prompt — nobody is at this terminal to answer this channel's setup questions — so it was not created")
 		o.remedy = "run it where you can answer: " + w.finishCommand(p)
@@ -1060,6 +1034,62 @@ func (w channelWiring) wireOne(ctx context.Context, p channelplan.ChannelPlan) c
 	}
 	o.status = channelWired
 	return o
+}
+
+// needsNobody reports whether a channel's setup flow asks nothing this install
+// has not already answered: every question is seeded from the bundle or the
+// cluster, and there is no browser step. Such a channel is wired on an
+// unattended install exactly as on an attended one.
+//
+// It is asked of the kind rather than listed here, so a kind whose flow grows a
+// question goes back to being skipped without this command changing. SEEDED is
+// the test, never Question.Default: a default is an answer nobody gave, and
+// accepting one is how an unattended install would wire a schedule no one chose.
+func (w channelWiring) needsNobody(ctx context.Context, kind channelkinds.Kind, p channelplan.ChannelPlan) (bool, error) {
+	wiz := kind.Wizard()
+	in := w.wizardInput(p)
+	in.Role = p.Required.Role
+	questions, err := wiz.Inputs(ctx, in)
+	if err != nil {
+		return false, err
+	}
+	for _, q := range questions {
+		if _, seeded := p.Seeded[q.Name]; !seeded {
+			return false, nil
+		}
+	}
+	handoff, err := wiz.Handoff(ctx, in)
+	if err != nil {
+		return false, err
+	}
+	return handoff == nil, nil
+}
+
+// wizardInput is what a plan's wizard is told, whether this pass is asking if
+// the flow needs anybody (needsNobody) or running it (prepare, drive).
+//
+// One builder, because a kind shapes its question set around these fields. A
+// check that described a different run than the one it approves would let that
+// run ask a question nobody is there to answer.
+//
+// The cluster client is not here: drive alone passes one, so the other two stay
+// offline. The role is set by whoever runs the flow.
+func (w channelWiring) wizardInput(p channelplan.ChannelPlan) channelkinds.WizardInput {
+	return channelkinds.WizardInput{
+		Namespace: w.kube.Namespace,
+		// The SAME map the driver consults to decide which questions to drop,
+		// so a kind that shapes its question set around what is already
+		// answered sees exactly what the run will see.
+		Seeded: p.Seeded,
+		// No driver is the one fact that makes a run unattended here.
+		NonInteractive: w.driver == nil,
+		// "." and not os.Getwd(): a kind that writes beside the run wants the
+		// operator's current directory, whatever it is.
+		WorkingDir: ".",
+		// This command IS the operator's shell — the process they typed it
+		// into, on their machine, with their PATH and their terminal.
+		OperatorShell: true,
+	}
 }
 
 // drive runs one kind's flow and lands what it produced.
@@ -1086,25 +1116,8 @@ func (w channelWiring) drive(ctx context.Context, kind channelkinds.Kind, o *cha
 		wizardrun.NormalizeOutputIdentity(&wizOut, w.kube.Namespace, prepared.channelName, prepared.credentialName, prepared.agentClass)
 	} else {
 		w.announce(p)
-		wizIn := channelkinds.WizardInput{
-			K8s:       w.kube.Controller,
-			Namespace: w.kube.Namespace,
-			// The SAME map the driver consults to decide which questions to drop,
-			// so a kind that shapes its question set around what is already
-			// answered sees exactly what the run will see.
-			Seeded: p.Seeded,
-			// NonInteractive is deliberately left false, and it stays false even
-			// though this command HAS an unattended mode: wireOne skips before it
-			// gets here, so a run that reaches this line always has a driver
-			// somebody is at.
-			//
-			// "." and not os.Getwd(): a kind that writes beside the run wants the
-			// operator's current directory, whatever it is.
-			WorkingDir: ".",
-			// This command IS the operator's shell — the process they typed it
-			// into, on their machine, with their PATH and their terminal.
-			OperatorShell: true,
-		}
+		wizIn := w.wizardInput(p)
+		wizIn.K8s = w.kube.Controller
 
 		// The declared role travels with the run rather than being stamped onto
 		// its output here: wizardrun.Finish is where both this client and admind
@@ -1189,14 +1202,14 @@ func channelWizardSeeds(p channelplan.ChannelPlan) channelwizard.Seeded {
 // `--name` and `--non-interactive`. Two of those this command does not
 // register; the third, `--name`, it does — meaning something else entirely,
 // and refused outright for a channel-declaring bundle. An unattended install
-// does not reach here at all:
-// wireOne records the channel as skipped and returns, so the mode is
-// unreachable rather than merely unused, and the operator reads this command's
-// own sentence instead of advice for a command they are not running.
+// reaches here only for a channel with nothing left to ask (needsNobody), which
+// presents no screen for the mode to refuse; every other channel is recorded as
+// skipped, and the operator reads this command's own sentence instead of advice
+// for a command they are not running.
 //
 // TITLE AND INLINE ARE STILL NOT SET, and setting them would change nothing:
-// tui.Options reads both only when Driver is nil, and it never is here. That
-// is precisely why this pass looked like a different program — a run presented
+// tui.Options reads both only when Driver is nil, and then no screen is drawn.
+// That is precisely why this pass looked like a different program — a run presented
 // over somebody else's driver inherits somebody else's chrome, and the chrome
 // this one inherited was the bundle questions' (title `oap · agent install`,
 // no rail at all), redrawn from scratch around every screen batch.

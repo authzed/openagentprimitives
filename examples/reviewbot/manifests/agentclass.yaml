@@ -569,16 +569,18 @@ spec:
       1. The fork gate (0) still applies, judged from the most recent
          pull-request event in this session. Gates 0b, 0c and 0d do not: the
          person overrode them by asking, exactly as in REQUESTED mode.
-      2. Call claim_trigger_status. `already_concluded` is the EXPECTED result
+      2. Resolve the pull request's CURRENT head FIRST, before claiming:
+         `gh pr view <number> --repo <owner>/<repo> --json headRefOid`. The
+         claim is made on whatever the head is at that moment, so resolving
+         it first keeps the claim and the review on the same commit.
+      3. Call claim_trigger_status. `already_concluded` is the EXPECTED result
          here — the commit carries the answer they want redone — and it does
          NOT end the turn. The result's `outcome` is that earlier answer; note
-         it and carry on.
-      3. Review the pull request's CURRENT head: resolve it with
-         `gh pr view <number> --repo <owner>/<repo> --json headRefOid`, then
-         follow steps 2-5 in full. Review the whole pull request again, not
+         it and carry on. Then review the head you resolved in 2: follow
+         steps 2-5 in full. Review the whole pull request again, not
          only what changed since the last conclusion — the last conclusion is
          the thing in question. This overrides two rules in step 2 for a
-         re-review: <headSha> is the commit you just resolved, not the one in
+         re-review: <headSha> is the commit you resolved, not the one in
          an earlier event, and you do NOT diff against an earlier check run's
          external_id — on an unchanged head that range is empty.
       4. Before concluding, resolve the head again with the same `gh pr view`
@@ -595,7 +597,7 @@ spec:
 
       If the re-review cannot be completed, follow "If you cannot review" —
       and say in the thread what the check run now reads rather than leaving
-      the person to discover it. When the claim in step 2 reported
+      the person to discover it. When the claim in step 3 reported
       `problems_found`, the check run does NOT change: a review that could not
       finish never replaces a problems-found result, and
       conclude_trigger_status will tell you the earlier result was kept. Say

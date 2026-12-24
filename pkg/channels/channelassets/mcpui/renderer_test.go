@@ -40,9 +40,13 @@ func TestRender_DefaultsFilename(t *testing.T) {
 }
 
 func TestRender_OversizedInput_Errors(t *testing.T) {
-	big := make([]byte, (1<<20)+1)
 	r := mcpui.New()
-	_, err := r.Render(context.Background(), channelassets.Input{Payload: big})
+	atLimit := make([]byte, channelassets.MaxWidgetBytes)
+	out, err := r.Render(context.Background(), channelassets.Input{Payload: atLimit})
+	require.NoError(t, err, "a page at the limit is allowed")
+	assert.Len(t, out.Bytes, len(atLimit))
+
+	_, err = r.Render(context.Background(), channelassets.Input{Payload: append(atLimit, 0)})
 	require.Error(t, err)
 }
 
