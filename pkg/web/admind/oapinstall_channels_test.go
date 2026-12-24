@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -880,4 +881,32 @@ func TestDeclaredChannelForm_AFailedPlanIsSurfacedNotSwallowed(t *testing.T) {
 	assert.Empty(t, rows)
 	require.Len(t, warnings, 1)
 	assert.Contains(t, warnings[0], "AgentClass")
+}
+
+// TestDeclaredChannelRow_ADeclaredChannelHistoryIsAnnouncedAndInTheRemedy: the
+// install is the operator's consent to a whole-channel history read, so the
+// row says so, and the command it prints for wiring the channel by hand turns
+// history on too — otherwise the paste builds a Channel the agent cannot read.
+func TestDeclaredChannelRow_ADeclaredChannelHistoryIsAnnouncedAndInTheRemedy(t *testing.T) {
+	never := func(string) (channelkinds.Wizard, bool) {
+		t.Fatal("a row that cannot be offered must not consult the kind")
+		return nil, false
+	}
+	for _, history := range []bool{true, false} {
+		t.Run(fmt.Sprintf("channelHistory=%v", history), func(t *testing.T) {
+			rc := oap.RequiredChannel{Kind: "slack", Role: "input", Name: "demo-agent-x", ChannelHistory: history}
+			p := planFixture(t, rc, nil, "")
+			p.WiringKnown = false
+			row := declaredChannelRow(context.Background(), p, "demo-ns", never)
+
+			require.Equal(t, channelFormUnknown, row.Status)
+			if history {
+				assert.Contains(t, row.ChannelHistoryNotice, "whole channel's history")
+				assert.Contains(t, row.Remedy, "--channel-history")
+			} else {
+				assert.Empty(t, row.ChannelHistoryNotice)
+				assert.NotContains(t, row.Remedy, "--channel-history")
+			}
+		})
+	}
 }

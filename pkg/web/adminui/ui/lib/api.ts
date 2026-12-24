@@ -731,6 +731,7 @@ export interface OapInstallChannel {
   kind: string;
   role: string;
   purpose?: string;
+  channelHistoryNotice?: string;
   status: OapInstallChannelStatus;
   setupToken?: string;
   questions?: OapQuestion[];
