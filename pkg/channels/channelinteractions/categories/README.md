@@ -6,7 +6,7 @@ binary that renders or decides interactions is all the wiring there is.
 
 | File                        | Role                                                                         |
 | --------------------------- | ---------------------------------------------------------------------------- |
-| `categories.go`             | The 10 **prompt** categories and their name constants                        |
+| `categories.go`             | The 20 **prompt** categories and their name constants                        |
 | `notices.go`                | The 24 **notice** categories (zero-action, one-way) and their name constants |
 | `register.go`               | `init` → `RegisterAll` → `registerPrompts` + `registerNotices`               |
 | `outcome_label.go`          | The user-facing label for a settled interaction                              |
@@ -14,9 +14,12 @@ binary that renders or decides interactions is all the wiring there is.
 
 ## Prompt categories
 
-`credential_link`, `credential_update`, `identity_choice`, `portal_access`,
-`permission_request`, `provider_error_retry`, `queued_messages`,
-`content_inspection`, `tool_approval`, `info_leakage`.
+`credential_link`, `credential_update`, `workshop_credential`,
+`identity_choice`, `portal_access`, `permission_request`, `start_approval`,
+`provider_error_retry`, `queued_messages`, `content_inspection`,
+`tool_approval`, `info_leakage`, `data_slot_disclosure`, `plan_phase`,
+`plan_amendment`, `precondition_waiver`, `user_preference_confirm`,
+`goal_execution_consent`, `goal_group_execution_consent`, `budget_extension`.
 
 ## Non-obvious constraints
 

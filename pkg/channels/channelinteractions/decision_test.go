@@ -76,3 +76,25 @@ func TestOutcomeValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestBindUnanswered(t *testing.T) {
+	c := bindableCategory(t)
+	unanswered := func(*v1alpha1.AgentSession, string) (string, bool) { return "nobody answered", true }
+
+	assert.Panics(t, func() { BindUnanswered("never_registered", unanswered) }, "unregistered category")
+	assert.Panics(t, func() { BindUnanswered(c.Name, nil) }, "nil outcome")
+	_, ok := UnansweredFor(c.Name)
+	require.False(t, ok, "a category opts in only by binding")
+
+	BindUnanswered(c.Name, unanswered)
+	got, ok := UnansweredFor(c.Name)
+	require.True(t, ok)
+	text, retire := got(&v1alpha1.AgentSession{}, "ref")
+	assert.Equal(t, "nobody answered", text)
+	assert.True(t, retire)
+	assert.Panics(t, func() { BindUnanswered(c.Name, unanswered) }, "double bind")
+
+	ResetBindings()
+	_, ok = UnansweredFor(c.Name)
+	assert.False(t, ok, "ResetBindings clears it")
+}

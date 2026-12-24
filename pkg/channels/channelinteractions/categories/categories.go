@@ -102,6 +102,9 @@ const (
 	// standing plan. Posted in the conversation the goal belongs to; any
 	// holder of manage on agent_goal:<id> at click time may decide.
 	GoalGroupExecutionConsent = "goal_group_execution_consent"
+	// BudgetExtension asks a session's approvers to extend its time budget
+	// once it has reached budget.maxDuration, or to deny the extension.
+	BudgetExtension = "budget_extension"
 )
 
 // registerPrompts registers every prompt category. Kept out of init for the
@@ -369,6 +372,25 @@ func registerPrompts() {
 		// a shared thread the affected user, not the session owner, decides.
 		// DecideRequester also refuses synthetic subjects, fail-closed.
 		Deciders:  channelinteractions.DecideRequester,
+		Resurface: channelinteractions.ResurfaceCached,
+	})
+	channelinteractions.Register(channelinteractions.Category{
+		Name: BudgetExtension,
+		Tone: channelinteractions.ToneWaiting,
+		// It parks, so channelsd records the request in
+		// status.pendingInteractions. That record is what makes the
+		// DecideApprovers check binding, and what lets ResurfaceCached re-show
+		// the prompt to a returning approver.
+		Park:             v1alpha1.AgentSessionPhaseAwaitingBudgetExtension,
+		PendingCondition: v1alpha1.AgentSessionConditionBudgetExtensionPending,
+		Deciders:         channelinteractions.DecideApprovers,
+		// The grant records who extended, which a CLI-asserted identity cannot
+		// prove.
+		ChannelDecisionOnly: true,
+		// The runner raises this prompt and then EXITS, so there is no live
+		// runner to wake: a bound channelsd handler records the decision and
+		// the operator acts on it.
+		Resume:    channelinteractions.ResumeNone,
 		Resurface: channelinteractions.ResurfaceCached,
 	})
 }
