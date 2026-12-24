@@ -150,6 +150,15 @@ func typeNameOf(ev lc.Event) (string, error) {
 		return "retry_requested", nil
 	case lc.RetryTTLExpired:
 		return "retry_ttl_expired", nil
+	// time-budget extension
+	case lc.BudgetExtensionAsked:
+		return "budget_extension_asked", nil
+	case lc.BudgetExtensionGranted:
+		return "budget_extension_granted", nil
+	case lc.BudgetExtensionDeclined:
+		return "budget_extension_declined", nil
+	case lc.BudgetExtensionTimedOut:
+		return "budget_extension_timed_out", nil
 	case lc.WakeRequested:
 		return "wake_requested", nil
 	case lc.ArchiveSweep:
@@ -294,6 +303,22 @@ func decodeEvent(typ string, raw json.RawMessage) (lc.Event, error) {
 		return ev, err
 	case "retry_ttl_expired":
 		var ev lc.RetryTTLExpired
+		err := jsonInto(raw, &ev, typ)
+		return ev, err
+	case "budget_extension_asked":
+		var ev lc.BudgetExtensionAsked
+		err := jsonInto(raw, &ev, typ)
+		return ev, err
+	case "budget_extension_granted":
+		var ev lc.BudgetExtensionGranted
+		err := jsonInto(raw, &ev, typ)
+		return ev, err
+	case "budget_extension_declined":
+		var ev lc.BudgetExtensionDeclined
+		err := jsonInto(raw, &ev, typ)
+		return ev, err
+	case "budget_extension_timed_out":
+		var ev lc.BudgetExtensionTimedOut
 		err := jsonInto(raw, &ev, typ)
 		return ev, err
 	case "wake_requested":
