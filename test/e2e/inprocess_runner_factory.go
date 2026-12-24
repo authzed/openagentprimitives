@@ -630,6 +630,29 @@ func (f *InProcessRunnerFactory) IsRunning(ns, name string) bool {
 	return ok
 }
 
+// RunnerExited reports whether the runner registered for (ns, name) has
+// returned, or none is registered. Unlike IsRunning, which stays true until the
+// operator Stops the runner, it sees a runner that returned by itself: the
+// counterpart of a runner Pod whose container has completed.
+//
+// Stop unregisters a runner before waiting for it, so while a Stop is in
+// progress this can be true with the runner still unwinding. Pair it with a
+// session phase in which the operator is not replacing the runner.
+func (f *InProcessRunnerFactory) RunnerExited(ns, name string) bool {
+	f.mu.Lock()
+	h, ok := f.running[ns+"/"+name]
+	f.mu.Unlock()
+	if !ok {
+		return true
+	}
+	select {
+	case <-h.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // Stop cancels the runner goroutine and waits up to 5s for it to exit.
 // Idempotent — returns nil if no runner is registered for the session.
 func (f *InProcessRunnerFactory) Stop(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) error {
@@ -1941,6 +1964,14 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		return nil, fmt.Errorf("inprocess: resolve whether this session is a delegated child: %w", err)
 	}
 
+	// Mirror internal/cmd/runner/main.go, through the same gate: a kind the
+	// registry cannot answer for costs the session its offer, not its run.
+	extensionOffer, err := runner.BudgetExtensionOfferFor(sess, chanAttached, status.IsLocal(), chregistry.DeliversToHuman)
+	if err != nil {
+		slog.Default().Info("inprocess: time budget extension unavailable; the session will fail at maxDuration",
+			"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
+	}
+
 	loop = &runner.Loop{
 		Provider: f.LLM,
 		Memory:   runner.LocalMemoryAdapter(memSigned, memKey),
@@ -2049,7 +2080,10 @@ func (f *InProcessRunnerFactory) buildLoop(sess *spiceboxv1alpha1.AgentSession, 
 		// polling. Resolved above so a wiring error fails buildLoop rather
 		// than silently deciding a delegation can never finish.
 		DelegatedChild: delegatedChild,
-		AgentName:      sess.Spec.Class,
+		// Mirrors internal/cmd/runner: what a session at maxDuration may ask
+		// its owners for instead of failing.
+		BudgetExtensionOffer: extensionOffer,
+		AgentName:            sess.Spec.Class,
 		// Notify mirrors internal/cmd/runner/main.go's buildLoopNotify: publishes a
 		// KindNotification envelope on the runner's NATS connection so the
 		// (fake, in tests) channel kind's Sender renders it. Wiring this is
