@@ -24,12 +24,27 @@ func TestPreparedRun_SensitiveValuesSkipDeclaredNonSecretAnswers(t *testing.T) {
 			{Name: "bot-token", Type: oap.QSecret},
 		},
 		answers: map[string]string{
-			"agentclass":        "frontdesk",
+			"agentclass":        "demo-agent",
 			"slackapp":          "false",
-			"channel-name":      "frontdesk-slack",
+			"channel-name":      "demo-slack",
 			"bot-token":         "xoxb-123",
 			"minted-by-handoff": "xapp-456",
 		},
 	}
 	assert.ElementsMatch(t, []string{"xoxb-123", "xapp-456"}, run.SensitiveValues())
+}
+
+// A name declared both non-secret and secret (inputs and handoff fallbacks are
+// not deduplicated) stays redacted: one secret declaration is enough.
+func TestPreparedRun_SensitiveValuesRedactAKeyAnyDeclarationMarksSecret(t *testing.T) {
+	for _, order := range [][]oap.QuestionType{{oap.QString, oap.QSecret}, {oap.QSecret, oap.QString}} {
+		run := &PreparedRun{
+			inputs: []oap.Question{
+				{Name: "app-token", Type: order[0]},
+				{Name: "app-token", Type: order[1]},
+			},
+			answers: map[string]string{"app-token": "xapp-789"},
+		}
+		assert.Equal(t, []string{"xapp-789"}, run.SensitiveValues(), "declared %v then %v", order[0], order[1])
+	}
 }

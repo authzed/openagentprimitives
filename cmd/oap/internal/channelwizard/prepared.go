@@ -55,13 +55,17 @@ func (p PreparedRun) MarshalJSON() ([]byte, error) {
 // output — including the app manifest and the finishing command the operator
 // has to copy. An answer no question declares (one a handoff or Resolve
 // produced, a minted token among them) stays redacted: nothing says it is safe.
+// A name declared more than once (inputs plus handoff fallbacks are not
+// deduplicated) is public only if EVERY declaration is non-secret.
 func (p *PreparedRun) SensitiveValues() []string {
 	if p == nil {
 		return nil
 	}
 	public := map[string]bool{}
 	for _, q := range p.inputs {
-		if q.Type != oap.QSecret {
+		if q.Type == oap.QSecret {
+			public[q.Name] = false
+		} else if _, seen := public[q.Name]; !seen {
 			public[q.Name] = true
 		}
 	}
