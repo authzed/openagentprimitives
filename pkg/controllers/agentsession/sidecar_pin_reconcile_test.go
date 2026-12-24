@@ -352,3 +352,46 @@ func TestReconcileSidecar_ObservedPins_RecordedAndUpserted(t *testing.T) {
 	assert.Equal(t, firstObservedAt.Time, op2.Pin.ObservedAt.Time,
 		"ObservedAt must be preserved when identity is unchanged across reconciles")
 }
+
+// TestReconcileSidecar_FirstPartyImageResolvesUnderTheInstallRegistry asserts
+// that a portably named first-party sidecar image (the bare :dev ref a bundle
+// can carry to any cluster) launches under the registry this operator was
+// installed with, and that the by-digest pin lands on that registry ref —
+// while a third-party image is left exactly as declared.
+func TestReconcileSidecar_FirstPartyImageResolvesUnderTheInstallRegistry(t *testing.T) {
+	cases := []struct {
+		name, box, declared, want string
+	}{
+		{"first-party :dev ref: resolved under the install registry, then pinned",
+			"fp-box", "ap-websearchd:dev", "registry.example/ap/ap-websearchd@sha256:cafe"},
+		{"third-party ref: untouched apart from the pin",
+			"tp-box", "ghcr.io/x/tp-box:v1", "ghcr.io/x/tp-box@sha256:cafe"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testenv.Shared(t)
+			ctx := context.Background()
+			r := newReconciler(t, env)
+			r.TrustedImageRegistry = "registry.example/ap"
+
+			tb := sidecarToolboxWithImage(t, tc.box, tc.declared)
+			require.NoError(t, env.Client.Create(ctx, tb))
+			stampSidecarToolboxPin(t, ctx, env, tb, "sha256:cafe", "", "")
+
+			ac := classWithSidecars("ac-"+tc.box,
+				spiceboxv1alpha1.AgentClassSidecarToolboxRef{Name: tc.box, Ref: tc.box},
+			)
+			require.NoError(t, env.Client.Create(ctx, ac))
+			markValid(t, env, ac)
+
+			sess := validSession("s-"+tc.box, "ac-"+tc.box)
+			require.NoError(t, env.Client.Create(ctx, sess))
+			reconcileToWork(t, ctx, r, "s-"+tc.box)
+
+			var got spiceboxv1alpha1.AgentSession
+			require.NoError(t, env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "s-" + tc.box}, &got))
+			require.Len(t, got.Status.ResolvedSidecarToolboxes, 1)
+			assert.Equal(t, tc.want, got.Status.ResolvedSidecarToolboxes[0].Spec.Source.Image)
+		})
+	}
+}

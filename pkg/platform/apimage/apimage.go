@@ -94,7 +94,8 @@ var (
 	// model provider's own inline search, which bypasses all of them by
 	// construction. Opt-in like Workshop, APIAdapter and Detector — pulled
 	// only for a session whose SidecarToolbox names it, never a standing
-	// Deployment.
+	// Deployment. A bundle names it as ap-websearchd:dev, and the operator
+	// launches that under the install's registry (ResolveSidecarImage).
 	Websearchd = Image{Target: "websearchd", Name: "ap-websearchd", Dockerfile: "Dockerfile.services", Context: ".", Stage: "websearchd"}
 )
 
@@ -213,14 +214,17 @@ const GoBuilderPrebuildMin = 2
 // toolchain images from a registry on demand. A local-development build
 // (dev=true, `mage desktop:devapp`) additionally bakes every Toolchains overlay:
 // their `:dev` tags exist on no registry, so a codebot session that mounts one
-// would otherwise ErrImagePull on an offline desktop. The web search sidecar
-// is baked into a dev build for the same reason: an agent that searches the
-// web names it, and its :dev tag is on no registry either.
+// would otherwise ErrImagePull on an offline desktop.
+//
+// Every desktop build also bakes the web search sidecar. It is opt-in on a
+// cluster, but a desktop has no registry to pull it from on demand
+// (ResolveSidecarImage resolves nothing there), so an agent that searches the
+// web could not start its sidecar on any desktop that did not bake it. It is
+// one small Go binary.
 func DesktopBakeImages(dev bool) []Image {
-	out := AlwaysOnImages()
+	out := append(AlwaysOnImages(), Websearchd)
 	if dev {
 		out = append(out, Toolchains...)
-		out = append(out, Websearchd)
 	}
 	return out
 }
@@ -232,6 +236,31 @@ func Catalog() []Image {
 	out := make([]Image, 0, len(All)+len(Toolchains))
 	out = append(out, All...)
 	return append(out, Toolchains...)
+}
+
+// ResolveSidecarImage returns the ref a SidecarToolbox's declared image
+// launches as on this install. A first-party image named the way a bundle can
+// portably name it — the bare catalog name, or that name at Version or at the
+// local-development tag ("ap-websearchd", "ap-websearchd:dev") — resolves
+// under the registry the install was made with (Image.RegistryRef): the same
+// composition `oap install` gives every first-party image it plants, and the
+// workshop inventory hands a builder. Every other ref (a registry-qualified
+// one, a digest, another tag, any third-party image) is returned unchanged,
+// and so is everything when registry is empty: a local or desktop install runs
+// the node's own :dev images and has no registry to resolve under.
+//
+// Pure, so the same declaration on the same install always launches the same
+// ref; the SidecarToolbox pin baseline then pins it by digest.
+func ResolveSidecarImage(declared, registry string) string {
+	if registry == "" || declared == "" {
+		return declared
+	}
+	for _, im := range Catalog() {
+		if declared == im.Name || declared == im.LocalRef() || declared == im.Name+":dev" {
+			return im.RegistryRef(registry)
+		}
+	}
+	return declared
 }
 
 // SnapshotImage is the operator's workspace snapshot/restore helper image

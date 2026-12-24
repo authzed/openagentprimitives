@@ -23,6 +23,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/pinning"
 	imagepin "github.com/authzed/openagentprimitives/pkg/authz/pinning/kinds/image"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
+	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
 	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
@@ -421,10 +422,14 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 	}
 	var volumes []corev1.Volume
 	switch {
+	// A first-party image a bundle names portably (ap-websearchd:dev) is
+	// resolved under this install's registry exactly as a session will launch
+	// it (apimage.ResolveSidecarImage; the AgentSession reconciler makes the
+	// same call), so the probe pulls, and pins, the image the session runs.
 	case cr.Spec.Source.Image != "":
-		c.Image = cr.Spec.Source.Image
+		c.Image = apimage.ResolveSidecarImage(cr.Spec.Source.Image, r.TrustedImageRegistry)
 	case cr.Spec.Source.Inline != nil:
-		c.Image = cr.Spec.Source.Inline.BaseImage
+		c.Image = apimage.ResolveSidecarImage(cr.Spec.Source.Inline.BaseImage, r.TrustedImageRegistry)
 		c.Command = cr.Spec.Source.Inline.Entrypoint
 		c.VolumeMounts = []corev1.VolumeMount{{Name: "src", MountPath: "/app", ReadOnly: true}}
 		volumes = append(volumes, corev1.Volume{

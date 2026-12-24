@@ -148,3 +148,26 @@ func TestBuildProbePod_SetsProbeModeEnv(t *testing.T) {
 	require.True(t, present, "the probe pod must set AP_PROBE_MODE so a fail-closed image serves declaration-only")
 	assert.Equal(t, "1", got)
 }
+
+// The admission probe pulls the image a session will launch: a portably named
+// first-party image resolves under the install's registry (and so is what the
+// pin baseline records), while any other image is probed as declared.
+func TestBuildProbePod_ResolvesAFirstPartyImageUnderTheInstallRegistry(t *testing.T) {
+	cases := []struct {
+		name, registry, declared, want string
+	}{
+		{"first-party :dev ref on a registry install: resolved", "registry.example/ap", "ap-websearchd:dev", "registry.example/ap/ap-websearchd:dev"},
+		{"first-party ref on a local install: as declared", "", "ap-websearchd:dev", "ap-websearchd:dev"},
+		{"third-party ref: as declared", "registry.example/ap", "ghcr.io/x/y:v1", "ghcr.io/x/y:v1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := probeNetpolCR()
+			cr.Spec.Source.Image = tc.declared
+			r := &Reconciler{TrustedImageRegistry: tc.registry}
+			pod := r.buildProbePod(cr, "probe-x")
+			require.Len(t, pod.Spec.Containers, 1)
+			assert.Equal(t, tc.want, pod.Spec.Containers[0].Image)
+		})
+	}
+}

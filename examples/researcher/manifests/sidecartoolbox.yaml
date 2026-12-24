@@ -14,6 +14,9 @@ spec:
     reads a single https URL as plain text, capped, with a larger page saved
     as an artifact and returned as an excerpt.
   source:
+    # The first-party image's portable name: the operator runs it from the
+    # install's registry when there is one, and as-is on a local or Desktop
+    # cluster, where the image is loaded into the nodes.
     image: ap-websearchd:dev
   sandbox:
     class: researcher-websearch-sandbox

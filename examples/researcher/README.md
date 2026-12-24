@@ -40,8 +40,12 @@ Install it without `--name`. The toolbox finds its key by name
 (`<toolbox>-creds`), and a prefixed install renames the toolbox but not that
 lookup.
 
-On OAP Desktop, the `ap-websearchd` image is baked into a development build
-(`mage desktop:devapp`). A regular build pulls it on demand.
+The toolbox names the first-party web search image as `ap-websearchd:dev`. On a
+cluster installed with `--image-registry`, the operator runs it from that
+registry (the image `oap install` already resolved and checked for it), so the
+bundle needs no edit per cluster. OAP Desktop has the image baked in. A local
+cluster with no registry runs the image loaded into its nodes: `oap build all`
+includes it, and `oap build websearchd` builds and loads it on its own.
 
 ## Try it
 
@@ -54,5 +58,9 @@ the delegable label.
 - Search results and fetched pages are marked untrusted. The agent treats them
   as data, and the information-leakage gate decides what may be shared from
   them.
+- GitHub's API is read without a token, so it is limited to 60 requests an hour
+  per cluster egress IP, shared by every session. A weekly summary of one
+  repository uses a handful; heavy use across many repositories can hit the
+  limit, and the API then answers 403 until the hour resets.
 - `fetch` caps a page to the prompt-injection classifier's window; a larger page
   is saved as an artifact and returned as an excerpt.
