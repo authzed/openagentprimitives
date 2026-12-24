@@ -548,6 +548,31 @@ func TestRunnerCannotForgeSessionIdentity(t *testing.T) {
 			},
 		},
 		{
+			name: "runner grants itself a budget extension: denied (only an owner's decision may raise maxDuration)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.BudgetExtensions = []spiceboxv1alpha1.BudgetExtensionDecision{{
+					RequestRef: "budget-extension-forged",
+					Outcome:    spiceboxv1alpha1.BudgetExtensionGranted,
+					Amount:     metav1.Duration{Duration: 1000 * time.Hour},
+				}}
+			},
+		},
+		{
+			name: "runner inflates the offered extension: denied (the owner would be asked to approve the runner's number)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.BudgetExtensionOffer = &metav1.Duration{Duration: 1000 * time.Hour}
+			},
+		},
+		{
+			name: "runner moves the operator's park clock: denied (it could stay alive past its time budget)",
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.BudgetExtensionParkStartedAt = &metav1.Time{Time: time.Now().Add(1000 * time.Hour)}
+			},
+		},
+		{
 			name: "runner erases its status.outstandingAllotments: denied (its budget would stop counting children still running)",
 			sub:  "status",
 			mut: func(s *spiceboxv1alpha1.AgentSession) {
@@ -823,6 +848,14 @@ func TestLegitimateAgentSessionWritesAreAllowed(t *testing.T) {
 			sub:  "status",
 			mut: func(s *spiceboxv1alpha1.AgentSession) {
 				s.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseRunning
+			},
+		},
+		{
+			name: "runner counts its own status.budgetExtensionAsks: allowed (the count names its request and grants nothing)",
+			user: attacker,
+			sub:  "status",
+			mut: func(s *spiceboxv1alpha1.AgentSession) {
+				s.Status.BudgetExtensionAsks++
 			},
 		},
 		{

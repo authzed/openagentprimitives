@@ -32,6 +32,7 @@ func TestSandboxProvisioningDesired(t *testing.T) {
 		{spiceboxv1alpha1.AgentSessionPhaseAwaitingRetry, false},
 		{spiceboxv1alpha1.AgentSessionPhaseAwaitingDecision, false},
 		{spiceboxv1alpha1.AgentSessionPhaseAwaitingCredentials, false},
+		{spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension, false},
 		{spiceboxv1alpha1.AgentSessionPhaseSucceeded, false},
 		{spiceboxv1alpha1.AgentSessionPhaseFailed, false},
 	}

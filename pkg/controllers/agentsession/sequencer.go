@@ -63,7 +63,8 @@ func maxRunnerTurn(ordered []lifecyclekind.OrderedEvent) int {
 //     never fold after the runner's terminal event of the same turn and
 //     re-promote a rested session.
 //   - post-runner events (wake to the next turn, the crash/retry/archive
-//     backstops) sort at the turn's END block, after the runner's live events.
+//     backstops, the sleep reap) sort at the turn's END block, after the
+//     runner's live events.
 //
 // Known narrow gap — a same-turn provider-error retry: an idle-wake respawns the
 // runner on a NEW user turn (memTurnIndex T+1), so its post-wake events carry a
@@ -84,14 +85,27 @@ func maxRunnerTurn(ordered []lifecyclekind.OrderedEvent) int {
 // which refuses to demote the runner-written Idle back to a bootstrap/incomplete-
 // log Pending — so the CR-visible phase is the correct Idle. See
 // TestFold_CompletedRetry_RawPendingButReconciledToIdle.
+//
+// A time budget extension replays its turn too, so there every runner event of
+// the turn sorts ahead of every operator answer. A decline or timeout still
+// folds to the right phase, because each event carries its ask number and
+// Transition ignores an answer older than the newest ask. The raw fold is wrong
+// in two other cases, and nothing acts on either:
+//   - While a granted turn is replayed, the grant is the last event of the turn,
+//     so the fold reads Pending. reconcilePhase keeps the CR's phase, as above.
+//   - After a shed and a grant, the replay's own end or second ask sorts ahead
+//     of that grant, which is then ignored, so State.Slept stays true with the
+//     pods back up. Whether to shed is decided from the CR's status.sleptAt,
+//     which the grant clears.
 func operatorOrderKey(ev lifecyclecore.Event, observedTurn int, uid string) lifecyclekind.OrderKey {
 	region := lifecyclecore.RegionOperatorPre
 	block := channelevents.SeqBlockStart
 	switch ev.(type) {
 	case lifecyclecore.WakeRequested, lifecyclecore.RunnerCrash,
-		lifecyclecore.RetryTTLExpired, lifecyclecore.ArchiveSweep,
+		lifecyclecore.RetryTTLExpired, lifecyclecore.ArchiveSweep, lifecyclecore.Sleep,
 		lifecyclecore.GoalRunConcluded, lifecyclecore.GoalRunFailed,
-		lifecyclecore.RunDurationExceeded:
+		lifecyclecore.RunDurationExceeded, lifecyclecore.BudgetExtensionGranted,
+		lifecyclecore.BudgetExtensionDeclined, lifecyclecore.BudgetExtensionTimedOut:
 		region = lifecyclecore.RegionOperatorPost
 		block = channelevents.SeqBlockEnd
 	}
