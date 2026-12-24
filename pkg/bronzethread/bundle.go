@@ -579,6 +579,15 @@ type Trigger struct {
 	// StatusName is the name the provider files the status under — github's
 	// check-run name, which the kind takes from the Channel's app slug.
 	StatusName string `json:"statusName,omitempty"`
+
+	// PushedDuringReview is a commit the pull request's head moves to the
+	// moment the claim opens its status: a push that lands while the review of
+	// HeadSHA is still running. Optional.
+	//
+	// When set, the driver also asserts that nothing was published on this
+	// commit. Its own push starts its own review; a verdict from the round
+	// that reviewed HeadSHA landing here would mark code nobody read.
+	PushedDuringReview string `json:"pushedDuringReview,omitempty"`
 }
 
 // TriggerStatusAssertions are claims about the status the run left on the
@@ -641,6 +650,26 @@ type ChannelAssertions struct {
 	// landed top-level instead reads to a human as an unrelated message in a
 	// busy channel, and nothing in the review's own text would show it.
 	ThreadRootedByFirstPost bool `json:"threadRootedByFirstPost,omitempty"`
+}
+
+// PinnedMessageAssertions are claims about the status a triggered session's
+// pinned opening message shows when the run has ended.
+//
+// Read from two places, because two components own the answer: the runner's
+// projection (status.pinnedMessage on the AgentSession), and the content
+// channelsd derives from the whole session to edit the message with
+// (pinnededit.Desired), which is where an Idle session's projection can still
+// be overridden. The driver does not run channelsd's edit loop or a chat.update
+// against the fake Slack, so the rendered message text is NOT asserted here —
+// the channel kind's own tests cover how a Reason renders.
+type PinnedMessageAssertions struct {
+	// Badge is the badge both the projection and channelsd's derivation must
+	// carry (an OpeningBadge value: "could_not_finish", "clean", …).
+	Badge string `json:"badge,omitempty"`
+
+	// ReasonContains asserts each string appears in the projection's Reason —
+	// the agent's gated words for finishing without answering its trigger.
+	ReasonContains []string `json:"reasonContains,omitempty"`
 }
 
 // LLMStep is one modelled turn of the conversation.
@@ -934,6 +963,11 @@ type Assertions struct {
 
 	// Channel asserts on the posts the bound output channel received.
 	Channel *ChannelAssertions `json:"channel,omitempty"`
+
+	// PinnedMessage asserts on the status a triggered session's pinned opening
+	// message shows once the run has ended. Only meaningful for a bundle with a
+	// Trigger and an output channel the session opened.
+	PinnedMessage *PinnedMessageAssertions `json:"pinnedMessage,omitempty"`
 
 	// ToolsCalled names tools the run must have DISPATCHED, read back off the
 	// replayed session's own transcript.

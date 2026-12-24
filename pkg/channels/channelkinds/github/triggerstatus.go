@@ -168,6 +168,7 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 				Ref:       s.ref(existing.ID),
 				Concluded: true,
 				Outcome:   outcomeFromConclusion(existing.Conclusion),
+				Target:    sha,
 			}, nil
 		}
 		// A queued run is a deferral notice (Defer), not a claim: the review
@@ -185,7 +186,7 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 				return channelkinds.TriggerClaim{}, fmt.Errorf("github: start deferred check run on %s#%d: %w", s.repo, s.number, err)
 			}
 		}
-		return channelkinds.TriggerClaim{Ref: s.ref(existing.ID)}, nil
+		return channelkinds.TriggerClaim{Ref: s.ref(existing.ID), Target: sha}, nil
 	}
 
 	run, err := s.api.Create(ctx, token, s.repo, checkruns.Write{
@@ -197,7 +198,7 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 	if err != nil {
 		return channelkinds.TriggerClaim{}, fmt.Errorf("github: open check run on %s#%d: %w", s.repo, s.number, err)
 	}
-	return channelkinds.TriggerClaim{Ref: s.ref(run.ID)}, nil
+	return channelkinds.TriggerClaim{Ref: s.ref(run.ID), Target: sha}, nil
 }
 
 // Defer leaves a QUEUED check run on the pull request's head saying its
@@ -247,6 +248,13 @@ func (s *checkRunSurface) Defer(ctx context.Context, title, summary string) erro
 // the result that stands. The exception is about the run being overwritten and
 // nothing wider: a new push has a new head and so a different run, where
 // could_not_finish lands as it always did.
+//
+// c.Target, when set, is the commit a Claim reported, and the answer lands on
+// THAT commit's run rather than on the pull request's head. A push that arrives
+// while the review runs moves the head, and re-reading it here would mark the
+// new commit — which nobody reviewed — with the old commit's verdict; on a
+// required check, a `clean` that way merges unreviewed code. The newer commit's
+// run is left for the review its own push starts.
 func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerConclusion) error {
 	conclusion, err := conclusionFor(c.Outcome)
 	if err != nil {
@@ -259,7 +267,7 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 		return err
 	}
 
-	token, sha, existing, err := s.locate(ctx)
+	token, sha, existing, err := s.locateAt(ctx, c.Target)
 	if err != nil {
 		return err
 	}
@@ -302,10 +310,25 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 }
 
 // locate mints a token, resolves the pull request's current head, and finds
-// this kind's own check run on it. Shared by Claim and Conclude so both address
-// the SAME commit by the same route — a conclusion landing on a different SHA
-// than the claim would silently answer for a commit nobody reviewed.
+// this kind's own check run on it. Shared by Claim, Defer and an untargeted
+// Conclude so all three address a commit by the same route. Resolving the head
+// twice is not enough to make Claim and Conclude agree, though — the head moves
+// whenever someone pushes — which is why Claim reports the commit it found and
+// a targeted Conclude goes back to exactly that one (locateAt).
 func (s *checkRunSurface) locate(ctx context.Context) (token, sha string, existing *checkruns.Run, err error) {
+	return s.locateAt(ctx, "")
+}
+
+// locateAt is locate for a commit the caller already holds — a Claim's Target —
+// or, given "", for the pull request's current head.
+//
+// The commit is checked against git's object-id shape before it reaches a URL:
+// it came back from this kind's own Claim, but it has since lived in session
+// state, and a value that is not a commit id has no business in an API path.
+func (s *checkRunSurface) locateAt(ctx context.Context, target string) (token, sha string, existing *checkruns.Run, err error) {
+	if target != "" && !commitIDPattern.MatchString(target) {
+		return "", "", nil, fmt.Errorf("github: %q is not a commit id, so it cannot name a check run on %s#%d", target, s.repo, s.number)
+	}
 	minted, err := s.minter.Mint(ctx, githubapp.MintRequest{
 		AppID:          s.appID,
 		PrivateKeyPEM:  s.privateKey,
@@ -319,9 +342,12 @@ func (s *checkRunSurface) locate(ctx context.Context) (token, sha string, existi
 	// redacts, and unwrapping it early would give that up for the whole surface.
 	token = string(minted.AccessToken.UnderlyingValue())
 
-	sha, err = s.api.PullRequestHeadSHA(ctx, token, s.repo, s.number)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("github: read head commit of %s#%d: %w", s.repo, s.number, err)
+	sha = target
+	if sha == "" {
+		sha, err = s.api.PullRequestHeadSHA(ctx, token, s.repo, s.number)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("github: read head commit of %s#%d: %w", s.repo, s.number, err)
+		}
 	}
 	existing, err = s.api.FindByName(ctx, token, s.repo, sha, s.name)
 	if err != nil {
@@ -368,7 +394,13 @@ var checkRunIDPattern = regexp.MustCompile(
 // line reading "Head commit: unknown" yields nothing here rather than seeding a
 // stand-in with a word.
 var headCommitPattern = regexp.MustCompile(
-	regexp.QuoteMeta(headCommitLabel) + `([0-9a-f]{40}|[0-9a-f]{64})\b`)
+	regexp.QuoteMeta(headCommitLabel) + `(` + commitIDShape + `)\b`)
+
+// commitIDShape is git's object-id shape: 40 hex for SHA-1, 64 for SHA-256.
+const commitIDShape = `[0-9a-f]{40}|[0-9a-f]{64}`
+
+// commitIDPattern matches a whole string that is a commit id.
+var commitIDPattern = regexp.MustCompile(`^(?:` + commitIDShape + `)$`)
 
 // TriggerProviderStateIn implements channelkinds.TriggerStatusReporter.
 //

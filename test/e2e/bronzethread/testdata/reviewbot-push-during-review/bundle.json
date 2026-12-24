@@ -1,0 +1,321 @@
+{
+  "name": "reviewbot-push-during-review",
+  "description": "A pull request gains a push while its review is running, and the review's verdict must land on the commit it reviewed — not on the new head.\n\nThe round is reviewbot-claim-review-conclude's, unchanged. The only difference is trigger.pushedDuringReview: the fixture GitHub moves the pull request's head to a new commit the moment the claim opens its check run, as a push does on a real repository while a review is under way.\n\nBefore the fix this covers, conclude_trigger_status re-read the pull request's head when it ran, so it found the NEW commit, opened a check run there and marked it `success` — a green required check on code nobody reviewed, while the commit that was reviewed kept an in-progress run forever. The conclusion now goes back to the commit the claim reported. The assertions say so from the provider's side: the reviewed commit's run is completed with that commit as its external id, it was created once and patched once, and nothing at all was written on the pushed commit (the driver checks that whenever pushedDuringReview is set).\n\nThe pushed commit's own review is not part of this bundle: its push starts a separate round, which claims and answers for that commit on its own.",
+  "agentDir": "testdata/agent-reviewbot",
+  "agentClass": "demo-reviewbot",
+  "trigger": {
+    "channel": "demo-reviewbot-gh",
+    "payload": "pull_request_opened.json",
+    "event": "pull_request",
+    "channelKey": "pr:demo-org/demo-repo#4",
+    "headSHA": "d00dfeedd00dfeedd00dfeedd00dfeedd00dfeed",
+    "statusName": "demo-reviewbot",
+    "pushedDuringReview": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff"
+  },
+  "mintedIDs": {
+    "artifact": [
+      "artifact-4ee7000000000001"
+    ],
+    "operation": [
+      "op-4ee7000000000011",
+      "op-4ee7000000000012",
+      "op-4ee7000000000013"
+    ]
+  },
+  "llm": [
+    {
+      "expect": {
+        "userTextContains": "Pull request demo-org/demo-repo#4 was opened",
+        "toolOffered": "claim_trigger_status"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_status",
+            "args": {
+              "short": "Claiming review task…",
+              "text": "Claiming review task and reading the pull request…"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_status",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "claim_trigger_status",
+            "args": {}
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "claim_trigger_status",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "\"already_concluded\":false"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_plan",
+            "args": {
+              "name": "Review PR #4 - Update README.md",
+              "items": [
+                {
+                  "id": "report",
+                  "label": "Build HTML report artifact",
+                  "status": "in_progress"
+                },
+                {
+                  "id": "deliver",
+                  "label": "Deliver summary to user",
+                  "status": "pending"
+                },
+                {
+                  "id": "conclude",
+                  "label": "Conclude trigger status",
+                  "status": "pending"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_plan",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_status",
+            "args": {
+              "short": "Building HTML report…",
+              "text": "Building HTML review report artifact…",
+              "expected_duration_seconds": 30
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_status",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "artifact_prepare",
+            "args": {
+              "kind": "html",
+              "name": "PR #4 Review - Update README.md",
+              "description": "Review report for demo-org/demo-repo#4",
+              "filename": "pr4-review.html",
+              "payload": "<h1>Pull Request Review</h1><p>demo-org/demo-repo #4 - \"Update README.md\"</p><h2>Summary</h2><p>Documentation-only change: +3/-1 lines in README.md, no code, config, tests, or APIs touched.</p><h2>Findings (2 Low)</h2><ul><li>Spelling: \"reprostiry\" should be \"repository\" (README.md:3)</li><li>Spelling: \"col\" should be \"cool\" (README.md:3)</li></ul><h2>Verdict</h2><p>Safe to merge. Fixing the two typos is optional.</p>"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "artifact_prepare",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "\"status\":\"ready\""
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_plan",
+            "args": {
+              "name": "Review PR #4 - Update README.md",
+              "items": [
+                {
+                  "id": "report",
+                  "label": "Build HTML report artifact",
+                  "status": "done"
+                },
+                {
+                  "id": "deliver",
+                  "label": "Deliver summary to user",
+                  "status": "in_progress"
+                },
+                {
+                  "id": "conclude",
+                  "label": "Conclude trigger status",
+                  "status": "pending"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_plan",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "respond_to_user",
+            "args": {
+              "text": "Reviewed PR #4 \"Update README.md\" (demo-org/demo-repo).\n\nThis is a documentation-only change (+3/-1 lines in README.md); no code, config, or tests touched. Found 2 low-severity spelling typos in the added prose:\n- \"reprostiry\" should be \"repository\" (README.md:3)\n- \"col\" should be \"cool\" (README.md:3)\n\nNo security, correctness, or logic issues. Safe to merge as-is; fixing the typos is optional.\n\nFull report attached.",
+              "attached": [
+                "artifact-4ee7000000000001"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "respond_to_user",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "artifact_offer_view",
+            "args": {
+              "artifact_id": "artifact-4ee7000000000001"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "artifact_offer_view",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "live-view offer published to the slack channel"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_plan",
+            "args": {
+              "name": "Review PR #4 - Update README.md",
+              "items": [
+                {
+                  "id": "report",
+                  "label": "Build HTML report artifact",
+                  "status": "done"
+                },
+                {
+                  "id": "deliver",
+                  "label": "Deliver summary to user",
+                  "status": "done"
+                },
+                {
+                  "id": "conclude",
+                  "label": "Conclude trigger status",
+                  "status": "in_progress"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_plan",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "conclude_trigger_status",
+            "args": {
+              "outcome": "clean",
+              "summary": "Docs-only change to README.md (+3/-1), no code/config/tests touched. Found 2 low-severity typos on README.md:3. No security or correctness issues. Safe to merge; typo fix optional."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "conclude_trigger_status",
+        "lastToolResultIsError": false,
+        "lastToolResultContains": "recorded on the GitHub check run on demo-org/demo-repo#4: clean"
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "update_plan",
+            "args": {
+              "name": "Review PR #4 - Update README.md",
+              "items": [
+                {
+                  "id": "report",
+                  "label": "Build HTML report artifact",
+                  "status": "done"
+                },
+                {
+                  "id": "deliver",
+                  "label": "Deliver summary to user",
+                  "status": "done"
+                },
+                {
+                  "id": "conclude",
+                  "label": "Conclude trigger status",
+                  "status": "done"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "expect": {
+        "lastToolResult": "update_plan",
+        "lastToolResultIsError": false
+      },
+      "reply": [
+        {
+          "toolUse": {
+            "name": "agent_work_complete",
+            "args": {
+              "summary": "Reviewed demo-org/demo-repo#4 (docs-only README.md change). Found 2 low-severity typos, no security or correctness issues. Delivered the HTML report and a summary to the user; concluded the check run as clean."
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "assert": {
+    "triggerStatus": {
+      "status": "completed",
+      "conclusion": "success",
+      "externalID": "d00dfeedd00dfeedd00dfeedd00dfeedd00dfeed",
+      "summaryContains": [
+        "Safe to merge"
+      ],
+      "creates": 1,
+      "updates": 1
+    },
+    "channel": {
+      "postCount": 4,
+      "postsContain": [
+        "Picked up pull request demo-org/demo-repo#4",
+        "reprostiry",
+        "Live view ready"
+      ],
+      "threadRootedByFirstPost": true
+    }
+  }
+}
