@@ -34,9 +34,22 @@ const (
 	familyBase    = 2710
 )
 
+// overviewFile is the name of the CLI reference's overview page.
+const overviewFile = "cli-reference.mdx"
+
+// Owns reports whether a file name in the docs directory belongs to this
+// generator: the overview page or an oap-<family>.mdx page. The docs directory
+// is shared with hand-written guides and the CRD reference (crd-*.mdx), so
+// every check that a page is stale or orphaned selects pages by this rule.
+func Owns(name string) bool {
+	return name == overviewFile || (strings.HasPrefix(name, "oap-") && strings.HasSuffix(name, ".mdx"))
+}
+
 // Generate writes cli-reference.mdx (an overview) plus oap-<family>.mdx for every
-// visible top-level family of root, into outDir. Deterministic: families and
-// flags are sorted, so re-running with an unchanged tree is a no-op diff.
+// visible top-level family of root, into outDir, and deletes any other page in
+// outDir that Owns claims — the page of a family that was removed or renamed.
+// Deterministic: families and flags are sorted, so re-running with an unchanged
+// tree is a no-op diff.
 func Generate(root *cobra.Command, outDir string) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
@@ -46,14 +59,34 @@ func Generate(root *cobra.Command, outDir string) error {
 		return fmt.Errorf("clidocs: root %q has no visible subcommands", root.Name())
 	}
 
-	if err := os.WriteFile(filepath.Join(outDir, "cli-reference.mdx"), []byte(overviewPage(root, fams)), 0o644); err != nil {
+	written := map[string]bool{overviewFile: true}
+	if err := os.WriteFile(filepath.Join(outDir, overviewFile), []byte(overviewPage(root, fams)), 0o644); err != nil {
 		return err
 	}
 	for i, fam := range fams {
 		page := familyPage(fam, familyBase+i*familyStep)
 		name := "oap-" + fam.Name() + ".mdx"
+		written[name] = true
 		if err := os.WriteFile(filepath.Join(outDir, name), []byte(page), 0o644); err != nil {
 			return err
+		}
+	}
+	return prune(outDir, written)
+}
+
+// prune deletes every page in outDir that Owns claims but this run did not
+// write, so a removed or renamed family does not leave its old page behind.
+func prune(outDir string, written map[string]bool) error {
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !Owns(e.Name()) || written[e.Name()] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(outDir, e.Name())); err != nil {
+			return fmt.Errorf("clidocs: removing orphaned page: %w", err)
 		}
 	}
 	return nil
