@@ -119,8 +119,9 @@ export interface ToolCall {
 
 // Approval mirrors pkg/web/admind.Approval — one pending approval in the
 // cluster-wide read-only queue. Kind ∈ "tool_call" | "leakage" |
-// "content_inspection". tool/requester are present only for the kinds that
-// carry them (leakage has no tool; content_inspection has no requester).
+// "content_inspection" | "budget_extension". tool/requester are present only for
+// the kinds that carry them (leakage has no tool; content_inspection has no
+// requester).
 export interface Approval {
   kind: string;
   tool?: string;

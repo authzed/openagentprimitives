@@ -328,6 +328,7 @@ export interface TurnActivityPayload {
   // answer), "idle" (the agent finished; the session is parked and open for a
   // next message nobody owes it), "awaiting_approval",
   // "awaiting_leakage_approval", "awaiting_identity_choice", "awaiting_retry",
+  // "awaiting_budget_extension",
   // "complete", "failed", "stopped". Only awaiting_reply is a question.
   cause?: string;
 }

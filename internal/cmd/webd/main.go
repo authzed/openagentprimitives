@@ -1745,6 +1745,11 @@ func derivePause(s *spiceboxv1alpha1.AgentSession) (bool, string) {
 	// in-thread approval class.
 	case hasInteractionCategory(s, categories.InfoLeakage):
 		return true, channelevents.PauseCauseLeakageApproval
+	// The budget park has its own cause, both before its prompt is recorded as
+	// pending and while it is (a hold can move the phase meanwhile).
+	case s.Status.Phase == spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension ||
+		hasInteractionCategory(s, categories.BudgetExtension):
+		return true, channelevents.PauseCauseBudget
 	case len(s.Status.PendingInteractions) > 0 || len(s.Status.PendingRequesters) > 0:
 		return true, channelevents.PauseCauseApproval
 	}

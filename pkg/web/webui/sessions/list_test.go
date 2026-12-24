@@ -754,18 +754,16 @@ func TestStartableClassesFor_ResolvesWorkshopNamespacesOnce(t *testing.T) {
 		"one cluster-wide Workshop List for the whole call, not one per (ns, class) row")
 }
 
-// TestPhaseLabel_AllPhases is the table over all ten AgentSessionPhase*
-// constants declared in pkg/apis/v1alpha1/conditions.go: wantLabel pins the
-// ACTUAL copy string (not merely "label != phase") — "Active"/"Waiting for
-// you" happen to also be pinned by the golden, but "Retrying"/"Asleep"/
-// "Ended" were previously asserted only by shape, so swapping two case
-// bodies (e.g. AwaitingRetry <-> Idle) survived every test. awaitingHuman is
-// pinned true for exactly the four Awaiting* phases.
+// TestPhaseLabel_AllPhases is the table over the AgentSessionPhase* constants
+// phaseLabel maps: wantLabel pins the ACTUAL copy string (not merely "label !=
+// phase") — "Active"/"Waiting for you" happen to also be pinned by the golden,
+// but "Retrying"/"Asleep"/"Ended" were previously asserted only by shape, so
+// swapping two case bodies (e.g. AwaitingRetry <-> Idle) survived every test.
+// awaitingHuman is pinned true for the phases parked on a person's answer.
 //
-// The row count below (10) is HAND-MAINTAINED, not derived from
-// pkg/apis/v1alpha1's own constant list — if that package gains an eleventh
-// AgentSessionPhase* constant, this table and the require.Len guard must be
-// updated by hand; nothing here detects a forgotten update.
+// The row count below is HAND-MAINTAINED, not derived from pkg/apis/v1alpha1's
+// constant list, and not every constant declared there has a row: a phase
+// phaseLabel does not map falls back to "Unknown".
 func TestPhaseLabel_AllPhases(t *testing.T) {
 	cases := []struct {
 		phase        string
@@ -783,10 +781,10 @@ func TestPhaseLabel_AllPhases(t *testing.T) {
 		{spiceboxv1alpha1.AgentSessionPhaseIdle, "Asleep", false, false},
 		{spiceboxv1alpha1.AgentSessionPhaseAwaitingCredentials, "Waiting for you", true, false},
 		{spiceboxv1alpha1.AgentSessionPhaseAwaitingIdentityChoice, "Waiting for you", true, false},
+		{spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension, "Waiting for a time budget extension", true, false},
 	}
-	require.Len(t, cases, 10,
-		"this table must cover all ten AgentSessionPhase* constants (hand-maintained count — "+
-			"update it if pkg/apis/v1alpha1 gains a new phase constant)")
+	require.Len(t, cases, 11,
+		"hand-maintained row count: update it with the table")
 
 	for _, tc := range cases {
 		t.Run(tc.phase+": label="+tc.wantLabel+", awaitingHuman as expected", func(t *testing.T) {

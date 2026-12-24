@@ -789,6 +789,7 @@ describe("SessionView – a dashboard comes first, the conversation after it", (
     ["awaiting_approval", "Waiting for an approval"],
     ["awaiting_leakage_approval", "Waiting for approval to share data"],
     ["awaiting_identity_choice", "Waiting for a choice of identity"],
+    ["awaiting_budget_extension", "Waiting for a time budget extension"],
     ["failed", "The agent hit an error"],
     ["idle", "Dashboard refreshed"],
   ])("closed, the bar shows %s, both live and after a reload", (cause, want) => {
