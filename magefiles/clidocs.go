@@ -14,7 +14,9 @@ import (
 )
 
 // cliDocsDir is where the generated reference MDX lands, alongside the
-// hand-written guides the site renders.
+// hand-written guides the site renders. cmd/oap's committedCLIDocsDir names the
+// same directory relative to cmd/oap; this package is build-tagged and cannot be
+// imported, so keep the two in step by hand.
 const cliDocsDir = "site/content/docs"
 
 // crdSchemaDir holds the controller-gen CRD YAMLs the CRD reference is built from.
@@ -33,7 +35,8 @@ func (Docs) Crd() error {
 }
 
 // Cli regenerates the site's CLI reference (one MDX page per `oap`
-// command family) from the live cobra tree. The walk lives in pkg/gen/clidocs;
+// command family) from the live cobra tree, and deletes the page of any family
+// that no longer exists (only cli-reference.mdx and oap-*.mdx; see clidocs.Owns). The walk lives in pkg/gen/clidocs;
 // it is driven here by the gated TestGenerateCLIReference in cmd/oap, because
 // NewRootCmd is package main and can only be reached from within that package.
 func (Docs) Cli() error {
