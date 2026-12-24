@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/settings"
@@ -663,4 +664,28 @@ func TestRootBudgetOf_CycleIsBoundedNotInfinite(t *testing.T) {
 	_, err := rootBudgetOf(context.Background(), c, a)
 	require.Error(t, err, "a parent cycle must terminate with an error, not hang the reconcile")
 	assert.Contains(t, err.Error(), "cycle")
+}
+
+// A grant recorded on the session raises the cap the resolver returns, which is
+// what the operator stamps onto status.effectiveSettings.
+func TestResolveForSession_GrantedExtensionRaisesMaxDuration(t *testing.T) {
+	class := &v1.AgentClass{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "demo-agent"},
+		Spec: v1.AgentClassSpec{
+			Budget: &v1.BudgetConfig{MaxDuration: metav1.Duration{Duration: 2 * time.Hour}},
+		},
+	}
+	session := &v1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "demo-session"},
+		Status: v1.AgentSessionStatus{
+			BudgetExtensions: []v1.BudgetExtensionDecision{{
+				RequestRef: "r1",
+				Outcome:    v1.BudgetExtensionGranted,
+				Amount:     metav1.Duration{Duration: time.Hour},
+			}},
+		},
+	}
+	eff, _, err := ResolveForSession(context.Background(), newClient(), class, session)
+	require.NoError(t, err)
+	assert.Equal(t, 3*time.Hour, eff.Budget.MaxDuration.Duration)
 }

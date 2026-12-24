@@ -525,6 +525,58 @@ spec:
                   pkg/controllers/agentstatus.
                 format: date-time
                 type: string
+              budgetExtensionAsks:
+                description: |-
+                  BudgetExtensionAsks counts the times the session has asked its owners to
+                  extend budget.maxDuration. Written by the runner, never reset; it makes
+                  each request's ref unique (BudgetExtensionRequestRef).
+                format: int32
+                type: integer
+              budgetExtensionOffer:
+                description: |-
+                  BudgetExtensionOffer is the extra run-time the owners are asked to
+                  approve. Written only by the operator, so the runner being bounded cannot
+                  choose the size of its own extension.
+                type: string
+              budgetExtensionParkStartedAt:
+                description: |-
+                  BudgetExtensionParkStartedAt is when the operator first saw the session
+                  parked for more run-time while the runner had not yet recorded the
+                  request. Written only by the operator, which fails a session whose runner
+                  never finishes; absent once the runner has recorded it.
+                format: date-time
+                type: string
+              budgetExtensions:
+                description: |-
+                  BudgetExtensions records the owners' answers. Written by channelsd, which
+                  checks who answered; the grants add to budget.maxDuration.
+                items:
+                  description: BudgetExtensionDecision is one owner's answer to one
+                    extension request.
+                  properties:
+                    amount:
+                      description: Amount is the run-time added by a grant.
+                      type: string
+                    decidedAt:
+                      description: DecidedAt is when they answered.
+                      format: date-time
+                      type: string
+                    decidedBy:
+                      description: DecidedBy identifies who answered.
+                      type: string
+                    outcome:
+                      description: Outcome is granted or declined.
+                      type: string
+                    requestRef:
+                      description: RequestRef names the request answered (BudgetExtensionRequestRef).
+                      type: string
+                  required:
+                  - decidedAt
+                  - decidedBy
+                  - outcome
+                  - requestRef
+                  type: object
+                type: array
               bundleSessions:
                 description: |-
                   BundleSessions is one entry per tool bundle the AgentSession reconciler
@@ -2147,7 +2199,8 @@ spec:
                   class or session budget edit. The operator's run-duration backstop
                   compares runDuration against THIS value, the cap the runner actually
                   holds, so a lowered class cap cannot fail a healthy session mid-run.
-                  Absent when the runner enforces no maxDuration.
+                  Absent when the runner enforces no maxDuration, and after a time budget
+                  extension is granted until the next runner reports.
                 type: string
               estimatedCost:
                 description: |-
@@ -4764,8 +4817,9 @@ spec:
                 type: array
               sleptAt:
                 description: |-
-                  SleptAt is set when an Idle session's pods have been reaped (scaled to
-                  zero) and cleared when the session is woken. Distinct from LastIdleAt
+                  SleptAt is set when the pods of a session that is Idle, or waiting on a
+                  time budget extension, have been reaped (scaled to zero) and cleared when
+                  the session is woken or granted the extension. Distinct from LastIdleAt
                   (which marks Idle entry): SleptAt marks that the compute footprint is
                   gone. Diagnostic + drives the reap decision's "already slept" guard.
                 format: date-time

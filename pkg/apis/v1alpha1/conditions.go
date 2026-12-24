@@ -694,6 +694,10 @@ const (
 	// wake annotation; the controller transitions back to Pending and
 	// respawns the runner. Non-terminal.
 	AgentSessionPhaseAwaitingRetry = "AwaitingRetry"
+	// AgentSessionPhaseAwaitingBudgetExtension is entered when a session
+	// reaches budget.maxDuration and asks its owners for more time.
+	// Non-terminal. Not WakeEligible: a message does not answer the request.
+	AgentSessionPhaseAwaitingBudgetExtension = "AwaitingBudgetExtension"
 )
 
 // AgentSessionPhaseStarted reports whether an AgentSession has progressed past
@@ -957,9 +961,21 @@ const (
 	// to click Retry. Set by the runner's WriteAwaitingRetry; cleared
 	// by the controller on wake (AwaitingRetry â Pending).
 	AgentSessionConditionAwaitingRetry = "AwaitingRetry"
-	ReasonAgentSessionAwaitingUserMsg  = "AwaitingUserMessage"
-	ReasonAgentSessionWakeRequested    = "WakeRequested"
-	ReasonAgentSessionAuthzWriteFail   = "AuthzWriteFailed" // SpiceDB write failure on new-session creation
+	// AgentSessionConditionAwaitingBudgetExtension is True while the session
+	// is parked for more run-time. Written by the runner, like AwaitingRetry.
+	AgentSessionConditionAwaitingBudgetExtension = "AwaitingBudgetExtension"
+	// ReasonBudgetExtensionGranted is the operator's reason for setting
+	// AwaitingBudgetExtension False once an owner granted more run-time.
+	ReasonBudgetExtensionGranted = "Granted"
+	// ReasonBudgetExtensionTimedOut is the operator's reason for setting
+	// AwaitingBudgetExtension False when no owner answered within
+	// BudgetExtensionDeadline. Any other failure of the park is
+	// ReasonAgentSessionBudget, as is the Failed condition for all of them.
+	ReasonBudgetExtensionTimedOut = "TimedOut"
+
+	ReasonAgentSessionAwaitingUserMsg = "AwaitingUserMessage"
+	ReasonAgentSessionWakeRequested   = "WakeRequested"
+	ReasonAgentSessionAuthzWriteFail  = "AuthzWriteFailed" // SpiceDB write failure on new-session creation
 
 	// AgentSessionConditionStarterAllowed records the start-gate verdict for a
 	// class that declares spec.authz.session.allowedStarters. True (reason
@@ -1026,6 +1042,9 @@ const (
 	// AgentSessionConditionPreferenceConfirmPending is True while a user_preference_confirm
 	// decision is outstanding: the addressee is being asked to confirm a preference update.
 	AgentSessionConditionPreferenceConfirmPending = "PreferenceConfirmPending"
+	// AgentSessionConditionBudgetExtensionPending is True while channelsd is
+	// waiting on the owners to answer an extension request.
+	AgentSessionConditionBudgetExtensionPending = "BudgetExtensionPending"
 	// AgentSessionConditionScopeReviewPending is True while a cold-start scope_review
 	// decision is outstanding and turn-0 execution is blocked. Written by the operator
 	// from the folded lifecycle projection; cleared when the decision resolves.

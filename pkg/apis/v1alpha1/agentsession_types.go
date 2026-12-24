@@ -166,9 +166,31 @@ type AgentSessionStatus struct {
 	// class or session budget edit. The operator's run-duration backstop
 	// compares runDuration against THIS value, the cap the runner actually
 	// holds, so a lowered class cap cannot fail a healthy session mid-run.
-	// Absent when the runner enforces no maxDuration.
+	// Absent when the runner enforces no maxDuration, and after a time budget
+	// extension is granted until the next runner reports.
 	// +optional
 	EnforcedMaxDuration *metav1.Duration `json:"enforcedMaxDuration,omitempty"`
+
+	// BudgetExtensionAsks counts the times the session has asked its owners to
+	// extend budget.maxDuration. Written by the runner, never reset; it makes
+	// each request's ref unique (BudgetExtensionRequestRef).
+	// +optional
+	BudgetExtensionAsks int32 `json:"budgetExtensionAsks,omitempty"`
+	// BudgetExtensionOffer is the extra run-time the owners are asked to
+	// approve. Written only by the operator, so the runner being bounded cannot
+	// choose the size of its own extension.
+	// +optional
+	BudgetExtensionOffer *metav1.Duration `json:"budgetExtensionOffer,omitempty"`
+	// BudgetExtensionParkStartedAt is when the operator first saw the session
+	// parked for more run-time while the runner had not yet recorded the
+	// request. Written only by the operator, which fails a session whose runner
+	// never finishes; absent once the runner has recorded it.
+	// +optional
+	BudgetExtensionParkStartedAt *metav1.Time `json:"budgetExtensionParkStartedAt,omitempty"`
+	// BudgetExtensions records the owners' answers. Written by channelsd, which
+	// checks who answered; the grants add to budget.maxDuration.
+	// +optional
+	BudgetExtensions []BudgetExtensionDecision `json:"budgetExtensions,omitempty"`
 
 	// LastWakeAt records the most-recent wake-requested-at the operator has
 	// acted on. Compared against the metadata annotation to detect new
@@ -193,8 +215,9 @@ type AgentSessionStatus struct {
 	// +optional
 	LastIdleAt *metav1.Time `json:"lastIdleAt,omitempty"`
 
-	// SleptAt is set when an Idle session's pods have been reaped (scaled to
-	// zero) and cleared when the session is woken. Distinct from LastIdleAt
+	// SleptAt is set when the pods of a session that is Idle, or waiting on a
+	// time budget extension, have been reaped (scaled to zero) and cleared when
+	// the session is woken or granted the extension. Distinct from LastIdleAt
 	// (which marks Idle entry): SleptAt marks that the compute footprint is
 	// gone. Diagnostic + drives the reap decision's "already slept" guard.
 	// +optional
