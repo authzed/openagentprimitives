@@ -31,21 +31,38 @@ func TestToolchainsIncludeClaude(t *testing.T) {
 }
 
 func TestDesktopBakeImages(t *testing.T) {
-	// Regular app: control plane + slim base, NO toolchains (registry-hosted long-term).
+	// Regular app: control plane + slim base + the web search sidecar (a
+	// desktop has no registry to pull it from), NO toolchains.
 	prod := DesktopBakeImages(false)
-	assert.ElementsMatch(t, AlwaysOnImages(), prod, "non-dev bake is exactly AlwaysOnImages")
+	assert.ElementsMatch(t, append(AlwaysOnImages(), Websearchd), prod,
+		"non-dev bake is AlwaysOnImages plus the web search sidecar")
 	for _, im := range prod {
 		assert.NotEqual(t, "ap-toolchain-claude", im.Name, "regular desktop bake must not carry toolchains")
 	}
-	// Dev app: AlwaysOnImages + every toolchain, so coder-bot works fully offline.
+	// Dev app: the regular bake + every toolchain, so coder-bot works fully offline.
 	dev := DesktopBakeImages(true)
-	assert.Len(t, dev, len(AlwaysOnImages())+len(Toolchains))
-	names := map[string]bool{}
-	for _, im := range dev {
-		names[im.Name] = true
+	assert.ElementsMatch(t, append(append(AlwaysOnImages(), Websearchd), Toolchains...), dev)
+}
+
+func TestResolveSidecarImage(t *testing.T) {
+	const reg = "myreg.io/ap"
+	cases := []struct {
+		name, declared, registry, want string
+	}{
+		{"first-party name at :dev on a registry install: resolved under the registry", "ap-websearchd:dev", reg, "myreg.io/ap/ap-websearchd:dev"},
+		{"first-party bare name: resolved the same way", "ap-api-adapter", reg, "myreg.io/ap/ap-api-adapter:dev"},
+		{"no registry (local/desktop): left alone", "ap-websearchd:dev", "", "ap-websearchd:dev"},
+		{"first-party name at another tag: left alone", "ap-websearchd:v2", reg, "ap-websearchd:v2"},
+		{"first-party name by digest: left alone", "ap-websearchd@sha256:abc", reg, "ap-websearchd@sha256:abc"},
+		{"already registry-qualified: left alone", "other.io/ap-websearchd:dev", reg, "other.io/ap-websearchd:dev"},
+		{"a name that merely contains a first-party one: left alone", "my-ap-websearchd:dev", reg, "my-ap-websearchd:dev"},
+		{"third-party image: left alone", "ghcr.io/example/mcp:1.0", reg, "ghcr.io/example/mcp:1.0"},
+		{"empty: left alone", "", reg, ""},
 	}
-	for _, tc := range Toolchains {
-		assert.Truef(t, names[tc.Name], "dev desktop bake must include %q", tc.Name)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ResolveSidecarImage(tc.declared, tc.registry))
+		})
 	}
 }
 

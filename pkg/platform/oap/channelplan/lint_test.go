@@ -575,3 +575,20 @@ requires:
 	assert.Equal(t, "requires.channels[0].name", findings[0].Path)
 	assert.Contains(t, findings[0].Reason, "name is required")
 }
+
+func TestLintRequiredChannels_ChannelHistoryOnlyOnAKindThatReadsIt(t *testing.T) {
+	t.Run("slack reads channel history: clean", func(t *testing.T) {
+		findings, err := channelplan.LintRequiredChannels(bundleWith(t,
+			`requires: {channels: [{kind: slack, role: both, name: demo-agent-slack, channelHistory: true}]}`))
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+	})
+	t.Run("github does not: rejected naming the kind", func(t *testing.T) {
+		findings, err := channelplan.LintRequiredChannels(bundleWith(t,
+			`requires: {channels: [{kind: github, role: input, name: demo-agent-gh, channelHistory: true}, {kind: slack, role: output, name: demo-agent-out}]}`))
+		require.NoError(t, err)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "requires.channels[0].channelHistory", findings[0].Path)
+		assert.Contains(t, findings[0].Reason, `kind "github" cannot read channel history`)
+	})
+}

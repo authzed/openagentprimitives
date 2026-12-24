@@ -477,6 +477,8 @@ func (a *Admind) channelWizardInput(rec *pendingChannelSetup, seeded map[string]
 		Namespace: rec.namespace,
 		Seeded:    seeded,
 		Role:      rec.required.Role,
+		// The bundle's declaration, stamped onto the Channel by Finish.
+		ChannelHistory: rec.required.ChannelHistory,
 	}
 }
 

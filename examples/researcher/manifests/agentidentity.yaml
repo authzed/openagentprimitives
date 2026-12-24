@@ -1,0 +1,15 @@
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentIdentity
+metadata:
+  name: researcher-id
+spec:
+  description: "The web search toolbox's Brave Search API key."
+  credentials:
+    # Named "<SidecarToolbox name>-creds": that is the name a session looks
+    # up for the toolbox's upstream credential.
+    - name: researcher-websearch-creds
+      type: static
+      static:
+        secretRef:
+          name: researcher-search-key
+          key: apiKey

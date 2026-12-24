@@ -213,6 +213,7 @@ func Finish(ctx context.Context, p Params) (channelkinds.WizardOutput, error) {
 		return channelkinds.WizardOutput{}, err
 	}
 	stampRole(&out, p.In.Role)
+	stampChannelHistory(&out, p.In.ChannelHistory)
 	return out, nil
 }
 
@@ -284,6 +285,18 @@ func stampRole(out *channelkinds.WizardOutput, role string) {
 		return
 	}
 	out.ChannelManifest.Spec.Role = role
+}
+
+// stampChannelHistory turns on whole-channel history reads on the Channel the
+// run produced, when the caller declared it. Not declared leaves the kind's own
+// answer alone, and a run that built no Channel has nothing to stamp. Whether
+// the kind can read history at all is lint's question (channelplan), asked of
+// the declaration before any install runs.
+func stampChannelHistory(out *channelkinds.WizardOutput, declared bool) {
+	if !declared || out.ChannelManifest == nil || out.ChannelManifest.Spec.ChannelHistory != nil {
+		return
+	}
+	out.ChannelManifest.Spec.ChannelHistory = &spiceboxv1alpha1.ChannelHistorySpec{Enabled: true}
 }
 
 // AllInputs is a kind's questions plus the ones its handoff would fall back

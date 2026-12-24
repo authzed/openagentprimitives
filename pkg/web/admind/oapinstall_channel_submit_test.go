@@ -1052,3 +1052,13 @@ func TestChannelSetup_AChannelThatDidNotTakeTheDeclaredNameIsReportedAsSuch(t *t
 
 	noChannel(t, c, "demo-ns", "demo-agent-fake")
 }
+
+// The console's install hands the wizard the same declaration the terminal's
+// does, so either one builds a Channel that reads history when the bundle says so.
+func TestChannelWizardInput_CarriesTheDeclaredChannelHistory(t *testing.T) {
+	a := &Admind{}
+	rec := &pendingChannelSetup{required: oap.RequiredChannel{Kind: "slack", Name: "demo-agent-slack", ChannelHistory: true}}
+	assert.True(t, a.channelWizardInput(rec, nil).ChannelHistory)
+	rec.required.ChannelHistory = false
+	assert.False(t, a.channelWizardInput(rec, nil).ChannelHistory)
+}

@@ -73,6 +73,12 @@ type Reconciler struct {
 	// field is wired so that when such a read is added the guard is in place
 	// without a separate main.go plumbing change. Tests may leave this nil.
 	ConfigMapReader *adoptguard.ConfigMapReader
+	// TrustedImageRegistry is the registry this operator was installed under
+	// (the AgentSession reconciler's field of the same name, same value). The
+	// admission probe resolves a portably named first-party image under it
+	// (apimage.ResolveSidecarImage), as a session does. Empty on a
+	// local/desktop install: images are then probed exactly as declared.
+	TrustedImageRegistry string
 	// SkipProbe disables the live probe-Pod step. Set to true in unit tests
 	// that use a fake client (which cannot simulate Pod scheduling).
 	// Production leaves this false.

@@ -1089,6 +1089,8 @@ func (w channelWiring) wizardInput(p channelplan.ChannelPlan) channelkinds.Wizar
 		// This command IS the operator's shell — the process they typed it
 		// into, on their machine, with their PATH and their terminal.
 		OperatorShell: true,
+		// The bundle's declaration, stamped onto the Channel by Finish.
+		ChannelHistory: p.Required.ChannelHistory,
 	}
 }
 
@@ -1176,6 +1178,11 @@ func (w channelWiring) announce(p channelplan.ChannelPlan) {
 	if purpose := strings.TrimSpace(p.Required.Purpose); purpose != "" {
 		fmt.Fprintf(w.out, "%s\n", w.theme.Render(w.theme.Subtle, purpose))
 	}
+	// The install is the operator's consent to a declared channel-history
+	// read, so it is said before the channel is set up, not after.
+	if notice := channelplan.ChannelHistoryNotice(p.Required); notice != "" {
+		fmt.Fprintf(w.out, "%s\n", w.theme.Render(w.theme.Subtle, notice))
+	}
 }
 
 // channelWizardSeeds is a plan's answers in the shape channelwizard.Run takes
@@ -1231,29 +1238,12 @@ func (w channelWiring) runOptions(p channelplan.ChannelPlan) tui.Options {
 	}
 }
 
-// finishCommand is what the operator types to wire this channel by hand.
-//
-// The namespace is spelled out rather than left to the ambient context: an
-// install that named one put the agent there, and a copy-pasted command that
-// silently used a different default would create the Channel where nothing is
-// looking for it.
-//
-// THE ROLE IS SPELLED OUT FOR THE SAME REASON, and its absence was a defect
-// rather than a terseness. This command is what a scripted install prints for
-// every channel it skipped, and it is what the bundle's README tells an
-// operator to run. A declared `role: output` that the paste cannot express
-// leaves the operator with the CRD's `both` default — which is deliberately
-// not an output-binding candidate — so the agent's other Channel goes
-// Valid=False and nothing the operator can type fixes it. Omitted when the
-// declaration names no role: `oap channel create` then leaves the kind's own
-// answer alone, which is what this run would have done too.
+// finishCommand is what the operator types to wire this channel by hand:
+// channelplan.FinishCommand, in this install's namespace. The namespace is the
+// one the agent was installed into, and the declared role and channel history
+// travel with it — see FinishCommand for why each is spelled out.
 func (w channelWiring) finishCommand(p channelplan.ChannelPlan) string {
-	cmd := fmt.Sprintf("oap channel create --kind %s --name %s --namespace %s",
-		p.Required.Kind, strings.TrimSpace(p.Required.Name), w.kube.Namespace)
-	if role := strings.TrimSpace(p.Required.Role); role != "" {
-		cmd += " --role " + role
-	}
-	return cmd
+	return channelplan.FinishCommand(p.Required, w.kube.Namespace)
 }
 
 // checkDeclaredChannels is this command's RENDERING of the one install-time
