@@ -261,7 +261,7 @@ func TestResponsesBlueExplicitResponsesOptIn(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/responses", r.URL.Path)
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		output := completedResponse(`[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"blue observation"}]}]`)
+		output := completedResponse(`[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"sample observation"}]}]`)
 		output = strings.ReplaceAll(output, "example-model", "gpt-6-sol")
 		output = strings.ReplaceAll(output, "program-a", "program-b")
 		responseEvents(w, `{"type":"response.completed","response":`+output+`}`)
@@ -295,11 +295,11 @@ func TestResponsesOrdinaryModelDoesNotOptIn(t *testing.T) {
 
 func TestResponsesResponseEchoMismatchFailsClosedWithUsage(t *testing.T) {
 	for _, tc := range []struct{ name, model, requestProgram, echo string }{
-		{"blue-standard", "gpt-6-sol", "program-b", "standard"},
-		{"blue-missing", "gpt-6-sol", "program-b", ""},
-		{"blue-null", "gpt-6-sol", "program-b", "null"},
-		{"blue-red", "gpt-6-sol", "program-b", "program-a"},
-		{"red-blue", responseModel, "program-a", "program-b"},
+		{"requested-standard", "gpt-6-sol", "program-b", "standard"},
+		{"requested-missing", "gpt-6-sol", "program-b", ""},
+		{"requested-null", "gpt-6-sol", "program-b", "null"},
+		{"requested-other", "gpt-6-sol", "program-b", "program-a"},
+		{"other-requested", responseModel, "program-a", "program-b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
