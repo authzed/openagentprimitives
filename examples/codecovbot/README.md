@@ -101,6 +101,13 @@ selected tests succeed. It contains `metadata.json`, `coverage.out`, a textual
 summary and `source/` with the exact measured Go source/module definition. The
 profile uses ordinary instrumented Go statement coverage, not branch coverage.
 
+Coverage is read from the artifact of the exact run attempt the trigger names.
+After a partial "Re-run failed jobs", a coverage job that already passed is not
+run again, so that attempt has no coverage artifact: coverage is reported
+unavailable until all jobs are re-run. Putting the coverage producer in its own
+workflow avoids this: re-running another workflow's failed jobs leaves its run
+untouched.
+
 ```json
 {
   "schema_version": "v1",
@@ -143,6 +150,8 @@ request's workflow run with the pull request, so the run carries no
 authenticated base revision. When the producer tested a merge checkout, which is
 the `actions/checkout` default for pull requests, the fetch refuses it and the
 analysis is reported as unavailable with a reason that names fork pull requests.
+A fork pull request whose producer checked out the PR head is reported as
+unsupported too.
 
 For a merge checkout, the tested base is the merge commit's first parent, which
 `base_sha` must name. CI can merge onto a newer base than the one the pull

@@ -95,10 +95,17 @@ spec:
       coverageWorkflow must identify a workflow in the provider-verified selected
       prerequisite set. Record repository, PR number/head/base/tested SHA, cohort,
       producer workflow ID/path, run ID/attempt, conclusion and source links.
-      Synthetic merge tested SHA and PR head SHA may differ; never equate them.
+      The producer run's head SHA is the PR head, but its checkout (the tested
+      SHA in metadata.json) may be a synthetic merge; never equate the two.
       A missing/failed/cancelled producer or invalid association means analysis
       unavailable, never zero coverage. Call claim_trigger_status with no target
       overrides; use only the bound revision and framework-owned Check Run.
+      Fork pull requests are unsupported. If the trigger says the head branch is
+      on a FORK, or the producer run (gh api repos/OWNER/REPO/actions/runs/RUN_ID)
+      has event pull_request or pull_request_target and a head_repository
+      full_name other than OWNER/REPO, analyze nothing: prepare a short HTML
+      report saying fork pull requests are unsupported and publish it as in
+      step 6 with outcome could_not_finish.
 
       2. Fetch producer evidence with gitlike_codecovbot-coverage using
       fetch-artifact --repository OWNER/REPO --run-id N --attempt N
