@@ -96,7 +96,9 @@ type oapInstallChannel struct {
 	Purpose string `json:"purpose,omitempty"`
 	// ChannelHistoryNotice says the Channel will read whole-channel history,
 	// when the declaration turns that on (channelplan.ChannelHistoryNotice);
-	// empty otherwise.
+	// empty otherwise. Also empty on an alreadyWired row: nothing is written
+	// to the existing Channel, so the declaration says nothing about what it
+	// actually reads.
 	ChannelHistoryNotice string `json:"channelHistoryNotice,omitempty"`
 
 	// Status is one of the channelForm* values above.
@@ -459,8 +461,9 @@ func declaredChannelRow(ctx context.Context, p channelplan.ChannelPlan, namespac
 		Kind:    p.Required.Kind,
 		Role:    p.Required.Role,
 		Purpose: strings.TrimSpace(p.Required.Purpose),
-		// Shown on every row, whatever its status: installing the bundle is
-		// the operator's consent to the history read.
+		// Shown on every row this install would create or tell the operator
+		// to create: installing the bundle is the operator's consent to the
+		// history read. Cleared below for an already-wired row.
 		ChannelHistoryNotice: channelplan.ChannelHistoryNotice(p.Required),
 	}
 	// The command that wires this channel by hand: channelplan.FinishCommand,
@@ -476,6 +479,10 @@ func declaredChannelRow(ctx context.Context, p channelplan.ChannelPlan, namespac
 		return row
 	case p.AlreadyWired:
 		row.Status = channelFormAlreadyWired
+		// The existing Channel is left as it is and the planner compares only
+		// kind and agentClass, so whether it reads channel history is not
+		// something this row knows. The CLI prints no notice here either.
+		row.ChannelHistoryNotice = ""
 		return row
 	case !p.WiringKnown:
 		row.Status = channelFormUnknown

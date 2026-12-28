@@ -909,4 +909,16 @@ func TestDeclaredChannelRow_ADeclaredChannelHistoryIsAnnouncedAndInTheRemedy(t *
 			}
 		})
 	}
+
+	// An already-wired row writes nothing to the existing Channel, so the
+	// declaration's history setting says nothing about what that Channel reads.
+	t.Run("alreadyWired: no notice, since the existing Channel is not changed", func(t *testing.T) {
+		rc := oap.RequiredChannel{Kind: "slack", Role: "input", Name: "demo-agent-x", ChannelHistory: true}
+		p := planFixture(t, rc, nil, "")
+		p.AlreadyWired = true
+		row := declaredChannelRow(context.Background(), p, "demo-ns", never)
+
+		require.Equal(t, channelFormAlreadyWired, row.Status)
+		assert.Empty(t, row.ChannelHistoryNotice)
+	})
 }
