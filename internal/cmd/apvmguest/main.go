@@ -1,5 +1,6 @@
-// apvmguest is a Linux guest-only agent. Its trusted launcher supplies an
-// connected stream socket at fd 3; native vsock wiring is separate.
+// apvmguest is a Linux guest-only agent. Its trusted launcher supplies a
+// connected stream socket at fd 3 by default. A reviewed image may instead
+// bind it to a dedicated serial console without adding a guest network device.
 package main
 
 import (
@@ -42,10 +43,12 @@ func inheritedTransport(fd int) (*os.File, error) {
 	}
 	return f, nil
 }
-func run(ctx context.Context, args []string, conn io.ReadWriteCloser) error {
+func parseConfig(args []string) (vmguest.Limits, string, error) {
 	fs := flag.NewFlagSet("apvmguest", flag.ContinueOnError)
 	var l vmguest.Limits
 	var frame uint
+	var serial string
+	fs.StringVar(&serial, "serial-device", "", "trusted guest serial console device")
 	fs.StringVar(&l.Root, "root", "", "trusted absolute guest workspace root (no symlinks)")
 	fs.UintVar(&frame, "max-frame", 0, "maximum frame bytes (256 to 1048576)")
 	fs.Int64Var(&l.MaxInputBytes, "max-input-bytes", 0, "aggregate command and stdin bytes")
@@ -53,12 +56,24 @@ func run(ctx context.Context, args []string, conn io.ReadWriteCloser) error {
 	fs.Int64Var(&l.MaxFileBytes, "max-file-bytes", 0, "aggregate bytes across both file directions")
 	fs.Int64Var(&l.MaxFiles, "max-files", 0, "aggregate file transfer count")
 	if e := fs.Parse(args); e != nil {
-		return e
+		return l, "", e
 	}
 	if fs.NArg() != 0 || frame > vmguest.MaxFrame {
-		return errors.New("invalid guest arguments")
+		return l, "", errors.New("invalid guest arguments")
+	}
+	switch serial {
+	case "", "/dev/ttyS0", "/dev/ttyAMA0", "/dev/hvc0":
+	default:
+		return l, "", errors.New("unsupported guest serial device")
 	}
 	l.MaxFrame = uint32(frame)
+	return l, serial, nil
+}
+func run(ctx context.Context, args []string, conn io.ReadWriteCloser) error {
+	l, _, e := parseConfig(args)
+	if e != nil {
+		return e
+	}
 	return vmguest.Serve(ctx, conn, l)
 }
 func main() {
@@ -68,12 +83,22 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	conn, e := inheritedTransport(3)
+	limits, serial, e := parseConfig(os.Args[1:])
+	if e != nil {
+		fmt.Fprintln(os.Stderr, "apvmguest configuration:", e)
+		os.Exit(1)
+	}
+	var conn *os.File
+	if serial == "" {
+		conn, e = inheritedTransport(3)
+	} else {
+		conn, e = openSerialTransport(serial)
+	}
 	if e != nil {
 		fmt.Fprintln(os.Stderr, "apvmguest transport:", e)
 		os.Exit(1)
 	}
-	if e := run(ctx, os.Args[1:], conn); e != nil {
+	if e := vmguest.Serve(ctx, conn, limits); e != nil {
 		fmt.Fprintln(os.Stderr, "apvmguest:", e)
 		os.Exit(1)
 	}
