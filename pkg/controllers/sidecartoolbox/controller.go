@@ -24,6 +24,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/revocation"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
+	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/provider"
 	toolspeccel "github.com/authzed/openagentprimitives/pkg/tools/cel"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
@@ -331,7 +332,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return apreconcile.Continue()
 		}
 
-		ref := declaredImageRef(&cr)
+		// The baseline is keyed on the ref the probe actually pulled, not the
+		// declared name: a first-party image a bundle names portably
+		// (ap-websearchd:dev) is pulled from this install's registry, so a
+		// reinstall under a different registry is a declared-ref change and
+		// re-baselines, rather than reading the new registry's digest as drift
+		// and launching <new registry>@<old digest>, which that registry may
+		// not hold. Local and desktop have no registry, so nothing changes
+		// there. The same ref feeds computeImagePin and the refreeze path.
+		ref := apimage.ResolveSidecarImage(declaredImageRef(&cr), r.TrustedImageRegistry)
 		if ref == "" {
 			// No image ref declared (neither source.image nor inline.baseImage) —
 			// nothing to pin.

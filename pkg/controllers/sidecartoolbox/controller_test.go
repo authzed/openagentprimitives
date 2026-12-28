@@ -709,6 +709,44 @@ func TestPinCheck_DigestChange_SetsDrifted(t *testing.T) {
 	assert.Contains(t, cond.Message, "pin the source image by digest", "accept-hint must appear in message")
 }
 
+// TestPinCheck_RegistryChange_Rebaselines: a first-party image a bundle names
+// portably is pulled from the install's registry, so the baseline is keyed on
+// that registry ref. A reinstall under a different registry, with images
+// rebuilt there, is a new identity rather than drift: the old digest may not
+// exist in the new registry at all, so keeping it would make every session
+// launch an image it cannot pull.
+func TestPinCheck_RegistryChange_Rebaselines(t *testing.T) {
+	scheme := newScheme(t)
+	cls, cr := validCRForPin("websearch", "ap-websearchd:dev")
+	prior := metav1.NewTime(metav1.Now().Add(-10 * 60 * 1e9))
+	cr.Status.Pin = &spiceboxv1alpha1.PinRecord{
+		Kind:       "image",
+		Strength:   "named",
+		Digest:     pinDigest1,
+		Version:    "dev",
+		ObservedAt: &prior,
+		Details:    map[string]string{"declaredRef": "old.example/ap/ap-websearchd:dev"},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cls, cr).WithStatusSubresource(cr).Build()
+	r := &sidecartoolbox.Reconciler{
+		Client:               c,
+		TrustedImageRegistry: "new.example/ap",
+		ProbeFunc:            makeProbeFunc(pinDigest2),
+	}
+
+	reconcileNN(t, r, "default", "websearch")
+
+	got := getCR(t, c, "default", "websearch")
+	require.NotNil(t, got.Status.Pin)
+	assert.Equal(t, pinDigest2, got.Status.Pin.Digest, "the new registry's digest is the new baseline")
+	assert.Equal(t, "new.example/ap/ap-websearchd:dev", got.Status.Pin.Details["declaredRef"],
+		"the baseline is keyed on the registry ref the probe pulled")
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.PinDriftCondition)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, spiceboxv1alpha1.ReasonPinMatch, cond.Reason)
+}
+
 func TestPinCheck_FrozenDeclaredRefMismatch_SetsDrifted(t *testing.T) {
 	// Frozen declared ref: probe returns different digest → PinDrift=False/PinDrifted.
 	scheme := newScheme(t)
