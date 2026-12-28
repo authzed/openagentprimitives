@@ -370,6 +370,27 @@ func TestResponsesUnconfirmedStreamDoesNotPublishProgress(t *testing.T) {
 	}
 }
 
+func TestResponsesProgressBufferIsBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for range maxResponsesProgressEvents + 1 {
+			if _, err := fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"x\"}\n\n"); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OPENAI_BASE_URL", srv.URL)
+	var events []llm.StreamEvent
+	_, err := New("sk-test").Send(context.Background(), llm.Request{
+		Model: responseModel, UseResponses: true,
+		AccessPrograms: map[string]string{"tier": "program-a"},
+		OnEvent:        func(event llm.StreamEvent) { events = append(events, event) },
+	})
+	require.ErrorContains(t, err, "buffered progress limit exceeded")
+	require.Empty(t, events)
+}
+
 func TestResponsesAssistantTextUsesEasyInputString(t *testing.T) {
 	input, _, err := responsesInput(llm.Request{Messages: []llm.Message{
 		{Role: "user", Content: []llm.ContentBlock{{Type: "text", Text: "question"}}},

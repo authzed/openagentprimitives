@@ -16,6 +16,7 @@ import (
 // frame contains only a heartbeat comment. Its JSON decoder then reports
 // "unexpected end of JSON input". Keep this decoder scoped to Responses calls.
 const responsesSSEContentType = "application/x-oap-responses-events"
+const maxResponsesSSEBytes int64 = 64 << 20
 
 func init() {
 	ssestream.RegisterDecoder(responsesSSEContentType, func(body io.ReadCloser) ssestream.Decoder {
@@ -41,6 +42,7 @@ type responsesSSEDecoder struct {
 	event   ssestream.Event
 	err     error
 	done    bool
+	bytes   int64
 }
 
 func (d *responsesSSEDecoder) Event() ssestream.Event { return d.event }
@@ -55,6 +57,11 @@ func (d *responsesSSEDecoder) Next() bool {
 	var data bytes.Buffer
 	for d.scanner.Scan() {
 		line := d.scanner.Bytes()
+		d.bytes += int64(len(line)) + 1
+		if d.bytes > maxResponsesSSEBytes {
+			d.err = fmt.Errorf("Responses SSE stream exceeds limit")
+			return false
+		}
 		if len(line) == 0 {
 			if data.Len() == 0 {
 				eventType = ""

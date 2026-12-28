@@ -13,6 +13,11 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 )
 
+const maxResponsesProgressBytes = 8 << 20
+const maxResponsesProgressEvents = 16 << 10
+const maxResponsesStreamEvents = 64 << 10
+const maxResponsesCalls = 256
+
 func (p *Provider) sendResponses(ctx context.Context, req llm.Request) (llm.Response, error) {
 	input, tools, err := responsesInput(req)
 	if err != nil {
@@ -49,10 +54,13 @@ func (p *Provider) sendResponses(ctx context.Context, req llm.Request) (llm.Resp
 	// A completed response is the authoritative accumulator. Deltas are only
 	// progress and never make a tool dispatchable before terminal validation.
 	var final *responses.Response
-	calls := map[int64]responses.ResponseOutputItemUnion{}
+	type callIdentity struct{ id, name string }
+	calls := map[int64]callIdentity{}
 	var progress []llm.StreamEvent
+	var progressBytes, streamEvents int
 	queueProgress := func(event llm.StreamEvent) {
 		if req.OnEvent != nil {
+			progressBytes += len(event.Text) + len(event.JSONFragment) + len(event.ToolUseID) + len(event.ToolName)
 			progress = append(progress, event)
 		}
 	}
@@ -62,6 +70,10 @@ func (p *Provider) sendResponses(ctx context.Context, req llm.Request) (llm.Resp
 		}
 	}
 	for stream.Next() {
+		streamEvents++
+		if streamEvents > maxResponsesStreamEvents {
+			return llm.Response{}, fmt.Errorf("openai responses: stream event limit exceeded")
+		}
 		event := stream.Current()
 		if final != nil {
 			return llm.Response{}, fmt.Errorf("openai responses: event after terminal response")
@@ -73,7 +85,7 @@ func (p *Provider) sendResponses(ctx context.Context, req llm.Request) (llm.Resp
 			queueProgress(llm.StreamEvent{Type: llm.StreamEventTextDelta, BlockIndex: int(event.OutputIndex), Text: event.Delta})
 		case "response.output_item.added":
 			if event.Item.Type == "function_call" {
-				calls[event.OutputIndex] = event.Item
+				calls[event.OutputIndex] = callIdentity{id: event.Item.CallID, name: event.Item.Name}
 				queueProgress(llm.StreamEvent{Type: llm.StreamEventToolUseStart, BlockIndex: int(event.OutputIndex), ToolUseID: event.Item.CallID, ToolName: event.Item.Name})
 			}
 		case "response.function_call_arguments.delta":
@@ -81,7 +93,7 @@ func (p *Provider) sendResponses(ctx context.Context, req llm.Request) (llm.Resp
 			if !ok {
 				return llm.Response{}, fmt.Errorf("openai responses: function arguments without a matching call")
 			}
-			queueProgress(llm.StreamEvent{Type: llm.StreamEventToolUseDeltaArgs, BlockIndex: int(event.OutputIndex), ToolUseID: call.CallID, ToolName: call.Name, JSONFragment: event.Delta})
+			queueProgress(llm.StreamEvent{Type: llm.StreamEventToolUseDeltaArgs, BlockIndex: int(event.OutputIndex), ToolUseID: call.id, ToolName: call.name, JSONFragment: event.Delta})
 		case "response.output_item.done":
 			if event.Item.Type == "function_call" {
 				queueProgress(llm.StreamEvent{Type: llm.StreamEventToolUseStop, BlockIndex: int(event.OutputIndex), ToolUseID: event.Item.CallID, ToolName: event.Item.Name})
@@ -96,6 +108,9 @@ func (p *Provider) sendResponses(ctx context.Context, req llm.Request) (llm.Resp
 			final = &response
 		case "error":
 			return llm.Response{}, fmt.Errorf("openai responses: stream error")
+		}
+		if len(progress) > maxResponsesProgressEvents || progressBytes > maxResponsesProgressBytes || len(calls) > maxResponsesCalls {
+			return llm.Response{}, fmt.Errorf("openai responses: buffered progress limit exceeded")
 		}
 	}
 	if err := stream.Err(); err != nil {
