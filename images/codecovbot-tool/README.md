@@ -120,8 +120,13 @@ artifact under the same name), and cross-checks that metadata:
 Head and tested checkout SHA remain separate. `--expected-sha` checks the
 PR/source head, using the authenticated run PR association when present;
 `run_head_sha` retains the provider run commit independently. A different
-synthetic checkout commit requires authenticated source/base merge-parent
-evidence. Scope, toolchain, instrumentation, measurement definition/hash and
+synthetic checkout commit requires authenticated merge-parent evidence: two
+parents, the second the PR head and the first the recorded `base_sha`. That
+tested base is accepted when it is the API's PR `base.sha`, when it is on the
+PR's base branch (CI merged onto a newer base), or when it is a two-parent merge
+whose second parent is on the base branch (a PR stacked on another PR's
+generated merge). A merge checkout of a run with no PR association is refused.
+Scope, toolchain, instrumentation, measurement definition/hash and
 production/workflow metadata are retained when present. A result includes
 provider artifact identity, local profile/source paths and metadata. Credentials
 are never forwarded to redirected download URLs. Downloads allow GitHub HTTPS

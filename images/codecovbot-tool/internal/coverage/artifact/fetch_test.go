@@ -267,6 +267,102 @@ func TestFetchVerifiesDistinctCheckoutMergeParents(t *testing.T) {
 	}
 }
 
+// CI can test a merge onto a base other than the API's base.sha: the base
+// branch moved before the merge ref was computed, or the PR is stacked on
+// another PR's generated merge. The merge's first parent is the tested base,
+// accepted only when it is on the PR's base branch (directly, or as the
+// second parent of a stacked merge).
+func TestFetchAuthenticatesMergeTestedBase(t *testing.T) {
+	const (
+		mergeSHA    = "cccccccccccccccccccccccccccccccccccccccc"
+		apiBase     = "1111111111111111111111111111111111111111"
+		newerBase   = "2222222222222222222222222222222222222222"
+		stackedBase = "3333333333333333333333333333333333333333"
+		lowerHead   = "4444444444444444444444444444444444444444"
+		unrelated   = "5555555555555555555555555555555555555555"
+		baseRef     = "feature/lower"
+	)
+	cases := []struct {
+		name     string
+		parent   string            // the merge's first parent
+		recorded string            // metadata base_sha
+		compare  map[string]string // first SHA of compare SHA...baseRef -> status
+		parents  map[string]string // a base commit's parents, as JSON
+		wantErr  string
+	}{
+		{name: "newer base on the base branch: accepted", parent: newerBase, recorded: newerBase, compare: map[string]string{newerBase: "ahead"}},
+		{name: "tested base is the base branch tip: accepted", parent: newerBase, recorded: newerBase, compare: map[string]string{newerBase: "identical"}},
+		{name: "stacked on a generated merge of the lower PR: accepted", parent: stackedBase, recorded: stackedBase,
+			compare: map[string]string{stackedBase: "diverged", lowerHead: "identical"},
+			parents: map[string]string{stackedBase: fmt.Sprintf(`[{"sha":%q},{"sha":%q}]`, apiBase, lowerHead)}},
+		{name: "first parent unrelated to the base branch: refused", parent: unrelated, recorded: unrelated,
+			compare: map[string]string{unrelated: "diverged"},
+			parents: map[string]string{unrelated: fmt.Sprintf(`[{"sha":%q}]`, apiBase)}, wantErr: "neither the PR's base nor on its base branch"},
+		{name: "stacked merge whose second parent is off the base branch: refused", parent: stackedBase, recorded: stackedBase,
+			compare: map[string]string{stackedBase: "diverged", lowerHead: "behind"},
+			parents: map[string]string{stackedBase: fmt.Sprintf(`[{"sha":%q},{"sha":%q}]`, apiBase, lowerHead)}, wantErr: "neither the PR's base nor on its base branch"},
+		{name: "recorded base is the API base but CI merged onto another: refused", parent: newerBase, recorded: apiBase,
+			compare: map[string]string{newerBase: "ahead"}, wantErr: "recorded base"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			metadataJSON := fmt.Sprintf(`{"schema_version":"v1","repository":"owner/unit","run_id":17,"run_attempt":2,"head_sha":"source","tested_sha":%q,"base_sha":%q,"profile":"coverage.out","source":"source"}`, mergeSHA, tc.recorded)
+			data := archive(t, map[string]string{"metadata.json": metadataJSON, "coverage.out": "mode: set\n", "source/go.mod": "module synthetic.test/unit\n"})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/repos/owner/unit/actions/runs/17/attempts/2":
+					fmt.Fprintf(w, `{"id":17,"run_attempt":2,"head_sha":"source","status":"completed","conclusion":"success","repository":{"full_name":"owner/unit"},"pull_requests":[{"number":7,"head":{"sha":"source"},"base":{"sha":%q,"ref":%q}}]}`, apiBase, baseRef)
+				case r.URL.Path == "/repos/owner/unit/actions/runs/17/artifacts":
+					fmt.Fprint(w, `{"total_count":1,"artifacts":[{"id":19,"name":"coverage-report","workflow_run":{"id":17,"head_sha":"source"}}]}`)
+				case r.URL.Path == "/repos/owner/unit/actions/artifacts/19/zip":
+					if _, err := w.Write(data); err != nil {
+						t.Error(err)
+					}
+				case r.URL.Path == "/repos/owner/unit/git/commits/"+mergeSHA:
+					fmt.Fprintf(w, `{"sha":%q,"parents":[{"sha":%q},{"sha":"source"}]}`, mergeSHA, tc.parent)
+				case strings.HasPrefix(r.URL.Path, "/repos/owner/unit/git/commits/"):
+					sha := strings.TrimPrefix(r.URL.Path, "/repos/owner/unit/git/commits/")
+					parents, ok := tc.parents[sha]
+					if !ok {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprintf(w, `{"sha":%q,"parents":%s}`, sha, parents)
+				case strings.HasPrefix(r.URL.Path, "/repos/owner/unit/compare/"):
+					if r.URL.Query().Get("per_page") != "1" || r.URL.Query().Get("page") != "2" {
+						t.Errorf("compare must skip the patch-bearing first page, got %q", r.URL.RawQuery)
+					}
+					from, ref, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/repos/owner/unit/compare/"), "...")
+					status, known := tc.compare[from]
+					if !ok || ref != baseRef || !known {
+						t.Errorf("unexpected compare %s", r.URL.Path)
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprintf(w, `{"status":%q}`, status)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			got, err := (Fetcher{APIBaseURL: srv.URL, Client: srv.Client()}).Fetch(context.Background(), Options{Repository: "owner/unit", RunID: 17, Attempt: 2, ArtifactName: "coverage-report", Output: filepath.Join(t.TempDir(), "out"), ExpectedSHA: "source", Token: "secret"})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Metadata.BaseSHA != tc.parent {
+				t.Fatalf("tested base = %q, want merge's first parent %q", got.Metadata.BaseSHA, tc.parent)
+			}
+		})
+	}
+}
+
 // A re-run leaves the earlier attempt's same-named artifact in the run's
 // listing; the one whose metadata names the requested attempt is chosen.
 func TestFetchSelectsArtifactForRequestedAttempt(t *testing.T) {

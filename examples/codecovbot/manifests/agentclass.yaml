@@ -105,9 +105,13 @@ spec:
       --artifact-name NAME --output /workspace/current --expected-sha PR_HEAD_SHA.
       The downloader must validate archive bounds/paths and run identity. Inspect
       metadata.json and coverage.out. Require versioned provenance, exact PR
-      head/base/tested SHAs and selected run/attempt, successful test scope and
+      head/tested SHAs and selected run/attempt, successful test scope and
       measurement definition/toolchain. Validate these against authenticated API
-      evidence from the normalized trigger, never metadata alone. Reject missing
+      evidence from the normalized trigger, never metadata alone. The tested
+      base is metadata base_sha. It must equal the trigger's base, unless the
+      checkout is a merge whose base fetch-artifact verified (the merge's first
+      parent, on the PR's base branch or a stacked PR's generated merge); a
+      successful fetch-artifact has done that check. Reject missing
       components or mismatches. Never execute a downloaded file. Clone/fetch the
       allowed repository with gitlike_git, then check out the exact tested SHA.
       Put -C /workspace/source before later git subcommands. Never analyze moving

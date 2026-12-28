@@ -103,6 +103,7 @@ func (f Fetcher) Fetch(ctx context.Context, o Options) (Result, error) {
 			} `json:"head"`
 			Base struct {
 				SHA string `json:"sha"`
+				Ref string `json:"ref"`
 			} `json:"base"`
 		} `json:"pull_requests"`
 		Status     string `json:"status"`
@@ -121,13 +122,14 @@ func (f Fetcher) Fetch(ctx context.Context, o Options) (Result, error) {
 		return result, fmt.Errorf("provider run/attempt/repository/SHA mismatch")
 	}
 	sourceHead := run.HeadSHA
-	sourceBase := ""
+	sourceBase, baseRef := "", ""
 	if len(run.PullRequests) > 1 {
 		return result, fmt.Errorf("provider run has ambiguous PR associations")
 	}
 	if len(run.PullRequests) == 1 {
 		sourceHead = run.PullRequests[0].Head.SHA
 		sourceBase = run.PullRequests[0].Base.SHA
+		baseRef = run.PullRequests[0].Base.Ref
 		if sourceHead == "" || sourceBase == "" || run.PullRequests[0].Number <= 0 {
 			return result, fmt.Errorf("provider run has incomplete PR association")
 		}
@@ -203,34 +205,34 @@ func (f Fetcher) Fetch(ctx context.Context, o Options) (Result, error) {
 	if found != 1 {
 		return result, fmt.Errorf("expected one artifact named %q for attempt %d, found %d", o.ArtifactName, o.Attempt, found)
 	}
-	if meta.SchemaVersion != "v1" || !strings.EqualFold(meta.Repository, o.Repository) || meta.RunID != o.RunID || meta.RunAttempt != o.Attempt || meta.HeadSHA != sourceHead || (sourceBase != "" && meta.BaseSHA != sourceBase) || (run.HeadSHA != sourceHead && meta.TestedSHA != run.HeadSHA) {
+	// mergeCheckout: the workflow API names the source head while Actions
+	// checked out a synthetic merge of it.
+	mergeCheckout := meta.TestedSHA != "" && meta.TestedSHA != sourceHead && meta.TestedSHA != run.HeadSHA
+	// When the PR head itself was tested, its base must be the API's base. A
+	// merge's tested base is authenticated from the merge commit below instead.
+	if meta.SchemaVersion != "v1" || !strings.EqualFold(meta.Repository, o.Repository) || meta.RunID != o.RunID || meta.RunAttempt != o.Attempt || meta.HeadSHA != sourceHead || (!mergeCheckout && sourceBase != "" && meta.BaseSHA != sourceBase) || (run.HeadSHA != sourceHead && meta.TestedSHA != run.HeadSHA) {
 		return result, fmt.Errorf("artifact metadata does not match provider run/attempt/revision")
 	}
-	// If the workflow API names the source head while Actions checked out a
-	// synthetic merge, authenticate that merge's exact source/base parents.
-	if meta.TestedSHA != "" && meta.TestedSHA != sourceHead && meta.TestedSHA != run.HeadSHA {
+	if mergeCheckout {
 		// GitHub omits pull_requests from a fork pull request's run, so there is
 		// no authenticated base to check the merge against. Fork pull requests
 		// are unsupported rather than trusted on artifact metadata alone.
 		if sourceBase == "" {
 			return result, fmt.Errorf("artifact checkout is a merge commit, but the run has no pull request association to verify it against (fork pull requests are unsupported)")
 		}
-		if !regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`).MatchString(meta.TestedSHA) {
+		if !commitSHAPattern.MatchString(meta.TestedSHA) {
 			return result, fmt.Errorf("artifact tested_sha is not a commit SHA, so its merge parents cannot be verified")
 		}
-		var commit struct {
-			SHA     string `json:"sha"`
-			Parents []struct {
-				SHA string `json:"sha"`
-			} `json:"parents"`
-		}
-		// The git commits endpoint returns parents without file patches, so a
-		// large merge cannot exceed the JSON size cap.
-		if err := getJSON(ctx, &client, base+"/repos/"+o.Repository+"/git/commits/"+meta.TestedSHA, o.Token, &commit); err != nil {
+		g := github{ctx: ctx, client: &client, base: base, repo: o.Repository, token: o.Token}
+		parents, err := g.parents(meta.TestedSHA)
+		if err != nil {
 			return result, err
 		}
-		if commit.SHA != meta.TestedSHA || len(commit.Parents) != 2 || commit.Parents[0].SHA != sourceBase || commit.Parents[1].SHA != sourceHead {
-			return result, fmt.Errorf("artifact checkout merge parents differ from authenticated PR head/base")
+		if len(parents) != 2 || parents[1] != sourceHead || parents[0] != meta.BaseSHA {
+			return result, fmt.Errorf("artifact checkout merge parents differ from authenticated PR head and recorded base")
+		}
+		if err := g.verifyTestedBase(parents[0], sourceBase, baseRef); err != nil {
+			return result, err
 		}
 	}
 	if !safePath(meta.Profile) || !safePath(meta.Source) {
@@ -250,6 +252,91 @@ func (f Fetcher) Fetch(ctx context.Context, o Options) (Result, error) {
 	result = Result{SchemaVersion: "v1", Repository: o.Repository, RunID: o.RunID, RunAttempt: o.Attempt, HeadSHA: sourceHead, RunHeadSHA: run.HeadSHA, ArtifactID: artifactID, ArtifactName: o.ArtifactName, Output: o.Output, Profile: profile, Source: source, Metadata: meta}
 	return result, nil
 }
+
+var commitSHAPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// github is the authenticated API context for verifying a merge checkout.
+type github struct {
+	ctx               context.Context
+	client            *http.Client
+	base, repo, token string
+}
+
+// parents returns a commit's parent SHAs. The git commits endpoint returns
+// parents without file patches, so a large merge cannot exceed the JSON cap.
+func (g github) parents(sha string) ([]string, error) {
+	var commit struct {
+		SHA     string `json:"sha"`
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+	}
+	if err := getJSON(g.ctx, g.client, g.base+"/repos/"+g.repo+"/git/commits/"+sha, g.token, &commit); err != nil {
+		return nil, err
+	}
+	if commit.SHA != sha {
+		return nil, fmt.Errorf("GitHub returned commit %q for %q", commit.SHA, sha)
+	}
+	out := make([]string, 0, len(commit.Parents))
+	for _, p := range commit.Parents {
+		out = append(out, p.SHA)
+	}
+	return out, nil
+}
+
+// verifyTestedBase authenticates the base a merge checkout was tested on: the
+// merge's first parent. The API's base.sha is a snapshot that CI may not have
+// tested (the base branch moved on before the merge ref was computed, or the
+// PR is stacked on another PR's generated merge), so the parent is accepted
+// when it is that snapshot, when it is on the PR's base branch, or when it is
+// a two-parent merge whose second parent is on the base branch.
+func (g github) verifyTestedBase(parent, apiBase, baseRef string) error {
+	if parent == apiBase {
+		return nil
+	}
+	if !commitSHAPattern.MatchString(parent) {
+		return fmt.Errorf("artifact checkout merge base %q is not a commit SHA", parent)
+	}
+	onBranch, err := g.onBaseBranch(parent, baseRef)
+	if err != nil || onBranch {
+		return err
+	}
+	stacked, err := g.parents(parent)
+	if err != nil {
+		return err
+	}
+	if len(stacked) == 2 && commitSHAPattern.MatchString(stacked[1]) {
+		onBranch, err := g.onBaseBranch(stacked[1], baseRef)
+		if err != nil || onBranch {
+			return err
+		}
+	}
+	return fmt.Errorf("artifact checkout merge base %s is neither the PR's base nor on its base branch %q", parent, baseRef)
+}
+
+// validRefPattern admits ordinary branch names using only URL-path-safe
+// characters, so the ref needs no escaping; ".." is refused separately because
+// git forbids it and it would change a compare range's meaning.
+var validRefPattern = regexp.MustCompile(`^[A-Za-z0-9._/+-]+$`)
+
+// onBaseBranch reports whether sha is on the PR's base branch, i.e. the
+// branch is identical to or ahead of it.
+func (g github) onBaseBranch(sha, baseRef string) (bool, error) {
+	if !validRefPattern.MatchString(baseRef) || strings.Contains(baseRef, "..") {
+		return false, fmt.Errorf("run's pull request base ref %q cannot be verified", baseRef)
+	}
+	var cmp struct {
+		Status string `json:"status"`
+	}
+	// Page 1 carries file patches that can exceed the JSON cap; page 2 with
+	// one commit per page still reports the status.
+	endpoint := g.base + "/repos/" + g.repo + "/compare/" + sha + "..." + baseRef + "?per_page=1&page=2"
+	if err := getJSON(g.ctx, g.client, endpoint, g.token, &cmp); err != nil {
+		return false, err
+	}
+	return cmp.Status == "ahead" || cmp.Status == "identical", nil
+}
+
 func request(ctx context.Context, client *http.Client, address, token string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {

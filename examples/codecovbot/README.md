@@ -144,6 +144,12 @@ authenticated base revision. When the producer tested a merge checkout, which is
 the `actions/checkout` default for pull requests, the fetch refuses it and the
 analysis is reported as unavailable with a reason that names fork pull requests.
 
+For a merge checkout, the tested base is the merge commit's first parent, which
+`base_sha` must name. CI can merge onto a newer base than the one the pull
+request API reports, and a pull request stacked on another can be tested on that
+pull request's generated merge. Either is accepted when the tested base is on
+the pull request's base branch, or is a merge whose second parent is.
+
 Compare only an artifact for the **exact tested base SHA** with compatible
 measurement scope, instrumentation/toolchain, measurement definition/hash,
 analyzer version and policy hash. `codecovbot-tool analyze --measurement`
