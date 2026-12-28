@@ -10,7 +10,8 @@ import (
 // Comparison is unavailable when a compatible exact baseline is absent or either
 // denominator is zero. The caller authenticates the artifacts the measurements
 // came from; Compare refuses a base measured under a different scope,
-// instrumentation or toolchain, or at any revision but the PR's exact base.
+// instrumentation, toolchain or measurement definition, or at any revision
+// but the PR's exact base.
 type Comparison struct {
 	Metric         string   `json:"metric"`
 	Compatible     bool     `json:"compatible"`
@@ -83,6 +84,8 @@ func measurementMismatch(current, base *Measurement) string {
 		return fmt.Sprintf("measurement toolchain differs (current %q, base %q)", current.Toolchain, base.Toolchain)
 	case current.Instrumentation != base.Instrumentation:
 		return fmt.Sprintf("measurement instrumentation differs (current %q, base %q)", current.Instrumentation, base.Instrumentation)
+	case current.Definition != base.Definition:
+		return fmt.Sprintf("measurement definition differs (current %q, base %q)", current.Definition, base.Definition)
 	}
 	measured := base.TestedSHA
 	if measured == "" {

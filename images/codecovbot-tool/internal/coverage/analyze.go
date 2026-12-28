@@ -60,6 +60,10 @@ type Measurement struct {
 	Scope           string `json:"scope"`
 	Instrumentation string `json:"instrumentation"`
 	Toolchain       string `json:"toolchain"`
+	// Definition is the producer's measurement hash and a canonical encoding
+	// of its measurement definition (test command, build tags, -coverpkg).
+	// Both are optional, so two empty definitions compare equal.
+	Definition string `json:"definition,omitempty"`
 	// HeadSHA and TestedSHA identify the measured revision; BaseSHA is the
 	// exact revision a PR measurement must be compared against.
 	HeadSHA   string `json:"head_sha"`

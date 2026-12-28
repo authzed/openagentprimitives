@@ -93,8 +93,12 @@ func NewCmd() *cobra.Command {
 			if err := json.Unmarshal(b, &meta); err != nil {
 				return fmt.Errorf("measurement: %w", err)
 			}
+			definition, err := measurementDefinition(meta)
+			if err != nil {
+				return fmt.Errorf("measurement: %w", err)
+			}
 			report.Measurement = &coverage.Measurement{
-				Scope: meta.Scope, Instrumentation: meta.Instrumentation, Toolchain: meta.Toolchain,
+				Scope: meta.Scope, Instrumentation: meta.Instrumentation, Toolchain: meta.Toolchain, Definition: definition,
 				HeadSHA: meta.HeadSHA, TestedSHA: meta.TestedSHA, BaseSHA: meta.BaseSHA,
 			}
 		}
@@ -163,4 +167,28 @@ func newFetchCmd() *cobra.Command {
 	f.StringVarP(&opts.Output, "output", "o", "", "New extraction directory (must not exist)")
 	f.StringVar(&opts.ExpectedSHA, "expected-sha", "", "Expected PR/source head SHA")
 	return cmd
+}
+
+// measurementDefinition canonically encodes the producer's measurement hash
+// and definition, so two reports compare equal exactly when both match.
+// Decoding to any and re-marshalling sorts object keys and drops whitespace.
+// Both fields are optional; when neither is recorded the result is "".
+func measurementDefinition(meta artifact.Metadata) (string, error) {
+	var definition any
+	if len(bytes.TrimSpace(meta.MeasurementDefinition)) > 0 {
+		if err := json.Unmarshal(meta.MeasurementDefinition, &definition); err != nil {
+			return "", fmt.Errorf("measurement_definition: %w", err)
+		}
+	}
+	if definition == nil && meta.MeasurementHash == "" {
+		return "", nil
+	}
+	encoded, err := json.Marshal(struct {
+		Hash       string `json:"hash,omitempty"`
+		Definition any    `json:"definition,omitempty"`
+	}{meta.MeasurementHash, definition})
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
 }

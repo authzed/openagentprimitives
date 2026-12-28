@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"github.com/authzed/openagentprimitives/images/codecovbot-tool/internal/coverage"
+	"github.com/authzed/openagentprimitives/images/codecovbot-tool/internal/coverage/artifact"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,5 +134,34 @@ func TestAnalyzeRecordsArtifactMeasurement(t *testing.T) {
 	want := coverage.Measurement{Scope: "./...", Instrumentation: "go-cover-v1", Toolchain: "go1.26.6", HeadSHA: "aaa", TestedSHA: "bbb", BaseSHA: "ccc"}
 	if report.Measurement == nil || *report.Measurement != want {
 		t.Fatalf("measurement=%+v", report.Measurement)
+	}
+}
+
+// The recorded definition is canonical: key order and whitespace do not change
+// it, a different definition or hash does, and an unrecorded one is empty.
+func TestMeasurementDefinitionIsCanonical(t *testing.T) {
+	encode := func(t *testing.T, hash, definition string) string {
+		t.Helper()
+		got, err := measurementDefinition(artifact.Metadata{MeasurementHash: hash, MeasurementDefinition: json.RawMessage(definition)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	a := encode(t, "sha256:x", `{"command":"go test ./...","tags":["e2e"]}`)
+	if b := encode(t, "sha256:x", "{ \"tags\": [\"e2e\"],\n \"command\": \"go test ./...\" }"); a != b {
+		t.Fatalf("reordered definition encoded differently: %q vs %q", a, b)
+	}
+	if b := encode(t, "sha256:x", `{"command":"go test ./pkg/...","tags":["e2e"]}`); a == b {
+		t.Fatal("different definitions encoded the same")
+	}
+	if b := encode(t, "sha256:y", `{"command":"go test ./...","tags":["e2e"]}`); a == b {
+		t.Fatal("different hashes encoded the same")
+	}
+	if got := encode(t, "", ""); got != "" {
+		t.Fatalf("unrecorded definition = %q, want empty", got)
+	}
+	if _, err := measurementDefinition(artifact.Metadata{MeasurementDefinition: json.RawMessage(`{`)}); err == nil {
+		t.Fatal("malformed definition accepted")
 	}
 }

@@ -82,16 +82,18 @@ comparison. The threshold is percentage points; a positive drop at least that
 threshold is a regression. Threshold zero means any positive drop. Arithmetic
 uses exact rational statement ratios, without rounded percentages or integer
 overflow. `--measurement FILE` records the fetched artifact's `metadata.json`
-(scope, instrumentation, toolchain and head/tested/base SHAs) in the report.
-Missing baselines, incompatible schema/analyzer/policy, a missing measurement on
-either report, a differing or unrecorded scope or toolchain, differing
-instrumentation, a base not measured at exactly the current report's `base_sha`,
-and zero or invalid denominators produce `compatible: false`,
-`regression: false`, `drop_pp: null` and a `reason`. The tool compares the
-recorded metadata; callers must still authenticate the artifacts it came from
-(`fetch-artifact` does). Profiles themselves cannot authenticate source or
-provider provenance. `--output FILE` writes report JSON; otherwise it goes to
-stdout.
+(scope, instrumentation, toolchain, measurement definition/hash and
+head/tested/base SHAs) in the report. The definition is recorded in a canonical
+encoding, so key order and whitespace do not matter. Missing baselines,
+incompatible schema/analyzer/policy, a missing measurement on either report, a
+differing or unrecorded scope or toolchain, differing instrumentation or
+measurement definition/hash (both unrecorded is allowed, since they are
+optional), a base not measured at exactly the current report's `base_sha`, and
+zero or invalid denominators produce `compatible: false`, `regression: false`,
+`drop_pp: null` and a `reason`. The tool compares the recorded metadata; callers
+must still authenticate the artifacts it came from (`fetch-artifact` does).
+Profiles themselves cannot authenticate source or provider provenance.
+`--output FILE` writes report JSON; otherwise it goes to stdout.
 
 ## Authenticated artifact retrieval
 

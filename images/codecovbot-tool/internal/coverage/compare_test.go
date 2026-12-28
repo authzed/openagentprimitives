@@ -15,11 +15,11 @@ const (
 func comparablePair(baseFunctional, currentFunctional Metric) (base, current Report) {
 	base = Report{
 		SchemaVersion: "v1", AnalyzerVersion: AnalyzerVersion, PolicyHash: "same", Raw: baseFunctional, Functional: baseFunctional,
-		Measurement: &Measurement{Scope: "./...", Instrumentation: "go-cover-v1", Toolchain: "go1.26.6", HeadSHA: baseSHA, TestedSHA: baseSHA},
+		Measurement: &Measurement{Scope: "./...", Instrumentation: "go-cover-v1", Toolchain: "go1.26.6", Definition: `{"hash":"sha256:same"}`, HeadSHA: baseSHA, TestedSHA: baseSHA},
 	}
 	current = base
 	current.Raw, current.Functional = currentFunctional, currentFunctional
-	current.Measurement = &Measurement{Scope: "./...", Instrumentation: "go-cover-v1", Toolchain: "go1.26.6", HeadSHA: headSHA, TestedSHA: "3333333333333333333333333333333333333333", BaseSHA: baseSHA}
+	current.Measurement = &Measurement{Scope: "./...", Instrumentation: "go-cover-v1", Toolchain: "go1.26.6", Definition: `{"hash":"sha256:same"}`, HeadSHA: headSHA, TestedSHA: "3333333333333333333333333333333333333333", BaseSHA: baseSHA}
 	return base, current
 }
 
@@ -36,6 +36,7 @@ func TestCompareRefusesIncompatibleMeasurement(t *testing.T) {
 		{"toolchain differs", func(b, _ *Report) { b.Measurement.Toolchain = "go1.25.0" }, "toolchain"},
 		{"toolchain unrecorded", func(b, c *Report) { b.Measurement.Toolchain, c.Measurement.Toolchain = "", "" }, "toolchain"},
 		{"instrumentation differs", func(b, _ *Report) { b.Measurement.Instrumentation = "go-cover-v2" }, "instrumentation"},
+		{"measurement definition differs", func(b, _ *Report) { b.Measurement.Definition = `{"hash":"sha256:other"}` }, "measurement definition differs"},
 		{"base measured at another revision", func(b, _ *Report) { b.Measurement.HeadSHA, b.Measurement.TestedSHA = headSHA, headSHA }, "base revision"},
 		{"current names no base revision", func(_, c *Report) { c.Measurement.BaseSHA = "" }, "base revision"},
 	} {

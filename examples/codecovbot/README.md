@@ -145,12 +145,13 @@ the `actions/checkout` default for pull requests, the fetch refuses it and the
 analysis is reported as unavailable with a reason that names fork pull requests.
 
 Compare only an artifact for the **exact tested base SHA** with compatible
-measurement scope, instrumentation/toolchain, analyzer version and policy hash.
-`codecovbot-tool analyze --measurement` records each artifact's metadata, and
-the comparison refuses a base that differs in any of these. Never use arbitrary
-latest-main coverage. Missing, expired, failed, partial or incompatible evidence
-displays current coverage with **baseline unavailable**; it cannot establish a
-fabricated delta or replace a successful baseline.
+measurement scope, instrumentation/toolchain, measurement definition/hash,
+analyzer version and policy hash. `codecovbot-tool analyze --measurement`
+records each artifact's metadata, and the comparison refuses a base that differs
+in any of these. Never use arbitrary latest-main coverage. Missing, expired,
+failed, partial or incompatible evidence displays current coverage with
+**baseline unavailable**; it cannot establish a fabricated delta or replace a
+successful baseline.
 
 ## Metrics and publication
 
