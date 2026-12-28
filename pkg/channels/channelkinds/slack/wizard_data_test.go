@@ -937,6 +937,36 @@ func TestWizardResolve_ManualRouteMessageSpellsOutTheSecondRun(t *testing.T) {
 		"the second run must land in the namespace this one was aimed at")
 	assert.NotContains(t, msg, "come back:\nthen ",
 		"the lead-in already says 'then come back'; the line after it must not start with another 'then'")
+
+	// `--channel-history` reaches the Channel as a flag, not an answer, so the
+	// second run only gets it if the printed command spells it. Without it the
+	// pasted command creates a Channel that silently cannot read the channel's
+	// earlier discussion.
+	for _, tc := range []struct {
+		name           string
+		channelHistory bool
+	}{
+		{name: "history requested: the second run's command carries --channel-history", channelHistory: true},
+		{name: "history not requested: the command does not invent the flag", channelHistory: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := stubWizard(t, newWizardWithStub(okAuth(), nil))
+			in := defaultInput()
+			in.ChannelHistory = tc.channelHistory
+
+			_, err := w.Resolve(context.Background(), in, map[string]string{
+				keyAgentClass:             "demo-agent",
+				keyHasSlackApp:            string(routeManual),
+				wizardkeys.KeyChannelName: "demo-channel",
+			})
+			require.Error(t, err)
+			if tc.channelHistory {
+				assert.Contains(t, err.Error(), " \\\n    --channel-history")
+			} else {
+				assert.NotContains(t, err.Error(), "--channel-history")
+			}
+		})
+	}
 }
 
 // TestWizardResolve_ManualRouteCarriesADeliberatelyEmptyCapabilityAnswer is
