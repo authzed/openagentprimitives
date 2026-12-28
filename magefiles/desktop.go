@@ -60,6 +60,17 @@ func (Desktop) Icons() error {
 		"-out", "cmd/oap/internal/desktop/menubaricons/assets")
 }
 
+// BindingTest runs only the VM-free native descriptor ownership regressions.
+// Requires macOS and cgo; never runs the upstream VM/network test suite.
+func (Desktop) BindingTest() error {
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("desktop:bindingTest: requires macOS; this host is %s", runtime.GOOS)
+	}
+	return sh.RunV("go", "-C", filepath.Join("third_party", "vz"), "test",
+		"-p", "2", "-tags=vzfdregression", "-run", "^TestFDRegression",
+		"-count=1", "-timeout=30s", "-v", ".")
+}
+
 // ---------------------------------------------------------------------------
 // Shared paths, versions, and image lists
 // ---------------------------------------------------------------------------

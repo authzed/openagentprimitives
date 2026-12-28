@@ -61,6 +61,7 @@ ARG TARGETARCH
 WORKDIR /src
 ENV GOFLAGS=-trimpath
 COPY go.mod go.sum ./
+COPY third_party/vz ./third_party/vz
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod \
