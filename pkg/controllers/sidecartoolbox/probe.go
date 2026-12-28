@@ -272,7 +272,16 @@ func digestFromProbePod(pod *corev1.Pod) string {
 
 // computeImagePin derives the new PinRecord (and whether drift was detected)
 // from the declared image ref, the kubelet-resolved digest, and the prior
-// status.pin baseline. It is a pure function — no API calls, no side effects —
+// status.pin baseline.
+//
+// followsPlatform marks a first-party image a bundle names portably
+// (apimage.IsPortableFirstPartyImage). Such an image is built and shipped
+// with the platform, under the same tag, so a new digest under the same ref
+// is a platform upgrade, not drift: the baseline moves to it, the way a tag
+// bump moves it, and sessions launch the rebuilt image without anyone
+// accepting it. Every other image keeps strict trust-on-first-use pinning.
+//
+// It is a pure function — no API calls, no side effects —
 // designed to be table-tested independently of the reconciler loop.
 //
 // Return values:
@@ -283,7 +292,7 @@ func digestFromProbePod(pod *corev1.Pod) string {
 //     accept-hint message; empty when healthy.
 //   - err: non-nil when image.ParseRef fails for the declared ref (surfaces as
 //     PinVerifyFailed in the controller).
-func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.PinRecord) (
+func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.PinRecord, followsPlatform bool) (
 	rec *spiceboxv1alpha1.PinRecord, drifted bool, summary string, err error,
 ) {
 	ik := &imagepin.Kind{}
@@ -344,6 +353,11 @@ func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.
 		((prevDeclaredRef != "" && prevDeclaredRef != declaredRef) ||
 			(prevDeclaredRef == "" && prevVersion != "" && prevVersion != tag))
 
+	// A first-party image's new digest is the platform's rebuild: treated as
+	// the new identity, exactly like a declared-ref change, never as drift.
+	platformRebuilt := followsPlatform && prev != nil && prev.Digest != "" && resolvedDigest != prev.Digest
+	declaredRefChanged = declaredRefChanged || platformRebuilt
+
 	if !declaredRefChanged && prev != nil && prev.Digest != "" && resolvedDigest != prev.Digest {
 		// Same declared ref but digest changed — drift detected.
 		msg := fmt.Sprintf(
@@ -354,7 +368,7 @@ func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.
 	}
 
 	// First observation (no prior record), or digest unchanged, or declared ref
-	// changed (tag bump) — restamp the baseline with the new digest and
+	// changed (tag bump, or a first-party platform rebuild) — restamp the baseline with the new digest and
 	// ObservedAt. A tag bump is a deliberate operator action, not drift.
 	now := metav1.Now()
 	rec = &spiceboxv1alpha1.PinRecord{
@@ -444,6 +458,15 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 				},
 			},
 		})
+	}
+	// A first-party image's pin baseline follows the platform's rebuilds (see
+	// computeImagePin), and a rebuild keeps the tag, so a node that already
+	// holds the old :dev would keep reporting the old digest and the baseline
+	// would never move. Pull it every time so the probe sees what the registry
+	// serves now. Only under a registry: a local or desktop install loads its
+	// images onto the node and has nothing to pull from.
+	if r.TrustedImageRegistry != "" && apimage.IsPortableFirstPartyImage(declaredImageRef(cr)) {
+		c.ImagePullPolicy = corev1.PullAlways
 	}
 	ttl := probeTimeoutSeconds(cr)
 	pod := &corev1.Pod{

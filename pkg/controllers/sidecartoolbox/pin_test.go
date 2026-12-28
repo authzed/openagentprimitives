@@ -84,7 +84,7 @@ func fixedTime(sec int64) *metav1.Time {
 
 func TestComputeImagePin_TOFUFirstObservation(t *testing.T) {
 	// Named ref, no prior baseline, new digest resolved → TOFU record written.
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest1, nil)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest1, nil, false)
 	require.NoError(t, err)
 	require.NotNil(t, rec)
 	assert.False(t, drifted)
@@ -107,7 +107,7 @@ func TestComputeImagePin_UnchangedPreservesObservedAt(t *testing.T) {
 		Version:    "v1",
 		ObservedAt: original,
 	}
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest1, prev)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest1, prev, false)
 	require.NoError(t, err)
 	require.NotNil(t, rec)
 	assert.False(t, drifted)
@@ -125,7 +125,7 @@ func TestComputeImagePin_DigestChange_Drifted(t *testing.T) {
 		Digest:   digest1,
 		Version:  "v1",
 	}
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest2, prev)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest2, prev, false)
 	require.NoError(t, err)
 	assert.Nil(t, rec, "no record update on drift")
 	assert.True(t, drifted)
@@ -137,7 +137,7 @@ func TestComputeImagePin_DigestChange_Drifted(t *testing.T) {
 func TestComputeImagePin_FrozenDeclaredMatch(t *testing.T) {
 	// Declared ref is by-digest, resolved matches → strength frozen, no drift.
 	frozenRef := "ghcr.io/example/echo-mcp@" + digest1
-	rec, drifted, summary, err := computeImagePin(frozenRef, digest1, nil)
+	rec, drifted, summary, err := computeImagePin(frozenRef, digest1, nil, false)
 	require.NoError(t, err)
 	require.NotNil(t, rec)
 	assert.False(t, drifted)
@@ -150,7 +150,7 @@ func TestComputeImagePin_FrozenDeclaredMatch(t *testing.T) {
 func TestComputeImagePin_FrozenDeclaredMismatch_Drifted(t *testing.T) {
 	// Declared ref is by-digest but probe resolves a different digest → drift.
 	frozenRef := "ghcr.io/example/echo-mcp@" + digest1
-	rec, drifted, summary, err := computeImagePin(frozenRef, digest2, nil)
+	rec, drifted, summary, err := computeImagePin(frozenRef, digest2, nil, false)
 	require.NoError(t, err)
 	assert.Nil(t, rec)
 	assert.True(t, drifted)
@@ -161,7 +161,7 @@ func TestComputeImagePin_FrozenDeclaredMismatch_Drifted(t *testing.T) {
 
 func TestComputeImagePin_ParseRefFailure(t *testing.T) {
 	// Empty ref → ParseRef errors → PinVerifyFailed surface path.
-	rec, drifted, summary, err := computeImagePin("", digest1, nil)
+	rec, drifted, summary, err := computeImagePin("", digest1, nil, false)
 	assert.Error(t, err, "empty ref must return error")
 	assert.Nil(t, rec)
 	assert.False(t, drifted)
@@ -170,7 +170,7 @@ func TestComputeImagePin_ParseRefFailure(t *testing.T) {
 
 func TestComputeImagePin_LatestTagIsUnpinned(t *testing.T) {
 	// :latest → classified unpinned; TOFU still records digest.
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:latest", digest1, nil)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:latest", digest1, nil, false)
 	require.NoError(t, err)
 	require.NotNil(t, rec)
 	assert.False(t, drifted)
@@ -182,7 +182,7 @@ func TestComputeImagePin_LatestTagIsUnpinned(t *testing.T) {
 
 func TestComputeImagePin_NoResolvedDigest_SkipsRecord(t *testing.T) {
 	// Named ref, no resolved digest (probe didn't populate it) → nil record.
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", "", nil)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", "", nil, false)
 	require.NoError(t, err)
 	assert.Nil(t, rec)
 	assert.False(t, drifted)
@@ -192,7 +192,7 @@ func TestComputeImagePin_NoResolvedDigest_SkipsRecord(t *testing.T) {
 func TestComputeImagePin_FrozenNoResolvedDigest_RecordsDeclared(t *testing.T) {
 	// Frozen ref, no resolved digest → records the declared digest (syntactic).
 	frozenRef := "ghcr.io/example/echo-mcp@" + digest1
-	rec, drifted, summary, err := computeImagePin(frozenRef, "", nil)
+	rec, drifted, summary, err := computeImagePin(frozenRef, "", nil, false)
 	require.NoError(t, err)
 	require.NotNil(t, rec)
 	assert.False(t, drifted)
@@ -215,7 +215,7 @@ func TestComputeImagePin_TagBump_RestampsBaseline(t *testing.T) {
 		Details:    map[string]string{"declaredRef": "ghcr.io/example/echo-mcp:v1"},
 	}
 	// New declared ref (:v2) resolves to digest2.
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v2", digest2, prev)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v2", digest2, prev, false)
 	require.NoError(t, err)
 	require.NotNil(t, rec, "tag bump must produce a new baseline record")
 	assert.False(t, drifted, "tag bump is not drift")
@@ -236,7 +236,7 @@ func TestComputeImagePin_SameDeclaredRef_DigestMoved_IsDrift(t *testing.T) {
 		Version: "v1",
 		Details: map[string]string{"declaredRef": "ghcr.io/example/echo-mcp:v1"},
 	}
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest2, prev)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest2, prev, false)
 	require.NoError(t, err)
 	assert.Nil(t, rec, "drift path must not update baseline")
 	assert.True(t, drifted, "same ref + different digest = drift")
@@ -253,7 +253,7 @@ func TestComputeImagePin_OldRecord_NoDeclaredRef_TagBump_Restamps(t *testing.T) 
 		Version: "v1",
 		// No Details["declaredRef"] — simulates a record written before this field existed.
 	}
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v2", digest2, prev)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v2", digest2, prev, false)
 	require.NoError(t, err)
 	require.NotNil(t, rec, "version bump on old record must restamp baseline")
 	assert.False(t, drifted)
@@ -269,10 +269,60 @@ func TestComputeImagePin_OldRecord_NoDeclaredRef_SameTag_DigestMoved_IsDrift(t *
 		Digest:  digest1,
 		Version: "v1",
 	}
-	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest2, prev)
+	rec, drifted, summary, err := computeImagePin("ghcr.io/example/echo-mcp:v1", digest2, prev, false)
 	require.NoError(t, err)
 	assert.Nil(t, rec)
 	assert.True(t, drifted, "old record same tag + different digest = drift")
 	assert.Contains(t, summary, digest1)
 	assert.Contains(t, summary, digest2)
+}
+
+// TestComputeImagePin_FollowsPlatform: a first-party image is rebuilt with the
+// platform under the same tag, so its new digest moves the baseline instead of
+// reading as drift. The same digest move on an image that does not follow the
+// platform is drift, and a first-party image with an unchanged digest keeps its
+// ObservedAt — the follow is a real change, not a per-reconcile restamp.
+func TestComputeImagePin_FollowsPlatform(t *testing.T) {
+	const ref = "myreg.io/ap/ap-websearchd:dev"
+	observed := metav1.NewTime(metav1.Now().Add(-10 * 60 * 1e9))
+	prevAt := func() *spiceboxv1alpha1.PinRecord {
+		return &spiceboxv1alpha1.PinRecord{
+			Kind: "image", Strength: "named", Digest: digest1, Version: "dev", ObservedAt: &observed,
+			Details: map[string]string{"declaredRef": ref, "observedDriftDigest": digest2},
+		}
+	}
+	cases := []struct {
+		name            string
+		resolved        string
+		followsPlatform bool
+		wantDrift       bool
+		wantDigest      string // "" when no record is returned
+		wantObservedAt  bool   // ObservedAt preserved from prev
+	}{
+		{name: "first-party rebuild under the same ref: re-baselined, no drift", resolved: digest2, followsPlatform: true, wantDigest: digest2},
+		{name: "first-party, digest unchanged: kept, ObservedAt preserved", resolved: digest1, followsPlatform: true, wantDigest: digest1, wantObservedAt: true},
+		{name: "not first-party, digest moved: drift, baseline kept", resolved: digest2, followsPlatform: false, wantDrift: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, drifted, summary, err := computeImagePin(ref, tc.resolved, prevAt(), tc.followsPlatform)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantDrift, drifted)
+			if tc.wantDigest == "" {
+				assert.Nil(t, rec)
+				assert.NotEmpty(t, summary)
+				return
+			}
+			require.NotNil(t, rec)
+			assert.Empty(t, summary)
+			assert.Equal(t, tc.wantDigest, rec.Digest)
+			assert.Equal(t, ref, rec.Details["declaredRef"])
+			assert.NotContains(t, rec.Details, "observedDriftDigest", "a moved baseline carries no stale drift record")
+			if tc.wantObservedAt {
+				assert.Equal(t, observed.Unix(), rec.ObservedAt.Unix())
+			} else {
+				assert.NotEqual(t, observed.Unix(), rec.ObservedAt.Unix())
+			}
+		})
+	}
 }

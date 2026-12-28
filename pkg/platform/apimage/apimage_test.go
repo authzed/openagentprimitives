@@ -44,24 +44,30 @@ func TestDesktopBakeImages(t *testing.T) {
 	assert.ElementsMatch(t, append(append(AlwaysOnImages(), Websearchd), Toolchains...), dev)
 }
 
+// TestResolveSidecarImage also pins IsPortableFirstPartyImage, which must
+// answer for exactly the refs ResolveSidecarImage resolves (registry aside): a
+// ref it is true for has its pin baseline follow platform rebuilds, so a ref
+// that slipped in here would lose strict digest pinning.
 func TestResolveSidecarImage(t *testing.T) {
 	const reg = "myreg.io/ap"
 	cases := []struct {
 		name, declared, registry, want string
+		firstParty                     bool
 	}{
-		{"first-party name at :dev on a registry install: resolved under the registry", "ap-websearchd:dev", reg, "myreg.io/ap/ap-websearchd:dev"},
-		{"first-party bare name: resolved the same way", "ap-api-adapter", reg, "myreg.io/ap/ap-api-adapter:dev"},
-		{"no registry (local/desktop): left alone", "ap-websearchd:dev", "", "ap-websearchd:dev"},
-		{"first-party name at another tag: left alone", "ap-websearchd:v2", reg, "ap-websearchd:v2"},
-		{"first-party name by digest: left alone", "ap-websearchd@sha256:abc", reg, "ap-websearchd@sha256:abc"},
-		{"already registry-qualified: left alone", "other.io/ap-websearchd:dev", reg, "other.io/ap-websearchd:dev"},
-		{"a name that merely contains a first-party one: left alone", "my-ap-websearchd:dev", reg, "my-ap-websearchd:dev"},
-		{"third-party image: left alone", "ghcr.io/example/mcp:1.0", reg, "ghcr.io/example/mcp:1.0"},
-		{"empty: left alone", "", reg, ""},
+		{"first-party name at :dev on a registry install: resolved under the registry", "ap-websearchd:dev", reg, "myreg.io/ap/ap-websearchd:dev", true},
+		{"first-party bare name: resolved the same way", "ap-api-adapter", reg, "myreg.io/ap/ap-api-adapter:dev", true},
+		{"no registry (local/desktop): left alone, still first-party", "ap-websearchd:dev", "", "ap-websearchd:dev", true},
+		{"first-party name at another tag: left alone", "ap-websearchd:v2", reg, "ap-websearchd:v2", false},
+		{"first-party name by digest: left alone", "ap-websearchd@sha256:abc", reg, "ap-websearchd@sha256:abc", false},
+		{"already registry-qualified: left alone", "other.io/ap-websearchd:dev", reg, "other.io/ap-websearchd:dev", false},
+		{"a name that merely contains a first-party one: left alone", "my-ap-websearchd:dev", reg, "my-ap-websearchd:dev", false},
+		{"third-party image: left alone", "ghcr.io/example/mcp:1.0", reg, "ghcr.io/example/mcp:1.0", false},
+		{"empty: left alone", "", reg, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ResolveSidecarImage(tc.declared, tc.registry))
+			assert.Equal(t, tc.firstParty, IsPortableFirstPartyImage(tc.declared))
 		})
 	}
 }

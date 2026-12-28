@@ -747,6 +747,76 @@ func TestPinCheck_RegistryChange_Rebaselines(t *testing.T) {
 	assert.Equal(t, spiceboxv1alpha1.ReasonPinMatch, cond.Reason)
 }
 
+// TestPinCheck_PlatformRebuild: a first-party image a bundle names portably is
+// rebuilt with the platform under the same registry and tag, and its pin
+// baseline follows that rebuild — PinDrift stays True/PinMatch, which is what
+// the AgentSession block gate (imagePinGateViolation, which refuses only on
+// PinDrifted) admits, so no session is refused and nobody has to run
+// `oap pin update`. A toolbox already wedged in PinDrifted by the old behavior
+// heals on its next reconcile. Anything else — a third-party image, or a
+// first-party name already qualified with a registry — keeps strict pinning:
+// the same digest move is drift, and the baseline stays.
+func TestPinCheck_PlatformRebuild(t *testing.T) {
+	const reg = "myreg.example/ap"
+	cases := []struct {
+		name, image, priorRef string
+		wantFollow            bool
+	}{
+		{
+			name:  "first-party portable name: baseline follows the rebuild, PinMatch, no refusal",
+			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev", wantFollow: true,
+		},
+		{
+			name:  "third-party image: still drift, baseline kept, refused under block",
+			image: "ghcr.io/example/echo-mcp:v1", priorRef: "ghcr.io/example/echo-mcp:v1",
+		},
+		{
+			name:  "first-party name with an explicit registry: pinned strictly, still drift",
+			image: reg + "/ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			cls, cr := validCRForPin("box", tc.image)
+			prior := metav1.NewTime(metav1.Now().Add(-10 * 60 * 1e9))
+			cr.Status.Pin = &spiceboxv1alpha1.PinRecord{
+				Kind: "image", Strength: "named", Digest: pinDigest1, Version: "dev", ObservedAt: &prior,
+				Details: map[string]string{"declaredRef": tc.priorRef},
+			}
+			// Start drifted: an install the old behavior already wedged.
+			cr.Status.Conditions = []metav1.Condition{{
+				Type: spiceboxv1alpha1.PinDriftCondition, Status: metav1.ConditionFalse,
+				Reason: spiceboxv1alpha1.ReasonPinDrifted, Message: "drifted", LastTransitionTime: prior,
+			}}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cls, cr).WithStatusSubresource(cr).Build()
+			r := &sidecartoolbox.Reconciler{
+				Client:               c,
+				TrustedImageRegistry: reg,
+				ProbeFunc:            makeProbeFunc(pinDigest2),
+			}
+
+			reconcileNN(t, r, "default", "box")
+
+			got := getCR(t, c, "default", "box")
+			require.NotNil(t, got.Status.Pin)
+			cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.PinDriftCondition)
+			require.NotNil(t, cond)
+			if tc.wantFollow {
+				assert.Equal(t, pinDigest2, got.Status.Pin.Digest, "the rebuilt digest is the new baseline")
+				assert.NotContains(t, got.Status.Pin.Details, "observedDriftDigest")
+				assert.Equal(t, metav1.ConditionTrue, cond.Status)
+				assert.Equal(t, spiceboxv1alpha1.ReasonPinMatch, cond.Reason)
+			} else {
+				assert.Equal(t, pinDigest1, got.Status.Pin.Digest, "baseline must not change on drift")
+				assert.Equal(t, pinDigest2, got.Status.Pin.Details["observedDriftDigest"])
+				assert.Equal(t, metav1.ConditionFalse, cond.Status)
+				assert.Equal(t, spiceboxv1alpha1.ReasonPinDrifted, cond.Reason)
+			}
+		})
+	}
+}
+
 func TestPinCheck_FrozenDeclaredRefMismatch_SetsDrifted(t *testing.T) {
 	// Frozen declared ref: probe returns different digest → PinDrift=False/PinDrifted.
 	scheme := newScheme(t)

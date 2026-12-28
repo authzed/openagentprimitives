@@ -153,12 +153,17 @@ func TestBuildProbePod_SetsProbeModeEnv(t *testing.T) {
 // first-party image resolves under the install's registry (and so is what the
 // pin baseline records), while any other image is probed as declared.
 func TestBuildProbePod_ResolvesAFirstPartyImageUnderTheInstallRegistry(t *testing.T) {
+	//
+	// A resolved first-party image is pulled every time, so a rebuild under the
+	// same tag reaches the probe (and so the pin baseline) rather than the
+	// node's cached copy. Nothing else changes pull policy.
 	cases := []struct {
 		name, registry, declared, want string
+		wantPull                       corev1.PullPolicy
 	}{
-		{"first-party :dev ref on a registry install: resolved", "registry.example/ap", "ap-websearchd:dev", "registry.example/ap/ap-websearchd:dev"},
-		{"first-party ref on a local install: as declared", "", "ap-websearchd:dev", "ap-websearchd:dev"},
-		{"third-party ref: as declared", "registry.example/ap", "ghcr.io/x/y:v1", "ghcr.io/x/y:v1"},
+		{"first-party :dev ref on a registry install: resolved, pulled every time", "registry.example/ap", "ap-websearchd:dev", "registry.example/ap/ap-websearchd:dev", corev1.PullAlways},
+		{"first-party ref on a local install: as declared, default pull policy", "", "ap-websearchd:dev", "ap-websearchd:dev", ""},
+		{"third-party ref: as declared, default pull policy", "registry.example/ap", "ghcr.io/x/y:v1", "ghcr.io/x/y:v1", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,6 +173,7 @@ func TestBuildProbePod_ResolvesAFirstPartyImageUnderTheInstallRegistry(t *testin
 			pod := r.buildProbePod(cr, "probe-x")
 			require.Len(t, pod.Spec.Containers, 1)
 			assert.Equal(t, tc.want, pod.Spec.Containers[0].Image)
+			assert.Equal(t, tc.wantPull, pod.Spec.Containers[0].ImagePullPolicy)
 		})
 	}
 }

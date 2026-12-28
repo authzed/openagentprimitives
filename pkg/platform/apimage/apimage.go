@@ -252,15 +252,43 @@ func Catalog() []Image {
 // Pure, so the same declaration on the same install always launches the same
 // ref; the SidecarToolbox pin baseline then pins it by digest.
 func ResolveSidecarImage(declared, registry string) string {
-	if registry == "" || declared == "" {
+	if registry == "" {
 		return declared
+	}
+	if im, ok := portableCatalogImage(declared); ok {
+		return im.RegistryRef(registry)
+	}
+	return declared
+}
+
+// IsPortableFirstPartyImage reports whether a SidecarToolbox's declared image
+// names a first-party catalog image the portable way — exactly the set
+// ResolveSidecarImage resolves under a registry, on any install, including one
+// with no registry at all.
+//
+// Such an image is built and shipped with the platform, so its pin baseline
+// follows the platform's own rebuilds rather than freezing on the first digest
+// seen (see the SidecarToolbox reconciler's pinCheck). Every other ref — a
+// registry-qualified one, a digest, another tag, any third-party image — is
+// false, so it keeps strict digest pinning.
+func IsPortableFirstPartyImage(declared string) bool {
+	_, ok := portableCatalogImage(declared)
+	return ok
+}
+
+// portableCatalogImage is the one matcher behind ResolveSidecarImage and
+// IsPortableFirstPartyImage: the bare catalog name, or that name at Version or
+// at the local-development tag.
+func portableCatalogImage(declared string) (Image, bool) {
+	if declared == "" {
+		return Image{}, false
 	}
 	for _, im := range Catalog() {
 		if declared == im.Name || declared == im.LocalRef() || declared == im.Name+":dev" {
-			return im.RegistryRef(registry)
+			return im, true
 		}
 	}
-	return declared
+	return Image{}, false
 }
 
 // SnapshotImage is the operator's workspace snapshot/restore helper image

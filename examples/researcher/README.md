@@ -43,9 +43,11 @@ lookup.
 The toolbox names the first-party web search image as `ap-websearchd:dev`. On a
 cluster installed with `--image-registry`, the operator runs it from that
 registry (the image `oap install` already resolved and checked for it), so the
-bundle needs no edit per cluster. OAP Desktop has the image baked in. A local
-cluster with no registry runs the image loaded into its nodes: `oap build all`
-includes it, and `oap build websearchd` builds and loads it on its own.
+bundle needs no edit per cluster. Its pin follows the platform: after an upgrade
+rebuilds the image, sessions move to the new digest without an `oap pin update`.
+OAP Desktop has the image baked in. A local cluster with no registry runs the
+image loaded into its nodes: `oap build all` includes it, and
+`oap build websearchd` builds and loads it on its own.
 
 ## Try it
 

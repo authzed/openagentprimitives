@@ -340,7 +340,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// and launching <new registry>@<old digest>, which that registry may
 		// not hold. Local and desktop have no registry, so nothing changes
 		// there. The same ref feeds computeImagePin and the refreeze path.
-		ref := apimage.ResolveSidecarImage(declaredImageRef(&cr), r.TrustedImageRegistry)
+		declared := declaredImageRef(&cr)
+		ref := apimage.ResolveSidecarImage(declared, r.TrustedImageRegistry)
+		// A first-party image a bundle names portably is shipped with the
+		// platform, so its baseline follows the platform's rebuilds instead of
+		// reporting them as drift (see computeImagePin). Anything outside
+		// apimage's catalog, or named any other way, is pinned strictly.
+		followsPlatform := apimage.IsPortableFirstPartyImage(declared)
 		if ref == "" {
 			// No image ref declared (neither source.image nor inline.baseImage) —
 			// nothing to pin.
@@ -435,7 +441,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// The stale refreeze message will be appended below.
 		}
 
-		newRec, drifted, summary, err := computeImagePin(ref, probedDigest, cr.Status.Pin)
+		newRec, drifted, summary, err := computeImagePin(ref, probedDigest, cr.Status.Pin, followsPlatform)
 		if err != nil {
 			// ParseRef failure — surface as PinVerifyFailed (not dropped).
 			conditions.SetFalse(&cr, &cr.Status.Conditions,
@@ -467,6 +473,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 
 		if newRec != nil {
+			if prev := cr.Status.Pin; followsPlatform && prev != nil && prev.Digest != "" && prev.Digest != newRec.Digest {
+				log.FromContext(ctx).Info("sidecartoolbox: first-party image rebuilt by the platform; pin baseline follows it",
+					"toolbox", cr.Name, "namespace", cr.Namespace, "image", ref,
+					"previousDigest", prev.Digest, "digest", newRec.Digest)
+			}
 			cr.Status.Pin = newRec
 		}
 		conditions.SetTrue(&cr, &cr.Status.Conditions,
