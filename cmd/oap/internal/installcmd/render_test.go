@@ -503,9 +503,10 @@ func TestRender_BootstrapJobSkipsPostgresTokenOnlyWhenExternal(t *testing.T) {
 
 func TestRender_WebhookCABundleLeftToTheInjector(t *testing.T) {
 	docs := buildDocs(t, gkeConfig())
-	for _, name := range webhookVWCNames {
-		vwc := findDoc(docs, "ValidatingWebhookConfiguration", name)
-		require.NotNil(t, vwc, name)
+	for _, wc := range webhookConfigurations() {
+		name := wc.name
+		vwc := findDoc(docs, wc.kind, name)
+		require.NotNil(t, vwc, "%s %s", wc.kind, name)
 		assert.Contains(t, vwc.GetAnnotations(), "cert-manager.io/inject-ca-from", "%s annotated for the ca-injector", name)
 		hooks, _, _ := unstructured.NestedSlice(vwc.Object, "webhooks")
 		require.NotEmpty(t, hooks)

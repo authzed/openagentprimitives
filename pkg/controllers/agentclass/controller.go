@@ -1211,6 +1211,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if tkErr != nil {
 		return ctrl.Result{}, fmt.Errorf("resolve toolkits for slot keying: %w", tkErr)
 	}
+	// The browser toolbox is not a toolkit, MCPServer or SidecarToolbox, so its
+	// web_host type would be invisible to every standing/display/keying resolver
+	// below — and a class declaring a web_host slot would be refused for a type
+	// that "declares no standing". Fold in the builtin browser schema toolkit
+	// (session-only web_host, with its display) when this class references a
+	// BrowserToolbox, so web_host resolves through the same path git_repo does.
+	keyingToolkits = append(keyingToolkits, browserSchemaToolkits(&ac)...)
 	var requireStandingFor []string
 	if ac.Status.EffectiveSettings != nil {
 		requireStandingFor = ac.Status.EffectiveSettings.RequireStandingFor
@@ -1497,6 +1504,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			spiceboxv1alpha1.AgentClassConditionAgentIdentityInUse, reason, msg)
 		log.FromContext(ctx).Info("agentclass binds an AgentIdentity no tool consumes (graceful, not blocking readiness)",
 			"agentclass", ac.Namespace+"/"+ac.Name, "agentIdentity", ac.Spec.AgentIdentity)
+	}
+
+	// A slot narrower than its resource type says sessions normally need:
+	// single-occupancy (usually by default) on a type that declares itself
+	// multi-instance, as a browser toolbox's web host does. The class works,
+	// with each session committed to one instance at a time; this says so
+	// before the second instance is refused. Purely diagnostic, same posture as
+	// the three above.
+	if reason, msg := slotOccupancyProblem(&ac, standingSources(resolvedServers, keyingToolkits, sidecarToolboxes)); reason == "" {
+		conditions.SetTrue(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSlotOccupancyFits, spiceboxv1alpha1.ReasonSlotOccupancyFits)
+	} else {
+		conditions.SetFalse(&ac, &ac.Status.Conditions,
+			spiceboxv1alpha1.AgentClassConditionSlotOccupancyFits, reason, msg)
+		log.FromContext(ctx).Info("agentclass declares a single-occupancy slot on a resource type that is normally multi-instance; each session reaches one instance at a time (graceful, not blocking readiness)",
+			"agentclass", ac.Namespace+"/"+ac.Name, "detail", msg)
 	}
 
 	// All references resolve.

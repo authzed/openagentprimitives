@@ -2969,8 +2969,8 @@ func ensureWebhookTLSWithClient(ctx context.Context, c client.Client) ([]byte, e
 	return m.CACertPEM, nil
 }
 
-// patchWebhookVWCBundle sets clientConfig.caBundle on every webhook in the
-// ValidatingWebhookConfiguration named "spicebox-settings" to caPEM. It is
+// patchWebhookVWCBundle sets clientConfig.caBundle on every webhook in every
+// operator webhook configuration (webhookVWCNames, webhookMWCNames) to caPEM. It is
 // idempotent: re-running oap install re-patches with the same CA. If the VWC
 // does not exist yet (Task 6 creates it in a later unit), the patch is
 // silently skipped rather than failing install — the patch will succeed once
@@ -2993,6 +2993,23 @@ func patchWebhookVWCBundle(ctx context.Context, c client.Client, caPEM []byte) e
 		}
 		if err := c.Update(ctx, &vwc); err != nil {
 			return fmt.Errorf("update ValidatingWebhookConfiguration %s caBundle: %w", configurationName, err)
+		}
+	}
+	// The mutating configurations are served by the same cert.
+	for _, configurationName := range webhookMWCNames {
+		var mwc admissionregistrationv1.MutatingWebhookConfiguration
+		if err := c.Get(ctx, types.NamespacedName{Name: configurationName}, &mwc); err != nil {
+			if apierrors.IsNotFound(err) {
+				// Not yet applied; the next install patches it, as for a VWC.
+				continue
+			}
+			return fmt.Errorf("get MutatingWebhookConfiguration %s: %w", configurationName, err)
+		}
+		for i := range mwc.Webhooks {
+			mwc.Webhooks[i].ClientConfig.CABundle = caPEM
+		}
+		if err := c.Update(ctx, &mwc); err != nil {
+			return fmt.Errorf("update MutatingWebhookConfiguration %s caBundle: %w", configurationName, err)
 		}
 	}
 	return nil

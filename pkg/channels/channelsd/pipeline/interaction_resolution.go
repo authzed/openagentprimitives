@@ -9,9 +9,43 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/outbound"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/parkedprompt"
 )
+
+// deliverTransientResponse sends a decider's typed answer to the session's
+// runner for a category that declares its response transient, and is the only
+// way such an answer leaves the decision pipe.
+//
+// It publishes one KindInteractionResponse message on the session's inbound
+// subject. Only the runner subscribes there; the outbound relay, which hands
+// envelopes to channel surfaces and to the interaction history, never sees an
+// inbound subject. Nothing is written anywhere and the text is not logged. A
+// runner that is not listening when this is published (it restarted, say) does
+// not get the answer later: the applied envelope it then resumes on says an
+// answer was supplied, and the runner reports it lost.
+//
+// A category that declares no response reaching here is a handler bug; it is
+// refused rather than given a transport its declaration does not ask for.
+func (p *Pipeline) deliverTransientResponse(cat channelinteractions.Category, ns, name, requestRef, text string) error {
+	if cat.Response != channelinteractions.ResponseTransient {
+		return fmt.Errorf("handler for %q returned a typed response the category does not declare", cat.Name)
+	}
+	payload := channelevents.InteractionResponsePayload{
+		AgentSessionRef: channelevents.SessionRef{Namespace: ns, Name: name},
+		Category:        cat.Name,
+		RequestRef:      requestRef,
+		Text:            text,
+	}
+	if err := payload.Validate(); err != nil {
+		return err
+	}
+	if err := channelevents.PublishIn(p.NATS.Publish, ns, name, channelevents.KindInteractionResponse, payload); err != nil {
+		return fmt.Errorf("publish typed response to the runner: %w", err)
+	}
+	return nil
+}
 
 // retainResolution freezes applied as the parked prompt's canonical outcome and
 // resolves the prompt with it, returning the record for

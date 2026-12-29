@@ -510,8 +510,32 @@ func BindApproved(
 	logger logr.Logger,
 	now func() time.Time,
 ) error {
+	_, err := BindApprovedReportingBound(ctx, mem, memScope, sess, w, bindings, policy, expiresAt, logger, now)
+	return err
+}
+
+// BindApprovedReportingBound is BindApproved that also returns the bindings
+// that went on to be bound: under EnforcePreconditions, the ones whose
+// preconditions held; under PreconditionsWaived, all of them. A binding a
+// precondition dropped is not an error (it escalates to the waiver card at its
+// next tool call), so BindApproved's nil error alone cannot tell a caller which
+// instances were granted. A caller that records a grant per instance must
+// record only these. When the error is non-nil the bind itself failed, and the
+// returned set is what was attempted, not what is known to be written.
+func BindApprovedReportingBound(
+	ctx context.Context,
+	mem memory.Memory,
+	memScope memory.Scope,
+	sess SessionRef,
+	w RelWriter,
+	bindings []SlotBinding,
+	policy PreconditionPolicy,
+	expiresAt time.Time,
+	logger logr.Logger,
+	now func() time.Time,
+) ([]SlotBinding, error) {
 	if len(bindings) == 0 {
-		return nil
+		return nil, nil
 	}
 	if now == nil {
 		now = time.Now
@@ -556,7 +580,7 @@ func BindApproved(
 	if policy == EnforcePreconditions {
 		bound = checkPreconditions(ctx, mem, memScope, string(scope.SourceApproved), logger, bound)
 		if len(bound) == 0 {
-			return nil
+			return nil, nil
 		}
 	}
 	// The approved MOVE is no longer a separate all-types pass here: each moving
@@ -567,5 +591,18 @@ func BindApproved(
 	// another type's grant (the all-moves-first pass that used to live here could
 	// do both). A per-type outcome — a drift, a committed move, a refusal — rides
 	// out on the joined error GrantSlots already returns.
-	return bindSlots(ctx, mem, memScope, sess, w, scope.SourceApproved, logger, now, expiresAt, bound)
+	kept := make(map[slotBindingKey]bool, len(bound))
+	for _, c := range bound {
+		kept[slotBindingKey{c.ResourceType, c.ResourceID.String(), c.Permission}] = true
+	}
+	granted := make([]SlotBinding, 0, len(bound))
+	for _, b := range bindings {
+		if kept[slotBindingKey{b.ResourceType, b.ResourceID.String(), b.Permission}] {
+			granted = append(granted, b)
+		}
+	}
+	return granted, bindSlots(ctx, mem, memScope, sess, w, scope.SourceApproved, logger, now, expiresAt, bound)
 }
+
+// slotBindingKey identifies one binding by the triple its grant is written on.
+type slotBindingKey struct{ resourceType, resourceID, permission string }
