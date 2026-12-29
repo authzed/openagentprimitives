@@ -112,6 +112,9 @@ func ExplainObserved(h *v1.SessionHold, scope, entryID string) (o Observation, r
 }
 
 func validTrip(e tripEvidence, h *v1.SessionHold) bool {
+	if e.Binding == "" || e.Binding != holdBinding(h) {
+		return false
+	}
 	if e.Threshold < 1 || e.Streak < e.Threshold || e.ClosureSize < 1 || len(e.Rows) == 0 {
 		return false
 	}

@@ -16,6 +16,7 @@ import (
 func TestExplainObservedAppendAndClosure(t *testing.T) {
 	root := closureSession("root", "", "")
 	child := closureSession("child", "root", "root")
+	root.UID, child.UID = "root-uid", "child-uid"
 	c, mem, tripper := newTripFixture(t, 0, root, child)
 	Setup(tripper)
 	t.Cleanup(Teardown)
@@ -68,6 +69,17 @@ func TestExplainObservedAppendAndClosure(t *testing.T) {
 	require.True(t, related)
 	require.Equal(t, v1.SessionHoldPhaseReleased, released.Phase)
 	require.Equal(t, "contributing_denial", released.CallRelation)
+
+	transplanted := h.DeepCopy()
+	transplanted.Namespace, transplanted.Spec.SessionRef.Namespace = "other-ns", "other-ns"
+	copied, related := ExplainObserved(transplanted, scopeFor(child).ID, "pgaud-c")
+	require.False(t, related)
+	require.Nil(t, copied.Replay)
+	replacement := h.DeepCopy()
+	replacement.OwnerReferences[0].UID = "new-root-uid"
+	copied, related = ExplainObserved(replacement, scopeFor(child).ID, "pgaud-c")
+	require.False(t, related)
+	require.Nil(t, copied.Replay)
 
 	var evidence tripEvidence
 	require.NoError(t, json.Unmarshal([]byte(h.Annotations[evidenceAnnotation]), &evidence))

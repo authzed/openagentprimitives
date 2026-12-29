@@ -25,6 +25,7 @@ const (
 // tool names, or data from other sessions' records.
 type tripEvidence struct {
 	Version     int       `json:"version"`
+	Binding     string    `json:"binding,omitempty"`
 	Threshold   int       `json:"threshold"`
 	Streak      int       `json:"streak"`
 	ClosureSize int       `json:"closureSize"`
@@ -96,6 +97,7 @@ func (e *tripEvidence) observe(scope memory.Scope) func(memory.Entry, plangateau
 
 func (e *tripEvidence) stamp(h *v1.SessionHold, streak, closureSize int) {
 	e.Streak, e.ClosureSize = streak, closureSize
+	e.Binding = holdBinding(h)
 	if closureSize > 1 {
 		sort.SliceStable(e.Rows, func(i, j int) bool { return e.Rows[i].At.Before(e.Rows[j].At) })
 	}
@@ -106,4 +108,26 @@ func (e *tripEvidence) stamp(h *v1.SessionHold, streak, closureSize int) {
 		return
 	}
 	h.Annotations = map[string]string{evidenceAnnotation: string(data)}
+}
+
+// Bind a snapshot to the namespaced hold and its owning session incarnation.
+// This detects copied or stale metadata within the trust boundary of the CR.
+func holdBinding(h *v1.SessionHold) string {
+	if h.Namespace == "" || h.Name == "" || h.Spec.SessionRef.Name == "" ||
+		(h.Spec.SessionRef.Namespace != "" && h.Spec.SessionRef.Namespace != h.Namespace) {
+		return ""
+	}
+	var ownerUID string
+	for _, owner := range h.OwnerReferences {
+		if owner.Kind == "AgentSession" && owner.Name == h.Spec.SessionRef.Name {
+			if ownerUID != "" || owner.UID == "" {
+				return ""
+			}
+			ownerUID = string(owner.UID)
+		}
+	}
+	if ownerUID == "" {
+		return ""
+	}
+	return opaqueLink(h.Namespace+"/"+h.Name, ownerUID)
 }
