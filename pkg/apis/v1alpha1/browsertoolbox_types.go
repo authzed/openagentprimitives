@@ -152,6 +152,28 @@ type BrowserToolboxSpec struct {
 	// enum-but-not-defaulted so an unset field stays distinguishably empty.
 	// +kubebuilder:validation:Enum=ephemeral;persistent
 	State string `json:"state,omitempty"`
+
+	// ActionReview configures how the browser's acting calls are reviewed
+	// before they run. Every click, type, press, select and submit is judged:
+	// actions that plainly change nothing proceed, and everything else is put
+	// to a model that answers whether a person should approve it first. When
+	// the model says so, cannot be reached, or answers out of form, a person is
+	// asked.
+	// +optional
+	ActionReview *BrowserActionReview `json:"actionReview,omitempty"`
+}
+
+// BrowserActionReview configures the model that reviews browser actions.
+type BrowserActionReview struct {
+	// Model is the model id that reviews actions, from the session's own model
+	// provider. Unset means the operator's default for that provider
+	// (settings defaults.authz.browserActionReviewModel), else that provider's
+	// fast model. Each candidate must pass the settings' deniedModels and
+	// model catalog; when none is set or permitted, the session's own model
+	// reviews, and the toolbox's ReviewModelResolved condition says so.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Model string `json:"model,omitempty"`
 }
 
 // BrowserAccess is the egress policy a BrowserToolbox's browser is evaluated
@@ -183,7 +205,14 @@ type BrowserAccess struct {
 	// reference. Identity name syntax and existence are not checked here --
 	// that is the Task 7 BrowserToolbox reconciler's job (Valid=False when
 	// the reference is missing or has no directCredentials credential).
+	//
+	// MinLength=1 makes an explicit `identity: ""` unrepresentable. CEL's
+	// has() only asks whether a field was set, so without it an explicit empty
+	// string satisfied the persistent-requires-identity rule above while every
+	// Go reader treats "" as no identity bound, granting a reap-surviving
+	// cookie jar to a browser with no identity.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	Identity string `json:"identity,omitempty"`
 
 	// IdentitySites, when true, folds every host Identity's directCredentials
@@ -256,7 +285,9 @@ type BrowserToolboxStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Conditions carries this BrowserToolbox's Valid condition.
+	// Conditions carries this BrowserToolbox's Valid condition, and the
+	// diagnostic ReviewModelResolved condition: whether every AgentClass that
+	// uses the toolbox resolves a model to review its browser actions.
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }

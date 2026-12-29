@@ -2,6 +2,7 @@ package pipeline_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -227,4 +228,43 @@ func testNotice(lead string) *notice.Notice {
 		NextStep: "Send it again.",
 		Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceParticipants},
 	})
+}
+
+// TestExecutor_Approval_NoApprovers pins OnNoApprovers: an ask nobody can
+// decide halts the session by default, and refuses only the one call when its
+// kind chose NoApproversDeny. Any other publish failure halts either way.
+func TestExecutor_Approval_NoApprovers(t *testing.T) {
+	noApprovers := fmt.Errorf("browser_action approval has no resolvable approvers for agentsession:ns/s#approve: %w", pipeline.ErrNoApprovers)
+	cases := []struct {
+		name       string
+		policy     pipeline.NoApproversPolicy
+		publishErr error
+		want       pipeline.Verdict
+		wantHalted bool
+	}{
+		{name: "no approvers, default policy: Halt, the session ends", policy: pipeline.NoApproversHalt, publishErr: noApprovers, want: pipeline.Halt, wantHalted: true},
+		{name: "no approvers, Deny policy: Deny, only this call is refused", policy: pipeline.NoApproversDeny, publishErr: noApprovers, want: pipeline.Deny},
+		{name: "another publish failure under Deny policy: still Halt", policy: pipeline.NoApproversDeny, publishErr: assert.AnError, want: pipeline.Halt, wantHalted: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := pipeline.NewRegistry()
+			r.Register(&fakeHook{name: "ask", points: []pipeline.Point{pipeline.PreToolCall}, decide: func(pipeline.Input) pipeline.Decision {
+				return pipeline.Decision{Approval: &pipeline.ApprovalAsk{Kind: "browser_action", Summary: "click", OnNoApprovers: tc.policy}}
+			}}, 10)
+			after := &fakeHook{name: "after", points: []pipeline.Point{pipeline.PreToolCall}}
+			r.Register(after, 20)
+			host := &fakeHost{approveErr: tc.publishErr}
+			out, err := pipeline.NewExecutor(r).Run(context.Background(), pipeline.PreToolCall, pipeline.Input{}, host)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, out.Verdict)
+			assert.Equal(t, tc.wantHalted, host.halted)
+			assert.False(t, after.ran, "the call does not proceed past an approval nobody gave")
+			if tc.want == pipeline.Deny {
+				assert.Contains(t, out.Reason, "no one can approve it in this session",
+					"the model is told plainly why the call was refused")
+				assert.Contains(t, out.Reason, "was refused and not run")
+			}
+		})
+	}
 }

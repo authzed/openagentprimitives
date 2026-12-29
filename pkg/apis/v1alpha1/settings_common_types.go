@@ -400,6 +400,20 @@ type DefaultAuthz struct {
 	// need a SettingsLimits floor, which does not exist for this yet.
 	// +optional
 	Metaagent *MetaagentConfig `json:"metaagent,omitempty"`
+
+	// BrowserActionReviewModel maps a model provider (anthropic, openai,
+	// openrouter) to the model id that reviews browser actions for sessions
+	// on that provider, when a BrowserToolbox names none
+	// (spec.actionReview.model). A session on a provider with no entry gets
+	// none: one provider's model id is never sent to another. A toolbox's own
+	// setting overrides it; with neither, the provider's fast model is used,
+	// and when no candidate is set, or deniedModels or the model catalog
+	// forbids each one, the session's own model reviews. Set an entry where
+	// the provider has no fast model (OpenRouter), or to pick a cheaper
+	// reviewer than the session's model. The namespace tier's entry for a
+	// provider overrides the cluster tier's.
+	// +optional
+	BrowserActionReviewModel map[string]string `json:"browserActionReviewModel,omitempty"`
 }
 
 // SettingsStatus is the shared status for both settings CRDs.

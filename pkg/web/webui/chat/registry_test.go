@@ -150,10 +150,11 @@ type fakeListener struct {
 // able to see which subject's identity reached the Decider, not just that a
 // decision was submitted.
 type decisionCall struct {
-	ext        channelkinds.ExternalIdentity
-	category   string
-	requestRef string
-	actionID   string
+	ext          channelkinds.ExternalIdentity
+	category     string
+	requestRef   string
+	actionID     string
+	responseText string
 }
 
 func (f *fakeListener) SubmitUserMessage(_ context.Context, ext channelkinds.ExternalIdentity, text, _ string) (channelkinds.InboundDecision, error) {
@@ -172,10 +173,10 @@ func (f *fakeListener) SubmitInterrupt(_ context.Context, ext channelkinds.Exter
 	return f.interruptErr
 }
 
-func (f *fakeListener) SubmitDecision(_ context.Context, ext channelkinds.ExternalIdentity, category, requestRef, actionID string) error {
+func (f *fakeListener) SubmitDecision(_ context.Context, ext channelkinds.ExternalIdentity, category, requestRef, actionID, responseText string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.decisions = append(f.decisions, decisionCall{ext: ext, category: category, requestRef: requestRef, actionID: actionID})
+	f.decisions = append(f.decisions, decisionCall{ext: ext, category: category, requestRef: requestRef, actionID: actionID, responseText: responseText})
 	return f.decisionErr
 }
 
@@ -431,6 +432,89 @@ func TestRegistry_Adopt_WiringError_ReleasesSlot(t *testing.T) {
 	assert.Contains(t, err.Error(), "boom")
 	assert.Empty(t, fb.built, "a failed wiring must not be recorded as built")
 	assert.Zero(t, liveSlotCount(reg), "a failed wiring must release the reserved slot")
+}
+
+// TestRegistry_FailedAdopt_IsReAdoptableByRehydrate is the #59 regression: a
+// failed Adopt must not deadlock the conversation for reservationTTL (10min).
+//
+// The real trigger is a cold desktop start exceeding sessionReadyTimeout (60s
+// — runnerStartupGrace allows up to 5min for bring-up) or a refresh/navigate
+// canceling the start POST's own context. Either way browserstart.Start's
+// Adopt call fails AFTER Reserve already claimed the slot, and per THAT
+// function's own doc the reservation is deliberately kept ("stays
+// addressable ... will be wired on the next open") because the AgentSession
+// CR already exists and is the viewer's. Before this fix "the next open" was
+// a lie: rehydrate could not tell an abandoned reservation from one actively
+// being wired elsewhere, and refused BOTH with the same permanent
+// ErrSessionNotFound — so every /ws reconnect 404'd until the 10-minute TTL
+// finally reclaimed the slot.
+func TestRegistry_FailedAdopt_IsReAdoptableByRehydrate(t *testing.T) {
+	const owner = "user:alice@example.com"
+	const name = "demo-agent-failedadopt1"
+	key := sessionKey{Namespace: newChatSessionNamespace, Name: name}
+
+	k8s := newFakeK8sClient(t,
+		chatSessionCR(newChatSessionNamespace, name, owner, "demo-agent", "hi",
+			spiceboxv1alpha1.AgentSessionPhaseIdle, time.Now()),
+		chatChannelCR(newChatSessionNamespace, name),
+	)
+	fb := newFakeBuilder()
+	fb.buildErr = errors.New("boom: operator never minted the memory-token secret in time")
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: k8s}, fb.build)
+	t.Cleanup(func() { reg.teardown(key, terminalNotice{Reason: "test"}) })
+
+	// Reserve, as the start flow does before creating the AgentSession CR
+	// (simulated here by the fixture already existing above).
+	_, err := reg.Reserve(newChatSessionNamespace, name, owner)
+	require.NoError(t, err)
+
+	// Adopt, as the start flow does right after creating the CR — scripted to
+	// fail (via the injected builder), exactly as a cold bring-up exceeding
+	// sessionReadyTimeout would. browserstart.Start's own defer does NOT
+	// release the reservation here (sessionCreated is already true by this
+	// point in production), so the slot must survive.
+	err = reg.Adopt(context.Background(), newChatSessionNamespace, name, owner)
+	require.Error(t, err, "the fake builder is scripted to fail this Adopt")
+	assert.Equal(t, 1, liveSlotCount(reg), "a failed Adopt reused from a prior Reserve must leave the reservation in place, not release it")
+
+	// THE FIX: a later attach — exactly what a browser's websocket reconnect
+	// drives through authorize -> rehydrate — finds the reservation IDLE
+	// (inFlight was cleared when Adopt's build call returned) rather than
+	// busy, and retries the wiring itself via the real production
+	// wireExistingSession against the CRs above — rehydrate never goes
+	// through the injected builder seam that just failed.
+	entry, err := reg.rehydrate(context.Background(), key, owner)
+	require.NoError(t, err, "an abandoned reservation left by a failed Adopt must be re-adoptable, not a permanent 404")
+	require.NotNil(t, entry)
+	assert.Equal(t, owner, entry.owner)
+}
+
+// TestRegistry_Adopt_ConcurrentWiring_SecondCallerRefusedNotRaced proves the
+// other half of the #59 fix: a slot genuinely BEING wired right now (not
+// abandoned) must refuse a second concurrent wiring attempt rather than race
+// it. Before inFlight existed, a second Adopt/rehydrate reaching the same
+// reserved-but-not-yet-live slot would run its OWN build and then publish
+// would unconditionally overwrite slot.entry — leaking the first entry's
+// relay subscription and health-watcher goroutine forever (nothing ever
+// stops them).
+func TestRegistry_Adopt_ConcurrentWiring_SecondCallerRefusedNotRaced(t *testing.T) {
+	k8s := newFakeK8sClient(t, validAgentClass("demo-agent"))
+	fb := newFakeBuilder()
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: k8s}, fb.build)
+	const name = "demo-agent-racing1"
+	key := sessionKey{Namespace: newChatSessionNamespace, Name: name}
+
+	// Simulate "a wiring is already in flight" directly: claimForWiring has
+	// already run once (as the first caller's Adopt would have) and marked
+	// the slot inFlight, without yet publishing an entry.
+	reg.mu.Lock()
+	reg.sessions[key] = &liveSlot{subject: "user:first", inFlight: true}
+	reg.mu.Unlock()
+
+	err := reg.Adopt(context.Background(), newChatSessionNamespace, name, "user:second")
+
+	assert.ErrorIs(t, err, ErrSessionUnavailable, "a concurrent wiring must be refused as retryable, never raced")
+	assert.Empty(t, fb.built, "the second caller must never run the builder while another wiring owns the slot")
 }
 
 // TestRegistry_Adopt_IsIdempotent: adopting a key this process already holds a
@@ -699,7 +783,7 @@ func TestRegistry_SubmitDecision_StampsCallingSubjectNotEntryBuilder(t *testing.
 	}}, newFakeBuilder().build)
 	putTestEntry(reg, newChatKey("shared-2222"), entry)
 
-	err := reg.SubmitDecision(context.Background(), newChatKey("shared-2222"), alice, "identity_choice", "req-1", "agent")
+	err := reg.SubmitDecision(context.Background(), newChatKey("shared-2222"), alice, "identity_choice", "req-1", "agent", "")
 	require.NoError(t, err)
 
 	require.Len(t, fl.decisions, 1)
@@ -939,6 +1023,95 @@ func TestReapIdle_ReclaimsAReservationNothingPublishedInto(t *testing.T) {
 		"a reservation still inside its window must survive — the ordinary start path holds one for seconds")
 	assert.Contains(t, strings.Join(logged, "\n"), "reclaimed a reservation",
 		"reclaiming a viewer's slot must be visible to an operator, not silent")
+}
+
+// TestReapIdle_NeverReclaimsAReservationBeingWired pins the reaper against a
+// reused, aged reservation: a retry that takes over a slot just short of
+// reservationTTL must keep it until its wiring ends, or a second claim creates
+// a fresh slot the first wiring's publish then writes into, orphaning one of
+// the two wirings.
+func TestReapIdle_NeverReclaimsAReservationBeingWired(t *testing.T) {
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: newFakeK8sClient(t)}, newFakeBuilder().build)
+	now := time.Now()
+	reg.clock = func() time.Time { return now }
+
+	key := sessionKey{Namespace: "demo-ns", Name: "aged-3333"}
+	_, err := reg.Reserve(key.Namespace, key.Name, "user:owner")
+	require.NoError(t, err)
+	reg.mu.Lock()
+	reg.sessions[key].reservedAt = now.Add(-reservationTTL + time.Second)
+	reg.mu.Unlock()
+
+	claim, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	require.False(t, claim.live || claim.busy || claim.created, "an idle reservation is taken over")
+
+	now = now.Add(2 * reservationTTL)
+	reg.reapIdle()
+	reg.mu.Lock()
+	_, stillThere := reg.sessions[key]
+	reg.mu.Unlock()
+	assert.True(t, stillThere, "a slot a wiring holds is never reclaimed, whatever its age")
+
+	reg.endWiring(key, claim)
+	now = now.Add(2 * reservationTTL)
+	reg.reapIdle()
+	reg.mu.Lock()
+	_, stillThere = reg.sessions[key]
+	reg.mu.Unlock()
+	assert.False(t, stillThere, "once nothing is wiring it, an aged reservation is reclaimed")
+}
+
+// TestClaimForWiring_AFailedWiringDoesNotClearAnotherClaim: a wiring that fails
+// releases its slot before its deferred endWiring runs. If another request
+// claims a fresh slot for the same key in between, the late endWiring must
+// leave that claim's marker alone, or a third request would find the slot idle
+// and wire the session a second time.
+func TestClaimForWiring_AFailedWiringDoesNotClearAnotherClaim(t *testing.T) {
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: newFakeK8sClient(t)}, newFakeBuilder().build)
+	key := sessionKey{Namespace: "demo-ns", Name: "race-5555"}
+
+	first, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	require.True(t, first.created)
+	reg.releaseSlot(key) // the first wiring failed
+
+	second, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	require.True(t, second.created, "the second request claims a fresh slot")
+
+	reg.endWiring(key, first) // the first wiring's deferred cleanup runs late
+
+	third, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	assert.True(t, third.busy, "the second claim is still wiring, so a third must back off")
+
+	reg.endWiring(key, second)
+	fourth, err := reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	assert.False(t, fourth.busy, "once the second wiring ends, the slot is idle again")
+}
+
+// TestClaimForWiring_TakingOverAReservationRefreshesItsWindow: a retry gets a
+// full reservationTTL of its own, not what an earlier attempt left.
+func TestClaimForWiring_TakingOverAReservationRefreshesItsWindow(t *testing.T) {
+	reg := newRegistryWithBuilder(&fakeDeps{k8s: newFakeK8sClient(t)}, newFakeBuilder().build)
+	now := time.Now()
+	reg.clock = func() time.Time { return now }
+
+	key := sessionKey{Namespace: "demo-ns", Name: "aged-4444"}
+	_, err := reg.Reserve(key.Namespace, key.Name, "user:owner")
+	require.NoError(t, err)
+	reg.mu.Lock()
+	reg.sessions[key].reservedAt = now.Add(-reservationTTL + time.Second)
+	reg.mu.Unlock()
+
+	_, err = reg.claimForWiring(key, "user:owner")
+	require.NoError(t, err)
+	reg.mu.Lock()
+	got := reg.sessions[key].reservedAt
+	reg.mu.Unlock()
+	assert.Equal(t, now, got)
 }
 
 // --- sessionEntry: attach-vs-teardown atomicity ---------------------------

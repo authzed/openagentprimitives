@@ -805,10 +805,12 @@ export function AgentUIView({ ns, name, declaration: initialDeclaration, agentPa
   // doesn't linger under a fresh one still in flight.
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const submitDecision = useInteractionDecision(ns, name, setDecisionError);
+  // responseText is what the viewer typed into a card that asks for it (a
+  // sign-in code); InteractionCard passes it as the fourth argument.
   const decide = useCallback(
-    (requestRef: string, category: string, actionId: string) => {
+    (requestRef: string, category: string, actionId: string, responseText?: string) => {
       setDecisionError(null);
-      submitDecision(requestRef, category, actionId);
+      submitDecision(requestRef, category, actionId, responseText);
     },
     [submitDecision],
   );

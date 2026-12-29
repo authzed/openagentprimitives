@@ -91,6 +91,11 @@ func (*Kind) SupportsMonitoring() bool { return false }
 // the Host, so the answer has to be declared rather than looked up.
 func (*Kind) SupportsLiveViewOffer() bool { return true }
 
+// SupportsFreeTextAnswer is true: the web chat renders a text input on a card
+// whose category declares a free-text response, and returns what the person
+// typed as the decision's ResponseText.
+func (*Kind) SupportsFreeTextAnswer() bool { return true }
+
 // NewMonitoringSender: browser is client-hosted and never delivers
 // monitoring messages via channelsd.
 func (*Kind) NewMonitoringSender(_ channelkinds.Deps) channelkinds.MonitoringSender { return nil }

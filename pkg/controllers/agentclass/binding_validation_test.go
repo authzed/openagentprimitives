@@ -50,6 +50,7 @@ func (ilFullKind) SubChannelSender(string, channelkinds.Deps) channelkinds.Sende
 func (ilFullKind) NewStreamDeltaSink(channelkinds.Deps) channelkinds.StreamDeltaSink   { return nil }
 func (ilFullKind) SupportsMonitoring() bool                                            { return false }
 func (ilFullKind) SupportsLiveViewOffer() bool                                         { return false }
+func (ilFullKind) SupportsFreeTextAnswer() bool                                        { return false }
 func (ilFullKind) NewMonitoringSender(channelkinds.Deps) channelkinds.MonitoringSender { return nil }
 func (ilFullKind) WebAuthenticator(channelkinds.WebAuthDeps) channelkinds.WebAuthenticator {
 	return nil
@@ -91,8 +92,9 @@ func (ilSingleUserKind) SubChannelSender(string, channelkinds.Deps) channelkinds
 func (ilSingleUserKind) NewStreamDeltaSink(channelkinds.Deps) channelkinds.StreamDeltaSink {
 	return nil
 }
-func (ilSingleUserKind) SupportsMonitoring() bool    { return false }
-func (ilSingleUserKind) SupportsLiveViewOffer() bool { return false }
+func (ilSingleUserKind) SupportsMonitoring() bool     { return false }
+func (ilSingleUserKind) SupportsLiveViewOffer() bool  { return false }
+func (ilSingleUserKind) SupportsFreeTextAnswer() bool { return false }
 
 func (ilSingleUserKind) NewMonitoringSender(channelkinds.Deps) channelkinds.MonitoringSender {
 	return nil
@@ -141,6 +143,7 @@ func (ilUnsupKind) SubChannelSender(string, channelkinds.Deps) channelkinds.Send
 func (ilUnsupKind) NewStreamDeltaSink(channelkinds.Deps) channelkinds.StreamDeltaSink   { return nil }
 func (ilUnsupKind) SupportsMonitoring() bool                                            { return false }
 func (ilUnsupKind) SupportsLiveViewOffer() bool                                         { return false }
+func (ilUnsupKind) SupportsFreeTextAnswer() bool                                        { return false }
 func (ilUnsupKind) NewMonitoringSender(channelkinds.Deps) channelkinds.MonitoringSender { return nil }
 func (ilUnsupKind) WebAuthenticator(channelkinds.WebAuthDeps) channelkinds.WebAuthenticator {
 	return nil

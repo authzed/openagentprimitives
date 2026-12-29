@@ -12,6 +12,8 @@ package browsertoolbox
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -23,15 +25,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/llm/models"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
+	"github.com/authzed/openagentprimitives/pkg/platform/settings"
 )
 
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=browsertoolboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=browsertoolboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=browsertoolboxes/finalizers,verbs=update
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentidentities,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentclasses,verbs=get;list;watch
 
 // Reconciler reconciles BrowserToolbox objects.
 type Reconciler struct {
@@ -125,11 +130,100 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return apreconcile.Continue()
 	}
 
-	phases := []apreconcile.Phase{identityCheck, finalize}
+	// reviewModelCheck sets the diagnostic ReviewModelResolved condition and
+	// never stops the pass: a class with no review model is still usable, it
+	// just asks a person about every action the deterministic review does not
+	// clear, and that is what the condition is there to make visible.
+	reviewModelCheck := func(ctx context.Context) apreconcile.Outcome {
+		missing, sessionModel, err := r.classesByReviewModel(ctx, &cr)
+		if err != nil {
+			return apreconcile.FailWith(err)
+		}
+		fallback := ""
+		if len(sessionModel) > 0 {
+			fallback = fmt.Sprintf("AgentClass %s reviews this toolbox's browser actions with its own session model, because no review model for its provider is set (spec.actionReview.model, or the settings default authz.browserActionReviewModel) or the settings' deniedModels or model catalog permit none",
+				strings.Join(sessionModel, ", "))
+		}
+		if len(missing) == 0 {
+			if fallback == "" {
+				conditions.SetTrue(&cr, &cr.Status.Conditions,
+					spiceboxv1alpha1.BrowserToolboxConditionReviewModelResolved,
+					spiceboxv1alpha1.ReasonBrowserToolboxReviewModelResolved)
+				return apreconcile.Continue()
+			}
+			conditions.Set(&cr, &cr.Status.Conditions, metav1.Condition{
+				Type:    spiceboxv1alpha1.BrowserToolboxConditionReviewModelResolved,
+				Status:  metav1.ConditionTrue,
+				Reason:  spiceboxv1alpha1.ReasonBrowserToolboxSessionModelReviews,
+				Message: fallback,
+			})
+			return apreconcile.Continue()
+		}
+		msg := fmt.Sprintf("no model reviews this toolbox's browser actions for AgentClass %s, so every action the deterministic review does not clear asks a person; set spec.actionReview.model, or the settings default authz.browserActionReviewModel",
+			strings.Join(missing, ", "))
+		if fallback != "" {
+			msg += "; " + fallback
+		}
+		log.FromContext(ctx).Info("browser toolbox has no review model for some classes",
+			"browsertoolbox", cr.Namespace+"/"+cr.Name, "classes", missing)
+		conditions.SetFalse(&cr, &cr.Status.Conditions,
+			spiceboxv1alpha1.BrowserToolboxConditionReviewModelResolved,
+			spiceboxv1alpha1.ReasonBrowserToolboxNoReviewModel, msg)
+		return apreconcile.Continue()
+	}
+
+	phases := []apreconcile.Phase{reviewModelCheck, identityCheck, finalize}
 	if err := apreconcile.RunPhases(ctx, r.Client, &cr, phases); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+// classesByReviewModel names, sorted, the AgentClasses in cr's namespace that
+// reference cr and resolve no model to review its browser actions (missing),
+// and those that review with their own session model because no review model
+// is set or permitted (sessionModel). It uses the same resolution the
+// runner's review table does (settings.BrowserActionReviewModel). A class
+// whose effective settings are not resolved yet is skipped: there is no
+// provider to judge it by, and the AgentClass watch re-runs this once they
+// are.
+func (r *Reconciler) classesByReviewModel(ctx context.Context, cr *spiceboxv1alpha1.BrowserToolbox) (missing, sessionModel []string, err error) {
+	var classes spiceboxv1alpha1.AgentClassList
+	if err := r.Client.List(ctx, &classes, client.InNamespace(cr.Namespace)); err != nil {
+		return nil, nil, fmt.Errorf("list AgentClasses: %w", err)
+	}
+	own := ""
+	if cr.Spec.ActionReview != nil {
+		own = cr.Spec.ActionReview.Model
+	}
+	for i := range classes.Items {
+		ac := &classes.Items[i]
+		if !referencesToolbox(ac, cr.Name) {
+			continue
+		}
+		eff := ac.Status.EffectiveSettings
+		if eff == nil || eff.Model.Provider == "" {
+			continue
+		}
+		switch _, src, ok := settings.BrowserActionReviewModel(own, eff); {
+		case !ok:
+			missing = append(missing, ac.Name)
+		case src == models.SourceSession:
+			sessionModel = append(sessionModel, ac.Name)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(sessionModel)
+	return missing, sessionModel, nil
+}
+
+func referencesToolbox(ac *spiceboxv1alpha1.AgentClass, toolbox string) bool {
+	for _, ref := range ac.Spec.BrowserToolboxes {
+		if ref.Ref == toolbox {
+			return true
+		}
+	}
+	return false
 }
 
 // hasDirectCredentials reports whether ai carries at least one credential of
@@ -164,7 +258,23 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&spiceboxv1alpha1.BrowserToolbox{}).
 		Watches(&spiceboxv1alpha1.AgentIdentity{}, handler.EnqueueRequestsFromMapFunc(r.mapIdentityToToolboxes)).
+		Watches(&spiceboxv1alpha1.AgentClass{}, handler.EnqueueRequestsFromMapFunc(mapClassToToolboxes)).
 		Complete(r)
+}
+
+// mapClassToToolboxes re-enqueues every BrowserToolbox an AgentClass
+// references, so a class whose model or settings change re-evaluates
+// ReviewModelResolved on the toolboxes it uses.
+func mapClassToToolboxes(_ context.Context, o client.Object) []reconcile.Request {
+	ac, ok := o.(*spiceboxv1alpha1.AgentClass)
+	if !ok {
+		return nil
+	}
+	out := make([]reconcile.Request, 0, len(ac.Spec.BrowserToolboxes))
+	for _, ref := range ac.Spec.BrowserToolboxes {
+		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ac.Namespace, Name: ref.Ref}})
+	}
+	return out
 }
 
 // mapIdentityToToolboxes re-enqueues every BrowserToolbox whose

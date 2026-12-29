@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	lifecyclecore "github.com/authzed/openagentprimitives/pkg/agent/session/lifecycle"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
+	"github.com/authzed/openagentprimitives/pkg/agent/tool/browser/actionreview"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/authz/contentguard"
@@ -16,6 +18,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/platform/pipeline"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // fakeApproveInstance is a minimal contentguard.Instance that runs at
@@ -257,6 +260,35 @@ func TestInfoLeakReadDeps_NoTaintMapsToBypassNotFloor(t *testing.T) {
 	assert.Nil(t, deps.LookupReads("undeclared_tool"), "an undeclared tool resolves to nil → coarse floor")
 
 	assert.Equal(t, "ns1/sess1", deps.SessionRef, "SessionRef is threaded from SessionKey")
+}
+
+// TestBuildPipelineRegistry_BrowserActionReview_WaitsTheApprovalTimeout locks
+// the browser_action_review wiring to the class's resolved approval timeout:
+// the card expires on that timeout, so the call must stop waiting at the same
+// moment rather than on the executor's 10m default.
+func TestBuildPipelineRegistry_BrowserActionReview_WaitsTheApprovalTimeout(t *testing.T) {
+	l := &Loop{
+		AgentClass: &spiceboxv1alpha1.AgentClass{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "demo-agent"},
+		},
+		AgentSession: sessionWithEffectiveAuthz(t, spiceboxv1alpha1.EffectiveAuthz{
+			ApprovalTimeout: metav1.Duration{Duration: 2 * time.Minute},
+		}),
+		BrowserActionReview: &actionreview.Hook{},
+	}
+	reg := l.buildPipelineRegistry()
+
+	var found *actionreview.Hook
+	for _, h := range reg.Hooks(pipeline.PreToolCall) {
+		if bh, ok := h.(*actionreview.Hook); ok {
+			found = bh
+		}
+	}
+	require.NotNil(t, found, "browser_action_review must be registered at PreToolCall")
+	assert.Equal(t, 2*time.Minute, found.Timeout)
+	assert.Equal(t, l.resolvedApprovalTimeout(), found.Timeout)
+	assert.Equal(t, pipeline.NoApproversDeny, found.OnNoApprovers,
+		"a browser action nobody can approve is refused, not a reason to end the session")
 }
 
 // untrustedFakeTool is a fakeTool that declares itself an untrusted source, as

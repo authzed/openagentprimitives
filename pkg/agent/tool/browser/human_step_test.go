@@ -25,6 +25,7 @@ type fakeHumanStep struct {
 	codePrompt  string
 	codeOutcome HumanStepCodeOutcome
 	codeErr     error
+	codeHost    string
 
 	captchaCalls  int
 	captchaPrompt string
@@ -37,7 +38,8 @@ func (f *fakeHumanStep) Confirm(_ context.Context, prompt string, _ BrowserScree
 	return f.outcome, f.confirmErr
 }
 
-func (f *fakeHumanStep) RequestCode(_ context.Context, prompt string, _ BrowserScreenshotCapturer) (HumanStepCodeOutcome, error) {
+func (f *fakeHumanStep) RequestCode(_ context.Context, prompt, host string, _ BrowserScreenshotCapturer) (HumanStepCodeOutcome, error) {
+	f.codeHost = host
 	f.codeCalls++
 	f.codePrompt = prompt
 	return f.codeOutcome, f.codeErr
@@ -53,14 +55,14 @@ func humanStepTool(hs HumanStepRequester) *browserTool {
 	return &browserTool{op: requestHumanStepOp, humanStep: hs, offerCode: true}
 }
 
-// TestRequestHumanStepCode_NotOfferedIsRefused: with no channel able to collect
-// a typed code, kind="code" is absent from the schema, and a call that asks for
-// it anyway is refused before any card is posted.
+// TestRequestHumanStepCode_NotOfferedIsRefused: on a session whose channel
+// cannot collect a typed code, kind="code" is absent from the schema, and a
+// call that asks for it anyway is refused before any card is posted.
 func TestRequestHumanStepCode_NotOfferedIsRefused(t *testing.T) {
 	tools, err := Synthesize(spiceboxv1alpha1.ResolvedBrowserToolbox{
 		Name: "web", Ref: "web",
 		Spec: spiceboxv1alpha1.BrowserToolboxSpec{Interaction: "act"},
-	}, "http://127.0.0.1:1", "tok", false, nil, &fakeHumanStep{}, nil)
+	}, "http://127.0.0.1:1", "tok", false, nil, &fakeHumanStep{}, nil, false)
 	require.NoError(t, err)
 	var hsTool *browserTool
 	for _, tl := range tools {

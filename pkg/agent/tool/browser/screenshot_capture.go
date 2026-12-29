@@ -54,11 +54,12 @@ func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
 	var shot []byte
 	var boxes []image.Rectangle
 	runErr := s.doPage(ctx, snapshotTimeout, func(c context.Context) error {
-		// Read the filled fields under the browser lock. Every secret insert
-		// records its field inside its own locked section, before inserting,
-		// so a field holding a typed secret when this capture runs is always
-		// recorded. Read before the lock, a credential typed by a concurrent
-		// tool call between the read and the capture would be missed.
+		// Read the filled fields INSIDE the critical section. A type or code
+		// op records its field inside its own do() closure, before inserting,
+		// serialized with this one by the session semaphore, so reading here
+		// cannot miss a field a just-completed type put a secret in. Read
+		// before the semaphore, a concurrent type could land a credential
+		// whose field was not yet recorded, and the image would show it.
 		loader, err := mainFrameLoaderID(c)
 		if err != nil {
 			return fmt.Errorf("redact: %w", err)

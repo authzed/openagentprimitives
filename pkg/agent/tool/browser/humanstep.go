@@ -34,8 +34,11 @@ type HumanStepRequester interface {
 	// A timeout is fail-closed: TimedOut is true, Code empty, and the caller reports
 	// a failure rather than silently succeeding.
 	//
+	// host is the canonical host of the page the code will be typed into; the
+	// card shows it, so the person sees which site receives their code.
+	//
 	// capturer: see Confirm's doc — same best-effort screenshot attachment.
-	RequestCode(ctx context.Context, prompt string, capturer BrowserScreenshotCapturer) (HumanStepCodeOutcome, error)
+	RequestCode(ctx context.Context, prompt, host string, capturer BrowserScreenshotCapturer) (HumanStepCodeOutcome, error)
 
 	// Captcha surfaces a one-way notice that a person must take over in the browser
 	// (a CAPTCHA the agent cannot solve, or any step with no actionable kind). It

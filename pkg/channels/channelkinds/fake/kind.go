@@ -114,6 +114,11 @@ func (Kind) SupportsMonitoring() bool { return true }
 // without one would take.
 func (Kind) SupportsLiveViewOffer() bool { return deliverySurfaces.Load() }
 
+// SupportsFreeTextAnswer is false by default: the fake surface records the
+// cards it is sent and renders no input. A scenario that answers a card with
+// typed text opts in with EnableFreeTextAnswers (free_text_answers.go).
+func (Kind) SupportsFreeTextAnswer() bool { return freeTextAnswers.Load() }
+
 // NewMonitoringSender returns the fake MonitoringSender — it records
 // every event into the Channel's Driver for test assertions.
 func (Kind) NewMonitoringSender(deps channelkinds.Deps) channelkinds.MonitoringSender {

@@ -121,6 +121,10 @@ func (Kind) NewStreamDeltaSink(channelkinds.Deps) channelkinds.StreamDeltaSink {
 // "sent" that the relay then drops.
 func (Kind) SupportsLiveViewOffer() bool { return false }
 
+// SupportsFreeTextAnswer is false: this surface collects no typed answer on
+// an interaction card.
+func (Kind) SupportsFreeTextAnswer() bool { return false }
+
 // SupportsMonitoring is false: NewMonitoringSender below returns nil. The two
 // are one fact, per the interface's own contract. A session-to-session
 // channel is not a place to deliver cluster-level framework events — there is

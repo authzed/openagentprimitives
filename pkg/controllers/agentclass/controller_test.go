@@ -1537,6 +1537,7 @@ func (bentoStubKind) SubChannelSender(string, channelkinds.Deps) channelkinds.Se
 func (bentoStubKind) NewStreamDeltaSink(channelkinds.Deps) channelkinds.StreamDeltaSink   { return nil }
 func (bentoStubKind) SupportsMonitoring() bool                                            { return false }
 func (bentoStubKind) SupportsLiveViewOffer() bool                                         { return false }
+func (bentoStubKind) SupportsFreeTextAnswer() bool                                        { return false }
 func (bentoStubKind) NewMonitoringSender(channelkinds.Deps) channelkinds.MonitoringSender { return nil }
 func (bentoStubKind) WebAuthenticator(channelkinds.WebAuthDeps) channelkinds.WebAuthenticator {
 	return nil

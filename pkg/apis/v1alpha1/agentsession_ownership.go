@@ -209,6 +209,7 @@ var ApprovalConditionTypes = map[string]bool{
 	AgentSessionConditionPreconditionWaiverPending:        true,
 	AgentSessionConditionPreferenceConfirmPending:         true,
 	AgentSessionConditionLoginHumanStepPending:            true,
+	AgentSessionConditionBrowserActionApprovalPending:     true,
 	AgentSessionConditionCredentialRequestPublished:       true,
 	AgentSessionConditionInteractPolicyApplied:            true,
 }
@@ -232,6 +233,7 @@ var pendingApprovalConditionTypes = map[string]bool{
 	AgentSessionConditionPreconditionWaiverPending:        true,
 	AgentSessionConditionPreferenceConfirmPending:         true,
 	AgentSessionConditionLoginHumanStepPending:            true,
+	AgentSessionConditionBrowserActionApprovalPending:     true,
 }
 
 // IsPendingApprovalCondition reports whether t, when True, means the session is

@@ -37,6 +37,7 @@ func (s *stubKind) SubChannelSender(string, channelkinds.Deps) channelkinds.Send
 func (s *stubKind) NewStreamDeltaSink(channelkinds.Deps) channelkinds.StreamDeltaSink   { return nil }
 func (s *stubKind) SupportsMonitoring() bool                                            { return false }
 func (s *stubKind) SupportsLiveViewOffer() bool                                         { return false }
+func (s *stubKind) SupportsFreeTextAnswer() bool                                        { return false }
 func (s *stubKind) NewMonitoringSender(channelkinds.Deps) channelkinds.MonitoringSender { return nil }
 func (s *stubKind) WebAuthenticator(channelkinds.WebAuthDeps) channelkinds.WebAuthenticator {
 	return nil

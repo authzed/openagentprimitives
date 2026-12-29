@@ -112,6 +112,13 @@ const (
 	// free-text carrier added in a later slice; its decision still resumes through
 	// this same Resume policy.
 	LoginHumanStep = "login_human_step"
+
+	// BrowserAction asks a person to approve one browser action the review
+	// judged might change something that matters — a click, typed entry, key
+	// press, selection or submit, on one page. Pure approve/deny: an approval
+	// lets that one call run and leaves nothing behind, so the next action is
+	// reviewed afresh.
+	BrowserAction = "browser_action"
 )
 
 // registerPrompts registers every prompt category. Kept out of init for the
@@ -407,5 +414,27 @@ func registerPrompts() {
 		// that is good once. It reaches the runner and is kept by nothing; the
 		// retained resolution says only that a code was supplied.
 		Response: channelinteractions.ResponseTransient,
+	})
+	channelinteractions.Register(channelinteractions.Category{
+		Name: BrowserAction,
+		// Consequential, which is why it was asked, but the ordinary path of an
+		// agent that acts in a browser; the strong tones stay for hostile input.
+		Tone: channelinteractions.ToneRoutine,
+		// The runner blocks the reviewed call on this decision.
+		Resume:           channelinteractions.ResumeApproval,
+		Park:             v1alpha1.AgentSessionPhaseAwaitingDecision,
+		PendingCondition: v1alpha1.AgentSessionConditionBrowserActionApprovalPending,
+		// The session approve-set decides, as for content_inspection and
+		// login_human_step: the action is on a site the session already holds
+		// acting standing for, so there is no other resource owner to consult,
+		// and no grant is written.
+		Deciders: channelinteractions.DecideApprovers,
+		// The card is fixed for the life of the request.
+		Resurface: channelinteractions.ResurfaceCached,
+		// The card carries private detail — the page, the page screenshot, what
+		// will be typed — so it is delivered privately (the default surface) and
+		// never posted where a channel sees it. Not public: once categories
+		// declare whether their card may be shown publicly, this one must say
+		// no, and a public surface offers it only through a private step.
 	})
 }

@@ -25,6 +25,7 @@ func (s stubKind) NewStreamDeltaSink(_ channelkinds.Deps) channelkinds.StreamDel
 }
 func (s stubKind) SupportsMonitoring() bool                                              { return false }
 func (s stubKind) SupportsLiveViewOffer() bool                                           { return false }
+func (s stubKind) SupportsFreeTextAnswer() bool                                          { return false }
 func (s stubKind) NewMonitoringSender(_ channelkinds.Deps) channelkinds.MonitoringSender { return nil }
 func (s stubKind) SupportedRoles() []string                                              { return spiceboxv1alpha1.AllChannelRoles() }
 func (s stubKind) ValidateSpec(_ *spiceboxv1alpha1.Channel) error                        { return nil }

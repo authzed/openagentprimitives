@@ -83,7 +83,7 @@ func TestHumanStepRequester_RequestCode_PublishesLoginHumanStepAsk(t *testing.T)
 	host := &fakeApprovalHost{approved: true, by: "alice-canonical", code: "123456"}
 	req := NewHumanStepRequester(host, nil, time.Second)
 
-	_, err := req.RequestCode(context.Background(), "enter the emailed code", nil)
+	_, err := req.RequestCode(context.Background(), "enter the emailed code", "app.example.com", nil)
 	require.NoError(t, err)
 
 	require.Equal(t, 1, host.publishCall, "RequestCode must publish exactly one ask")
@@ -92,7 +92,8 @@ func TestHumanStepRequester_RequestCode_PublishesLoginHumanStepAsk(t *testing.T)
 
 	gotJSON, merr := json.Marshal(host.gotAsk.Payload)
 	require.NoError(t, merr)
-	assert.JSONEq(t, `{"prompt":"enter the emailed code"}`, string(gotJSON))
+	assert.JSONEq(t, `{"prompt":"enter the emailed code","wants_code":true,"page_host":"app.example.com"}`, string(gotJSON),
+		"the ask carries the page host, for the card to show where the code goes")
 }
 
 // TestHumanStepRequester_RequestCode_OutcomeMapping is the approve/deny/timeout
@@ -142,7 +143,7 @@ func TestHumanStepRequester_RequestCode_OutcomeMapping(t *testing.T) {
 			host := &fakeApprovalHost{approved: tc.approved, by: tc.by, timedOut: tc.timedOut, code: tc.hostCode, codeLost: tc.hostCodeLost}
 			req := NewHumanStepRequester(host, nil, time.Second)
 
-			got, err := req.RequestCode(context.Background(), "enter the code", nil)
+			got, err := req.RequestCode(context.Background(), "enter the code", "app.example.com", nil)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
 			assert.Equal(t, tc.wantTakeCalls, host.takeCodeCall, "the code must be read off the host only on an approval")
@@ -156,7 +157,7 @@ func TestHumanStepRequester_RequestCode_PublishErrorPropagates(t *testing.T) {
 	host := &fakeApprovalHost{publishErr: errors.New("no resolvable approvers")}
 	req := NewHumanStepRequester(host, nil, time.Second)
 
-	_, err := req.RequestCode(context.Background(), "enter the code", nil)
+	_, err := req.RequestCode(context.Background(), "enter the code", "app.example.com", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no resolvable approvers")
 	assert.Equal(t, 0, host.awaitCall, "AwaitDecision must never run after a publish error")

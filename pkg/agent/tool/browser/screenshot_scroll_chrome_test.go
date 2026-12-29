@@ -73,7 +73,7 @@ func TestCaptureRedacted_ScrolledPage(t *testing.T) {
 		ID: "login-site", Label: "Site", Hosts: []spiceboxv1alpha1.BrowserLoginHost{{Host: "site.test"}},
 	}}
 	ff := &fakeFetcher{}
-	tools, err := Synthesize(fx.rt, fx.gateURL, chromeToken, false, ff.fetch(), nil, nil)
+	tools, err := Synthesize(fx.rt, fx.gateURL, chromeToken, false, ff.fetch(), nil, nil, false)
 	require.NoError(t, err)
 	sess := tools[0].(*browserTool).sess
 	t.Cleanup(func() { sess.Close() })
@@ -129,7 +129,7 @@ func TestCaptureRedacted_FieldMovingDuringCaptureShipsNothing(t *testing.T) {
 		ID: "login-site", Label: "Site", Hosts: []spiceboxv1alpha1.BrowserLoginHost{{Host: "site.test"}},
 	}}
 	ff := &fakeFetcher{}
-	tools, err := Synthesize(fx.rt, fx.gateURL, chromeToken, false, ff.fetch(), nil, nil)
+	tools, err := Synthesize(fx.rt, fx.gateURL, chromeToken, false, ff.fetch(), nil, nil, false)
 	require.NoError(t, err)
 	sess := tools[0].(*browserTool).sess
 	t.Cleanup(func() { sess.Close() })

@@ -49,6 +49,7 @@ func (k fakeKind) SubChannelSender(string, channelkinds.Deps) channelkinds.Sende
 func (k fakeKind) NewStreamDeltaSink(channelkinds.Deps) channelkinds.StreamDeltaSink { return nil }
 func (k fakeKind) SupportsMonitoring() bool                                          { return false }
 func (k fakeKind) SupportsLiveViewOffer() bool                                       { return false }
+func (k fakeKind) SupportsFreeTextAnswer() bool                                      { return false }
 func (k fakeKind) NewMonitoringSender(channelkinds.Deps) channelkinds.MonitoringSender {
 	return nil
 }

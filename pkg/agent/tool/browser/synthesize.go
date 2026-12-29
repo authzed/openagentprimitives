@@ -3,12 +3,14 @@ package browser
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
 	agenttool "github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta/capability"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/originfmt"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/synthesize"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/tools/browserpolicy"
 )
 
@@ -100,12 +102,26 @@ var actingOps = []opSpec{
 			"With kind=\"confirm\" it posts a card with a Done button and BLOCKS until the person confirms (use this for a push notification they approve on their phone, or any \"do X then press Done\" step). " +
 			"Omit kind to report a CAPTCHA or any other step a person must take over — a notice is sent and the call reports that human intervention is needed (it does not wait). " +
 			"The prompt should say plainly what the person needs to do.",
-		// kind="code" is not in the schema: no channel can yet collect a
-		// person's typed answer, so the step could never finish. The tool
-		// refuses it too (browserTool.offerCode), so a model that asks anyway
-		// gets a clear answer rather than a card nobody can complete.
+		// kind="code" is not in this schema. It is offered only where the
+		// person answering can type it back (humanStepCodeOp, chosen by
+		// Synthesize's offerCode); everywhere else the tool also refuses it
+		// (browserTool.offerCode), so a model that asks anyway gets a clear
+		// answer rather than a card nobody can complete.
 		schema: `{"type":"object","properties":{"kind":{"type":"string","enum":["confirm"],"description":"\"confirm\" posts a Done button and blocks until a person confirms. Omit kind entirely to report a CAPTCHA or other step needing a person."},"prompt":{"type":"string","description":"A short message telling the person what to do (e.g. \"approve the push notification on your phone\")."}},"required":["prompt"]}`,
 	},
+}
+
+// humanStepCodeOp is request_human_step as offered on a session whose channel
+// can collect a typed answer: it adds kind="code", which asks the person for
+// an emailed or texted code and types it into the page.
+var humanStepCodeOp = opSpec{
+	op: requestHumanStepOp,
+	description: "Ask a person to complete a sign-in step you can't do yourself; the result is a STATUS only and never contains a code or secret. " +
+		"With kind=\"confirm\" it posts a card with a Done button and BLOCKS until the person confirms (use this for a push notification they approve on their phone, or any \"do X then press Done\" step). " +
+		"With kind=\"code\" it asks the person for an emailed or texted code and, once they provide it, types it into the input you name with ref and BLOCKS until then — you never see the code, it is entered for you (read the page first to get the code field's ref). " +
+		"Omit kind to report a CAPTCHA or any other step a person must take over — a notice is sent and the call reports that human intervention is needed (it does not wait). " +
+		"The prompt should say plainly what the person needs to do.",
+	schema: `{"type":"object","properties":{"kind":{"type":"string","enum":["confirm","code"],"description":"\"confirm\" posts a Done button and blocks until a person confirms. \"code\" asks for an emailed/SMS code and types it into ref for you. Omit kind entirely to report a CAPTCHA or other step needing a person."},"prompt":{"type":"string","description":"A short message telling the person what to do (e.g. \"approve the push notification on your phone\", or \"enter the 6-digit code we emailed you\")."},"ref":{"type":"string","description":"Required for kind=\"code\": a ref (e.g. e3) from a prior read naming the input the code should be typed into."}},"required":["prompt"]}`,
 }
 
 // screenshotOp is offered only when the model accepts images.
@@ -143,10 +159,12 @@ var queryLoginsOp = opSpec{
 // toolbox (Task C9): the production runner passes a StateStore over the
 // per-session state Secret, tests pass a fake, and an `ephemeral` toolbox (or any
 // caller that does not persist) passes nil, which disables capture and inject
-// entirely. All returned tools share one chromedp session (lazily connected on
-// first use), one origin, one credential filler, one human-step requester, and
-// one state store.
-func Synthesize(rt spiceboxv1alpha1.ResolvedBrowserToolbox, gateURL, token string, acceptsImages bool, fetch CredentialFetcher, humanStep HumanStepRequester, store StateStore) ([]agenttool.Tool, error) {
+// entirely. offerCode adds request_human_step's kind="code": true only when the
+// person who answers the session's cards can type the code back
+// (OfferHumanStepCode). All returned tools share one chromedp session (lazily
+// connected on first use), one origin, one credential filler, one human-step
+// requester, and one state store.
+func Synthesize(rt spiceboxv1alpha1.ResolvedBrowserToolbox, gateURL, token string, acceptsImages bool, fetch CredentialFetcher, humanStep HumanStepRequester, store StateStore, offerCode bool) ([]agenttool.Tool, error) {
 	sites := make([]browserpolicy.Site, 0, len(rt.EffectiveSites))
 	for _, s := range rt.EffectiveSites {
 		sites = append(sites, browserpolicy.Site{Host: s.Host, Exact: s.Exact})
@@ -184,6 +202,9 @@ func Synthesize(rt spiceboxv1alpha1.ResolvedBrowserToolbox, gateURL, token strin
 
 	tools := make([]agenttool.Tool, 0, len(ops))
 	for _, o := range ops {
+		if o.op == requestHumanStepOp && offerCode {
+			o = humanStepCodeOp
+		}
 		tools = append(tools, &browserTool{
 			name:        synthesize.FullName(rt.Name, o.op),
 			op:          o.op,
@@ -197,9 +218,39 @@ func Synthesize(rt spiceboxv1alpha1.ResolvedBrowserToolbox, gateURL, token strin
 			catalog:     rt.Catalog,
 			filler:      filler,
 			humanStep:   humanStep,
+			offerCode:   offerCode,
 		})
 	}
 	return tools, nil
+}
+
+// OfferHumanStepCode reports whether request_human_step may offer kind="code"
+// for sess: whether the channel a person answers this session's cards on can
+// collect a typed answer (channelkinds.Kind.SupportsFreeTextAnswer). The
+// person is reached on the session's outbound channel where it has one, else
+// on its input channel. A session with neither, or a kind this binary has not
+// registered, is not offered the code: a card that could never carry the code
+// back would only park the call until it expired.
+func OfferHumanStepCode(sess *spiceboxv1alpha1.AgentSession) bool {
+	if sess == nil {
+		return false
+	}
+	name := ""
+	if ob := spiceboxv1alpha1.OutboundBinding(sess); ob != nil {
+		name = ob.Kind
+	} else if sess.Spec.InputChannel != nil {
+		name = sess.Spec.InputChannel.Kind
+	}
+	if name == "" {
+		return false
+	}
+	k, ok := chregistry.Get(name)
+	if !ok {
+		slog.Info("browser toolbox: the session's channel kind is not registered here; request_human_step does not offer kind=code",
+			"session", sess.Namespace+"/"+sess.Name, "channelKind", name)
+		return false
+	}
+	return k.SupportsFreeTextAnswer()
 }
 
 // PromptSection returns the toolbox's one-line system-prompt fragment (spec
