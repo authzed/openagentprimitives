@@ -105,7 +105,7 @@ func TestPartitionHeldTools(t *testing.T) {
 func fixtureSessionHold(t *testing.T, f *desktopCallFixture) *api.SessionHold {
 	t.Helper()
 	ctx := context.Background()
-	h := &api.SessionHold{ObjectMeta: metav1.ObjectMeta{Name: "red-button", Namespace: f.owner.Namespace}, Spec: api.SessionHoldSpec{SessionRef: api.NamespacedRef{Namespace: f.owner.Namespace, Name: f.owner.Name}, Reason: "synthetic red button", Source: "manual"}}
+	h := &api.SessionHold{ObjectMeta: metav1.ObjectMeta{Name: "emergency-stop", Namespace: f.owner.Namespace}, Spec: api.SessionHoldSpec{SessionRef: api.NamespacedRef{Namespace: f.owner.Namespace, Name: f.owner.Name}, Reason: "synthetic administrative stop", Source: "manual"}}
 	require.NoError(t, f.r.Client.Create(ctx, h))
 	h.Status.Phase = api.SessionHoldPhaseActive
 	h.Status.InteractionRef = "fixture-card"
@@ -133,7 +133,7 @@ func fixtureReleaseHold(t *testing.T, f *desktopCallFixture, h *api.SessionHold)
 
 // The physical provider is synthetic, but every stop reaches it through the
 // real controller/authority, authenticated bridge and broker/supervisor path.
-func TestDesktopVMRedButtonAtInvocationBoundaries(t *testing.T) {
+func TestDesktopVMAdministrativeStopAtInvocationBoundaries(t *testing.T) {
 	for _, boundary := range []string{"queue", "boot", "hydrate", "execute", "harvest"} {
 		t.Run(boundary, func(t *testing.T) {
 			f := newDesktopCallFixture(t)

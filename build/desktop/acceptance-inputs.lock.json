@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "platform": "linux/arm64",
+  "artifacts": [
+    {
+      "name": "k3s",
+      "version": "v1.30.6+k3s1",
+      "url": "https://github.com/k3s-io/k3s/releases/download/v1.30.6+k3s1/k3s-arm64",
+      "sha256": "d6a4aac2945bf7a757b87a56f41b49c500ed5d4ccc2b42284ebfbd3cd1a25162"
+    },
+    {
+      "name": "k3s-airgap-images-arm64.tar.zst",
+      "version": "v1.30.6+k3s1",
+      "url": "https://github.com/k3s-io/k3s/releases/download/v1.30.6+k3s1/k3s-airgap-images-arm64.tar.zst",
+      "sha256": "5077b9e9dc4d2a69aafa6f12daed27af4ef2ac6a2d2efa902728dc21c0c38c40"
+    }
+  ],
+  "images": [
+    {
+      "tag": "gcr.io/distroless/static:nonroot",
+      "reference": "gcr.io/distroless/static:nonroot@sha256:ed4ec1de07c43dc8d073221ee9e545cf54e12f7a4d451a4ee7d7bb3ce6165d52",
+      "imageID": "sha256:2abb9bd96000acdfff9b6a6c9f42a0917abd060c795f08fa1399be451a54f9cd"
+    },
+    {
+      "tag": "ghcr.io/authzed/spicedb:v1.56.2",
+      "reference": "ghcr.io/authzed/spicedb:v1.56.2@sha256:dd98bfca12f111a0e698bf348723fe4e443d2189a6bd40481adb31ee9789a6ad",
+      "imageID": "sha256:a5a1adf1382aca633f0edb9470979d6360310b825f6eb36e0f485c45d8c677d1"
+    },
+    {
+      "tag": "ghcr.io/authzed/spicedb-operator:v1.27.0",
+      "reference": "ghcr.io/authzed/spicedb-operator:v1.27.0@sha256:dd3725c85829c00d88a260949aa1427c14926e1542754e1c2ebc6639129ff0b3",
+      "imageID": "sha256:5f7f94d485a2067e365246533dfb0c4044d028b2f571fb42fc43df600fc30a9a"
+    },
+    {
+      "tag": "nats:2.10-alpine",
+      "reference": "nats:2.10-alpine@sha256:e3998ee69d4f40928019753acacce3275c038d209748de6587f6a21de0667fa1",
+      "imageID": "sha256:dcadf8f23b60edaaafbe901db7773e2c07947f269c475d8d33d3b46a18b0a7f9"
+    },
+    {
+      "tag": "debian:bookworm-slim",
+      "reference": "debian:bookworm-slim@sha256:675b032d19e294c9eb2525b24ee63e6dc718854a481c6fd6f5e0aefcaf8208a1",
+      "imageID": "sha256:5d750009c833daa773a226714f914124a5fbbc6dff1ea44fbd445d1f315c7cbf"
+    },
+    {
+      "tag": "neo4j:5.26-community",
+      "reference": "neo4j:5.26-community@sha256:249a1ec6e3c52d82101a5ed33d6ed2b5ed5b0017b21a28c0bfebc335e87fb177",
+      "imageID": "sha256:10c9dc2344ed8b5390ae9a012925433715fdea5b34634053daec749cc6aa6269"
+    },
+    {
+      "tag": "pgvector/pgvector:pg17",
+      "reference": "pgvector/pgvector:pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d",
+      "imageID": "sha256:dff87d579b83320e619aa18104acf45258465d2e5f5078a61ce8416642b50a86"
+    }
+  ]
+}
