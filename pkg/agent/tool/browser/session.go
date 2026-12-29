@@ -24,7 +24,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/directcred"
@@ -113,6 +115,16 @@ type Session struct {
 	// blanked is the set of DOM backend node IDs a credential was typed into,
 	// recorded by the type tool for Phase C Task C5's blanking pass to consume.
 	blanked map[int64]bool
+	// filledByDoc records, per document (the main frame's loader ID when the
+	// field was filled), the backend node IDs a secret was typed into. It is
+	// what an approval screenshot paints over, and unlike blanked it is NOT
+	// cleared on navigate/follow/back: a fragment or history navigation keeps
+	// the same document on screen, and a back-forward cache restore brings an
+	// old one back intact, so "the agent navigated" does not mean "the typed
+	// value is gone". A capture paints the fields recorded for the document
+	// currently loaded, so a document that really is gone contributes nothing.
+	// Cleared only when the connection is torn down.
+	filledByDoc map[cdp.LoaderID]map[int64]bool
 	// agentTyped maps each node the agent typed plain text into to the exact
 	// text it typed, so a snapshot shows a field's value only while it is still
 	// that text (see snapValues).
@@ -614,6 +626,67 @@ func (s *Session) markBlanked(backendNodeID int64) {
 	s.blanked[backendNodeID] = true
 }
 
+// markSecretField records that a secret (a vault credential or a human's
+// code) is about to be typed into backendNodeID: it blanks the field for
+// read/find/screenshot and records it against the document currently loaded,
+// for approval screenshots. c must be the context of the browser operation
+// that will insert the secret, so this runs under the browser lock and before
+// the insert. If the document cannot be identified it returns an error and the
+// caller must not insert: a field filled but recorded against no document
+// would be missed by every later capture.
+func (s *Session) markSecretField(c context.Context, backendNodeID int64) error {
+	loader, err := mainFrameLoaderID(c)
+	if err != nil {
+		return err
+	}
+	s.markBlanked(backendNodeID)
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+	if s.filledByDoc == nil {
+		s.filledByDoc = map[cdp.LoaderID]map[int64]bool{}
+	}
+	if s.filledByDoc[loader] == nil {
+		s.filledByDoc[loader] = map[int64]bool{}
+	}
+	s.filledByDoc[loader][backendNodeID] = true
+	return nil
+}
+
+// filledNodesIn returns the backend node IDs a secret was typed into while
+// the document loader was loaded. The returned slice is a copy.
+func (s *Session) filledNodesIn(loader cdp.LoaderID) []int64 {
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+	out := make([]int64, 0, len(s.filledByDoc[loader]))
+	for id := range s.filledByDoc[loader] {
+		out = append(out, id)
+	}
+	return out
+}
+
+// mainFrameLoaderID reads the loader ID of the main frame's current document.
+// It changes when a navigation loads a new document, and stays the same for a
+// fragment or history.pushState navigation and across a back-forward cache
+// restore, which keep (or bring back) the same document.
+func mainFrameLoaderID(c context.Context) (cdp.LoaderID, error) {
+	var loader cdp.LoaderID
+	err := runAction(c, func(ac context.Context) error {
+		tree, err := page.GetFrameTree().Do(ac)
+		if err != nil {
+			return err
+		}
+		if tree == nil || tree.Frame == nil || tree.Frame.LoaderID == "" {
+			return errors.New("the main frame has no loader")
+		}
+		loader = tree.Frame.LoaderID
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("identify the loaded document: %w", err)
+	}
+	return loader, nil
+}
+
 // blankedNodes returns a snapshot of the backend node IDs a credential was
 // typed into (for C5). The returned slice is a copy; the caller may mutate it.
 func (s *Session) blankedNodes() []int64 {
@@ -746,6 +819,7 @@ func (s *Session) teardownLocked() {
 	s.credMu.Lock()
 	s.hold = map[string]heldCred{}
 	s.blanked = map[int64]bool{}
+	s.filledByDoc = map[cdp.LoaderID]map[int64]bool{}
 	s.credMu.Unlock()
 }
 

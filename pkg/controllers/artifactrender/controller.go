@@ -31,6 +31,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelassets/registry"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
+	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
 )
 
@@ -395,6 +396,12 @@ func payloadRefOwner(store artifactstore.Store, cr *spiceboxv1alpha1.ArtifactRen
 	ref := artifactstore.Ref(cr.Spec.PayloadRef)
 	uploadErr := artifactstore.RequireRenderInput(store, cr.Namespace, owner.Name, cr.Name, ref)
 	if uploadErr == nil {
+		return owner, nil
+	}
+	// The other input a render may own: the redacted page screenshot the
+	// operator stored for one of the owning session's interaction requests,
+	// under that session's screenshot prefix (artifacts.StoreInteractionScreenshot).
+	if artifacts.RequireInteractionScreenshotInput(store, cr, owner.Name, ref) == nil {
 		return owner, nil
 	}
 	if err := artifactstore.RequireSessionScope(store, cr.Namespace, owner.Name, ref); err != nil {

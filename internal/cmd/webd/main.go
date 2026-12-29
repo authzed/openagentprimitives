@@ -123,6 +123,7 @@ import (
 	// routes) when the umbrella isn't the viewer-capable *artifactViewDeps —
 	// same fail-closed shape as chat/artifactview.
 	_ "github.com/authzed/openagentprimitives/pkg/web/webui/interact"
+	_ "github.com/authzed/openagentprimitives/pkg/web/webui/interactionscreenshot"
 	// agentui (imported by name above, alongside artifactview/sessionview/chat)
 	// serves /agent-ui/{ns}/{name} and /agent-ui/{ns}/{name}/bindings; its
 	// Routes() casts webui.Deps to agentui.Deps (CheckInteract + K8s + Logger +

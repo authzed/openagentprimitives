@@ -52,6 +52,15 @@ type TimelineEntry struct {
 	Plan *channelevents.PlanUpdatePayload `json:"plan,omitempty"`
 	// CreatedAt is the durable turn's own timestamp, and the sort key.
 	CreatedAt time.Time `json:"createdAt"`
+
+	// ScreenshotURL is the interaction request's page-screenshot link, held
+	// OUT of InteractionRequest and never serialized. The link is private
+	// detail for the people who can decide the request, and this history is
+	// served to every reader of the session (the chat, the session view, the
+	// MCP front), so it is taken off the card here, once, and only a surface
+	// that checks each viewer's standing puts it back (see the chat's
+	// viewerScreenshotLink).
+	ScreenshotURL string `json:"-"`
 }
 
 // History is a session's replayed conversation.

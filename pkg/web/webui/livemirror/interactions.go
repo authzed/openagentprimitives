@@ -68,11 +68,17 @@ func replayInteractions(entries []memory.Entry) ([]TimelineEntry, error) {
 			continue
 		}
 		k := key(c, c.Request.Category, c.Request.RequestRef)
+		// The screenshot link never rides the card: see
+		// TimelineEntry.ScreenshotURL.
+		req := *c.Request
+		link := req.ScreenshotURL
+		req.ScreenshotURL = ""
 		if idx, ok := positions[k]; ok {
-			out[idx].InteractionRequest = c.Request
+			out[idx].InteractionRequest = &req
+			out[idx].ScreenshotURL = link
 			continue
 		}
-		entry := TimelineEntry{Kind: "interaction", InteractionRequest: c.Request, CreatedAt: c.At}
+		entry := TimelineEntry{Kind: "interaction", InteractionRequest: &req, ScreenshotURL: link, CreatedAt: c.At}
 		if resolution, ok := resolved[k]; ok {
 			entry.InteractionApplied = resolution.Applied
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/standing"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	memapproval "github.com/authzed/openagentprimitives/pkg/memory/kinds/approval"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/parkedprompt"
@@ -185,89 +186,25 @@ func (p *Pipeline) HandleInteractionDecision(ctx context.Context, env channeleve
 		return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "your identity could not be verified", nil, "")
 	}
 
-	switch cat.Deciders {
-	case channelinteractions.DecideOwner, channelinteractions.DecideApprovers:
-		// Both policies resolve through the unified approver seam today: nil
-		// resources = session approve-set (owner-derived).
-		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, nil, deciderCanon)
-		if err != nil {
-			return fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !authorized {
-			logger.Info("interaction decision: decider lacks standing; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "you are not authorized to decide this request", nil, "")
-		}
-	case channelinteractions.DecideRequester:
-		// Canonicalization here does not opt into AllowSynthetic, so an
-		// email-less requester (a guest or foreign-workspace identity) can never
-		// canonicalize and can therefore never decide their own prompt — a
-		// fail-closed default. A future guest-addressed category that needs this
-		// must opt into synthetic identity explicitly, here.
-		if req == nil || req.Audience.Requester == nil {
-			logger.Info("interaction decision: no cached request/requester for requester-policy check; fail-closed reject")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "the original request is no longer available; your standing could not be verified", nil, "")
-		}
-		reqCanon, err := identity.FromExternal(identity.Kind(req.Audience.Requester.Kind), identity.TeamScope(req.Audience.Requester.TeamScope),
-			identity.RawExternalID(req.Audience.Requester.ExternalID), identity.Email(req.Audience.Requester.Email)).Canonical()
-		if err != nil || reqCanon != deciderCanon {
-			logger.Info("interaction decision: decider is not the addressee; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "this request was addressed to someone else", nil, "")
-		}
-	case channelinteractions.DecideParticipant:
-		allowed, err := p.Engine.CheckSessionInteract(ctx,
-			authz.SessionRef{Namespace: ns, Name: name}, deciderCanon, true)
-		if err != nil {
-			return fmt.Errorf("interaction decision: standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !allowed {
-			logger.Info("interaction decision: decider lacks interact standing; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "you are not a participant of this session", nil, "")
-		}
-	case channelinteractions.DecidePlatformAdmin:
-		// Asked of the platform singleton's start_session area (can_admin
-		// arm) with full consistency — an admin may have been granted
-		// moments before their click. Deliberately NOT the class's own
-		// agentclass#start_session: its `starter` relation is the per-guest
-		// start override, and a guest allowed to start must not thereby
-		// admit other guests.
-		authorized, err := p.Authz.CheckOnResource(ctx, "platform", "platform", "start_session", deciderCanon, true)
-		if err != nil {
-			return fmt.Errorf("interaction decision: platform-admin standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !authorized {
-			logger.Info("interaction decision: decider is not a platform admin; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "only a platform admin can decide this request", nil, "")
-		}
-	case channelinteractions.DecideResourceOwners:
-		// The decider must be an #owner of at least one resource named in the
-		// request. Resolve that resource set from the in-process request cache
-		// when warm, else from the durable memapproval record (cross-restart).
-		resources, ok := p.resolveDecisionResources(ctx, ns, name, pl.RequestRef, req)
-		if !ok {
-			// The resource set is genuinely unrecoverable — neither the cached
-			// request nor the durable record has it. Fail closed (deny +
-			// non-silent reject); NEVER fall through with an empty set here,
-			// which CheckApproverAuthorized would fold into the session-approve
-			// gate and let a session owner self-approve access to a resource
-			// they don't own (the 2026-07-02 wrong-fallback regression). This is
-			// distinct from a warm cache whose Resources are legitimately empty
-			// (resolveDecisionResources returns ok=true with an empty slice) —
-			// that case folds to the session gate on purpose. The prompt stays
-			// parked in PendingInteractions, so a later warm-cache click can
-			// still resolve it.
-			logger.Info("interaction decision: resource set unrecoverable (no cached request, no durable record); fail-closed reject")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "standing could not be verified", nil, "")
-		}
-		authorized, err := p.Engine.CheckApproverAuthorized(ctx, authz.SessionRef{Namespace: ns, Name: name}, resources, deciderCanon)
-		if err != nil {
-			return fmt.Errorf("interaction decision: resource-owner standing check errored (session %s, category %s): %w", ref, pl.Category, err)
-		}
-		if !authorized {
-			logger.Info("interaction decision: decider is not a resource owner; rejecting")
-			return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", "you are not an owner of the affected resource", nil, "")
-		}
-	default:
-		return fmt.Errorf("interaction decision: category %q has unknown decider policy %q", pl.Category, cat.Deciders)
+	// Standing, by the category's declared policy. standing.Decider is the one
+	// definition: webd asks the same question before it shows anyone a
+	// request's private detail.
+	refusal, err := standing.Decider(ctx, p.standingChecks(), standing.Question{
+		Session:    authz.SessionRef{Namespace: ns, Name: name},
+		RequestRef: pl.RequestRef,
+		Category:   cat,
+		Request:    req,
+		Decider:    deciderCanon,
+		RecoverResources: func(ctx context.Context) ([]authz.ApproverResourceRef, bool) {
+			return p.resolveDecisionResources(ctx, ns, name, pl.RequestRef, nil)
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("interaction decision: %w (session %s)", err, ref)
+	}
+	if refusal != "" {
+		logger.Info("interaction decision: decider lacks standing; rejecting", "deciders", string(cat.Deciders), "refusal", refusal)
+		return p.publishDecisionRejected(ctx, env.Session, pl, "not_authorized", refusal, nil, "")
 	}
 
 	// Deadline: a click past the request's own ExpiresAt decides nothing. The
@@ -662,4 +599,25 @@ func (p *Pipeline) publishDecisionRejected(ctx context.Context, sess channeleven
 		return fmt.Errorf("publish interaction_decision_rejected (session %s/%s): %w", sess.Namespace, sess.Name, err)
 	}
 	return nil
+}
+
+// standingChecks adapts the pipe's two authorization sources to standing.Checks:
+// the approver and participant questions go to the authz engine, the
+// platform-admin one to the relationship store.
+func (p *Pipeline) standingChecks() standing.Checks {
+	return pipelineStanding{p: p}
+}
+
+type pipelineStanding struct{ p *Pipeline }
+
+func (s pipelineStanding) CheckApproverAuthorized(ctx context.Context, scope authz.SessionRef, resources []authz.ApproverResourceRef, id identity.CanonicalUserID) (bool, error) {
+	return s.p.Engine.CheckApproverAuthorized(ctx, scope, resources, id)
+}
+
+func (s pipelineStanding) CheckSessionInteract(ctx context.Context, scope authz.SessionRef, id identity.CanonicalUserID, fullyConsistent bool) (bool, error) {
+	return s.p.Engine.CheckSessionInteract(ctx, scope, id, fullyConsistent)
+}
+
+func (s pipelineStanding) CheckOnResource(ctx context.Context, resType, resID, permission string, id identity.CanonicalUserID, fullyConsistent bool) (bool, error) {
+	return s.p.Authz.CheckOnResource(ctx, resType, resID, permission, id, fullyConsistent)
 }

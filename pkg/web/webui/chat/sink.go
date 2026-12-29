@@ -67,6 +67,9 @@ type wsSink struct {
 	conn   *websocket.Conn
 	logger logr.Logger
 	ref    browser.SessionRef
+	// subject is the authenticated viewer this connection serves. Set once,
+	// before the sink is attached; read only afterwards.
+	subject string
 
 	// frames is the bounded delivery buffer the writer goroutine drains. It is
 	// closed exactly once (under mu, guarded by dead) so the writer drains any
@@ -100,6 +103,8 @@ func newWSSink(conn *websocket.Conn, logger logr.Logger, ref browser.SessionRef)
 	go s.writeLoop()
 	return s
 }
+
+func (s *wsSink) viewer() string { return s.subject }
 
 // Emit implements browser.EventSink for the teardown path (and any caller that
 // only holds the typed event): it marshals the event to a wire frame and hands
@@ -232,6 +237,7 @@ func (s *wsSink) Close() {
 var (
 	_ emitter      = (*wsSink)(nil)
 	_ frameEmitter = (*wsSink)(nil)
+	_ viewerSink   = (*wsSink)(nil)
 )
 
 // wsFrame is the JSON envelope pushed to the browser over the chat
@@ -321,7 +327,12 @@ func toFrame(msg any) (wsFrame, bool) {
 	case browser.MsgLiveViewOffer:
 		return wsFrame{Type: "live_view_offer", Session: m.Session, Payload: m}, true
 	case browser.MsgInteractionRequest:
+		// The screenshot link never rides the shared frame; a viewer who may
+		// see it gets it separately (see screenshot.go).
+		m.Payload.ScreenshotURL = ""
 		return wsFrame{Type: "interaction_request", Session: m.Session, Payload: m}, true
+	case interactionScreenshotMsg:
+		return wsFrame{Type: "interaction_screenshot", Session: m.Session, Payload: m}, true
 	case browser.MsgInteractionApplied:
 		return wsFrame{Type: "interaction_applied", Session: m.Session, Payload: m}, true
 	case browser.MsgInteractionRejected:

@@ -54,6 +54,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
+	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 )
 
 // Key is the value an AgentClass declares in spec.completionRequirements.
@@ -129,6 +130,13 @@ func (Requirement) Check(ctx context.Context, in completion.Input) (completion.F
 			continue
 		}
 		if !tool.OwnedBySession(cr.OwnerReferences, sess) {
+			continue
+		}
+		// An approval screenshot is the session's render but not its work:
+		// it is private to the request's approvers, and respond_to_user
+		// refuses to attach it, so counting it would block completion on a
+		// delivery that must never happen.
+		if artifacts.IsInteractionScreenshot(cr) {
 			continue
 		}
 		if log.Delivered(cr.Name) {

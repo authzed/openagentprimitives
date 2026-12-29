@@ -18,6 +18,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/deliveries"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 
 	// Both kinds register themselves on import; the requirement resolves them
 	// through the channel-kind registry, so nothing here is asked by name.
@@ -178,6 +179,17 @@ func TestArtifactDelivered_IgnoresNotReadyAndOtherSessions(t *testing.T) {
 					APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(),
 					Kind:       "AgentSession", Name: "attacker", UID: "uid-attacker",
 				}}, cr.OwnerReferences...)
+				return cr
+			}(),
+		},
+		{
+			// An approval screenshot is private to the request's approvers and
+			// respond_to_user refuses to attach it, so counting it would block
+			// completion on a delivery that must never happen.
+			name: "interaction screenshot render: not a delivery obligation",
+			cr: func() *spiceboxv1alpha1.ArtifactRender {
+				cr := render(t, "ar-review-1-shot-abc", spiceboxv1alpha1.ArtifactRenderPhaseReady, sessUID)
+				artifacts.MarkInteractionScreenshot(cr, "req-1")
 				return cr
 			}(),
 		},

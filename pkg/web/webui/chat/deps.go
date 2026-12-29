@@ -3,6 +3,8 @@ package chat
 import (
 	"context"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+
 	"github.com/go-logr/logr"
 	"github.com/nats-io/nats.go"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,5 +64,10 @@ type Deps interface {
 	// accessor. A returned error is never a denial (see
 	// Registry.checkInteract) — surface it as unavailable, not forbidden.
 	CheckInteract(ctx context.Context, ns, name, subject string) (bool, error)
+	// ScreenshotStanding reports whether subject could decide req — the
+	// decision pipe's own standing rule (standing.Decider) — and so may be
+	// shown its page-screenshot link. "" means yes; anything else is why not.
+	// An error is a check that could not be answered, and hides the link.
+	ScreenshotStanding(ctx context.Context, req channelevents.InteractionRequestPayload, subject string) (refusal string, err error)
 	Logger() logr.Logger
 }

@@ -150,10 +150,23 @@ var (
 	_ agenttool.OriginTool    = (*browserTool)(nil)
 	_ agenttool.Cancellable   = (*browserTool)(nil)
 	_ agenttool.NamedCallArgs = (*browserTool)(nil)
+	_ ScreenshotProvider      = (*browserTool)(nil)
 
 	_ agenttool.PerCallPermission   = (*browserTool)(nil)
 	_ agenttool.UntrustedSourceTool = (*browserTool)(nil)
 )
+
+// ScreenshotCapturer returns this tool's session as a BrowserScreenshotCapturer
+// — every tool of a toolbox shares one *Session (see the browserTool doc
+// comment), so any op's tool can hand the runner a capturer for the same live
+// page. Returns nil only if the tool was synthesized without a session (a unit
+// test), never in production wiring.
+func (t *browserTool) ScreenshotCapturer() BrowserScreenshotCapturer {
+	if t.sess == nil {
+		return nil
+	}
+	return t.sess
+}
 
 // UntrustedSource is always true: every browser tool returns what a web page
 // rendered, which is untrusted public content no matter which site the policy
@@ -467,7 +480,7 @@ func (t *browserTool) requestHumanStep(ctx context.Context, kind, prompt, ref, c
 
 	switch kind {
 	case "confirm":
-		outcome, err := t.humanStep.Confirm(ctx, prompt)
+		outcome, err := t.humanStep.Confirm(ctx, prompt, t.ScreenshotCapturer())
 		if err != nil {
 			return errResult("request_human_step failed: %v", err)
 		}
@@ -509,7 +522,7 @@ func (t *browserTool) requestHumanStepCode(ctx context.Context, prompt, ref, cal
 	if ref == "" {
 		return errResult("request_human_step: kind=\"code\" requires a ref naming the input to type the code into — read the page first and pass the code field's ref")
 	}
-	outcome, err := t.humanStep.RequestCode(ctx, prompt)
+	outcome, err := t.humanStep.RequestCode(ctx, prompt, t.ScreenshotCapturer())
 	if err != nil {
 		return errResult("request_human_step failed: %v", err)
 	}
@@ -571,6 +584,15 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code, callKey stri
 			return nil
 		}
 		backendNodeID = e.backendNodeID
+		// The code is a secret: blank the field so read/find/screenshot redact it
+		// until a real navigation clears the blanking (spec §3.6), exactly as a
+		// filled credential field is treated. Marked here, under the browser lock
+		// and BEFORE the insert, so no other browser operation (an approval
+		// screenshot of a concurrent tool call) can see the field filled but not
+		// yet blanked. A failed insert only over-redacts.
+		if err := t.sess.markSecretField(c, backendNodeID); err != nil {
+			return err
+		}
 		return replaceFieldText(c, backendNodeID, code)
 	}); runErr != nil {
 		// runErr carries only the CDP transport error, never the code value.
@@ -579,10 +601,6 @@ func (t *browserTool) typeHumanCode(ctx context.Context, ref, code, callKey stri
 	if handled != nil {
 		return *handled
 	}
-	// The code is a secret: blank the field so read/find/screenshot redact it until
-	// a real navigation clears the blanking (spec §3.6), exactly as a filled
-	// credential field is treated.
-	t.sess.markBlanked(backendNodeID)
 	return okResult(fmt.Sprintf("entered the code into ref %s", ref))
 }
 
@@ -1077,17 +1095,25 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	// Replace the field's contents with the (possibly substituted) text.
 	// InsertText fires the page's input events, so onchange/oninput handlers run.
 	if runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
+		// Record the field for C5's blanking pass IFF a credential is about to
+		// land in it — under the browser lock and BEFORE the insert, so no other
+		// browser operation (an approval screenshot taken for a concurrent tool
+		// call of the same turn) can observe the credential in the field before
+		// it is marked. A failed insert only over-redacts.
+		if kinds.any() {
+			if err := t.sess.markSecretField(c, backendNodeID); err != nil {
+				return err
+			}
+		}
 		return replaceFieldText(c, backendNodeID, filled)
 	}); runErr != nil {
 		return errResult("type failed: %v", runErr)
 	}
 
-	// Record the field for C5's blanking pass IFF a credential actually landed in
-	// it. A plain-text type (no placeholder) leaves nothing to blank, and is
-	// the agent's own entry, which a snapshot may show back to it.
-	if kinds.any() {
-		t.sess.markBlanked(backendNodeID)
-	} else {
+	// A plain-text type (no placeholder) leaves nothing to blank, and is the
+	// agent's own entry, which a snapshot may show back to it while the field
+	// still holds exactly this text.
+	if !kinds.any() {
 		t.sess.markAgentTyped(backendNodeID, filled)
 	}
 	return okResult(fmt.Sprintf("typed into ref %s", ref))

@@ -108,6 +108,21 @@ const (
 	SurfaceDMOnly SurfaceType = "dm_only"
 )
 
+// Private reports whether a prompt delivered by this surface is seen only by
+// the people it is addressed to. Both surfaces above are: an ephemeral is shown
+// to its one recipient and a DM is a DM. A surface added later that posts a
+// prompt where a whole channel can see it (a public note with a private review
+// step, say) must answer false, and private detail is then left off that
+// message and shown only in its private step.
+func (s SurfaceType) Private() bool {
+	switch s {
+	case SurfaceEphemeralDMFallback, SurfaceDMOnly:
+		return true
+	default:
+		return false
+	}
+}
+
 // Category describes one interaction type. Rows are PURELY declarative:
 // decision plumbing does NOT live on this struct — handlers close over their
 // dependencies and attach at process start via Bind/HandlerFor in decision.go,

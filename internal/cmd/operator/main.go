@@ -2794,8 +2794,12 @@ func run(cfg *config) {
 		// rehydrates it from the publisher-keys ConfigMap, which is additive
 		// across key IDs, so markers signed by a channelsd predecessor still
 		// verify.
-		PublisherKeys:     memPubKeys,
-		BundleStore:       skillBundleStore,
+		PublisherKeys: memPubKeys,
+		BundleStore:   skillBundleStore,
+		// The opened artifact store (non-nil: startup exits above if it cannot
+		// be opened). The finalizer sweeps the session's stored interaction
+		// screenshots from it.
+		ArtifactStore:     store,
 		Netpol:            netpolCfg,
 		Minter:            minter,
 		GitHubApp:         gitHubAppMinter,

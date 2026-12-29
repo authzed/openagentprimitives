@@ -125,7 +125,7 @@ func (s *Server) mount(uiName string, rt Route) error {
 	if len(methods) == 0 {
 		methods = []string{http.MethodGet}
 	}
-	if rt.Auth == AuthNone || rt.Auth == AuthLoginIfNecessary {
+	if rt.Auth == AuthNone || rt.Auth == AuthLoginIfNecessary || rt.Auth == AuthOptional {
 		for _, m := range methods {
 			if m != http.MethodGet && m != http.MethodHead {
 				return fmt.Errorf("webui %q: route %q may not serve %s — %s routes are GET/HEAD only", uiName, rt.Pattern, m, rt.Auth)
@@ -136,7 +136,7 @@ func (s *Server) mount(uiName string, rt Route) error {
 		return fmt.Errorf("webui %q: route %q is AuthAuthorized but has no Authorize func", uiName, rt.Pattern)
 	}
 	switch rt.Auth {
-	case AuthNone, AuthAuthenticated, AuthAuthorized, AuthLoginIfNecessary, AuthHandlerManaged:
+	case AuthNone, AuthAuthenticated, AuthAuthorized, AuthLoginIfNecessary, AuthHandlerManaged, AuthOptional:
 		// known levels
 	default:
 		return fmt.Errorf("webui %q: route %q has unknown AuthLevel %d", uiName, rt.Pattern, rt.Auth)
@@ -170,6 +170,12 @@ func (s *Server) wrap(rt Route, methods []string) http.Handler {
 			// No framework auth: AuthNone is GET/HEAD-only (mount enforces);
 			// AuthHandlerManaged permits any declared method and authenticates
 			// the request itself.
+			s.serveRoute(w, r, rt)
+		case AuthOptional:
+			// Authenticate when a credential is present; never challenge.
+			if subject, ok := s.authenticate(r); ok {
+				r = r.WithContext(withSubject(r.Context(), subject))
+			}
 			s.serveRoute(w, r, rt)
 		case AuthAuthenticated:
 			subject, ok := s.authenticate(r)
