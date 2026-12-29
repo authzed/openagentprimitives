@@ -10,6 +10,22 @@ export const meta = {
 
 Inspect what the plan gate recorded for a session
 
+## `oap plangate explain <session>`
+
+Explain reads the session's Plan Gate and tool-approval records for an exact
+tool-use ID. The report separates the recorded verdict, phase coverage before
+that event, and any linked tool-call approval outcome. Sufficiency is measured
+over grant records with other recorded history held fixed. Linked outcomes have
+unverified timing relative to the gate. Phase coverage does not establish
+dispatch, tool success, or a SessionHold.
+
+Flags:
+
+```text
+--json           Emit the explanation as JSON
+--use-id string  Exact tool-use ID from the session
+```
+
 ## `oap plangate metrics <session>`
 
 Metrics reconstructs the session's frozen plan from its append-only

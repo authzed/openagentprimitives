@@ -123,7 +123,10 @@ func grantedPhase(records []plangateaudit.Content, r plangateaudit.Content, inde
 		}
 		return prior.Phases[index], true
 	}
+	return phaseFromAuthorityRecord(r), true
+}
 
+func phaseFromAuthorityRecord(r plangateaudit.Content) Phase {
 	// maxCount is coerced the same way PlanForDigest coerces it: the field is
 	// omitempty, so a granted budget of 1 and an absent one are the same bytes.
 	maxCount := r.MaxCount
@@ -143,5 +146,5 @@ func grantedPhase(records []plangateaudit.Content, r plangateaudit.Content, inde
 	// matches slots on both, so reading the granted side type-only would report
 	// every named slot as an addition and re-ask about phases nothing widened.
 	ph.Slots = slotsFromRecord(r)
-	return ph, true
+	return ph
 }

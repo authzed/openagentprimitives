@@ -20,6 +20,6 @@ func NewCmd(g *apcmd.Globals) *cobra.Command {
 		Use:   "plangate",
 		Short: "Inspect what the plan gate recorded for a session",
 	}
-	cmd.AddCommand(newPlanGateMetricsCmd(g))
+	cmd.AddCommand(newPlanGateMetricsCmd(g), newPlanGateExplainCmd(sessionExplainReader(g)))
 	return cmd
 }

@@ -868,25 +868,11 @@ func (h *PlanGate) phaseNeedsApproval(st plangate.State, folded bool, activePhas
 		// and absence of that evidence is not evidence of approval.
 		return true, false
 	}
-	ref := plangate.PhaseRef{PlanDigest: h.activePlan().Digest(), Index: activePhase}
-	// Denial FIRST, and the order is load-bearing. A refusal outlives the plan
-	// it was made against, so it has to be consulted before any carry-over —
-	// otherwise re-planning around a "no" would launder it into a yes.
-	if st.IsDenied(ref) {
-		return true, true
-	}
-	if st.PhaseApproved(activePhase) {
-		return false, false
-	}
-	// Not approved under THIS digest. Any edit to any phase re-keys the whole
-	// plan, so a re-plan that merely dropped reach arrives here looking exactly
-	// like a brand-new ceiling. Ask whether a human's earlier answer already
-	// covers it before spending another click.
-	if plangate.CarriesOver(h.activePlan(), activePhase, h.deps.Records()) {
+	needs, denied, carried := plangate.CheckPhaseApproval(st, h.activePlan, activePhase, h.deps.Records)
+	if carried {
 		h.logf("plan_gate: phase %d carries an earlier approval forward (it widens nothing)", activePhase)
-		return false, false
 	}
-	return true, false
+	return needs, denied
 }
 
 // addedSinceApproved returns the handles this phase holds beyond the most

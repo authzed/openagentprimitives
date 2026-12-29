@@ -2,6 +2,7 @@ package plangateaudit
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
@@ -31,4 +32,34 @@ func Record(ctx context.Context, m memory.Memory, scope memory.Scope, c Content)
 // is why order matters and why the kind is append-only.
 func List(ctx context.Context, m memory.Memory, scope memory.Scope) ([]Content, error) {
 	return auditaccessor.List[Content](ctx, m, scope, Kind{}, "plangateaudit.List")
+}
+
+// ListForExplanation reads the same ordered log as List, but surfaces an
+// incomplete read without logging any of the undecodable row contents.
+func ListForExplanation(ctx context.Context, m memory.Memory, scope memory.Scope) ([]Content, bool, error) {
+	result, err := m.Query(ctx, memory.Query{
+		Scope: scope, Kinds: []string{Kind{}.Name()},
+		OrderBy:         memory.OrderBy{Field: "createdAt"},
+		OmitContentKeys: []string{"cardJSON", "phaseOutcome"},
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	complete := !result.Truncated && !result.Partial
+	var last time.Time
+	records := make([]Content, 0, len(result.Entries))
+	for _, entry := range result.Entries {
+		var record Content
+		if entry.Scope != scope || entry.Kind != (Kind{}).Name() ||
+			json.Unmarshal(entry.Content, &record) != nil || record.Event == "" {
+			complete = false
+			continue
+		}
+		if entry.CreatedAt.IsZero() || (!last.IsZero() && !entry.CreatedAt.After(last)) {
+			complete = false
+		}
+		last = entry.CreatedAt
+		records = append(records, record)
+	}
+	return records, complete, nil
 }
