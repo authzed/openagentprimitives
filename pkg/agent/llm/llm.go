@@ -51,6 +51,11 @@ type Request struct {
 	// Model is the provider-scoped model id. Required — the caller resolves it;
 	// no default is substituted here or in the provider adapters.
 	Model string
+	// UseResponses selects the provider's Responses API for this turn.
+	UseResponses bool
+	// AccessPrograms are opaque administrator-approved provider request values.
+	// An exact terminal provider echo is required when values are set.
+	AccessPrograms map[string]string
 	// System is the system prompt in order, split into blocks so each can carry
 	// its own Cacheable hint.
 	System []SystemBlock
@@ -141,6 +146,19 @@ type ContentBlock struct {
 	// nothing. It MUST NOT survive into a provider adapter — every adapter
 	// hard-errors on an unknown block type.
 	Attachment *AttachmentRef
+
+	// ProviderState is opaque continuation data, never display text or a tool.
+	// Provider adapters validate its provider/format before replay.
+	ProviderState *ProviderStateBlock
+}
+
+// ProviderStateBlock carries provider-owned encrypted continuation data through
+// durable transcript replay. It must not be interpreted as instructions or
+// exposed as user-facing reasoning. Unsupported adapters reject it.
+type ProviderStateBlock struct {
+	Provider string
+	Format   string
+	Data     json.RawMessage
 }
 
 // AttachmentRef is the reference form of a stored inbound attachment, carried

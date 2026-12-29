@@ -148,6 +148,8 @@ here are ceilings that lower tiers may narrow but never widen.
 | `spec.modelCatalog[].default` | `boolean` | Default marks the inherited default entry. At most one cluster entry may set it; `oap init` sets it. |
 | `spec.modelCatalog[].inputPerMTok` | `number` | InputPerMTok / OutputPerMTok are best-effort USD list prices per million input / output tokens, surfaced by the admin dashboard's cost estimator (labelled "estimated"). Optional; unset ⇒ no catalog price for this model and the dashboard shows "est. (no price)". _(min 0)_ |
 | `spec.modelCatalog[].name` \* | `string` | Name is the model identifier, e.g. "claude-opus-4-8". |
+| `spec.modelCatalog[].openAIResponses` | `object` | OpenAIResponses selects the Responses API and pins provider request options for this catalog entry. Namespace catalog references cannot change it. |
+| `spec.modelCatalog[].openAIResponses.accessPrograms` | `map[string]string` |  |
 | `spec.modelCatalog[].outputPerMTok` | `number` | OutputPerMTok is the output half of the same best-effort list price. _(min 0)_ |
 | `spec.modelCatalog[].provider` | `string` | Provider is the LLM provider serving this model. _(enum: anthropic \| openai \| openrouter \| test)_ |
 | `spec.modelCatalog[].routing` | `object` | Routing configures OpenRouter dynamic model selection (auto/fallback/provider routing). Only consulted when Provider == "openrouter". Optional. |

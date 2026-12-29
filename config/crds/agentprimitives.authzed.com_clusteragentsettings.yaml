@@ -1144,6 +1144,16 @@ spec:
                     name:
                       description: Name is the model identifier, e.g. "claude-opus-4-8".
                       type: string
+                    openAIResponses:
+                      description: |-
+                        OpenAIResponses selects the Responses API and pins provider request options
+                        for this catalog entry. Namespace catalog references cannot change it.
+                      properties:
+                        accessPrograms:
+                          additionalProperties:
+                            type: string
+                          type: object
+                      type: object
                     outputPerMTok:
                       description: OutputPerMTok is the output half of the same best-effort
                         list price.

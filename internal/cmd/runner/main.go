@@ -2278,6 +2278,7 @@ func run(cfg *config) error {
 		Budget:             runner.NewBudget(budgetCfg, runClock, sessionStartedAt),
 		RunClock:           runClock,
 		Model:              sess.Status.EffectiveSettings.Model.Name,
+		UseResponses:       sess.Status.EffectiveSettings.Model.OpenAIResponses != nil,
 		Routing:            routingToLLM(sess.Status.EffectiveSettings.ModelRouting),
 		ReportSessionCost:  sess.Status.EffectiveSettings.ReportSessionCost,
 		RecordSessionCost:  sess.Spec.GoalExecution != nil,
@@ -2454,6 +2455,12 @@ func run(cfg *config) error {
 		// arguments_hash bindings. Read from the pod-mounted secret at
 		// startup; startup fails closed if absent or empty.
 		ArgsHashKey: []byte(argsHashKey),
+	}
+	if profile := sess.Status.EffectiveSettings.Model.OpenAIResponses; profile != nil {
+		loop.AccessPrograms = make(map[string]string, len(profile.AccessPrograms))
+		for name, value := range profile.AccessPrograms {
+			loop.AccessPrograms[name] = value
+		}
 	}
 	// AttachUIView wires the late-bound ToolOptions collaborator now that the
 	// Loop exists; it cannot happen earlier, because Loop.AppTools is not

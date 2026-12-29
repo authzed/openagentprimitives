@@ -705,6 +705,8 @@ func (l *Loop) Run(ctx context.Context) error {
 			OnEvent:         onEvent,
 			UserID:          l.UserID,
 			ProviderRouting: l.Routing,
+			UseResponses:    l.UseResponses,
+			AccessPrograms:  l.AccessPrograms,
 		}
 		// Record which tools this Send actually offered, when the set moved.
 		//

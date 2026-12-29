@@ -193,6 +193,9 @@ func contentBlocksToMemory(in []llm.ContentBlock) []memory.ContentBlock {
 	out := make([]memory.ContentBlock, len(in))
 	for i, b := range in {
 		mb := memory.ContentBlock{Type: b.Type, Text: b.Text}
+		if b.ProviderState != nil {
+			mb.ProviderState = &memory.ProviderStateBlock{Provider: b.ProviderState.Provider, Format: b.ProviderState.Format, Data: cloneJSON(b.ProviderState.Data)}
+		}
 		if b.ToolUse != nil {
 			mb.ToolUse = &memory.ToolUseBlock{
 				ID: b.ToolUse.ID, Name: b.ToolUse.Name, Input: cloneJSON(b.ToolUse.Input),
@@ -216,6 +219,9 @@ func contentBlocksToMemory(in []llm.ContentBlock) []memory.ContentBlock {
 // (dropped, not handed to a provider that has never heard of it) until whoever
 // adds it also teaches every adapter about it.
 var llmRenderableBlockTypes = map[string]bool{
+	// Opaque provider state is preserved for the originating adapter; other
+	// adapters must reject it rather than silently lose continuation state.
+	"provider_state":   true,
 	"text":             true,
 	"tool_use":         true,
 	"tool_result":      true,
@@ -265,6 +271,9 @@ func contentBlocksFromMemory(in []memory.ContentBlock) []llm.ContentBlock {
 			continue
 		}
 		mb := llm.ContentBlock{Type: b.Type, Text: b.Text}
+		if b.ProviderState != nil {
+			mb.ProviderState = &llm.ProviderStateBlock{Provider: b.ProviderState.Provider, Format: b.ProviderState.Format, Data: cloneJSON(b.ProviderState.Data)}
+		}
 		if b.ToolUse != nil {
 			mb.ToolUse = &llm.ToolUseBlock{
 				ID: b.ToolUse.ID, Name: b.ToolUse.Name, Input: json.RawMessage(b.ToolUse.Input),
