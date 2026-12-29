@@ -300,7 +300,7 @@ func (p *Provider) cleanupUsing(ctx context.Context, o desktopvm.Ownership, reap
 	if _, e := os.Lstat(o.Directory); os.IsNotExist(e) {
 		return nil
 	}
-	locks, e := lockCleanupDomain(o)
+	locks, e := lockCleanupDomainWithRetry(ctx, o)
 	if e != nil {
 		return e
 	}

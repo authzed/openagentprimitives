@@ -21,11 +21,11 @@ import (
 )
 
 func TestNativeBrokerProcess(t *testing.T) {
-	root := os.Getenv("TASK6_BROKER_CHILD")
+	root := os.Getenv("OAP_DESKTOP_VM_TEST_BROKER_CHILD")
 	if root == "" {
 		t.Skip("owned broker subprocess only")
 	}
-	p, e := New(Config{WorkerPath: os.Getenv("TASK6_WORKER"), Image: Image{os.Getenv("TASK6_IMAGE"), os.Getenv("TASK6_DIGEST")}, VsockPort: 5052})
+	p, e := New(Config{WorkerPath: os.Getenv("OAP_DESKTOP_VM_TEST_WORKER"), Image: Image{os.Getenv("OAP_DESKTOP_VM_TEST_IMAGE"), os.Getenv("OAP_DESKTOP_VM_TEST_DIGEST")}, VsockPort: 5052})
 	require.NoError(t, e)
 	pub, key, e := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, e)
@@ -82,13 +82,13 @@ func TestNativeBrokerProcess(t *testing.T) {
 	select {}
 }
 func TestNativeBrokerCrash(t *testing.T) {
-	if os.Getenv("TASK6_WORKER") == "" {
+	if os.Getenv("OAP_DESKTOP_VM_TEST_WORKER") == "" {
 		t.Skip("explicit native canary only")
 	}
-	root, e := os.MkdirTemp("/private/tmp", "task6-broker-crash-")
+	root, e := os.MkdirTemp("/private/tmp", "oap-desktop-vm-broker-crash-")
 	require.NoError(t, e)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestNativeBrokerProcess$", "-test.v")
-	cmd.Env = append(os.Environ(), "TASK6_BROKER_CHILD="+root)
+	cmd.Env = append(os.Environ(), "OAP_DESKTOP_VM_TEST_BROKER_CHILD="+root)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	require.NoError(t, cmd.Start())
@@ -118,7 +118,7 @@ func TestNativeBrokerCrash(t *testing.T) {
 	waited = true
 	require.Eventually(t, func() bool { gone, e := identityAbsent(*r.Physical); return e == nil && gone }, desktopvm.StopAllowance, 10*time.Millisecond)
 	t.Log("physical absence after broker SIGKILL", time.Since(began))
-	p, e := New(Config{WorkerPath: os.Getenv("TASK6_WORKER"), Image: Image{Path: "/private/image", SHA256: strings.Repeat("a", 64)}, VsockPort: 5052})
+	p, e := New(Config{WorkerPath: os.Getenv("OAP_DESKTOP_VM_TEST_WORKER"), Image: Image{Path: "/private/image", SHA256: strings.Repeat("a", 64)}, VsockPort: 5052})
 	require.NoError(t, e)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

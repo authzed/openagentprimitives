@@ -372,13 +372,21 @@ func executionStageResources(resources string) error {
 	if os.Getenv("OAP_DESKTOP_EXECUTION_IMAGE") != "1" {
 		return nil
 	}
+	source := executionOutput
+	if prepared := os.Getenv("OAP_DESKTOP_EXECUTION_RESOURCES_DIR"); prepared != "" {
+		if !filepath.IsAbs(prepared) {
+			return errors.New("prepared execution resources directory must be absolute")
+		}
+		source = filepath.Clean(prepared)
+	}
 	var manifest struct {
 		SHA256       string `json:"sha256"`
 		WorkerSHA256 string `json:"workerSHA256"`
+		PolicySHA256 string `json:"policySHA256"`
 		Platform     string `json:"platform"`
 		ColdBootOnly bool   `json:"coldBootOnly"`
 	}
-	b, err := os.ReadFile(filepath.Join(executionOutput, "execution.manifest.json"))
+	b, err := os.ReadFile(filepath.Join(source, "execution.manifest.json"))
 	if err != nil {
 		return err
 	}
@@ -388,21 +396,31 @@ func executionStageResources(resources string) error {
 	if manifest.Platform != "linux/arm64" || !manifest.ColdBootOnly {
 		return errors.New("invalid execution image manifest")
 	}
-	if err = executionVerify(filepath.Join(executionOutput, "execution.raw"), manifest.SHA256); err != nil {
+	if err = executionVerify(filepath.Join(source, "execution.raw"), manifest.SHA256); err != nil {
 		return err
 	}
-	if err = executionVerify(filepath.Join(executionOutput, "apvmworker"), manifest.WorkerSHA256); err != nil {
+	if err = executionVerify(filepath.Join(source, "apvmworker"), manifest.WorkerSHA256); err != nil {
 		return err
+	}
+	if manifest.PolicySHA256 != "" {
+		if err = executionVerify(filepath.Join(source, "execution.policy.json"), manifest.PolicySHA256); err != nil {
+			return err
+		}
 	}
 	target := filepath.Join(resources, "execution")
 	if err = os.MkdirAll(target, 0700); err != nil {
 		return err
 	}
-	if _, err = desktopStageDiskImage(filepath.Join(executionOutput, "execution.raw"), filepath.Join(target, "execution.raw"), 0400, manifest.SHA256); err != nil {
+	if _, err = desktopStageDiskImage(filepath.Join(source, "execution.raw"), filepath.Join(target, "execution.raw"), 0400, manifest.SHA256); err != nil {
 		return err
 	}
 	for _, name := range []string{"execution.manifest.json", "apvmworker"} {
-		if err = desktopCopyFile(filepath.Join(executionOutput, name), filepath.Join(target, name)); err != nil {
+		if err = desktopCopyFile(filepath.Join(source, name), filepath.Join(target, name)); err != nil {
+			return err
+		}
+	}
+	if manifest.PolicySHA256 != "" {
+		if err = desktopCopyFile(filepath.Join(source, "execution.policy.json"), filepath.Join(target, "execution.policy.json")); err != nil {
 			return err
 		}
 	}

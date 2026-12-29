@@ -285,10 +285,24 @@ func (s *SandboxTool) Execute(ctx context.Context, raw json.RawMessage, sess *to
 	if s.opts.streamMode() != spiceboxv1alpha1.ToolCallModeSync {
 		hooks, ok := InteractiveHooksFromCtx(ctx)
 		if !ok {
-			return tool.Result{
-				Content: "interactive tool dispatched without InteractiveHooks (runner not channel-attached?)",
-				IsError: true,
-			}, nil
+			if s.opts.streamMode() == spiceboxv1alpha1.ToolCallModeInteractive {
+				return tool.Result{
+					Content: "interactive tool dispatched without InteractiveHooks (runner not channel-attached?)",
+					IsError: true,
+				}, nil
+			}
+			// A one-shot stream has finite stdin and needs no channel input.
+			// Its bounded result still returns to the model. Headless sessions
+			// expose only byte counts in logs while it runs; output may contain
+			// private source, credentials, or other sensitive content.
+			hooks = InteractiveHooks{
+				OnOutput: func(ref, stream string, data []byte) {
+					slog.Info("headless tool stream progress", "toolCallRef", ref, "stream", stream, "bytes", len(data))
+				},
+				OnTerminal: func(ref, reason string, code int32) {
+					slog.Info("headless tool stream terminal", "toolCallRef", ref, "reason", reason, "exitCode", code)
+				},
+			}
 		}
 		return s.executeStreaming(ctx, raw, sess, ids, hooks)
 	}

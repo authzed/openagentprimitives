@@ -116,12 +116,27 @@ func verifyExecutionFile(path, digest string, size int64) (result error) {
 // The bundled catalog is trusted host installation input, never caller input.
 // Existing installations pin its exact digest before opening admissions.
 func parseExecutionCatalog(data []byte) (host.Profile, string, error) {
-	manifest, err := host.ParsePreparedCatalog(data)
+	return parseExecutionCatalogWithPolicy(data, nil)
+}
+func parseExecutionCatalogWithPolicy(data, policy []byte) (host.Profile, string, error) {
+	var manifest host.PreparedCatalog
+	var err error
+	if len(policy) == 0 {
+		manifest, err = host.ParsePreparedCatalog(data)
+	} else {
+		manifest, err = host.ParsePreparedCatalogWithPolicy(data, policy)
+	}
 	if err != nil {
 		return host.Profile{}, "", err
 	}
 	sum := sha256.Sum256(data)
-	return host.Profile{Image: "sha256:" + manifest.SHA256, ManifestSHA256: hex.EncodeToString(sum[:])}, manifest.WorkerSHA256, nil
+	profile := host.Profile{Image: "sha256:" + manifest.SHA256, ManifestSHA256: hex.EncodeToString(sum[:]), Resources: host.Resources{CPUs: manifest.Profile.CPUs, MemoryBytes: manifest.Profile.MemoryBytes, DiskBytes: manifest.Profile.DiskBytes}, MaxDuration: time.Duration(manifest.Profile.MaxDurationSeconds) * time.Second}
+	if manifest.Schema == 2 {
+		profile.Name = "offline-prepared-v1"
+	} else {
+		profile.Name = "offline-kind-v1"
+	}
+	return profile, manifest.WorkerSHA256, nil
 }
 func loadExecutionCatalog(dir string) (host.Profile, error) {
 	f, err := os.OpenFile(filepath.Join(dir, "execution.manifest.json"), os.O_RDONLY|unix.O_NOFOLLOW, 0)
@@ -140,11 +155,34 @@ func loadExecutionCatalog(dir string) (host.Profile, error) {
 	if err != nil {
 		return host.Profile{}, err
 	}
-	profile, workerHash, err := parseExecutionCatalog(data)
+	var header struct {
+		Schema int `json:"schema"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return host.Profile{}, err
+	}
+	var policy []byte
+	if header.Schema == 2 {
+		policyFile, openErr := os.OpenFile(filepath.Join(dir, "execution.policy.json"), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+		if openErr != nil {
+			return host.Profile{}, openErr
+		}
+		policyStat, statErr := policyFile.Stat()
+		if statErr != nil || !policyStat.Mode().IsRegular() || policyStat.Size() > 64<<10 {
+			_ = policyFile.Close()
+			return host.Profile{}, fmt.Errorf("invalid bounded execution policy")
+		}
+		policy, err = io.ReadAll(io.LimitReader(policyFile, 64<<10+1))
+		err = errors.Join(err, policyFile.Close())
+		if err != nil || len(policy) > 64<<10 {
+			return host.Profile{}, fmt.Errorf("invalid bounded execution policy: %w", err)
+		}
+	}
+	profile, workerHash, err := parseExecutionCatalogWithPolicy(data, policy)
 	if err != nil {
 		return host.Profile{}, err
 	}
-	if err = verifyExecutionFile(filepath.Join(dir, "execution.raw"), strings.TrimPrefix(profile.Image, "sha256:"), 12<<30); err != nil {
+	if err = verifyExecutionFile(filepath.Join(dir, "execution.raw"), strings.TrimPrefix(profile.Image, "sha256:"), profile.Resources.DiskBytes); err != nil {
 		return host.Profile{}, err
 	}
 	if err = verifyExecutionFile(filepath.Join(dir, "apvmworker"), workerHash, 0); err != nil {
@@ -159,6 +197,14 @@ func verifyExecutionResources(dir string) error { _, err := loadExecutionCatalog
 
 func executionHostLimits() host.Limits {
 	return host.Limits{MaxConcurrent: 1, MaxQueued: 1, MaxRecords: 4096, CPUs: 2, MemoryBytes: 3 << 30, DiskBytes: 12 << 30, OutputBytes: 2 << 20, FileBytes: 64 << 20, Files: 256, MaxDuration: 600 * time.Second}
+}
+func executionHostLimitsForProfile(profile host.Profile) host.Limits {
+	limits := executionHostLimits()
+	limits.CPUs = profile.Resources.CPUs
+	limits.MemoryBytes = profile.Resources.MemoryBytes
+	limits.DiskBytes = profile.Resources.DiskBytes
+	limits.MaxDuration = profile.MaxDuration
+	return limits
 }
 
 type executionCluster interface {
@@ -186,6 +232,7 @@ type executionHost struct {
 	closed                  bool
 	closing                 bool
 	startupFailed           bool
+	startedDisabled         bool
 	closeErr                error
 	relayIP                 string
 	relayPolicy             *networkingv1.NetworkPolicy
@@ -208,7 +255,8 @@ func (e *executionHost) bind() error {
 	if err != nil {
 		return errors.Join(err, broker.Close())
 	}
-	if e.trust.Disabled() {
+	e.startedDisabled = e.trust.Disabled()
+	if e.startedDisabled {
 		bridge.FenceInstallation()
 	}
 	e.broker = broker
@@ -248,7 +296,7 @@ func (e *executionHost) adminAction(ctx context.Context, reset bool) error {
 	if err := e.broker.Close(); err != nil {
 		return err
 	}
-	if err := e.trust.Rotate(ctx, e.reader); err != nil {
+	if err := e.trust.RotateEndpoint(ctx, e.reader, "https://"+net.JoinHostPort(e.relayIP, "5053")); err != nil {
 		return err
 	}
 	if err := e.bind(); err != nil {
@@ -476,7 +524,7 @@ func (s *desktopState) startExecution(ctx context.Context) error {
 	catalog, err := json.Marshal(struct {
 		Manifest string
 		Limits   host.Limits
-	}{profile.ManifestSHA256, executionHostLimits()})
+	}{profile.ManifestSHA256, executionHostLimitsForProfile(profile)})
 	if err != nil {
 		return errors.Join(err, trust.Close())
 	}
@@ -488,7 +536,7 @@ func (s *desktopState) startExecution(ctx context.Context) error {
 		return errors.Join(err, trust.Close())
 	}
 	runCtx, cancel := context.WithCancel(s.ctx)
-	e := &executionHost{relayIP: ip, profile: profile, trust: trust, reader: executionClient, cancel: cancel, logf: s.logf, config: host.Config{Directory: filepath.Join(s.support, "execution-journal"), InstallationID: trust.InstallationID(), PublicKey: trust.PublicKey(), Limits: executionHostLimits(), Provider: provider}}
+	e := &executionHost{relayIP: ip, profile: profile, trust: trust, reader: executionClient, cancel: cancel, logf: s.logf, config: host.Config{Directory: filepath.Join(s.support, "execution-journal"), InstallationID: trust.InstallationID(), PublicKey: trust.PublicKey(), Limits: executionHostLimitsForProfile(profile), Provider: provider}}
 	if err = e.bind(); err != nil {
 		cancel()
 		return errors.Join(err, trust.Close())
@@ -543,7 +591,8 @@ func (s *desktopState) startBoundExecution(ctx, runCtx context.Context, e *execu
 		return err
 	}
 	e.listener = &executionTLSListener{Listener: netutil.LimitListener(&canceledListener{Listener: listener, done: make(chan struct{})}, 16), host: e}
-	e.server = &http.Server{ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 610 * time.Second, WriteTimeout: 610 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { e.current.Load().bridge.ServeHTTP(w, r) })}
+	writeTimeout := max(610*time.Second, e.profile.MaxDuration+10*time.Second)
+	e.server = &http.Server{ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 610 * time.Second, WriteTimeout: writeTimeout, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { e.current.Load().bridge.ServeHTTP(w, r) })}
 	e.adminListener, err = openExecutionAdminListener(s.support)
 	if err != nil {
 		return err
@@ -729,6 +778,12 @@ func (e *executionHost) localAdminStop(ctx context.Context) error {
 	if persistErr != nil {
 		// Failed initial save cannot promise crash-durable disable. Retain ownership.
 		return errors.Join(persistErr, binding.bridge.RevokeInstallation(ctx, "local stop persistence failed"), binding.bridge.CleanupAll(ctx))
+	}
+	// A restart of a disabled installation has no cleanup-only epoch to retain.
+	// Reconcile owned guests and policy through the full stop path, including
+	// when an earlier stop already removed the policy and its intent record.
+	if e.startedDisabled {
+		return e.stop(ctx)
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	validationErr := errors.Join(e.trust.CheckPinned(readCtx, e.reader), e.validateRelayPolicy(readCtx))

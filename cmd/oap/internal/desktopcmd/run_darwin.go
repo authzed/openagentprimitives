@@ -723,11 +723,11 @@ func ensureVMKey(resourcesDir, supportDir string) error {
 // buildVMConfig assembles the desktop.VMConfig for the local VM: the staged
 // rootfs disk, an EFI store + persistent-memory share under supportDir
 // (created on demand by the vz.Provider / guest fstab), the bundled SSH key
-// (read straight out of resourcesDir — see sshKeyResourceName), and a fixed
-// CPU/memory budget. TODO: make CPU/memory user-configurable (first-run
-// config has no such knob today).
-func buildVMConfig(diskImage, supportDir, resourcesDir string) desktop.VMConfig {
-	return desktop.VMConfig{
+// (read straight out of resourcesDir — see sshKeyResourceName). The opt-in
+// execution installation reserves more memory for its control plane while a
+// separate invocation VM is running.
+func buildVMConfig(diskImage, supportDir, resourcesDir string, executionEnabled bool) desktop.VMConfig {
+	config := desktop.VMConfig{
 		DiskImagePath: diskImage,
 		EFIStorePath:  filepath.Join(supportDir, "efi", "efivars"),
 		CPUCount:      4,
@@ -736,6 +736,10 @@ func buildVMConfig(diskImage, supportDir, resourcesDir string) desktop.VMConfig 
 		HostShareTag:  hostShareTag,
 		SSHKeyPath:    filepath.Join(resourcesDir, sshKeyResourceName),
 	}
+	if executionEnabled {
+		config.MemoryBytes = 8 << 30
+	}
+	return config
 }
 
 // newEngine constructs the desktop.Engine: a vz.Provider over a
@@ -747,7 +751,7 @@ func (s *desktopState) newEngine() *desktop.Engine {
 	// The disk image is staged lazily (on first Up, not at construction) so
 	// engine construction itself never touches the filesystem beyond reading
 	// config — see bringUp.
-	vmCfg := buildVMConfig(filepath.Join(s.support, rootfsImageName), s.support, s.resources)
+	vmCfg := buildVMConfig(filepath.Join(s.support, rootfsImageName), s.support, s.resources, s.executionEnabled)
 	vmCfg.MACAddress = s.executionMAC
 	vmCfg.RetainExecutionSSH = s.executionEnabled
 	provider := vz.New(vmCfg)

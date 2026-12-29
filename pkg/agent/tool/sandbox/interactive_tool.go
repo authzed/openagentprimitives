@@ -73,6 +73,9 @@ type interactiveArgs struct {
 	Reason string `json:"_reason"`
 	// Args is the toolkit command's argv tail.
 	Args []string `json:"args"`
+	// Stdin is finite initial input for one-shot stream mode. The controller
+	// feeds it before EOF; interactive mode uses its live channel input instead.
+	Stdin string `json:"stdin,omitempty"`
 	// IdleTimeout is a Go duration string; empty takes the toolspec default.
 	IdleTimeout string `json:"idle_timeout,omitempty"`
 	// MaxDuration is a Go duration string capping total run time.
@@ -112,6 +115,9 @@ func (s *SandboxTool) executeStreaming(ctx context.Context, raw json.RawMessage,
 			Content: "interactive: _reason is required — explain why this specific call is needed",
 			IsError: true,
 		}, nil
+	}
+	if interactive && a.Stdin != "" {
+		return tool.Result{Content: "interactive: initial stdin is only supported in stream mode", IsError: true}, nil
 	}
 	if sess == nil || sess.K8sClient == nil {
 		return tool.Result{}, fmt.Errorf("interactive: SessionContext.K8sClient is nil")
@@ -183,6 +189,7 @@ func (s *SandboxTool) executeStreaming(ctx context.Context, raw json.RawMessage,
 		// reconcileStreaming uses it). A one-shot streaming tool has no
 		// idle/maxDuration knobs.
 		tcSpec.Timeout = metav1.Duration{Duration: s.opts.Timeout}
+		tcSpec.Stdin = a.Stdin
 	}
 	tc := &spiceboxv1alpha1.ToolCall{
 		TypeMeta: metav1.TypeMeta{
@@ -326,8 +333,8 @@ func (s *SandboxTool) executeStreaming(ctx context.Context, raw json.RawMessage,
 	})
 	br.dialOpts = hooks.BridgeDialOpts
 	// Only interactive mode wires the stdin Feed: the runner routes channel
-	// input to the bridge. Stream mode is one-shot with a closed stdin (the
-	// operator's reconcileStreaming uses streamingStdin), so it skips Register.
+	// input to the bridge. Stream mode uses the finite spec.stdin (or immediate
+	// EOF when empty) via the controller, so it skips Register.
 	if interactive {
 		unregister := hooks.Register(tcName, br.Feed)
 		defer unregister()

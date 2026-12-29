@@ -101,22 +101,24 @@ const (
 	// through this share; see desktopSSHKeyName's doc comment.
 	hostShareMountPoint = "/var/lib/ap"
 
-	// ubuntuRelease/ubuntuCloudImageURL pin the base rootfs. "noble" (24.04
-	// LTS) has long support and a maintained arm64 cloud image.
-	ubuntuRelease        = "noble"
-	ubuntuCloudImageName = "noble-server-cloudimg-arm64.img"
-	ubuntuCloudImageURL  = "https://cloud-images.ubuntu.com/" + ubuntuRelease + "/current/" + ubuntuCloudImageName
+	// The dated Ubuntu image and checksum pin the base rootfs. A moving
+	// "current" URL must never silently change a Desktop build.
+	ubuntuRelease          = "noble"
+	ubuntuCloudImageName   = "noble-server-cloudimg-arm64.img"
+	ubuntuCloudImageURL    = "https://cloud-images.ubuntu.com/" + ubuntuRelease + "/20261017/" + ubuntuCloudImageName
+	ubuntuCloudImageSHA256 = "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
 
 	// k3sVersion pins the exact k3s release the bundle ships (both the
 	// server binary and its matching air-gap system-image set — these two
 	// MUST come from the same release; k3s's image manifest is
-	// version-specific). Bump deliberately; re-run desktop:rootfs after
-	// (delete the stale cached artifacts under build/desktop/cache/ first,
-	// or they'll be reused — see desktopDownload's doc comment).
-	k3sVersion              = "v1.30.6+k3s1"
+	// version-specific). Cache paths include the version and every build
+	// verifies the upstream release checksums before staging either file.
+	k3sVersion              = "v1.32.9+k3s1"
 	k3sReleaseBaseURL       = "https://github.com/k3s-io/k3s/releases/download/" + k3sVersion
 	k3sBinaryURL            = k3sReleaseBaseURL + "/k3s-arm64"
+	k3sBinarySHA256         = "9a7f1cfc223fcb4f2fd0915994628d7f37d72901ba8a04845054fe2b594e268d"
 	k3sAirgapImagesURL      = k3sReleaseBaseURL + "/k3s-airgap-images-arm64.tar.zst"
+	k3sAirgapImagesSHA256   = "b92d129d8e182fd8079be5fa1442116e47cb8e298f9a3ced0e401b2d02929675"
 	k3sAirgapImagesFileName = "k3s-airgap-images-arm64.tar.zst"
 
 	// rootfsDiskSizeDefault is the raw disk image's resized capacity when
@@ -403,13 +405,13 @@ func (Desktop) Rootfs() error {
 
 	// --- Step 1: fetch upstream artifacts (cached; see desktopDownload) ---
 
-	cloudImgPath := filepath.Join(desktopCacheDir, ubuntuCloudImageName)
-	if err := desktopDownload(ubuntuCloudImageURL, cloudImgPath); err != nil {
+	cloudImgPath := filepath.Join(desktopCacheDir, ubuntuRelease+"-20261017-"+ubuntuCloudImageName)
+	if err := desktopDownloadPinned(ubuntuCloudImageURL, cloudImgPath, ubuntuCloudImageSHA256); err != nil {
 		return fmt.Errorf("desktop:rootfs: download Ubuntu cloud image: %w", err)
 	}
 
 	k3sBinCachePath := filepath.Join(desktopCacheDir, "k3s-arm64-"+k3sVersion)
-	if err := desktopDownload(k3sBinaryURL, k3sBinCachePath); err != nil {
+	if err := desktopDownloadPinned(k3sBinaryURL, k3sBinCachePath, k3sBinarySHA256); err != nil {
 		return fmt.Errorf("desktop:rootfs: download k3s binary: %w", err)
 	}
 	// Staged (renamed to the bare "k3s" the systemd unit + config.yaml
@@ -424,8 +426,8 @@ func (Desktop) Rootfs() error {
 		return fmt.Errorf("desktop:rootfs: chmod k3s binary: %w", err)
 	}
 
-	k3sImagesPath := filepath.Join(desktopCacheDir, k3sAirgapImagesFileName)
-	if err := desktopDownload(k3sAirgapImagesURL, k3sImagesPath); err != nil {
+	k3sImagesPath := filepath.Join(desktopCacheDir, k3sVersion+"-"+k3sAirgapImagesFileName)
+	if err := desktopDownloadPinned(k3sAirgapImagesURL, k3sImagesPath, k3sAirgapImagesSHA256); err != nil {
 		return fmt.Errorf("desktop:rootfs: download k3s air-gap images: %w", err)
 	}
 
@@ -768,6 +770,13 @@ func desktopDownload(url, dest string) error {
 		return fmt.Errorf("rename %s -> %s: %w", tmp, dest, err)
 	}
 	return nil
+}
+
+func desktopDownloadPinned(url, dest, sha256 string) error {
+	if err := desktopDownload(url, dest); err != nil {
+		return err
+	}
+	return executionVerify(dest, sha256)
 }
 
 // desktopCopyFile copies src to dst (truncating dst if it already exists).

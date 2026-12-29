@@ -96,10 +96,10 @@ func supervisorProbeHash(path string) (string, error) {
 // Opt-in diagnostic ONLY: Open/Ping, never Challenge, grants, Ensure, Prepare,
 // Start or a helper/VM. Roots survive both success and uncertainty for review.
 func TestNativeSupervisorOpenOnly(t *testing.T) {
-	if os.Getenv("TASK10_SUPERVISOR_ONLY") != "1" {
+	if os.Getenv("OAP_DESKTOP_VM_TEST_SUPERVISOR_ONLY") != "1" {
 		t.Skip("explicit supervisor-only diagnostic opt-in required")
 	}
-	worker, image := os.Getenv("TASK10_SUPERVISOR_WORKER"), os.Getenv("TASK10_SUPERVISOR_IMAGE")
+	worker, image := os.Getenv("OAP_DESKTOP_VM_TEST_SUPERVISOR_WORKER"), os.Getenv("OAP_DESKTOP_VM_TEST_SUPERVISOR_IMAGE")
 	for _, p := range []string{worker, image} {
 		require.True(t, filepath.IsAbs(p))
 		st, e := os.Lstat(p)
@@ -108,14 +108,14 @@ func TestNativeSupervisorOpenOnly(t *testing.T) {
 	}
 	workerHash, e := supervisorProbeHash(worker)
 	require.NoError(t, e)
-	require.Equal(t, os.Getenv("TASK10_SUPERVISOR_WORKER_SHA256"), workerHash)
+	require.Equal(t, os.Getenv("OAP_DESKTOP_VM_TEST_SUPERVISOR_WORKER_SHA256"), workerHash)
 	imageHash, e := supervisorProbeHash(image)
 	require.NoError(t, e)
-	require.Equal(t, os.Getenv("TASK10_SUPERVISOR_IMAGE_SHA256"), imageHash)
+	require.Equal(t, os.Getenv("OAP_DESKTOP_VM_TEST_SUPERVISOR_IMAGE_SHA256"), imageHash)
 	require.NoError(t, exec.Command("/usr/bin/codesign", "--verify", "--strict", worker).Run())
 	expected, e := filepath.EvalSymlinks(worker)
 	require.NoError(t, e)
-	root, e := os.MkdirTemp("/private/tmp", "task10-supervisor-open-")
+	root, e := os.MkdirTemp("/private/tmp", "oap-desktop-vm-supervisor-open-")
 	require.NoError(t, e)
 	require.NoError(t, os.Chmod(root, 0700))
 	t.Logf("retained supervisor-only evidence: %s", root)
@@ -226,7 +226,7 @@ func TestNativeSupervisorOpenOnly(t *testing.T) {
 	client, openErr := p.Open(ctx, desktopvm.WorkerSpec{Ownership: o, Scope: executionlease.Scope{InstallationID: "diagnostic", OwnerUID: "owner", ToolCallUID: "call", AttemptID: "attempt", PolicyDigest: "policy"}, AbsoluteExpiry: absolute, Limits: desktopvm.Limits{CPUs: 2, MemoryBytes: 3 << 30, DiskBytes: 12 << 30, MaxDuration: 90 * time.Second}, PublicKey: pub, Parent: read})
 	report.OpenReturnedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	report.OpenError = supervisorProbeError(openErr)
-	expectStartup := os.Getenv("TASK10_SUPERVISOR_EXPECT_STARTUP") == "1"
+	expectStartup := os.Getenv("OAP_DESKTOP_VM_TEST_SUPERVISOR_EXPECT_STARTUP") == "1"
 	observeSupervisorStartup(client, &report)
 	if openErr == nil && expectStartup && !report.StderrAvailable {
 		// Ping has already succeeded. This bounded observation only lets the

@@ -1,6 +1,7 @@
 package desktopvm
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -185,6 +186,26 @@ func (e boundExecutor) Exec(ctx context.Context, req toolsexec.Request) (toolsex
 	}
 	return response.Result, nil
 }
+
+func (e boundExecutor) StreamExec(ctx context.Context, req toolsexec.Request) (*toolsexec.Stream, error) {
+	if req.Stdin == nil {
+		return nil, fmt.Errorf("Desktop VM requires finite streaming stdin")
+	}
+	data, err := io.ReadAll(io.LimitReader(req.Stdin, (256<<10)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 256<<10 {
+		return nil, fmt.Errorf("Desktop stdin exceeds limit")
+	}
+	id, err := e.runtime.handle(e.handle)
+	if err != nil {
+		return nil, err
+	}
+	return e.runtime.config.Client.StreamExec(ctx, host.BridgeRequest{Scope: id.Scope, Handle: id.Handle, Command: req.Command, Env: req.Env, Stdin: bytes.Clone(data)})
+}
+
+var _ toolsexec.StreamingExecutor = boundExecutor{}
 
 var _ sandboxkinds.Runtime = (*Runtime)(nil)
 var _ sandboxkinds.InvocationRuntime = (*Runtime)(nil)

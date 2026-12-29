@@ -28,13 +28,13 @@ import (
 )
 
 func TestNativeContainment(t *testing.T) {
-	mode := os.Getenv("TASK6_MODE")
+	mode := os.Getenv("OAP_DESKTOP_VM_TEST_MODE")
 	resources, e := nativeContainmentResources(mode)
 	require.NoError(t, e)
 	t.Log("native containment mode", mode)
-	worker := os.Getenv("TASK6_WORKER")
-	image := os.Getenv("TASK6_IMAGE")
-	digest := os.Getenv("TASK6_DIGEST")
+	worker := os.Getenv("OAP_DESKTOP_VM_TEST_WORKER")
+	image := os.Getenv("OAP_DESKTOP_VM_TEST_IMAGE")
+	digest := os.Getenv("OAP_DESKTOP_VM_TEST_DIGEST")
 	if worker == "" || image == "" || digest == "" {
 		t.Skip("requires explicit signed worker and trusted cold canary image")
 	}
@@ -44,7 +44,7 @@ func TestNativeContainment(t *testing.T) {
 	require.NoError(t, e)
 	signer, e := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: key}, nil)
 	require.NoError(t, e)
-	root, e := os.MkdirTemp("/private/tmp", "task6-native-")
+	root, e := os.MkdirTemp("/private/tmp", "oap-desktop-vm-native-")
 	require.NoError(t, e)
 	o := desktopvm.Ownership{Handle: "canary", Token: "canary-token", Directory: filepath.Join(root, "domain")}
 	var observerWitness *nativeObserverWitness
@@ -292,7 +292,11 @@ func TestNativeContainment(t *testing.T) {
 		}
 		require.NoError(t, healthErr)
 		if mode == "execution" {
-			nativeExecutionArtifact(t, ctx, client)
+			if os.Getenv("OAP_DESKTOP_VM_TEST_BASIC_NETWORK") == "1" {
+				nativeBasicNetwork(t, ctx, client)
+			} else {
+				nativeExecutionArtifact(t, ctx, client)
+			}
 		} else if mode == "wedged" {
 			var stream *toolsexec.Stream
 			e := phase(ctx, "StreamExec", func() error {
@@ -417,11 +421,11 @@ func TestNativeContainment(t *testing.T) {
 }
 
 func TestNativeRecovery(t *testing.T) {
-	dir := os.Getenv("TASK6_RECOVER")
+	dir := os.Getenv("OAP_DESKTOP_VM_TEST_RECOVER")
 	if dir == "" {
 		t.Skip("explicit retained canary domain only")
 	}
-	require.True(t, strings.HasPrefix(dir, "/private/tmp/task6-native-"))
+	require.True(t, strings.HasPrefix(dir, "/private/tmp/oap-desktop-vm-native-"))
 	o := desktopvm.Ownership{Handle: "canary", Token: "canary-token", Directory: filepath.Join(dir, "domain")}
 	r, e := loadDomain(o)
 	require.NoError(t, e)
@@ -433,7 +437,7 @@ func TestNativeRecovery(t *testing.T) {
 		require.NoError(t, e)
 		require.True(t, gone)
 	}
-	p, e := New(Config{WorkerPath: os.Getenv("TASK6_WORKER"), Image: Image{Path: "/private/image", SHA256: strings.Repeat("a", 64)}, VsockPort: 5052})
+	p, e := New(Config{WorkerPath: os.Getenv("OAP_DESKTOP_VM_TEST_WORKER"), Image: Image{Path: "/private/image", SHA256: strings.Repeat("a", 64)}, VsockPort: 5052})
 	require.NoError(t, e)
 	require.NoError(t, p.Cleanup(ctx, o))
 	require.NoError(t, os.Remove(dir))
@@ -607,10 +611,10 @@ func nativeExecutionArtifact(t *testing.T, ctx context.Context, client *vmguest.
 		SHA256        string                                             `json:"sha256"`
 		OfflineImages []struct{ Role, Reference, ImageID, Alias string } `json:"offlineImages"`
 	}
-	b, err := os.ReadFile(os.Getenv("TASK7_MANIFEST"))
+	b, err := os.ReadFile(os.Getenv("OAP_DESKTOP_VM_TEST_MANIFEST"))
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(b, &manifest))
-	require.Equal(t, os.Getenv("TASK6_DIGEST"), manifest.SHA256)
+	require.Equal(t, os.Getenv("OAP_DESKTOP_VM_TEST_DIGEST"), manifest.SHA256)
 	require.Len(t, manifest.OfflineImages, 2)
 	require.NoError(t, client.PutFile(ctx, "input", []byte("production-image-artifact")))
 	var nodeAlias, nodeID, workloadAlias, workloadID, workloadRef string

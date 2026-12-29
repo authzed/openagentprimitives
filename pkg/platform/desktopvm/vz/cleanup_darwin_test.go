@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/desktopvm"
 	"github.com/stretchr/testify/require"
@@ -193,10 +194,40 @@ func TestCleanupHoldsBothWriterLocksBeforeDeleting(t *testing.T) {
 			require.NoError(t, err)
 			defer lock.Close()
 			require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-			require.Error(t, atomicCleanupWithoutProcesses(owner))
+			ctx, cancel := context.WithTimeout(context.Background(), 125*time.Millisecond)
+			defer cancel()
+			provider := &Provider{}
+			require.Error(t, provider.cleanupUsing(ctx, owner, func(context.Context, desktopvm.Ownership) error { return nil }))
 			data, err := os.ReadFile(filepath.Join(owner.Directory, "domain.json"))
 			require.NoError(t, err)
 			require.Equal(t, atomicCleanupJSON(t, final), data)
+		})
+	}
+}
+
+func TestCleanupWaitsForTransientOwnedWriterLocks(t *testing.T) {
+	for _, name := range []string{"domain.lock", "reaper.lock"} {
+		t.Run(name, func(t *testing.T) {
+			owner, _ := atomicCleanupFixture(t, nil)
+			lock, err := os.OpenFile(filepath.Join(owner.Directory, name), os.O_CREATE|os.O_RDWR, 0600)
+			require.NoError(t, err)
+			require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX))
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				provider := &Provider{}
+				done <- provider.cleanupUsing(ctx, owner, func(context.Context, desktopvm.Ownership) error { return nil })
+			}()
+			select {
+			case err = <-done:
+				t.Fatalf("cleanup returned before the owned lock was released: %v", err)
+			case <-time.After(75 * time.Millisecond):
+			}
+			require.NoError(t, lock.Close())
+			require.NoError(t, <-done)
+			_, err = os.Lstat(owner.Directory)
+			require.True(t, os.IsNotExist(err))
 		})
 	}
 }

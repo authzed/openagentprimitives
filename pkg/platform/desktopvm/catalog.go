@@ -28,6 +28,7 @@ type PreparedCatalog struct {
 	WorkerSHA256             string  `json:"workerSHA256"`
 	AgentSHA256              string  `json:"agentSHA256"`
 	LockSHA256               string  `json:"lockSHA256"`
+	PolicySHA256             string  `json:"policySHA256,omitempty"`
 	RecipeSHA256             string  `json:"recipeSHA256"`
 	ServiceSHA256            string  `json:"serviceSHA256"`
 	StartupDiagnosticsSHA256 *string `json:"startupDiagnosticsSHA256,omitempty"`
@@ -51,6 +52,11 @@ type PreparedCatalog struct {
 		IndexDigest   string `json:"indexDigest,omitempty"`
 		ARM64Manifest string `json:"arm64Manifest,omitempty"`
 	} `json:"offlineImages"`
+	PreparedAssets []struct {
+		Name      string `json:"name"`
+		SHA256    string `json:"sha256"`
+		SizeBytes int64  `json:"sizeBytes"`
+	} `json:"preparedAssets,omitempty"`
 	Verified struct {
 		CanonicalWorkRoot              bool `json:"canonicalWorkRoot"`
 		EmptyMachineID                 bool `json:"emptyMachineID"`
@@ -73,6 +79,17 @@ type PreparedCatalog struct {
 // Raw images are not bit reproducible; identities come from trusted preparation,
 // then remain pinned by the installation's exact manifest digest.
 func ParsePreparedCatalog(data []byte) (PreparedCatalog, error) {
+	return parsePreparedCatalog(data, nil)
+}
+
+// ParsePreparedCatalogWithPolicy accepts an explicitly bundled prepared
+// profile. The policy is host installation input and must never come from an
+// AgentClass, ToolCall, or guest. The manifest pins its exact bytes.
+func ParsePreparedCatalogWithPolicy(data, policy []byte) (PreparedCatalog, error) {
+	return parsePreparedCatalog(data, policy)
+}
+
+func parsePreparedCatalog(data, policyBytes []byte) (PreparedCatalog, error) {
 	var c PreparedCatalog
 	if len(data) > 64<<10 {
 		return c, fmt.Errorf("execution manifest exceeds limit")
@@ -86,7 +103,9 @@ func ParsePreparedCatalog(data []byte) (PreparedCatalog, error) {
 		return c, fmt.Errorf("trailing execution manifest data")
 	}
 	p := c.Profile
-	if c.Schema != 1 || c.Platform != "linux/arm64" || c.Format != "raw" || !c.ColdBootOnly || c.DiskBytes != 12<<30 || p.CPUs != 2 || p.MemoryBytes != 3<<30 || p.DiskBytes != c.DiskBytes || p.Concurrency != 1 || p.MaxDurationSeconds != 600 || p.MaxBufferedFileBytes != 64<<20 {
+	baseProfile := c.Schema == 1 && len(policyBytes) == 0 && c.PolicySHA256 == "" && len(c.PreparedAssets) == 0 && c.DiskBytes == 12<<30 && p.CPUs == 2 && p.MemoryBytes == 3<<30 && p.MaxDurationSeconds == 600
+	preparedProfile := c.Schema == 2 && len(policyBytes) > 0 && len(policyBytes) <= 64<<10 && c.DiskBytes == 64<<30 && p.CPUs == 8 && p.MemoryBytes == 24<<30 && p.MaxDurationSeconds == 3600
+	if (!baseProfile && !preparedProfile) || c.Platform != "linux/arm64" || c.Format != "raw" || !c.ColdBootOnly || p.DiskBytes != c.DiskBytes || p.Concurrency != 1 || p.MaxBufferedFileBytes != 64<<20 {
 		return c, fmt.Errorf("execution catalog does not match approved offline-kind-v1 profile")
 	}
 	for _, digest := range []string{c.SHA256, c.WorkerSHA256, c.AgentSHA256, c.LockSHA256, c.RecipeSHA256, c.ServiceSHA256, c.Builder.DockerfileSHA256} {
@@ -96,6 +115,37 @@ func ParsePreparedCatalog(data []byte) (PreparedCatalog, error) {
 	}
 	if c.StartupDiagnosticsSHA256 != nil && !digestPattern.MatchString(*c.StartupDiagnosticsSHA256) {
 		return c, fmt.Errorf("invalid execution startup diagnostic provenance digest")
+	}
+	if preparedProfile {
+		if !digestPattern.MatchString(c.PolicySHA256) || c.PolicySHA256 != fmt.Sprintf("%x", sha256.Sum256(policyBytes)) || len(c.PreparedAssets) == 0 || len(c.PreparedAssets) > 256 {
+			return c, fmt.Errorf("invalid prepared policy provenance")
+		}
+		var policy struct {
+			Schema    int             `json:"schema"`
+			Profile   string          `json:"profile"`
+			Resources json.RawMessage `json:"resources"`
+			Assets    json.RawMessage `json:"assets"`
+		}
+		if err := strictJSON(bytes.NewReader(policyBytes), &policy); err != nil || policy.Schema != 1 || policy.Profile != "offline-prepared-v1" {
+			return c, fmt.Errorf("invalid prepared policy")
+		}
+		var resourceMap map[string]json.RawMessage
+		var manifestResourceMap map[string]json.RawMessage
+		manifestResources, _ := json.Marshal(c.Profile)
+		if json.Unmarshal(policy.Resources, &resourceMap) != nil || json.Unmarshal(manifestResources, &manifestResourceMap) != nil || !reflect.DeepEqual(resourceMap, manifestResourceMap) {
+			return c, fmt.Errorf("prepared resources differ from manifest")
+		}
+		expectedAssets := c.PreparedAssets[:0:0]
+		if err := json.Unmarshal(policy.Assets, &expectedAssets); err != nil || !reflect.DeepEqual(expectedAssets, c.PreparedAssets) {
+			return c, fmt.Errorf("prepared assets differ from manifest")
+		}
+		seen := map[string]bool{}
+		for _, asset := range c.PreparedAssets {
+			if asset.Name == "" || filepath.Base(asset.Name) != asset.Name || seen[asset.Name] || !digestPattern.MatchString(asset.SHA256) || asset.SizeBytes <= 0 || asset.SizeBytes > 32<<30 {
+				return c, fmt.Errorf("invalid prepared asset")
+			}
+			seen[asset.Name] = true
+		}
 	}
 	imageDigest := func(value string) bool {
 		return strings.HasPrefix(value, "sha256:") && digestPattern.MatchString(strings.TrimPrefix(value, "sha256:"))
@@ -149,7 +199,7 @@ func ParsePreparedCatalog(data []byte) (PreparedCatalog, error) {
 	if err := json.Unmarshal(policy.Profile, &expected.Profile); err != nil {
 		return c, err
 	}
-	if c.LockSHA256 != fmt.Sprintf("%x", sha256.Sum256(preparedInputPolicy)) || !reflect.DeepEqual(c.Inputs, expected.Inputs) || !reflect.DeepEqual(c.OfflineImages, expected.OfflineImages) || c.Profile != expected.Profile {
+	if c.LockSHA256 != fmt.Sprintf("%x", sha256.Sum256(preparedInputPolicy)) || !reflect.DeepEqual(c.Inputs, expected.Inputs) || !reflect.DeepEqual(c.OfflineImages, expected.OfflineImages) || (baseProfile && c.Profile != expected.Profile) {
 		return c, fmt.Errorf("execution provenance differs from pinned input policy")
 	}
 	return c, nil

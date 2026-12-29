@@ -222,6 +222,58 @@ func TestTerminationFencesActorsBeforeContendedLedgerLock(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestTerminationRetriesOwnedLedgerContentionWithinDeadline(t *testing.T) {
+	dir := filepath.Join(canonicalTemp(t), "domain")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	r := domainRecord{Version: 1, Ownership: desktopvm.Ownership{Handle: "attempt", Token: "token", Directory: dir}}
+	require.NoError(t, saveDomain(r))
+	lock, err := os.OpenFile(filepath.Join(dir, "domain.lock"), os.O_RDWR, 0600)
+	require.NoError(t, err)
+	require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- terminateDomainWith(ctx, r, terminationOps{
+			signal:   func(processID, syscall.Signal) error { return nil },
+			absent:   func(processID) (bool, error) { return true, nil },
+			discover: func(context.Context, desktopvm.Ownership) ([]processID, error) { return nil, nil },
+		})
+	}()
+	select {
+	case err = <-done:
+		t.Fatalf("termination returned before the owned lock was released: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	require.NoError(t, lock.Close())
+	require.NoError(t, <-done)
+	observed, err := loadDomain(r.Ownership)
+	require.NoError(t, err)
+	require.True(t, observed.Fenced)
+}
+
+func TestTerminationRetainsUncertaintyWhenOwnedLedgerStaysLocked(t *testing.T) {
+	dir := filepath.Join(canonicalTemp(t), "domain")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	r := domainRecord{Version: 1, Ownership: desktopvm.Ownership{Handle: "attempt", Token: "token", Directory: dir}}
+	require.NoError(t, saveDomain(r))
+	lock, err := os.OpenFile(filepath.Join(dir, "domain.lock"), os.O_RDWR, 0600)
+	require.NoError(t, err)
+	require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX))
+	defer lock.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 125*time.Millisecond)
+	defer cancel()
+	err = terminateDomainWith(ctx, r, terminationOps{
+		signal:   func(processID, syscall.Signal) error { return nil },
+		absent:   func(processID) (bool, error) { return true, nil },
+		discover: func(context.Context, desktopvm.Ownership) ([]processID, error) { return nil, nil },
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	observed, err := loadDomain(r.Ownership)
+	require.NoError(t, err)
+	require.False(t, observed.Fenced)
+}
+
 func TestFinalFencingRejectsAdvancedRecoveryEvidence(t *testing.T) {
 	dir := filepath.Join(canonicalTemp(t), "domain")
 	require.NoError(t, os.Mkdir(dir, 0700))
