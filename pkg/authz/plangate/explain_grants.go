@@ -155,6 +155,13 @@ func analyzeGrants(ctx context.Context, report *Explanation, history []plangatea
 			break
 		}
 	}
+	if report.Analysis.Complete {
+		for _, removal := range report.Analysis.Without {
+			if removal.Coverage != "covered" {
+				report.Analysis.NecessaryGrants = append(report.Analysis.NecessaryGrants, removal.Grant)
+			}
+		}
+	}
 	for _, mask := range minimalMasks(trials, len(refs)) {
 		set := make([]string, 0, bits.OnesCount(uint(mask)))
 		for i, ref := range refs {

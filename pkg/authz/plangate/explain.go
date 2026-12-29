@@ -36,13 +36,14 @@ type Grant struct {
 }
 
 type GrantAnalysis struct {
-	Target         string         `json:"target"`
-	Scope          string         `json:"scope"`
-	Baseline       string         `json:"baseline"`
-	CandidateCount int            `json:"candidateCount"`
-	MinimalSets    [][]string     `json:"minimalSets"`
-	Without        []GrantRemoval `json:"without"`
-	Complete       bool           `json:"complete"`
+	Target          string         `json:"target"`
+	Scope           string         `json:"scope"`
+	Baseline        string         `json:"baseline"`
+	CandidateCount  int            `json:"candidateCount"`
+	MinimalSets     [][]string     `json:"minimalSets"`
+	Without         []GrantRemoval `json:"without"`
+	NecessaryGrants []string       `json:"necessaryGrants,omitempty"`
+	Complete        bool           `json:"complete"`
 }
 
 type GrantRemoval struct {

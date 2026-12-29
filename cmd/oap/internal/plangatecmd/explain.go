@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/apcmd"
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/memclient"
+	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
+	"github.com/authzed/openagentprimitives/pkg/authz/plangate/hold"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/approval"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/plangateaudit"
@@ -19,8 +23,13 @@ import (
 
 type callExplanation struct {
 	plangate.Explanation
-	ToolApproval       approval.CallEvidence `json:"toolApproval"`
-	ToolApprovalStatus string                `json:"toolApprovalStatus"`
+	ToolApproval            approval.CallEvidence `json:"toolApproval"`
+	ToolApprovalStatus      string                `json:"toolApprovalStatus"`
+	ToolApprovalAttribution string                `json:"toolApprovalAttribution"`
+	HoldReadStatus          string                `json:"holdReadStatus"`
+	Holds                   []hold.Observation    `json:"holds"`
+	ToolExecution           string                `json:"toolExecution"`
+	auditEntry              string
 }
 
 type explainReader func(ctx context.Context, session, useID string) (callExplanation, error)
@@ -35,8 +44,11 @@ func newPlanGateExplainCmd(read explainReader) *cobra.Command {
 tool-use ID. The report separates the recorded verdict, phase coverage before
 that event, and any linked tool-call approval outcome. Sufficiency is measured
 over grant records with other recorded history held fixed. Linked outcomes have
-unverified timing relative to the gate. Phase coverage does not establish
-dispatch, tool success, or a SessionHold.`,
+unverified timing and necessity for the gate decision. Visible SessionHolds are reported
+separately. For denial-streak holds with recorded inputs, the command replays
+the observed predicate with the invocation and other history held fixed.
+Neither a gate decision nor hold release establishes tool execution.
+Document contents, tool responses, and agent-memory replay are outside scope.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(useID) == "" || strings.TrimSpace(args[0]) == "" {
@@ -70,12 +82,16 @@ func sessionExplainReader(g *apcmd.Globals) explainReader {
 			return callExplanation{}, fmt.Errorf("cannot connect to session memory; check the session, namespace and memory-token access")
 		}
 		defer conn.Close()
-		return readCallExplanation(ctx, conn.Client, conn.Scope, useID)
+		report, err := readCallExplanation(ctx, conn.Client, conn.Scope, useID)
+		if err == nil {
+			report.readHolds(ctx, b.Controller, b.Namespace, session)
+		}
+		return report, err
 	}
 }
 
 func readCallExplanation(ctx context.Context, mem memory.Memory, scope memory.Scope, useID string) (callExplanation, error) {
-	records, complete, err := plangateaudit.ListForExplanation(ctx, mem, scope)
+	records, ids, complete, err := plangateaudit.ListWithIDsForExplanation(ctx, mem, scope)
 	if err != nil {
 		return callExplanation{}, fmt.Errorf("cannot read Plan Gate history; check session memory access")
 	}
@@ -102,7 +118,57 @@ func readCallExplanation(ctx context.Context, mem memory.Memory, scope memory.Sc
 			status = "unknown"
 		}
 	}
-	return callExplanation{Explanation: report, ToolApproval: evidence, ToolApprovalStatus: status}, nil
+	result := callExplanation{Explanation: report, ToolApproval: evidence, ToolApprovalStatus: status,
+		ToolApprovalAttribution: "unverified", Holds: []hold.Observation{}, HoldReadStatus: "not_checked", ToolExecution: "unverified"}
+	if complete {
+		for i, row := range records {
+			if row.UseID == useID && row.Event == report.GateEvent &&
+				(row.Event != plangateaudit.EventGateAllowed || row.Handle != "") {
+				result.auditEntry = ids[i]
+				break
+			}
+		}
+	}
+	return result, nil
+}
+
+func (r *callExplanation) readHolds(ctx context.Context, reader client.Reader, namespace, sessionName string) {
+	r.HoldReadStatus = "unavailable"
+	var session v1.AgentSession
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: sessionName}, &session); err != nil || session.UID == "" {
+		return
+	}
+	var holds v1.SessionHoldList
+	if err := reader.List(ctx, &holds, client.InNamespace(namespace)); err != nil {
+		return
+	}
+	r.HoldReadStatus = "visible_holds_checked"
+	for i := range holds.Items {
+		h := &holds.Items[i]
+		if h.Namespace != namespace || (h.Spec.SessionRef.Namespace != "" && h.Spec.SessionRef.Namespace != namespace) {
+			continue
+		}
+		direct := h.Spec.SessionRef.Name == sessionName
+		owned := false
+		for _, owner := range h.OwnerReferences {
+			if owner.Kind == "AgentSession" && owner.Name == h.Spec.SessionRef.Name && owner.UID != "" &&
+				(!direct || owner.UID == session.UID) {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			if direct {
+				r.Limitations = append(r.Limitations, "hold_session_identity_unverified")
+			}
+			continue
+		}
+		observation, related := hold.ExplainObserved(h, namespace+"/"+sessionName, r.auditEntry)
+		if direct || related {
+			r.Holds = append(r.Holds, observation)
+		}
+	}
+	sort.Slice(r.Holds, func(i, j int) bool { return r.Holds[i].Name < r.Holds[j].Name })
 }
 
 func renderExplanation(out io.Writer, r callExplanation) error {
@@ -125,6 +191,7 @@ func renderExplanation(out io.Writer, r callExplanation) error {
 	}
 	fmt.Fprintf(&text, "Linked request %s\nLinked outcome %s\nTool-call approval status %s\nPhase coverage %s\n",
 		r.ToolApproval.Request, r.ToolApproval.Outcome, r.ToolApprovalStatus, r.PhaseCoverage)
+	fmt.Fprintf(&text, "Linked approval attribution %s\n", r.ToolApprovalAttribution)
 	for _, grant := range r.Grants {
 		fmt.Fprintf(&text, "  %s %s %s", grant.Ref, grant.Source, grant.PlanDigest)
 		if grant.Fixed {
@@ -140,8 +207,27 @@ func renderExplanation(out io.Writer, r callExplanation) error {
 	for _, removal := range r.Analysis.Without {
 		fmt.Fprintf(&text, "  Without %s %s\n", removal.Grant, removal.Coverage)
 	}
+	if r.Analysis.Complete && len(r.Analysis.NecessaryGrants) > 0 {
+		fmt.Fprintf(&text, "  Necessary for phase coverage [%s]\n", strings.Join(r.Analysis.NecessaryGrants, ", "))
+	}
 	for _, limitation := range r.Limitations {
 		fmt.Fprintf(&text, "Limitation %s\n", limitation)
+	}
+	fmt.Fprintf(&text, "Tool execution %s\nSessionHold lookup %s\n", r.ToolExecution, r.HoldReadStatus)
+	for _, observed := range r.Holds {
+		fmt.Fprintf(&text, "  Hold %s (%s, %s) call relation %s\n", observed.Name, observed.Source, observed.Phase, observed.CallRelation)
+		if observed.Replay != nil {
+			replay := observed.Replay
+			fmt.Fprintf(&text, "    Denial streak %d, threshold %d, closure %d, trigger %s\n",
+				replay.Streak, replay.Threshold, replay.ClosureSize, replay.Trigger)
+			fmt.Fprintf(&text, "    Fixed-history replay complete %t\n", replay.Complete)
+			for _, set := range replay.MinimalSets {
+				fmt.Fprintf(&text, "    Sufficient denial set [%s]\n", strings.Join(set, ", "))
+			}
+		}
+		if observed.Limitation != "" {
+			fmt.Fprintf(&text, "    Limitation %s\n", observed.Limitation)
+		}
 	}
 	_, err := io.WriteString(out, text.String())
 	return err

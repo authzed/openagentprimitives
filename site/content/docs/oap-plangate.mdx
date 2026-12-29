@@ -16,8 +16,11 @@ Explain reads the session's Plan Gate and tool-approval records for an exact
 tool-use ID. The report separates the recorded verdict, phase coverage before
 that event, and any linked tool-call approval outcome. Sufficiency is measured
 over grant records with other recorded history held fixed. Linked outcomes have
-unverified timing relative to the gate. Phase coverage does not establish
-dispatch, tool success, or a SessionHold.
+unverified timing and necessity for the gate decision. Visible SessionHolds are reported
+separately. For denial-streak holds with recorded inputs, the command replays
+the observed predicate with the invocation and other history held fixed.
+Neither a gate decision nor hold release establishes tool execution.
+Document contents, tool responses, and agent-memory replay are outside scope.
 
 Flags:
 

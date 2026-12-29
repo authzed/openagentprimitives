@@ -10,10 +10,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/permsurface"
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
+	"github.com/authzed/openagentprimitives/pkg/authz/plangate/hold"
 	"github.com/authzed/openagentprimitives/pkg/bronzethread"
+	"github.com/authzed/openagentprimitives/pkg/controllers/testfixtures"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/approval"
@@ -70,6 +75,10 @@ func TestExplainCLI(t *testing.T) {
 	mem := memory.NewLocal(inmem.NewBackend())
 	scope := memory.Scope{Kind: "session", ID: "demo/one"}
 	other := memory.Scope{Kind: "session", ID: "demo/two"}
+	session := &v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "one", Namespace: "demo", UID: "cli-session"}}
+	kube := fake.NewClientBuilder().WithScheme(testfixtures.NewScheme(t)).WithObjects(session).Build()
+	hold.Setup(hold.NewDenialStreak(hold.DenialStreakDeps{Threshold: 2, Mem: mem, Client: kube}))
+	t.Cleanup(hold.Teardown)
 	const secret = "PRIVATE_RECORD_VALUE"
 	prior, current := explainFixturePlans(t)
 	read := current.Phases[0].Permissions[0]
@@ -91,13 +100,30 @@ func TestExplainCLI(t *testing.T) {
 	put(prior, plangateaudit.EventPhaseApproved)
 	put(current, plangateaudit.EventPlanApproved)
 	put(current, plangateaudit.EventGateAllowed)
+	var outside permsurface.Handle
+	for _, handle := range prior.Phases[0].Permissions {
+		if handle != read {
+			outside = handle
+		}
+	}
+	for _, useID := range []string{"deny-1", "deny-2"} {
+		r := plangate.PhaseAuthorityRecord(current, 0, nil)
+		r.Event, r.PlanDigest, r.At = plangateaudit.EventGateWouldDeny, current.Digest(), at
+		r.UseID, r.Handle, r.Mode, r.Outcome = useID, outside.String(), "enforcing", plangateaudit.OutcomeDenied
+		at = at.Add(time.Second)
+		require.NoError(t, plangateaudit.Record(ctx, mem, scope, r))
+	}
 	require.NoError(t, approval.RecordOutcome(ctx, mem, other, "read-1", approval.Outcome{Decision: "denied", Reason: secret}))
 	run := func(mem memory.Memory, args ...string) (string, error) {
 		t.Helper()
 		var out bytes.Buffer
 		cmd := newPlanGateExplainCmd(func(ctx context.Context, session, id string) (callExplanation, error) {
 			require.Equal(t, "one", session)
-			return readCallExplanation(ctx, mem, scope, id)
+			report, err := readCallExplanation(ctx, mem, scope, id)
+			if err == nil {
+				report.readHolds(ctx, kube, "demo", session)
+			}
+			return report, err
 		})
 		cmd.SilenceErrors, cmd.SilenceUsage = true, true
 		cmd.SetOut(&out)
@@ -122,8 +148,20 @@ func TestExplainCLI(t *testing.T) {
 	require.Equal(t, prior.Digest(), report.Grants[0].PlanDigest)
 	require.Equal(t, [][]string{{"g1"}}, report.Analysis.MinimalSets)
 	require.True(t, report.Analysis.Complete)
+	require.Equal(t, []string{"g1"}, report.Analysis.NecessaryGrants)
+	require.Equal(t, "unverified", report.ToolExecution)
+	require.Len(t, report.Holds, 1)
+	require.Equal(t, "observed_input", report.Holds[0].CallRelation, "an allowed reset is not the hold trigger")
 	t.Logf("Sanitized JSON:\n%s", raw)
 
+	denialOutput, err := run(readonly, "one", "--use-id", "deny-2", "--json")
+	require.NoError(t, err)
+	var denial callExplanation
+	require.NoError(t, json.Unmarshal([]byte(denialOutput), &denial))
+	require.Len(t, denial.Holds, 1)
+	require.Equal(t, "triggering_append", denial.Holds[0].CallRelation)
+	require.Equal(t, [][]string{{"d2", "d3"}}, denial.Holds[0].Replay.MinimalSets)
+	t.Logf("Sanitized hold JSON:\n%s", denialOutput)
 	require.NoError(t, approval.RecordRequest(ctx, mem, scope, "read-1", approval.Request{Approver: secret, ToolName: secret, Reason: secret}))
 	out, err := run(readonly, "one", "--use-id", "read-1")
 	require.NoError(t, err)
@@ -133,6 +171,7 @@ func TestExplainCLI(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, "Linked outcome approved")
 	require.Contains(t, out, "linked_outcome_order_relative_to_gate_unverified")
+	require.Contains(t, out, "Linked approval attribution unverified")
 	require.Contains(t, out, "Phase coverage carried")
 	t.Logf("Sanitized text:\n%s", out)
 

@@ -434,6 +434,7 @@ func (m *Local) Put(ctx context.Context, e Entry) (Entry, error) {
 		// no-silent-errors.
 		signalCtx := WithSystemApproval(ctx, "memory:entry_appended")
 		signalCtx = withEntryAppendedDispatch(signalCtx)
+		signalCtx = context.WithValue(signalCtx, appendedEntryKey{}, AppendedEntry{Scope: e.Scope, Kind: e.Kind, ID: e.ID})
 		if serr := m.SendSignal(signalCtx, Signal{Kind: SignalEntryAppended, Scope: e.Scope}); serr != nil {
 			m.logger.Info("entry-appended signal failed",
 				"scope", e.Scope.ID, "kind", e.Kind, "entry", e.ID, "err", serr.Error())
