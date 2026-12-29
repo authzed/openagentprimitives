@@ -1,0 +1,34 @@
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: SpiceboxToolspec
+metadata:
+  name: desktop-vm-smoke
+spec:
+  name: desktop-vm-smoke
+  version: "1"
+  toolkit: {name: desktop-vm-smoke-report, revision: smoke-v1}
+  allowSubcommands: [run]
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: SpiceboxToolkit
+metadata:
+  name: desktop-vm-smoke-report
+spec:
+  name: desktop-vm-smoke-report
+  version: "1"
+  toolkitRevision: smoke-v1
+  target: {binary: desktop-vm-smoke-report}
+  parser: {kind: declarative}
+  env: {allowed: []}
+  permission: {stateImpact: stateless}
+  subcommands:
+    - path: [run]
+      # Allow cold VM boot inside the 600-second absolute invocation ceiling.
+      timeout: 3m
+      description: Print the guest kernel platform and a fixed synthetic HTML report offline.
+      effects:
+        destructive: false
+        reads: [filesystem]
+        writes: [filesystem]
+        network: {destinations: []}
+        filesystem: {paths: ["{cwd}"]}
+        creds: {required: [], writes: []}

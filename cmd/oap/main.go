@@ -18,6 +18,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/platform/identity/authkind/loader"
 	_ "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/imports" // register the static/oauth/federated credkind.Kinds the broker dispatches to via registry.Get
 	_ "github.com/authzed/openagentprimitives/pkg/platform/identity/setup/builtins/loader"
+	_ "github.com/authzed/openagentprimitives/pkg/tools/sandboxkinds/desktopvm" // register host resource accounting for CLI and Desktop installs
 )
 
 func main() {

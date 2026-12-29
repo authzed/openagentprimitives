@@ -103,6 +103,8 @@ type SpiceboxClassSpec struct {
 	Toolchains []string `json:"toolchains,omitempty"`
 
 	// SessionDefaults are the lifetime defaults sessions of this class inherit.
+	// For desktop-vm, canonical defaults describe the enclosing session only, not
+	// the disposable VM; custom session defaults are rejected.
 	// +optional
 	SessionDefaults SessionDefaults `json:"sessionDefaults,omitempty"`
 
@@ -150,19 +152,22 @@ type PrivateVolume struct {
 }
 
 type SpiceboxResources struct {
-	// CPU is the sandbox container's CPU limit.
+	// CPU is the sandbox container CPU limit; desktop-vm requires exactly 2 whole-VM CPUs.
 	CPU resource.Quantity `json:"cpu"`
-	// Memory is the container's memory limit, and the real cap on the
+	// Memory is exactly 3Gi of whole-VM RAM for desktop-vm. For pod backends it is the container memory limit and the real cap on the
 	// memory-backed /tmp and /work — see TmpSize.
 	Memory resource.Quantity `json:"memory"`
-	// EphemeralStorage is the container's disk-backed storage limit.
+	// EphemeralStorage is the container disk-backed storage limit; desktop-vm requires exactly 12Gi for its complete private disk.
 	EphemeralStorage resource.Quantity `json:"ephemeralStorage"`
-	// PidsLimit caps processes inside the sandbox, bounding fork bombs.
+	// PidsLimit caps processes inside pod sandboxes. For desktop-vm, the canonical
+	// API default 64 (or unset) is inapplicable pod vocabulary, not a VM PID limit;
+	// custom values are rejected.
 	// +kubebuilder:default=64
 	// +kubebuilder:validation:Minimum=1
 	PidsLimit int64 `json:"pidsLimit,omitempty"`
 
 	// TmpSize is the size limit of the pod's /tmp. Defaults to 50Mi when unset.
+	// desktop-vm rejects explicit pod scratch limits (TmpSize, WorkSize, CacheSize).
 	//
 	// /tmp and /work are memory-backed (tmpfs) emptyDirs. The size here is a CAP,
 	// not a reservation: pages are charged against this class's Memory limit only

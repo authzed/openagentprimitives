@@ -183,7 +183,11 @@ var fixedGuestMAC = net.HardwareAddr{0x0a, 0x01, 0x0a, 0x70, 0x00, 0x01}
 // Provider is the darwin/arm64 Virtualization.framework-backed
 // ClusterProvider.
 type Provider struct {
-	cfg desktop.VMConfig
+	cfg          desktop.VMConfig
+	relay        *relaySSH
+	relayPending *relaySSH
+	relayBoot    uint64
+	relayDial    func(context.Context, string) (net.Conn, error)
 
 	mu       sync.Mutex
 	vm       *vz.VirtualMachine
@@ -312,7 +316,11 @@ func (p *Provider) buildConfig() (*vz.VirtualMachineConfiguration, error) {
 	// One VM runs at a time (killOrphanVMs enforces this at startup), so a
 	// fixed MAC can't collide with a sibling; it's locally-administered and
 	// distinct from Docker Desktop's vmnet MAC.
-	mac, err := vz.NewMACAddress(fixedGuestMAC)
+	hardware, err := p.effectiveMAC()
+	if err != nil {
+		return nil, err
+	}
+	mac, err := vz.NewMACAddress(hardware)
 	if err != nil {
 		return nil, fmt.Errorf("vz: MAC address: %w", err)
 	}
@@ -392,6 +400,19 @@ func (p *Provider) Start(ctx context.Context) error {
 		return nil
 	}
 
+	p.relayBoot++
+	previous, pending := p.relay, p.relayPending
+	p.relay, p.relayPending = nil, nil
+	if pending != nil {
+		if err := pending.Close(); err != nil {
+			return fmt.Errorf("close pending bootstrap SSH: %w", err)
+		}
+	}
+	if previous != nil {
+		if err := previous.Close(); err != nil {
+			return fmt.Errorf("close previous bootstrap SSH: %w", err)
+		}
+	}
 	cfg, err := p.buildConfig()
 	if err != nil {
 		return err
@@ -919,7 +940,7 @@ func (p *Provider) Kubeconfig(ctx context.Context, ip string) ([]byte, error) {
 	}
 	addr := net.JoinHostPort(ip, strconv.Itoa(sshPort))
 
-	raw, err := pollKubeconfigOverSSH(ctx, addr, clientCfg, k3sKubeconfigGuestPath, kubeconfigSSHWaitTimeout, kubeconfigPollInterval, sshDialTimeout)
+	raw, err := p.kubeconfigSSH(ctx, addr, clientCfg, kubeconfigSSHWaitTimeout, kubeconfigPollInterval, sshDialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("vz: %w", err)
 	}
@@ -1096,6 +1117,10 @@ func unreachableHint(err error) string {
 // peer that accepts TCP but never speaks SSH — exactly what a not-yet-ready
 // sshd can look like — would hang this attempt forever.
 func fetchKubeconfigOverSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig, guestPath string, attemptTimeout time.Duration) ([]byte, error) {
+	return runClusterSSH(ctx, addr, cfg, "cat "+guestPath, attemptTimeout)
+}
+
+func runClusterSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig, command string, attemptTimeout time.Duration) ([]byte, error) {
 	attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 	defer cancel()
 	// Always ok — WithTimeout just set one. It may be EARLIER than
@@ -1134,12 +1159,12 @@ func fetchKubeconfigOverSSH(ctx context.Context, addr string, cfg *ssh.ClientCon
 	// Past this point the guest is reachable AND authenticated us, so every
 	// remaining failure is about k3s, not about the network or the address.
 	// Marking them is what lets the retry loop's timeout say so.
-	if err := session.Run("cat " + guestPath); err != nil {
+	if err := session.Run(command); err != nil {
 		return nil, kubeconfigNotReadyError{fmt.Errorf("cat %s over ssh: %w (stderr: %q)",
-			guestPath, err, strings.TrimSpace(stderr.String()))}
+			command, err, strings.TrimSpace(stderr.String()))}
 	}
 	if stdout.Len() == 0 {
-		return nil, kubeconfigNotReadyError{fmt.Errorf("cat %s over ssh: empty output (not yet written?)", guestPath)}
+		return nil, kubeconfigNotReadyError{fmt.Errorf("cat %s over ssh: empty output (not yet written?)", command)}
 	}
 	return stdout.Bytes(), nil
 }
@@ -1147,10 +1172,22 @@ func fetchKubeconfigOverSSH(ctx context.Context, addr string, cfg *ssh.ClientCon
 // Stop asks the guest to shut down cleanly (RequestStop), waits up to
 // vmStopTimeout for VirtualMachineStateStopped, and falls back to a hard
 // Stop if the guest doesn't get there in time.
-func (p *Provider) Stop(ctx context.Context) error {
+func (p *Provider) Stop(ctx context.Context) (resultErr error) {
 	p.mu.Lock()
 	vm := p.vm
+	p.relayBoot++
+	owner, pending := p.relay, p.relayPending
+	p.relay, p.relayPending = nil, nil
 	p.mu.Unlock()
+	if pending != nil {
+		closeErr := pending.Close()
+		defer func() { resultErr = errors.Join(resultErr, closeErr) }()
+	}
+	// SSH release errors must not skip the independent native VM teardown.
+	if owner != nil {
+		closeErr := owner.Close()
+		defer func() { resultErr = errors.Join(resultErr, closeErr) }()
+	}
 	if vm == nil {
 		return nil
 	}
@@ -1245,6 +1282,56 @@ func (p *Provider) Destroy(ctx context.Context) error {
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("vz: destroy: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+func (p *Provider) effectiveMAC() (net.HardwareAddr, error) {
+	if p.cfg.MACAddress == "" {
+		return fixedGuestMAC, nil
+	}
+	mac, err := net.ParseMAC(p.cfg.MACAddress)
+	if err != nil || len(mac) != 6 || mac[0]&3 != 2 {
+		return nil, fmt.Errorf("cluster MAC override must be locally administered unicast EUI-48")
+	}
+	return mac, nil
+}
+
+// ExecutionListener exposes only the persistent cluster's fixed control port.
+// VZ Close does not release a blocked native Accept; the server's cancellation
+// wrapper must bound that to one dormant accept until process exit.
+func (p *Provider) ExecutionListener() (net.Listener, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.vm == nil || len(p.vm.SocketDevices()) != 1 {
+		return nil, fmt.Errorf("persistent cluster VM socket unavailable")
+	}
+	return p.vm.SocketDevices()[0].Listen(5053)
+}
+
+// ExecutionRelay never accepts an arbitrary command or destination. The unit is
+// baked but disabled; old images fail visibly instead of installing at runtime.
+func (p *Provider) ExecutionRelay(ctx context.Context, enabled bool) error {
+	if !p.cfg.RetainExecutionSSH {
+		return fmt.Errorf("execution SSH retention not enabled")
+	}
+	p.mu.Lock()
+	owner := p.relay
+	p.mu.Unlock()
+	if owner == nil {
+		return fmt.Errorf("no retained SSH transport for current VM boot; explicit restart required")
+	}
+	return owner.relay(ctx, enabled)
+}
+
+func setExecutionRelay(ctx context.Context, addr string, cfg *ssh.ClientConfig, enabled bool) error {
+	command := "systemctl stop apvmrelay.service && printf stopped"
+	if enabled {
+		command = "test -x /usr/local/bin/apvmrelay && systemctl start apvmrelay.service && systemctl is-active --quiet apvmrelay.service && printf started"
+	}
+	_, err := runClusterSSH(ctx, addr, cfg, command, 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("Desktop execution relay command failed: %w", err)
 	}
 	return nil
 }

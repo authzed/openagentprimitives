@@ -75,7 +75,7 @@ MCP servers, validated against a toolspec.
   interface) + `kinds/{sandbox,mcp,sidecartoolbox}/` registered via
   `kinds/registry/`; plus `catalog/`, `cel/`, `redact/`, `websearch/` (the
   `Provider` seam: anthropic, fake), `sandboxkinds/` (the `Kind` interface +
-  `registry/` for sandbox backends: pod, agent-sandbox)
+  `registry/` for sandbox backends: pod, agent-sandbox, opt-in desktop-vm)
 - **Toolspec validation/parsing:** `pkg/tools/toolspec/` — `parser/` +
   `registry/`, `spec/`, `validator/`, `effect/`, `toolkit/`, `render/`, `llm/`
 - **Tool guard (per-tool policy tiers):** `pkg/authz/toolguard/`
@@ -233,3 +233,9 @@ knowledge-graph layer and durable artifacts.
 - **DI wiring:** `internal/cmd/operator/` (constructs the memory/search/KG stack
   from `POSTGRES_URI`, `EMBEDDING_ENDPOINT`, `GRAPHITI_ENDPOINT`,
   `KG_INGESTION_STRATEGY`, `MEMORY_READ_SOURCE`, …)
+
+The `desktop-vm` invocation backend uses `pkg/platform/desktopvm/` for trusted
+catalog validation, installation authority, execution leases, physical
+supervision and cleanup. Its experiment guests are disposable and offline.
+Native release acceptance remains pending; see
+[Desktop execution](docs/desktop-vm-execution.md).

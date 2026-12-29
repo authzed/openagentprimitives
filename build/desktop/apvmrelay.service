@@ -1,0 +1,16 @@
+[Unit]
+Description=OAP Desktop authenticated execution transport relay
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/apvmrelay
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_VSOCK
+LimitNOFILE=128
+TasksMax=64
+MemoryMax=128M
+# No [Install] target: explicit Desktop opt-in starts this unit.

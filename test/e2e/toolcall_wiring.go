@@ -95,7 +95,7 @@ func (h *Harness) installToolCallController(t *testing.T, mgrCtx context.Context
 	// SpiceboxSession.Status.Sandbox handle (kind "pod") must resolve to an
 	// executor whose responses this test can actually program.
 	runtimes := testenv.SandboxRuntimesWithExec(t, h.mgr.GetClient(), h.fakeExec.For)
-	if err := (&toolcall.Reconciler{
+	reconciler := &toolcall.Reconciler{
 		Client:          h.mgr.GetClient(),
 		Scheme:          h.mgr.GetScheme(),
 		Runtimes:        runtimes,
@@ -122,7 +122,15 @@ func (h *Harness) installToolCallController(t *testing.T, mgrCtx context.Context
 		// runs the Job under envtest). RecordSnapshotFn is left nil — the audit
 		// write is best-effort and skipped when unset.
 		Snapshotter: completingSnapshotter{c: h.mgr.GetClient()},
-	}).SetupWithManager(h.mgr); err != nil {
+	}
+	if configure := h.opts.ConfigureToolCallController; configure != nil {
+		reconciler.Client = h.K8s
+		reconciler.APIReader = h.K8s
+		configure(reconciler)
+		reconciler.Client = h.mgr.GetClient()
+		reconciler.APIReader = h.mgr.GetAPIReader()
+	}
+	if err := reconciler.SetupWithManager(h.mgr); err != nil {
 		t.Fatalf("register ToolCall reconciler: %v", err)
 	}
 

@@ -1,0 +1,32 @@
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: SpiceboxClass
+metadata:
+  name: desktop-vm-smoke
+spec:
+  executionLifetime: Invocation
+  # Intentionally invalid until the required install answers bind the catalog.
+  image: REQUIRED_EXECUTION_IMAGE
+  resources: {cpu: "2", memory: 3Gi, ephemeralStorage: 12Gi}
+  sandbox:
+    kind: desktop-vm
+    config:
+      profile: offline-kind-v1
+      manifestSHA256: REQUIRED_EXECUTION_MANIFEST_SHA256
+  network: {mode: none}
+  tools:
+    - name: desktop-vm-smoke-report
+      # Frozen policy. Appended tool argv is never interpolated into this script.
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -eu
+          cd /work
+          if test -e result.html; then
+            printf '%s\n' 'unexpected previous report in fresh invocation' >&2
+            exit 1
+          fi
+          uname -s -m
+          printf '%s\n' '<!doctype html><html><title>Offline VM demo</title><p>Public synthetic offline result.</p></html>' > result.html
+          cat result.html
+  toolspecs: [{name: desktop-vm-smoke}]

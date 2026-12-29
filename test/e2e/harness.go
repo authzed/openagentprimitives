@@ -81,6 +81,7 @@ import (
 	skillctrl "github.com/authzed/openagentprimitives/pkg/controllers/skill"
 	subagentrequestctrl "github.com/authzed/openagentprimitives/pkg/controllers/subagentrequest"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testenv"
+	"github.com/authzed/openagentprimitives/pkg/controllers/toolcall"
 	pkgmemory "github.com/authzed/openagentprimitives/pkg/memory"
 	memoryinmem "github.com/authzed/openagentprimitives/pkg/memory/inmem"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/channel_msg_ref"
@@ -172,6 +173,10 @@ type Options struct {
 	// store + gateway.Registry, and starts gateway.Server on a bufconn.
 	// Tests access *fake.Binder + gateway dialer via Harness accessors.
 	WithToolCallController bool
+
+	// ConfigureToolCallController injects trusted portable backends before manager startup.
+	// Client/APIReader are the direct isolated envtest client during this callback.
+	ConfigureToolCallController func(*toolcall.Reconciler)
 
 	// WithTokenAuthz, when true, wires the durable per-call externaltoken
 	// use_token authorization gate end-to-end: the AgentSession reconciler's
@@ -1360,6 +1365,7 @@ func (h *Harness) startManager(t *testing.T, env *testenv.Env, spdbCli *spicedb.
 	// budget.maxDelegatedAgents is unaffected either way).
 	if err := (&subagentrequestctrl.Reconciler{
 		Client:                    mgr.GetClient(),
+		APIReader:                 mgr.GetAPIReader(),
 		Scheme:                    mgr.GetScheme(),
 		Authz:                     spdbCli,
 		SlotSweeper:               spdbCli,

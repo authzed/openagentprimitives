@@ -1,0 +1,9 @@
+[Unit]
+Description=Offline invocation execution agent
+Requires=ap-offline-import.service
+After=ap-offline-import.service
+[Service]
+ExecStart=/usr/local/bin/apvmguest --root=/work --max-frame=65536 --max-input-bytes=16777216 --max-output-bytes=16777216 --max-file-bytes=268435456 --max-files=128
+StandardInput=null
+StandardOutput=null
+StandardError=journal

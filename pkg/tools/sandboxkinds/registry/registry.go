@@ -42,3 +42,15 @@ func MustGet(name string) sandboxkinds.Kind {
 // code paths, and do not call it from a test that relies on init()-time
 // registrations — nothing re-runs them.
 func Reset() { reg.Reset() }
+
+// UsesClusterResources conservatively accounts unknown and legacy backends
+// against node capacity. Only an explicitly registered kind can opt out.
+// This static metadata does not authorize a class or replace backend admission.
+func UsesClusterResources(name string) bool {
+	k, ok := Get(name)
+	if !ok {
+		return true
+	}
+	accounting, ok := k.(sandboxkinds.ResourceAccountingKind)
+	return !ok || accounting.UsesClusterResources()
+}

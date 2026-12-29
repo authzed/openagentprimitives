@@ -432,6 +432,10 @@ func (Desktop) Rootfs() error {
 	// --- Step 2: cross-build the guest binaries ---
 
 	fmt.Println("==> desktop:rootfs: go build ./internal/cmd/apguest (linux/arm64)")
+	relayPath := filepath.Join(desktopOutDir, "apvmrelay")
+	if err := sh.RunWithV(map[string]string{"GOOS": "linux", "GOARCH": "arm64", "CGO_ENABLED": "0"}, "go", "build", "-o", relayPath, "./internal/cmd/apvmrelay"); err != nil {
+		return fmt.Errorf("desktop:rootfs: build apvmrelay: %w", err)
+	}
 	apguestPath := filepath.Join(desktopOutDir, "apguest")
 	if err := sh.RunWithV(map[string]string{"GOOS": "linux", "GOARCH": "arm64", "CGO_ENABLED": "0"},
 		"go", "build", "-o", apguestPath, "./internal/cmd/apguest"); err != nil {
@@ -627,6 +631,7 @@ func (Desktop) Devapp() error {
 // Cocoa/Virtualization.framework headers needs a real macOS + Xcode SDK.
 func (Desktop) App() error {
 	mg.Deps(Desktop.Rootfs)
+	// Execution artifacts are prepared and accepted explicitly; packaging must not rewrite their catalog.
 
 	if runtime.GOOS != "darwin" {
 		return fmt.Errorf("desktop:app: must run on macOS (builds a cgo darwin/arm64 binary and ad-hoc signs a .app bundle); this host is %s", runtime.GOOS)
@@ -653,7 +658,7 @@ func (Desktop) App() error {
 	}
 
 	fmt.Println("==> desktop:app: stage Contents/Resources/rootfs.img")
-	if err := desktopCopyFile(filepath.Join(desktopOutDir, "rootfs.img"), filepath.Join(resourcesPath, "rootfs.img")); err != nil {
+	if _, err := desktopStageDiskImage(filepath.Join(desktopOutDir, "rootfs.img"), filepath.Join(resourcesPath, "rootfs.img"), 0644, ""); err != nil {
 		return fmt.Errorf("desktop:app: stage rootfs.img: %w", err)
 	}
 
@@ -669,6 +674,10 @@ func (Desktop) App() error {
 	// avoidable exposure OpenSSH's own tooling refuses to use a key over.
 	if err := os.Chmod(stagedKeyPath, 0o600); err != nil {
 		return fmt.Errorf("desktop:app: chmod %s: %w", desktopSSHKeyName, err)
+	}
+
+	if err := executionStageResources(resourcesPath); err != nil {
+		return fmt.Errorf("desktop:app: stage optional execution image: %w", err)
 	}
 
 	fmt.Println("==> desktop:app: write Contents/Info.plist")

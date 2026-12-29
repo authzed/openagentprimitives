@@ -829,3 +829,82 @@ func TestReachabilityWitness_OnlyBlockedWhenLeaseSeenAndNothingEverAnswered(t *t
 	assert.False(t, blocked(true, true), "something answered — packets get through, so keep waiting for sshd")
 	assert.True(t, blocked(true, false), "lease taken, nothing ever answered: the guest is up and we cannot reach it")
 }
+
+func TestMACOverridePreservesDefaultAndRejectsMulticast(t *testing.T) {
+	p := New(desktop.VMConfig{})
+	mac, err := p.effectiveMAC()
+	require.NoError(t, err)
+	require.Equal(t, "0a:01:0a:70:00:01", mac.String())
+	p.cfg.MACAddress = "02:11:22:33:44:55"
+	mac, err = p.effectiveMAC()
+	require.NoError(t, err)
+	require.Equal(t, p.cfg.MACAddress, mac.String())
+	for _, invalid := range []string{"bad", "03:11:22:33:44:55", "00:11:22:33:44:55"} {
+		p.cfg.MACAddress = invalid
+		_, err = p.effectiveMAC()
+		require.Error(t, err)
+	}
+}
+
+func TestExecutionRelayFixedLifecycleAndMissingImageFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		status  uint32
+		want    string
+	}{
+		{"start", true, 0, "test -x /usr/local/bin/apvmrelay && systemctl start apvmrelay.service && systemctl is-active --quiet apvmrelay.service && printf started"},
+		{"stop", false, 0, "systemctl stop apvmrelay.service && printf stopped"},
+		{"missing image payload", true, 1, "test -x /usr/local/bin/apvmrelay && systemctl start apvmrelay.service && systemctl is-active --quiet apvmrelay.service && printf started"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signer, _ := generateTestSSHKeypair(t)
+			serverCfg := newTestServerConfig(t, signer.PublicKey())
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer listener.Close()
+			observed := make(chan string, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				server, chans, reqs, err := ssh.NewServerConn(conn, serverCfg)
+				if err != nil {
+					return
+				}
+				defer server.Close()
+				go ssh.DiscardRequests(reqs)
+				channel := <-chans
+				ch, requests, err := channel.Accept()
+				if err != nil {
+					return
+				}
+				defer ch.Close()
+				req := <-requests
+				var command struct{ Command string }
+				if err := ssh.Unmarshal(req.Payload, &command); err != nil {
+					return
+				}
+				observed <- command.Command
+				if err := req.Reply(true, nil); err != nil {
+					return
+				}
+				if _, err := ch.Write([]byte("fixture")); err != nil {
+					return
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{tc.status}))
+			}()
+			cfg := &ssh.ClientConfig{User: "root", Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: ssh.InsecureIgnoreHostKey()}
+			err = setExecutionRelay(context.Background(), listener.Addr().String(), cfg, tc.enabled)
+			if tc.status == 0 {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "relay command failed")
+				require.NotContains(t, err.Error(), "rebuild/upgrade")
+			}
+			require.Equal(t, tc.want, <-observed)
+		})
+	}
+}

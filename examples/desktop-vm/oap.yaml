@@ -1,0 +1,22 @@
+oapFormatVersion: "1"
+agent:
+  version: "1.0.0"
+compat:
+  crdApiVersion: agentprimitives.authzed.com/v1alpha1
+# No requires.images: this is a trusted host raw-disk identity, not an OCI image.
+questions:
+  - name: executionImage
+    type: string
+    required: true
+    prompt: "Disk identity from the final bundled execution manifest (sha256:<digest>)"
+    description: "Use only the prepared, reviewed bundle installed in this Desktop. No default is safe."
+    validation: "args.executionImage.matches('^sha256:[a-f0-9]{64}$')"
+    binding:
+      - target: "SpiceboxClass/desktop-vm-smoke#spec.image"
+  - name: executionManifestSHA256
+    type: string
+    required: true
+    prompt: "SHA256 of that exact final bundled execution.manifest.json (64 lowercase hex)"
+    validation: "args.executionManifestSHA256.matches('^[a-f0-9]{64}$')"
+    binding:
+      - target: "SpiceboxClass/desktop-vm-smoke#spec.sandbox.config.manifestSHA256"

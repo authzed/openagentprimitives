@@ -64,3 +64,27 @@ func TestMustGet_PanicsOnUnknown(t *testing.T) {
 		registry.MustGet("nope")
 	})
 }
+
+// Metadata is optional; a legacy Kind remains conservatively cluster-owned.
+type accountingKind struct {
+	stubKind
+	cluster bool
+}
+
+func (k accountingKind) UsesClusterResources() bool { return k.cluster }
+
+func TestResourceAccounting(t *testing.T) {
+	for _, k := range []sandboxkinds.Kind{stubKind{name: "test-legacy-accounting"}, accountingKind{stubKind: stubKind{name: "test-external-accounting"}}, accountingKind{stubKind: stubKind{name: "test-cluster-accounting"}, cluster: true}} {
+		if _, ok := registry.Get(k.Name()); !ok {
+			registry.Register(k)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"", true}, {"test-unregistered-accounting", true}, {"test-legacy-accounting", true}, {"test-external-accounting", false}, {"test-cluster-accounting", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, registry.UsesClusterResources(tc.name)) })
+	}
+}

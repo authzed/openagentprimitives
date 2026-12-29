@@ -1,0 +1,26 @@
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata:
+  name: desktop-vm-smoke
+  namespace: default
+spec:
+  displayName: Desktop VM smoke
+  description: "Run a fixed public synthetic offline report in a fresh invocation VM."
+  # Inherit the real model configured by normal Desktop setup, outside the guest.
+  systemPrompt:
+    inline: |
+      When the user asks to run the offline VM demo, call the tool
+      experiment_desktop-vm-smoke-report with its run subcommand, once per request.
+      Report only observed tool output and errors. Never invent execution or
+      claim an HTML artifact was delivered: this demo returns stdout only.
+      If asked to run it twice, make two separate calls and report each result.
+      The command is fixed and accepts no user-provided script, URL or repository.
+  budget: {maxTurns: 10, maxTokens: 10000, maxDuration: 10m}
+  # Only a fixed, credential-free synthetic tool is exposed here.
+  authz:
+    toolCalls: {mode: permissive}
+    planGate: {mode: disabled}
+  toolBundles:
+    - name: experiment
+      class: desktop-vm-smoke
+      toolspecs: [desktop-vm-smoke]
