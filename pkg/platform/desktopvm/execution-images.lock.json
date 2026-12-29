@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "platform": "linux/arm64",
+  "profile": {
+    "cpus": 2,
+    "memoryBytes": 3221225472,
+    "diskBytes": 12884901888,
+    "maxBufferedFileBytes": 67108864,
+    "maxDurationSeconds": 600,
+    "concurrency": 1
+  },
+  "artifacts": [
+    {
+      "name": "base.qcow2",
+      "version": "Ubuntu 24.04 noble 20261017",
+      "url": "https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-arm64.img",
+      "sha256": "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+    },
+    {
+      "name": "docker.tgz",
+      "version": "29.9.2",
+      "url": "https://download.docker.com/linux/static/stable/aarch64/docker-29.9.2.tgz",
+      "sha256": "873b3e0207857c3b2f28392fb922f3ea6efe37620c16d4d4aaf2fef409c90b73"
+    },
+    {
+      "name": "kind",
+      "version": "v0.28.0",
+      "url": "https://github.com/kubernetes-sigs/kind/releases/download/v0.28.0/kind-linux-arm64",
+      "sha256": "9fc6fbcdddbfdd1d1648a8da0d1f9e09dbd772f01ba815403a2641920db2620f"
+    },
+    {
+      "name": "kubectl",
+      "version": "v1.33.1",
+      "url": "https://dl.k8s.io/release/v1.33.1/bin/linux/arm64/kubectl",
+      "sha256": "d595d1a26b7444e0beb122e25750ee4524e74414bbde070b672b423139295ce6"
+    },
+    {
+      "name": "node.tar",
+      "version": "v1.33.1",
+      "url": "",
+      "sha256": "6aa2049bd330c34bfecc68171f73d5b79b5dce04efe96b804b5356c5029d6085"
+    },
+    {
+      "name": "workload.tar",
+      "version": "1.37-musl",
+      "url": "",
+      "sha256": "cd8c4ed4d8c1c75d38b9efd73acf2f2cec2a5a180b1e11bfdbd413b9cfcc7726"
+    }
+  ],
+  "images": [
+    {
+      "role": "node",
+      "reference": "kindest/node@sha256:6b76b3bc1d6b22bf50c4add7f128c2b78936d5f8939f6b2c1752c43bd58ae260",
+      "indexDigest": "sha256:8d866994839cd096b3590681c55a6fa4a071fdaf33be7b9660e5697d2ed13002",
+      "imageID": "sha256:0208e7cdc206f2a4ee8cfdac3118e2ba0edcc821b87c6be4f881d67b8dd2b2b8",
+      "archive": "node.tar",
+      "alias": "oap-offline/node:v1.33.1"
+    },
+    {
+      "role": "workload",
+      "reference": "busybox@sha256:222ad6d973c0d198014546a65cd02c5fdedcc172123c5b4c2bf0af636550bd94",
+      "imageID": "sha256:bb8bf98012f97f27d28993bbfc08ff7d56225639d3ad31e66595ee08bfe61623",
+      "archive": "workload.tar",
+      "alias": "oap-offline/workload:1.37-musl",
+      "arm64Manifest": "sha256:83b3d49dc18b4da7c6dbbee68071b2a2e6fce14306f0fa10789a5ecf9911ff07"
+    }
+  ],
+  "builder": {
+    "base": "debian:bookworm-slim@sha256:60eac759739651111db372c07be67863818726f754804b8707c90979bda511df",
+    "snapshot": "20261029T000000Z",
+    "qemu-utils": "1:7.2+dfsg-7+deb12u18+b3",
+    "e2fsprogs": "1.47.0-2+b2",
+    "util-linux": "2.38.1-5+deb12u3",
+    "gdisk": "1.0.9-2.1",
+    "python3": "3.11.2-1+b1",
+    "fdisk": "2.38.1-5+deb12u3"
+  }
+}
