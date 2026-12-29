@@ -137,12 +137,12 @@ func (h *InfoLeakRead) Eval(ctx context.Context, in pipeline.Input) pipeline.Dec
 
 	if h.d.LookupReads == nil {
 		// Gate enabled but no mapping resolver — treat as misconfiguration.
-		return h.handleUnmappedTool(ctx, mode, in.Tool.Name, in.Tool.UseID)
+		return h.handleUnmappedTool(ctx, mode, in.Tool.Name, in.Tool.UseID, in.Tool.Result)
 	}
 
 	decl := h.d.LookupReads(in.Tool.Name)
 	if decl == nil {
-		return h.handleUnmappedTool(ctx, mode, in.Tool.Name, in.Tool.UseID)
+		return h.handleUnmappedTool(ctx, mode, in.Tool.Name, in.Tool.UseID, in.Tool.Result)
 	}
 	// A plural declaration reports the resources from the RESULT — several, of
 	// different types, each with its own slice. It is checked FIRST, before
@@ -580,7 +580,16 @@ func (h *InfoLeakRead) handleUnattributableResult(mode, toolName string, cause e
 // (both taint + allow); the only fail-closed case is a MISSING session ref,
 // where the floor cannot be built and enforcing must not silently let undeclared
 // data out. mode is guaranteed non-"disabled" (Eval short-circuits it).
-func (h *InfoLeakRead) handleUnmappedTool(ctx context.Context, mode, toolName, toolUseID string) pipeline.Decision {
+//
+// An undeclared tool that is nonetheless KNOWN to return untrusted content (a
+// browser tool, which can have no toolResourceMap entry: it reads whatever
+// page it reached) also gets a provenance tag over that same floor, carrying
+// the integrity mark. The floor taint alone records an audience and nothing
+// about integrity, so without the tag a browsed page reached every later
+// gate that asks "is this untrusted?" — the trifecta's leg A, handoff
+// grading — as clean. Tools not known to be untrusted are left exactly as
+// before: a tag over the floor would claim nothing the taint does not.
+func (h *InfoLeakRead) handleUnmappedTool(ctx context.Context, mode, toolName, toolUseID, result string) pipeline.Decision {
 	if h.d.SessionRef == "" {
 		if mode == "enforcing" {
 			return pipeline.Decision{
@@ -603,11 +612,42 @@ func (h *InfoLeakRead) handleUnmappedTool(ctx context.Context, mode, toolName, t
 				"tool", toolName, "mode", mode, "err", err.Error())
 		}
 	}
+	if h.d.MintPtTag != nil && h.d.UntrustedSource != nil && h.d.UntrustedSource(toolName) {
+		h.mintUntrustedFloorTag(ctx, mode, toolName, toolUseID, result)
+	}
 	return pipeline.Decision{
 		Audit: []pipeline.AuditRecord{{
 			Kind:   "unmapped_tool_floored",
 			Fields: map[string]any{"tool": toolName},
 		}},
+	}
+}
+
+// mintUntrustedFloorTag mints the leaf tag handleUnmappedTool describes: the
+// session floor's audience (agentsession#unknown_provenance, the same resource
+// the floor taint names) plus the untrusted-origin mark. Failure is logged and
+// not fatal, for the reason the mapped path gives: the datum keeps the floor
+// taint, and denying an already-executed read over a missing tag would trade a
+// recorded degradation for a broken tool call.
+func (h *InfoLeakRead) mintUntrustedFloorTag(ctx context.Context, mode, toolName, toolUseID, result string) {
+	tagID, err := h.d.MintPtTag(ctx, memory.PtTagMintRequest{
+		ToolUseID: toolUseID,
+		Resources: []memory.PtTagResourceRef{{
+			Type:       "agentsession",
+			ID:         h.d.SessionRef,
+			Permission: "unknown_provenance",
+		}},
+		UntrustedOrigin: true,
+		Content:         result,
+		MIME:            "application/json",
+	})
+	if err != nil {
+		h.d.Logger.Info("info-leakage: untrusted-origin pt-tag mint failed for undeclared tool; its result carries the floor taint but no integrity mark",
+			"tool", toolName, "session", h.d.SessionRef, "mode", mode, "err", err.Error())
+		return
+	}
+	if led := provenance.TagLedgerFrom(ctx); led != nil {
+		led.RecordMinted(toolUseID, tagID)
 	}
 }
 

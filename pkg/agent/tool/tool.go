@@ -84,6 +84,18 @@ type OriginTool interface {
 	Origin() string
 }
 
+// UntrustedSourceTool is implemented by a Tool whose results are untrusted
+// public content by construction, whatever any CRD declares about it: a
+// browser tool returns whatever the page it reached chose to render. The
+// runner reads it as the INTEGRITY axis of the provenance tag the read gate
+// mints for the call (pkg/authz/hooks InfoLeakReadDeps.UntrustedSource),
+// alongside the SEP-1913 `returnMetadata.source` declarations MCPServer and
+// SidecarToolbox tools carry. A tool that does not implement it is judged on
+// those declarations alone.
+type UntrustedSourceTool interface {
+	UntrustedSource() bool
+}
+
 // Result is what Execute returns to the runner.
 type Result struct {
 	// Content is the tool_result block fed back to the LLM.
