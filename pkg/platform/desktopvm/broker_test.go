@@ -462,14 +462,16 @@ func TestHostRevocationObservationSurvivesStatusAndRestart(t *testing.T) {
 	require.NoError(t, b.Revoke(context.Background(), h, RevocationRequest{OwnerUID: r.Scope.OwnerUID, AttemptID: r.Scope.AttemptID, Generation: 2}))
 	later, err := b.Status(context.Background(), h)
 	require.NoError(t, err)
-	require.Equal(t, first.RevokedAt, later.RevokedAt)
+	require.WithinDuration(t, first.RevokedAt, later.RevokedAt, 0)
 	require.NoError(t, b.Close())
 	reopened, err := NewBroker(cfg)
 	require.NoError(t, err)
 	defer reopened.Close()
 	restored, err := reopened.Status(context.Background(), h)
 	require.NoError(t, err)
-	require.Equal(t, first.RevokedAt, restored.RevokedAt)
+	// The restored record was decoded from the journal, so compare instants:
+	// the decoded location depends on the host's time zone.
+	require.WithinDuration(t, first.RevokedAt, restored.RevokedAt, 0)
 }
 
 type failedObservationSupervisor struct {
@@ -576,9 +578,11 @@ func TestReconstructedPositiveGoneRevokePreservesEvidence(t *testing.T) {
 		require.NoError(t, reopened.Destroy(context.Background(), h))
 		after, err = reopened.Status(context.Background(), h)
 		require.NoError(t, err)
-		require.Equal(t, before.RevokedAt, after.RevokedAt)
-		require.Equal(t, before.TerminatedAt, after.TerminatedAt)
-		require.Equal(t, before.CleanedAt, after.CleanedAt)
+		// after was decoded from the journal by the reopened broker; compare
+		// instants, since the decoded location depends on the host's time zone.
+		require.WithinDuration(t, before.RevokedAt, after.RevokedAt, 0)
+		require.WithinDuration(t, before.TerminatedAt, after.TerminatedAt, 0)
+		require.WithinDuration(t, before.CleanedAt, after.CleanedAt, 0)
 		require.Equal(t, reaps, len(p.recovered))
 	}
 }
