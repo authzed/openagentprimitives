@@ -25,6 +25,12 @@ func browserToolboxObj(name string) *spiceboxv1alpha1.BrowserToolbox {
 				Sites: []spiceboxv1alpha1.BrowserSite{{Host: "example.com"}},
 			},
 		},
+		Status: spiceboxv1alpha1.BrowserToolboxStatus{Conditions: []metav1.Condition{{
+			Type:               spiceboxv1alpha1.BrowserToolboxConditionValid,
+			Status:             metav1.ConditionTrue,
+			Reason:             "SpecOK",
+			LastTransitionTime: metav1.Now(),
+		}}},
 	}
 }
 

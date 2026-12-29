@@ -197,6 +197,14 @@ func valueShape(v builtins.StoreValue) (credType, defaultKey string, err error) 
 // like static, falling back to the value-shape default key when the declared
 // key is empty; name only for a fixed multi-key shape like oauth). Otherwise
 // the <identity>-<credential> convention name and the value-shape default key.
+//
+// A declared credential of ANOTHER type still takes a bearer value when its
+// own kind, asked through the registry, names a single value key in its
+// backing Secret (declaredValueTarget). That is how a token reaches a
+// credential whose value is one token but whose type is not static -- a
+// directCredentials credential on a vault backend reads its token from
+// SecretRef key "token" -- without this function knowing any such type by
+// name. The declared credential is left as it is; only its Secret is written.
 func resolveSecretTarget(ai *spiceboxv1alpha1.AgentIdentity, identityName, credName string, v builtins.StoreValue) (secretName, secretKey, credType string, err error) {
 	credType, defaultKey, err := valueShape(v)
 	if err != nil {
@@ -204,6 +212,13 @@ func resolveSecretTarget(ai *spiceboxv1alpha1.AgentIdentity, identityName, credN
 	}
 	if existing := findCredential(ai, credName); existing != nil {
 		if existing.Type != "" && existing.Type != credType {
+			name, key, ok, dErr := declaredValueTarget(existing, v)
+			if dErr != nil {
+				return "", "", "", dErr
+			}
+			if ok {
+				return name, key, existing.Type, nil
+			}
 			return "", "", "", fmt.Errorf(
 				"setup.Store: credential %q is type=%q but setup produced a %s credential; "+
 					"delete the credential from AgentIdentity %q and re-run setup to re-provision it",
@@ -222,6 +237,28 @@ func resolveSecretTarget(ai *spiceboxv1alpha1.AgentIdentity, identityName, credN
 		}
 	}
 	return identityName + "-" + credName, defaultKey, credType, nil
+}
+
+// declaredValueTarget reports where a bearer value goes in a declared
+// credential of a different type: the Secret name and the single value key
+// the credential's own kind reports for it. ok is false when the value is not
+// a bearer token, or when the kind reports no backing Secret or no single
+// value key (a multi-key shape like oauth, a minted type like federated, the
+// host-keyed login Secret of a directCredentials secret backend) -- a token
+// has nowhere to go in those.
+func declaredValueTarget(existing *spiceboxv1alpha1.AgentCredential, v builtins.StoreValue) (secretName, secretKey string, ok bool, err error) {
+	if v.Bearer == "" {
+		return "", "", false, nil
+	}
+	k, err := credkindregistry.Get(existing.Type)
+	if err != nil {
+		return "", "", false, fmt.Errorf("setup.Store: credential %q: %w", existing.Name, err)
+	}
+	ref := k.SecretRef(*existing)
+	if ref == nil || ref.Name == "" || ref.Key == "" {
+		return "", "", false, nil
+	}
+	return ref.Name, ref.Key, true, nil
 }
 
 // buildCredential constructs the typed spec block for credType by delegating

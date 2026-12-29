@@ -15,6 +15,7 @@ import (
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/authkind"
+	"github.com/authzed/openagentprimitives/pkg/platform/identity/directcred"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/setup"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/setup/builtins"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/useridentity"
@@ -288,6 +289,18 @@ func TestStoreFailsClosedOnTypeMismatch(t *testing.T) {
 			value:   builtins.StoreValue{Bearer: "ghp_x"},
 			wantErr: `type="oauth"`,
 		},
+		{
+			name:     "declared directCredentials on the secret backend, produced bearer: no single value key, fail-closed",
+			identity: buildIdentityWithDirectCred("pm-tools", "creds", directcred.SourceSecret, "my-secret", ""),
+			value:    builtins.StoreValue{Bearer: "ops_x"},
+			wantErr:  `type="directCredentials"`,
+		},
+		{
+			name:     "declared directCredentials on a vault backend, produced kubeconfig: only a bearer token fits, fail-closed",
+			identity: buildIdentityWithDirectCred("pm-tools", "creds", directcred.SourceOnePassword, "my-secret", "Engineering"),
+			value:    builtins.StoreValue{KubeconfigYAML: "apiVersion: v1"},
+			wantErr:  `type="directCredentials"`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -405,4 +418,54 @@ func TestStoreWithoutSubjectIDWritesNoAttestation(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: ai.Spec.Credentials[0].Static.SecretRef.Name}, &sec))
 	assert.NotContains(t, sec.Annotations, useridentity.AttestedProviderAnnotation)
 	assert.NotContains(t, sec.Annotations, useridentity.AttestedSubjectAnnotation)
+}
+
+// buildIdentityWithDirectCred declares a directCredentials credential over
+// the given backend and backing Secret.
+func buildIdentityWithDirectCred(identity, cred, source, secretName, vault string) *spiceboxv1alpha1.AgentIdentity {
+	return &spiceboxv1alpha1.AgentIdentity{
+		ObjectMeta: metav1.ObjectMeta{Name: identity, Namespace: "default"},
+		Spec: spiceboxv1alpha1.AgentIdentitySpec{
+			Credentials: []spiceboxv1alpha1.AgentCredential{{
+				Name: cred, Type: "directCredentials",
+				DirectCredentials: &spiceboxv1alpha1.DirectCredentialsSource{
+					Source:    source,
+					SecretRef: spiceboxv1alpha1.SecretKeyRef{Name: secretName},
+					Vault:     vault,
+				},
+			}},
+		},
+	}
+}
+
+// TestStoreWritesBearerIntoDeclaredDirectCredentials: a bearer value from a
+// setup flow (the 1Password service-account flow) lands in a declared
+// directCredentials credential's token key, the one its kind reports through
+// the registry, and the declared credential is left exactly as authored.
+func TestStoreWritesBearerIntoDeclaredDirectCredentials(t *testing.T) {
+	ctx := context.Background()
+	declared := buildIdentityWithDirectCred("pm-tools", "logins", directcred.SourceOnePassword, "op-token", "Engineering")
+	c := newClient(t, declared)
+
+	require.NoError(t, setup.Store(ctx, c, setup.StoreRequest{
+		Namespace:    "default",
+		IdentityName: "pm-tools",
+		Requirement:  authkind.CredentialRequirement{SuggestedName: "logins"},
+		Value:        builtins.StoreValue{Bearer: "ops_token_value"},
+	}))
+
+	var sec corev1.Secret
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "op-token"}, &sec), "the declared Secret is written")
+	assert.Equal(t, "ops_token_value", string(sec.Data["token"]), "the token lands under the kind's value key")
+
+	var ai spiceboxv1alpha1.AgentIdentity
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "pm-tools"}, &ai))
+	require.Len(t, ai.Spec.Credentials, 1, "no credential is added")
+	assert.Equal(t, declared.Spec.Credentials[0], ai.Spec.Credentials[0], "the declared credential is unchanged")
+	assert.NotNil(t, ai.Status.LastSetupAt)
+
+	var conv corev1.Secret
+	assert.True(t, apierrors.IsNotFound(
+		c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "pm-tools-logins"}, &conv)),
+		"no convention Secret is created")
 }
