@@ -436,7 +436,7 @@ func TestExecuteStreaming_StreamModeToolCall(t *testing.T) {
 		// wantTimeout asserts spec.timeout was set (>0) for stream mode.
 		wantTimeout bool
 		// wantIdle asserts spec.idleTimeout was set (>0) for interactive mode.
-		wantIdle bool
+		wantIdle  bool
 		wantStdin string
 	}{
 		{

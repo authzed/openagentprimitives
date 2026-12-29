@@ -98,9 +98,11 @@ func TestStoppedHostRuntimeBoundAndLostHandleObserveOnlyHostEvidence(t *testing.
 		require.NoError(t, err)
 		require.Equal(t, sandboxkinds.PhaseGone, st.Phase)
 		require.NotNil(t, st.Invocation)
-		require.Equal(t, evidence.RevokedAt, *st.Invocation.RevokedAt)
-		require.Equal(t, evidence.TerminatedAt, *st.Invocation.TerminatedAt)
-		require.Equal(t, evidence.CleanedAt, *st.Invocation.CleanupCompletedAt)
+		// st crossed the bridge as JSON, so compare instants: the decoded
+		// location depends on the host's time zone.
+		require.WithinDuration(t, evidence.RevokedAt, *st.Invocation.RevokedAt, 0)
+		require.WithinDuration(t, evidence.TerminatedAt, *st.Invocation.TerminatedAt, 0)
+		require.WithinDuration(t, evidence.CleanedAt, *st.Invocation.CleanupCompletedAt, 0)
 	}
 	reaps, cleanups := provider.reaps, provider.cleanups
 	id.ToolCallUID = "refused-new-call"

@@ -39,19 +39,19 @@ run `mage desktop:executionWorker` to rebuild, sign, and verify the current
 worker.
 
 App packaging consumes the prepared bundle only with
-`OAP_DESKTOP_EXECUTION_IMAGE=1 mage desktop:all`. Startup checks the manifest schema,
-input provenance, offline image identities, sanitation evidence, and supported
-profile, then hashes the actual disk and worker and verifies the worker signature.
-The manifest is trusted host installation input, never a ToolCall/RPC argument.
-For an administrator-prepared bundle, set
-`OAP_DESKTOP_EXECUTION_RESOURCES_DIR=/absolute/path/to/prepared-output` alongside
-`OAP_DESKTOP_EXECUTION_IMAGE=1`. The bundle directory must contain
+`OAP_DESKTOP_EXECUTION_IMAGE=1 mage desktop:all`. Startup checks the manifest
+schema, input provenance, offline image identities, sanitation evidence, and
+supported profile, then hashes the actual disk and worker and verifies the
+worker signature. The manifest is trusted host installation input, never a
+ToolCall/RPC argument. For an administrator-prepared bundle, set
+`OAP_DESKTOP_EXECUTION_RESOURCES_DIR=/absolute/path/to/prepared-output`
+alongside `OAP_DESKTOP_EXECUTION_IMAGE=1`. The bundle directory must contain
 `execution.raw`, `execution.manifest.json`, `apvmworker`, and, when the manifest
 pins a policy, `execution.policy.json`. Packaging verifies every declared digest
-and copies the policy into the app. The resource directory is installation input;
-AgentClasses and ToolCalls cannot select it.
-Raw disk builds are not bit reproducible. Obtain the identities of the prepared
-bundle rather than copying a development hash:
+and copies the policy into the app. The resource directory is installation
+input; AgentClasses and ToolCalls cannot select it. Raw disk builds are not bit
+reproducible. Obtain the identities of the prepared bundle rather than copying a
+development hash:
 
 ```sh
 shasum -a 256 build/desktop/out/oap.app/Contents/Resources/execution/execution.manifest.json
@@ -84,22 +84,24 @@ OAP_DESKTOP_EXECUTION_IMAGE=1 mage desktop:all
 
 Preparation fetches pinned public inputs. The execution rootfs builds offline;
 Go dependencies and the local toolchain must already be available
-(`GOPROXY=off`, `GOTOOLCHAIN=local`). Worker refresh updates the signed helper and
-manifest, so obtain identities only from the final packaged manifest afterward.
-A current normal app build supplies the current control plane, operator, runner
-and CRDs; refreshing just the host binary/worker beside an old control rootfs is
-insufficient. The separate acceptance-headless image is a fixture substrate,
-not the normal agent environment. Do not use it or copy its installation state.
+(`GOPROXY=off`, `GOTOOLCHAIN=local`). Worker refresh updates the signed helper
+and manifest, so obtain identities only from the final packaged manifest
+afterward. A current normal app build supplies the current control plane,
+operator, runner and CRDs; refreshing just the host binary/worker beside an old
+control rootfs is insufficient. The separate acceptance-headless image is a
+fixture substrate, not the normal agent environment. Do not use it or copy its
+installation state.
 
-The trusted control VM reserves 4 vCPU/4 GiB RAM for ordinary Desktop and
-4 vCPU/8 GiB RAM when execution is enabled. The default execution guest adds
-2 vCPU/3 GiB RAM; an administrator-prepared profile can reserve more under its
+The trusted control VM reserves 4 vCPU/4 GiB RAM for ordinary Desktop and 4
+vCPU/8 GiB RAM when execution is enabled. The default execution guest adds 2
+vCPU/3 GiB RAM; an administrator-prepared profile can reserve more under its
 pinned manifest and policy. The control rootfs defaults to 20G and the default
-guest writable disk to 12 GiB. Build inputs, caches, packaging copies and private installation disks
-need additional space. App disk staging prefers independent APFS clones and
-atomically replaces prior read-only images, with a copy fallback bounded by the
-source size elsewhere. Runtime cloning does not establish a small disk footprint
-for the full build. Check available host RAM and disk before this local trial.
+guest writable disk to 12 GiB. Build inputs, caches, packaging copies and
+private installation disks need additional space. App disk staging prefers
+independent APFS clones and atomically replaces prior read-only images, with a
+copy fallback bounded by the source size elsewhere. Runtime cloning does not
+establish a small disk footprint for the full build. Check available host RAM
+and disk before this local trial.
 
 Launch the signed app executable directly with explicit flags, using a fresh,
 private, absolute support directory distinct from persistent Desktop. Keep this
