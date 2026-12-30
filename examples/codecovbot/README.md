@@ -176,6 +176,12 @@ total counts. The definition belongs to
 `AgentClass.spec.config.coveragePolicyPrompt`, configured during installation;
 the program and platform do not impose a definition.
 
+The pure error-propagation rule recognizes the guard blocks `go test` writes
+under both Go 1.26 and Go 1.27, whose block boundaries differ. If it finds a
+guard in a profiled file that no profile block matches, the report carries a
+warning, the Check Run shows it, and the functional metric is not compared (raw
+still is), rather than reporting functional coverage that quietly equals raw.
+
 The example suggests excluding pure error propagation, but other installations
 can retain it, exclude diagnostic output, or define their own project policy.
 For example:

@@ -21,7 +21,9 @@ import (
 	"strings"
 )
 
-const AnalyzerVersion = "go-functional-v2"
+// AnalyzerVersion v3 recognizes pure error-return guards in both the Go 1.26
+// and Go 1.27 cover block shapes, and reports guards it could not match.
+const AnalyzerVersion = "go-functional-v3"
 
 type Policy struct {
 	SchemaVersion           string `json:"schema_version"`
@@ -85,6 +87,10 @@ type Report struct {
 	Excluded        Metric      `json:"excluded"`
 	Exclusions      []Exclusion `json:"exclusions"`
 	ExclusionsHash  string      `json:"exclusions_hash"`
+	// Warnings name analysis results that are known to be incomplete, such
+	// as error-return guards the enabled rule could not find in the profile.
+	// Compare refuses a functional comparison while either report has one.
+	Warnings []string `json:"warnings"`
 	// Measurement is set by the caller from the artifact's metadata.
 	Measurement *Measurement `json:"measurement,omitempty"`
 }
@@ -139,7 +145,42 @@ type block struct {
 type source struct {
 	data  []byte
 	lines []string
-	pure  map[string]bool
+	// guards are the recognized pure error-return guards, in source order.
+	guards []errGuard
+}
+
+type pos struct{ line, col int }
+
+func (a pos) atOrBefore(b pos) bool { return a.line < b.line || (a.line == b.line && a.col <= b.col) }
+
+// errGuard is the extent of one pure error-return guard's body. cmd/cover does not
+// give that body one fixed span: Go 1.26 emits it from the opening brace to just
+// past the closing brace, while Go 1.27 starts it at the return and, for a
+// multi-line body, ends it at column 1 of the closing brace's line. A body block
+// therefore starts within [lbrace, ret] and ends within [retEnd, rbraceEnd]. The
+// body holds only the return, and every enclosing block starts before lbrace,
+// so no other block can fall in both ranges.
+type errGuard struct {
+	lbrace, ret, retEnd, rbraceEnd pos
+	matched                        bool
+}
+
+func (g *errGuard) bodyBlock(b Exclusion) bool {
+	start, end := pos{b.StartLine, b.StartColumn}, pos{b.EndLine, b.EndColumn}
+	return g.lbrace.atOrBefore(start) && start.atOrBefore(g.ret) && g.retEnd.atOrBefore(end) && end.atOrBefore(g.rbraceEnd)
+}
+
+// pureGuard returns the guard whose body is exactly block b, or nil.
+func (s *source) pureGuard(b Exclusion) *errGuard {
+	if b.Statements != 1 {
+		return nil
+	}
+	for i := range s.guards {
+		if s.guards[i].bodyBlock(b) {
+			return &s.guards[i]
+		}
+	}
+	return nil
 }
 
 func coords(sl, sc, el, ec int) string { return fmt.Sprintf("%d.%d,%d.%d", sl, sc, el, ec) }
@@ -153,7 +194,7 @@ var profileLine = regexp.MustCompile(`^(.+):([0-9]+)\.([0-9]+),([0-9]+)\.([0-9]+
 // identical blocks. The source directory must be the exact instrumented checkout.
 // A profile carries no source digest; callers must authenticate that checkout.
 func Analyze(r io.Reader, dir string, p Policy, manifest Manifest) (Report, error) {
-	out := Report{SchemaVersion: "v1", AnalyzerVersion: AnalyzerVersion, Policy: p, Exclusions: []Exclusion{}}
+	out := Report{SchemaVersion: "v1", AnalyzerVersion: AnalyzerVersion, Policy: p, Exclusions: []Exclusion{}, Warnings: []string{}}
 	if p.SchemaVersion != "v1" {
 		return out, fmt.Errorf("unsupported policy schema %q", p.SchemaVersion)
 	}
@@ -308,10 +349,15 @@ func Analyze(r io.Reader, dir string, p Policy, manifest Manifest) (Report, erro
 			covered += b.Statements
 		}
 		e, exclude := explicit[k]
-		if !exclude && p.ExcludePureErrorReturns && b.Statements == 1 && sources[b.File].pure[coords(b.StartLine, b.StartColumn, b.EndLine, b.EndColumn)] {
-			e = b.Exclusion
-			e.Reason = "builtin:pure-error-propagation"
-			exclude = true
+		if p.ExcludePureErrorReturns {
+			if g := sources[b.File].pureGuard(b.Exclusion); g != nil {
+				g.matched = true
+				if !exclude {
+					e = b.Exclusion
+					e.Reason = "builtin:pure-error-propagation"
+					exclude = true
+				}
+			}
 		}
 		if exclude {
 			out.Exclusions = append(out.Exclusions, e)
@@ -338,6 +384,11 @@ func Analyze(r io.Reader, dir string, p Policy, manifest Manifest) (Report, erro
 		return out, err
 	}
 	out.ExclusionsHash = digest(manifestJSON)
+	if p.ExcludePureErrorReturns {
+		if w := unmatchedGuards(sources); w != "" {
+			out.Warnings = append(out.Warnings, w)
+		}
+	}
 	out.Raw = metric(covered, total)
 	out.Excluded = metric(excludedCovered, excludedTotal)
 	out.Functional = metric(covered-excludedCovered, total-excludedTotal)
@@ -371,6 +422,37 @@ func modulePath(mod []byte) string {
 	}
 	return ""
 }
+
+// unmatchedGuards describes the recognized guards in profiled files that no
+// profile block matched, or returns "". Every function in an instrumented file
+// is instrumented, so each guard's body should have its own block; one that
+// does not means the profile's block shape is not one this analyzer knows, and
+// functional coverage still counts that guard.
+func unmatchedGuards(sources map[string]*source) string {
+	var total, missing int
+	first := ""
+	names := make([]string, 0, len(sources))
+	for name := range sources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, g := range sources[name].guards {
+			total++
+			if !g.matched {
+				missing++
+				if first == "" {
+					first = fmt.Sprintf("%s:%d", name, g.lbrace.line)
+				}
+			}
+		}
+	}
+	if missing == 0 {
+		return ""
+	}
+	return fmt.Sprintf("exclude_pure_error_returns matched no profile block for %d of %d recognized error-return guards (first at %s); the profile's block shape is unrecognized, so functional coverage still counts them", missing, total, first)
+}
+
 func validPosition(s *source, line, col int) bool {
 	return line >= 1 && line <= len(s.lines) && col >= 1 && col <= len(s.lines[line-1])+1
 }
@@ -380,7 +462,7 @@ func parseSource(name string, data []byte) (*source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse source %s: %w", name, err)
 	}
-	s := &source{data: data, lines: strings.Split(string(data), "\n"), pure: map[string]bool{}}
+	s := &source{data: data, lines: strings.Split(string(data), "\n")}
 	ast.Inspect(f, func(n ast.Node) bool {
 		guard, ok := n.(*ast.IfStmt)
 		if !ok {
@@ -414,8 +496,8 @@ func parseSource(name string, data []byte) (*source, error) {
 				return true
 			}
 		}
-		a, z := fset.Position(guard.Body.Lbrace), fset.Position(guard.Body.Rbrace+1)
-		s.pure[coords(a.Line, a.Column, z.Line, z.Column)] = true
+		at := func(p token.Pos) pos { q := fset.Position(p); return pos{q.Line, q.Column} }
+		s.guards = append(s.guards, errGuard{lbrace: at(guard.Body.Lbrace), ret: at(ret.Pos()), retEnd: at(ret.End()), rbraceEnd: at(guard.Body.Rbrace + 1)})
 		return true
 	})
 	return s, nil

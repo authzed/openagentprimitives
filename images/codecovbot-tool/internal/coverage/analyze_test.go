@@ -239,3 +239,77 @@ func TestModuleDirectiveForms(t *testing.T) {
 		})
 	}
 }
+
+// guardSource has a multi-line guard, a guard with a comment above its return,
+// a one-line guard, and a guard with a trailing comment.
+const guardSource = "package unit\n\nimport \"strconv\"\n\n" +
+	"func A(s string) (int, error) {\n\tn, err := strconv.Atoi(s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn n, nil\n}\n\n" +
+	"func B(s string) (int, error) {\n\tn, err := strconv.Atoi(s)\n\tif err != nil {\n\t\t// propagate\n\t\treturn 0, err\n\t}\n\treturn n, nil\n}\n\n" +
+	"func C(s string) (int, error) {\n\tn, err := strconv.Atoi(s)\n\tif err != nil { return 0, err }\n\treturn n, nil\n}\n\n" +
+	"func D(s string) error {\n\t_, err := strconv.Atoi(s)\n\tif err != nil {\n\t\treturn err // trailing\n\t}\n\treturn nil\n}\n"
+
+// The profiles are verbatim `go test -coverprofile` output for guardSource
+// (module path rewritten); they must stay literal because CI builds this tool
+// with one toolchain.
+const (
+	guardProfileGo126 = "mode: set\n" +
+		"synthetic.test/unit/unit.go:5.31,7.16 2 1\nsynthetic.test/unit/unit.go:7.16,9.3 1 0\nsynthetic.test/unit/unit.go:10.2,10.15 1 1\n" +
+		"synthetic.test/unit/unit.go:13.31,15.16 2 1\nsynthetic.test/unit/unit.go:15.16,18.3 1 0\nsynthetic.test/unit/unit.go:19.2,19.15 1 1\n" +
+		"synthetic.test/unit/unit.go:22.31,24.16 2 1\nsynthetic.test/unit/unit.go:24.16,24.33 1 0\nsynthetic.test/unit/unit.go:25.2,25.15 1 1\n" +
+		"synthetic.test/unit/unit.go:28.24,30.16 2 1\nsynthetic.test/unit/unit.go:30.16,32.3 1 0\nsynthetic.test/unit/unit.go:33.2,33.12 1 1\n"
+	guardProfileGo127 = "mode: set\n" +
+		"synthetic.test/unit/unit.go:6.2,7.16 2 1\nsynthetic.test/unit/unit.go:8.3,9.1 1 0\nsynthetic.test/unit/unit.go:10.2,10.15 1 1\n" +
+		"synthetic.test/unit/unit.go:14.2,15.16 2 1\nsynthetic.test/unit/unit.go:17.3,18.1 1 0\nsynthetic.test/unit/unit.go:19.2,19.15 1 1\n" +
+		"synthetic.test/unit/unit.go:23.2,24.16 2 1\nsynthetic.test/unit/unit.go:24.18,24.33 1 0\nsynthetic.test/unit/unit.go:25.2,25.15 1 1\n" +
+		"synthetic.test/unit/unit.go:29.2,30.16 2 1\nsynthetic.test/unit/unit.go:31.3,32.1 1 0\nsynthetic.test/unit/unit.go:33.2,33.12 1 1\n"
+)
+
+func TestPureErrorReturnAcrossToolchainBlockShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, profile string
+		excluded      int
+		warning       string
+	}{
+		{"go1.26 brace-to-brace bodies: all four excluded, no warning", guardProfileGo126, 4, ""},
+		{"go1.27 return-to-brace-line bodies: all four excluded, no warning", guardProfileGo127, 4, ""},
+		// A body block that ends before its return does: no toolchain emits
+		// this, so the guard must be reported rather than silently retained.
+		{"unrecognized body shape: guard retained, warning names it", strings.Replace(guardProfileGo127, "unit.go:8.3,9.1 1 0", "unit.go:8.3,8.10 1 0", 1), 3, "1 of 4 recognized error-return guards (first at unit.go:7)"},
+		{"guard body absent from profile: warning names it", strings.Replace(guardProfileGo127, "synthetic.test/unit/unit.go:31.3,32.1 1 0\n", "", 1), 3, "1 of 4 recognized error-return guards (first at unit.go:30)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Analyze(strings.NewReader(tc.profile), fixture(t, guardSource), pureReturnPolicy(), Manifest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Exclusions) != tc.excluded {
+				t.Fatalf("excluded %d guards, want %d: %+v", len(got.Exclusions), tc.excluded, got.Exclusions)
+			}
+			for _, e := range got.Exclusions {
+				if e.Reason != "builtin:pure-error-propagation" || e.Statements != 1 {
+					t.Fatalf("unexpected exclusion %+v", e)
+				}
+			}
+			if got.Excluded.Total != int64(tc.excluded) || got.Functional.Total != got.Raw.Total-int64(tc.excluded) {
+				t.Fatalf("functional does not drop the excluded guards: %+v", got)
+			}
+			switch {
+			case tc.warning == "" && len(got.Warnings) != 0:
+				t.Fatalf("unexpected warnings %q", got.Warnings)
+			case tc.warning != "" && (len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], tc.warning)):
+				t.Fatalf("warnings %q do not name %q", got.Warnings, tc.warning)
+			}
+		})
+	}
+}
+
+func TestPureErrorReturnWarningsOnlyWhenRuleEnabled(t *testing.T) {
+	profile := strings.Replace(guardProfileGo127, "unit.go:8.3,9.1 1 0", "unit.go:8.3,8.10 1 0", 1)
+	got, err := Analyze(strings.NewReader(profile), fixture(t, guardSource), DefaultPolicy(), Manifest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Warnings) != 0 || len(got.Exclusions) != 0 {
+		t.Fatalf("a disabled rule should neither exclude nor warn: %+v", got)
+	}
+}

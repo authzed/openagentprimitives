@@ -10,7 +10,7 @@ and are covered if any input hits them. Duplicate counts are never summed.
 Counts weight executable statements, not blocks, functions or branches. A zero
 denominator has `percent: null` and `display_percent: "unavailable"`.
 
-The `go-functional-v2` analyzer has no default exclusions: functional equals raw
+The `go-functional-v3` analyzer has no default exclusions: functional equals raw
 until an explicit AgentClass policy excludes source blocks. The AgentClass's
 `spec.config.coveragePolicyPrompt` defines what is functional for an
 installation; there is no platform-wide definition. For example, one class may
@@ -21,8 +21,14 @@ source-bound exclusions and performs deterministic arithmetic.
 The optional `exclude_pure_error_returns` shortcut recognizes a complete
 single-statement block for `if err != nil { return err }` (also simple zero
 values before `err`). It runs only when explicitly enabled by the class policy.
-`--policy-text` records provenance and does not enable any exclusion. Specify
-structured policy with `--policy FILE` or `--policy-json JSON`:
+It accepts the body block as either toolchain writes it: Go 1.26 spans the
+braces, while Go 1.27 starts at the `return` and ends a multi-line body at
+column 1 of the closing brace's line. A recognized guard in a profiled file that
+no block matches adds an entry to the report's `warnings`, naming how many were
+missed and the first one; a report with warnings cannot be compared on the
+functional metric. `--policy-text` records provenance and does not enable any
+exclusion. Specify structured policy with `--policy FILE` or
+`--policy-json JSON`:
 
 ```json
 {
@@ -88,12 +94,13 @@ encoding, so key order and whitespace do not matter. Missing baselines,
 incompatible schema/analyzer/policy, a missing measurement on either report, a
 differing or unrecorded scope or toolchain, differing instrumentation or
 measurement definition/hash (both unrecorded is allowed, since they are
-optional), a base not measured at exactly the current report's `base_sha`, and
-zero or invalid denominators produce `compatible: false`, `regression: false`,
-`drop_pp: null` and a `reason`. The tool compares the recorded metadata; callers
-must still authenticate the artifacts it came from (`fetch-artifact` does).
-Profiles themselves cannot authenticate source or provider provenance.
-`--output FILE` writes report JSON; otherwise it goes to stdout.
+optional), a base not measured at exactly the current report's `base_sha`, a
+functional comparison where either report has warnings, and zero or invalid
+denominators produce `compatible: false`, `regression: false`, `drop_pp: null`
+and a `reason`. The tool compares the recorded metadata; callers must still
+authenticate the artifacts it came from (`fetch-artifact` does). Profiles
+themselves cannot authenticate source or provider provenance. `--output FILE`
+writes report JSON; otherwise it goes to stdout.
 
 ## Authenticated artifact retrieval
 

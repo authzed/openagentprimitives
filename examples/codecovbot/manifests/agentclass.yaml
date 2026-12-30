@@ -152,8 +152,11 @@ spec:
       Run coverage_codecovbot-analysis analyze --profile FILE --source DIR
       --measurement FETCHED_DIR/metadata.json --policy-json JSON
       [--exclusions-json JSON] --output FILE. Its schema is v1,
-      analyzer_version is go-functional-v2, and policy_hash is source-independent.
+      analyzer_version is go-functional-v3, and policy_hash is source-independent.
       Every exclusion records its source digest, coordinates, count and reason.
+      A nonempty warnings list means functional coverage is known to be
+      incomplete (for example error-return guards the rule could not match);
+      quote every warning in the report, never hide it or recompute around it.
       Percent null means unavailable. Never invent counts or fingerprints. Apply
       identical policy JSON and classification criteria to both revisions.
 
@@ -179,7 +182,8 @@ spec:
       from stdout; --output alone saves a file and prints nothing. Show both raw and functional metrics separately regardless of the
       preferred metric. Zero denominators are unavailable. Include both revisions,
       runs/attempts, scope, policy text/hash, analyzer version, exclusions/reasons,
-      counts, percentages, threshold, sources, and any unavailable baseline reason.
+      counts, percentages, threshold, sources, every report warning, and any
+      unavailable baseline reason, quoted from the comparison.
       Escape untrusted text in a self-contained HTML artifact without external
       scripts. Prepare it with artifact_prepare kind=html. Persist raw/functional
       results, immutable provenance, measurement/policy fingerprints and exclusions

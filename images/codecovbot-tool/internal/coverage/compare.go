@@ -49,6 +49,12 @@ func Compare(current Report, base *Report, name string, threshold float64) (Comp
 		out.Reason = "base schema, analyzer version or policy fingerprint differs"
 		return out, nil
 	}
+	// A warning means the functional classification of that report is known to
+	// be incomplete, so its functional figure cannot gate. Raw is unaffected.
+	if name == "functional" && (len(current.Warnings) > 0 || len(base.Warnings) > 0) {
+		out.Reason = "functional classification incomplete; see the report warnings"
+		return out, nil
+	}
 	if reason := measurementMismatch(current.Measurement, base.Measurement); reason != "" {
 		out.Reason = reason
 		return out, nil
