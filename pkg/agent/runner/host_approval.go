@@ -1285,7 +1285,7 @@ func (h *runnerHost) buildLoginHumanStepPending(ctx context.Context, reqID strin
 	// gate; request_human_step is itself a browser tool (D-R3), so the same
 	// host.captureScreenshot closure is set for this ask kind too.
 	if h.captureScreenshot != nil {
-		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields)
+		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields, 0)
 	}
 	env, eerr := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if eerr != nil {
@@ -2530,8 +2530,14 @@ func (h *runnerHost) buildPlanGatePending(
 	// ask leaves it nil and never attempts a capture. Any capture/store
 	// failure already returned nil (logged at the closure) — only attach when
 	// non-nil.
+	//
+	// The consent terms must stay the LAST fields: ValidatePlanConsents (run
+	// again by channelsd on arrival) refuses a card whose fields do not end in
+	// them exactly, so a note appended after them would get the card dropped
+	// and the call would wait out its approval timeout. The note goes before.
 	if h.captureScreenshot != nil {
-		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields)
+		terms := len(channelevents.PlanConsentFields(pl.Consents))
+		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields, terms)
 	}
 	env, eerr := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if eerr != nil {
@@ -3729,12 +3735,15 @@ func resourceDisplayLabel(displays map[string]plangate.ResourceDisplay, resource
 }
 
 // withScreenshot runs a browser ask's screenshot capture and returns the link
-// to carry, or no link and fields extended with a note that no screenshot is
-// available.
-func withScreenshot(ctx context.Context, capture func(context.Context, string) (string, string), reqID string, fields []channelevents.InteractionField) (string, []channelevents.InteractionField) {
+// to carry, or no link and fields with a note that no screenshot is available.
+// The note goes before the last keepLast fields, which must stay last (a plan
+// card's consent terms); 0 appends it.
+func withScreenshot(ctx context.Context, capture func(context.Context, string) (string, string), reqID string, fields []channelevents.InteractionField, keepLast int) (string, []channelevents.InteractionField) {
 	link, unavailable := capture(ctx, reqID)
 	if link == "" && unavailable != "" {
-		fields = append(fields, channelevents.InteractionField{Label: screenshotUnavailableLabel, Value: unavailable})
+		keepLast = min(max(keepLast, 0), len(fields))
+		note := channelevents.InteractionField{Label: screenshotUnavailableLabel, Value: unavailable}
+		fields = slices.Insert(slices.Clone(fields), len(fields)-keepLast, note)
 	}
 	return link, fields
 }
