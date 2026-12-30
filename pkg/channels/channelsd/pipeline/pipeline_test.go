@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -28,6 +30,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/agent" // register agent kind: SpawnsSessionOnInbound()==false, gates agentsession: subject
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/bento" // register bento kind: SpawnsSessionOnInbound()==true
@@ -694,15 +697,14 @@ func githubActiveSession(chName, key string) *spiceboxv1alpha1.AgentSession {
 	}
 }
 
-// githubNameCollisionSession seeds an AgentSession at the EXACT deterministic
-// name Deliver's fresh-session path will independently compute for (ch, key)
-// via makeSessionName — but labelled so correlateSessions' (LabelChannelName,
-// LabelChannelKey) List lookup does NOT find it. Deliver therefore proceeds
-// down the fresh-session path exactly as if no session existed, builds its
-// own sess with that same name, and p.K8s.Create collides on the name: the
-// REAL AlreadyExists race the `created` guard exists for (another replica
-// already won the Create for this session). Unlike githubActiveSession
-// above, the create/record block's guard IS entered here — `created` just
+// githubNameCollisionSession is another channelsd replica's mint of the
+// conversation (ch, key), at the EXACT deterministic name Deliver's fresh path
+// computes — labelled and marked exactly as a channelsd mint is. Seed it with
+// hiddenFromCorrelation so correlateSessions' List does not find it (it landed
+// after this replica's List): Deliver then proceeds down the fresh path, builds
+// its own sess with the same name, and p.K8s.Create collides on it — the REAL
+// AlreadyExists race the `created` guard exists for. Unlike githubActiveSession
+// above, the create/record block's guard IS entered here; `created` just
 // evaluates false, which is the case the guard's own comment describes.
 func githubNameCollisionSession(ch *spiceboxv1alpha1.Channel, key string) *spiceboxv1alpha1.AgentSession {
 	name := makeSessionName(ch, key)
@@ -710,11 +712,11 @@ func githubNameCollisionSession(ch *spiceboxv1alpha1.Channel, key string) *spice
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: ch.Namespace,
 			Labels: map[string]string{
-				// Deliberately does NOT match (ch, key): proves this object is
-				// findable only through the Create-time name collision, never
-				// through correlateSessions' label lookup.
-				spiceboxv1alpha1.LabelChannelName: "unrelated-channel",
-				spiceboxv1alpha1.LabelChannelKey:  sha256HexTest("unrelated-key"),
+				spiceboxv1alpha1.LabelChannelName: ch.Name,
+				spiceboxv1alpha1.LabelChannelKey:  channelkey.LabelValue(key),
+			},
+			Annotations: map[string]string{
+				spiceboxv1alpha1.AnnotationChannelsdMintedFor: spiceboxv1alpha1.ChannelsdMintMarkFor(ch.Name, channelkey.LabelValue(key)),
 			},
 		},
 		Spec: spiceboxv1alpha1.AgentSessionSpec{
@@ -724,8 +726,28 @@ func githubNameCollisionSession(ch *spiceboxv1alpha1.Channel, key string) *spice
 				NATSSubjectPrefix: "ap.session.default." + name,
 			},
 		},
-		Status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded},
+		Status: spiceboxv1alpha1.AgentSessionStatus{Phase: spiceboxv1alpha1.AgentSessionPhaseRunning},
 	}
+}
+
+// hiddenFromCorrelation wraps cli so a List of AgentSessions leaves out the
+// ones named in names, as if they were created after that List ran: the state
+// another replica's just-created session is in when this replica correlates.
+// Get still finds them, so the Create that follows collides on the name.
+func hiddenFromCorrelation(cli client.Client, names ...string) client.Client {
+	return interceptor.NewClient(cli.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if sl, ok := list.(*spiceboxv1alpha1.AgentSessionList); ok {
+				sl.Items = slices.DeleteFunc(sl.Items, func(s spiceboxv1alpha1.AgentSession) bool {
+					return slices.Contains(names, s.Name)
+				})
+			}
+			return nil
+		},
+	})
 }
 
 // TestSessionOpen_RecordsEnvelopeFacts asserts a verified delivery from a
@@ -819,7 +841,10 @@ func TestSessionOpen_RecordsEnvelopeFacts(t *testing.T) {
 			if tc.seedNameCollision {
 				objs = append(objs, githubNameCollisionSession(tc.ch, key))
 			}
-			p, _, mem, _, _ := newPipeline(t, objs...)
+			p, _, mem, _, cli := newPipeline(t, objs...)
+			if tc.seedNameCollision {
+				p.K8s = hiddenFromCorrelation(cli, makeSessionName(tc.ch, key))
+			}
 
 			dec, err := p.Deliver(context.Background(), channelkinds.InboundEvent{
 				Channel:       tc.ch,
