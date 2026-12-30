@@ -28,20 +28,24 @@ type ActionFacts struct {
 	Op            string `json:"op"`            // click | type | press | select | submit
 	Role          string `json:"role"`          // the target's accessibility role
 	Text          string `json:"text"`          // the target's accessible name or visible text, normalized
-	FormAction    string `json:"formAction"`    // URL path of the target's link href, else of the formaction or form action its submit uses; "" for a same-page link
+	FormAction    string `json:"formAction"`    // URL path of where the action goes: for submit, the action of the form the submit tool submits (it sends no submitter, so a button's formaction does not apply); else the target's link href, else the formaction or form action its click submits; "" for a same-page link
 	Container     string `json:"container"`     // a stable id for the nearest ancestor container
 	Host          string `json:"host"`          // the page's canonical host
 	PageURL       string `json:"pageURL"`       // the page's URL
 	Submits       bool   `json:"submits"`       // a click on the target activates a submit control that has a form
 	FormHasSubmit bool   `json:"formHasSubmit"` // the target's form has a submit control
-	InsideControl bool   `json:"insideControl"` // the target sits inside another clickable control (button, link, handler), or in a label for a button
+	InsideControl bool   `json:"insideControl"` // the target sits inside another clickable control (button, link, handler), or in a label for a button, or inside a custom element (whose shadow tree may hold one), across shadow roots and slots
 	// PlainLink is true only when the target's link is proved to be a plain
 	// navigation: an http(s) href that is not a same-page link and sends no
 	// ping, with no inline on* handler and no framework marker the script can
 	// see on the link or any ancestor up to the document, and no clickable
 	// container (a button or link role, a row, a pointer cursor) around it.
-	// It cannot see a listener added with addEventListener by code that leaves
-	// no marker, which is why everything short of this proof is false.
+	// Ancestors are walked through the composed tree (a slotted node's slot, a
+	// shadow root's host), and any custom element on the way fails the proof,
+	// since a closed shadow root hides its slots. It cannot see a listener
+	// added with addEventListener by code that leaves no marker, nor a closed
+	// shadow root attached to a built-in element, which is why everything short
+	// of this proof is false.
 	PlainLink bool   `json:"plainLink"`
 	Key       string `json:"key,omitempty"` // the key a press sends
 	// Value is what the action will put on the page (the text a type enters,
@@ -63,6 +67,7 @@ var errNoSuchRef = errors.New("that ref is not on the current page; read the pag
 
 type actionFactsRaw struct {
 	FormAction    string `json:"formAction"`
+	SubmitAction  string `json:"submitAction"`
 	Container     string `json:"container"`
 	Text          string `json:"text"`
 	Submits       bool   `json:"submits"`
@@ -75,6 +80,36 @@ type actionFactsRaw struct {
 // actionFactsScript runs with `this` bound to the target element. It walks
 // only structure and labels; it never reads a field's value.
 const actionFactsScript = `function() {
+  // composedParent is n's parent in the composed (rendered) tree: the slot a
+  // node is assigned to, else its parent element, else the host of the shadow
+  // root it sits at the top of. parentElement and closest() stop at a shadow
+  // root and ignore slots, so a handler on a host or on a slot's ancestors in
+  // a shadow tree would otherwise go unseen.
+  function composedParent(n) {
+    if (!n) { return null; }
+    if (n.assignedSlot) { return n.assignedSlot; }
+    if (n.parentElement) { return n.parentElement; }
+    var root = n.getRootNode ? n.getRootNode() : null;
+    return (root && root.host) ? root.host : null;
+  }
+  // composedClosest is closest() over the composed tree, from n itself.
+  function composedClosest(n, selector) {
+    for (; n; n = composedParent(n)) {
+      if (n.nodeType === 1 && n.matches(selector)) { return n; }
+    }
+    return null;
+  }
+  // isCustomElement reports a custom element: its shadow tree, if closed,
+  // can hold a control or a slot the composed walk cannot see.
+  function isCustomElement(n) {
+    return !!(n && n.nodeType === 1 && n.localName && n.localName.indexOf("-") >= 0);
+  }
+  function hasCustomAncestor(n) {
+    for (n = composedParent(n); n; n = composedParent(n)) {
+      if (isCustomElement(n)) { return true; }
+    }
+    return false;
+  }
   function isStableClass(c) {
     if (!c) { return false; }
     if (/^(css-|sc-)/.test(c)) { return false; }
@@ -200,12 +235,13 @@ const actionFactsScript = `function() {
     var proto = (link.protocol || "").toLowerCase();
     if (proto !== "http:" && proto !== "https:") { return false; }
     if (link.hasAttribute("ping")) { return false; }
-    for (var n = link; n && n.nodeType === 1; n = n.parentElement) {
-      if (hasInlineHandler(n) || hasFrameworkMarker(n)) { return false; }
+    for (var n = link; n; n = composedParent(n)) {
+      if (n.nodeType !== 1) { continue; }
+      if (isCustomElement(n) || hasInlineHandler(n) || hasFrameworkMarker(n)) { return false; }
     }
-    var up = link.parentElement;
+    var up = composedParent(link);
     if (up) {
-      if (up.closest("button, a[href], label, summary, tr[tabindex], [role=button], [role=link], [role=row], [role=gridcell], [role=menuitem], [role=option], [role=tab], [role=treeitem]")) { return false; }
+      if (composedClosest(up, "button, a[href], label, summary, tr[tabindex], [role=button], [role=link], [role=row], [role=gridcell], [role=menuitem], [role=option], [role=tab], [role=treeitem]")) { return false; }
       // A pointer cursor on anything around the link is how a clickable row
       // or card shows itself when its handler was added in script.
       if (window.getComputedStyle(up).cursor === "pointer") { return false; }
@@ -215,12 +251,12 @@ const actionFactsScript = `function() {
   // A ref can name a bare text node (the read tools mint one for StaticText),
   // which has no closest(); structure is read from its parent element then.
   var el = this.nodeType === 1 ? this : this.parentElement;
-  var outer = this.parentElement;
-  var link = el ? el.closest("a[href]") : null;
+  var outer = composedParent(this);
+  var link = composedClosest(outer && this.nodeType !== 1 ? outer : el, "a[href]");
   // The control a click reaches: the target itself when it is a submit
   // control, else the button or input it sits in. Clicking inside a label
   // activates the label's control, so a label for a submit button submits.
-  var nearestControl = outer ? outer.closest("button, input") : null;
+  var nearestControl = outer ? composedClosest(outer, "button, input") : null;
   var label = el ? el.closest("label") : null;
   var labelled = label ? label.control : null;
   var control = isSubmitControl(this) ? this : nearestControl;
@@ -248,11 +284,20 @@ const actionFactsScript = `function() {
   // whose control is a button counts too: clicking anywhere in the label
   // activates the button and runs its handler. (A label for a field only
   // focuses the field.)
-  var insideControl = !!(outer && outer.closest("button, a[href], input, select, summary, [onclick], [role=button], [role=link], [role=menuitem], [role=tab], [role=option]")) ||
-    (labelled !== this && isButtonControl(labelled));
+  // The walk is over the composed tree, and any custom element around the
+  // target counts: a closed shadow root can hold a button around a slot that
+  // no walk from outside can reach.
+  var insideControl = !!(outer && composedClosest(outer, "button, a[href], input, select, summary, [onclick], [role=button], [role=link], [role=menuitem], [role=tab], [role=option]")) ||
+    (labelled !== this && isButtonControl(labelled)) || hasCustomAncestor(this);
+  // The form the submit tool submits, found the way it finds it. It calls
+  // requestSubmit() with no submitter, so the form posts to its own action
+  // whatever button the ref names.
+  var submitForm = this.form || (this.closest ? this.closest("form") : null);
+  var submitAction = (submitForm && submitForm.getAttribute && submitForm.getAttribute("action")) ? submitForm.action : "";
   var container = containerOf(this.parentElement);
   return {
     formAction: formAction,
+    submitAction: submitAction,
     container: container,
     text: text(this),
     submits: submits,
@@ -363,6 +408,11 @@ func (s *Session) actionFactsLocked(c context.Context, op, ref, key string) (Act
 	}
 	facts.Container = raw.Container
 	facts.FormAction = urlPath(raw.FormAction)
+	if op == "submit" {
+		// submit posts the form without a submitter: neither a button's
+		// formaction nor a link's href is where it goes.
+		facts.FormAction = urlPath(raw.SubmitAction)
+	}
 	facts.Submits = raw.Submits
 	facts.FormHasSubmit = raw.FormHasSubmit
 	facts.InsideControl = raw.InsideControl

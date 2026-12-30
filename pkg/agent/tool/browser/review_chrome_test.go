@@ -179,6 +179,16 @@ func factsPage() http.Handler {
 			`<form id="remote" action="/remote/save"></form><button form="remote">Remote save</button>` +
 			`<button>Loose button</button>` +
 			`<button><span>Loose text</span></button>` +
+			// Inline handlers above a link across a shadow root, open and
+			// closed: on the host, and around the slot the link is assigned to.
+			`<my-card onclick="fetch('/hit',{method:'POST'})"><template shadowrootmode="open"><a href="/items7">Hosted open</a></template></my-card>` +
+			`<my-card onclick="fetch('/hit',{method:'POST'})"><template shadowrootmode="closed"><a href="/items8">Hosted closed</a></template></my-card>` +
+			`<my-card><template shadowrootmode="open"><div onclick="fetch('/hit',{method:'POST'})"><slot></slot></div></template><a href="/items9">Slotted open</a></my-card>` +
+			`<my-card><template shadowrootmode="closed"><div onclick="fetch('/hit',{method:'POST'})"><slot></slot></div></template><a href="/items10">Slotted closed</a></my-card>` +
+			// Text slotted into a shadow button that runs a handler.
+			`<form action="/hit" method="post"><my-btn><template shadowrootmode="open"><button type="button" onclick="fetch('/hit',{method:'POST'})"><slot></slot></button></template><p>Shadow continue</p></my-btn><button type="submit">Shadow save</button></form>` +
+			// A submit posts its form without a submitter.
+			`<form action="/account/delete" method="post"><button formaction="/draft/save">Save draft</button><a href="/help">Help page</a></form>` +
 			// A framework attaches its handler as a property and a listener, not
 			// an attribute, the way React does.
 			`<script>(function(){` +
@@ -338,4 +348,32 @@ func TestReviewFacts_ReportWhatAClickActuallyReaches(t *testing.T) {
 		assert.False(t, f.Submits)
 		assert.True(t, f.InsideControl)
 	})
+
+	for _, name := range []string{"Hosted open", "Hosted closed", "Slotted open", "Slotted closed"} {
+		t.Run("a link under an inline handler across a shadow root ("+name+") is not plain and goes to review", func(t *testing.T) {
+			f := factsOf(t, "link", name)
+			assert.False(t, f.PlainLink)
+			assert.Equal(t, judge.TierMutate, tierOf(t, f))
+		})
+	}
+	t.Run("text slotted into a shadow button reports InsideControl", func(t *testing.T) {
+		f := factsOf(t, "text", "Shadow continue")
+		assert.True(t, f.InsideControl)
+		assert.NotEqual(t, judge.TierNavigate, tierOf(t, f))
+	})
+	t.Run("a click on a button with formaction still reports the formaction", func(t *testing.T) {
+		f := factsOf(t, "button", "Save draft")
+		assert.Equal(t, "/draft/save", f.FormAction)
+	})
+
+	submit := toolBy(t, tools, "submit").(ReviewableAction)
+	for _, tc := range []struct{ role, name string }{{"button", "Save draft"}, {"link", "Help page"}} {
+		t.Run("submit on a "+tc.role+" in a form reports the form's own action", func(t *testing.T) {
+			ref := refByRoleAndName(t, tools, tc.role, tc.name)
+			f, acting, err := submit.ReviewFacts(context.Background(), json.RawMessage(`{"ref":"`+ref+`"}`))
+			require.NoError(t, err)
+			require.True(t, acting)
+			assert.Equal(t, "/account/delete", f.FormAction, "requestSubmit() with no submitter posts to the form's action")
+		})
+	}
 }
