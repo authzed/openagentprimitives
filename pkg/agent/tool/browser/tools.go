@@ -249,12 +249,28 @@ func writesPage(op string, args map[string]any) bool {
 	return isActingOp(op) || isHumanCodeCall(op, args)
 }
 
-// pinsHost reports whether a call has no element tying it to the page it was
-// authorized on, so the host NamedArgs read is noted and re-checked when the
-// call lands: a press, and a human's code, which arrives after the person
-// answers — long enough for the page to have moved.
+// pinsHost reports whether the host NamedArgs read is noted and re-checked when
+// the call lands: every call that writes the page. An approval wait (or a
+// person answering a code prompt) can last minutes, and the page can move to
+// another site meanwhile. A ref alone does not tie a call to the page it was
+// read on: the refs are dropped when the document changes, but the host check
+// is the authorization's own binding, so it is compared directly rather than
+// inferred from ref bookkeeping.
 func pinsHost(op string, args map[string]any) bool {
-	return op == "press" || isHumanCodeCall(op, args)
+	return writesPage(op, args)
+}
+
+// movedFrom reports whether the page, read in the caller's critical section,
+// is no longer on the host this call was authorized for. A call never
+// authorized through NamedArgs (noted=false) has no host to pin to.
+func movedFrom(c context.Context, authorized string, noted bool) bool {
+	return noted && hostInLock(c) != authorized
+}
+
+// movedResult is the refusal for an acting call whose page moved to another
+// site after it was authorized.
+func movedResult(op string) agenttool.Result {
+	return errResult("the page moved to another site after this %s was authorized, so nothing was done; read the page again", op)
 }
 
 // actPermission is the External web_host#act check every page-writing call
@@ -302,7 +318,7 @@ func (t *browserTool) NamedArgs(args map[string]any) (map[string]any, bool) {
 	host := t.sess.CurrentHost()
 	if pinsHost(t.op, args) {
 		// The host this call is authorized for is noted here and checked when
-		// it lands (press, typeHumanCode).
+		// it lands, in the same critical section that acts on the page.
 		t.sess.noteAuthorizedHost(callKey(t.op, args), host)
 	}
 	out[hostArgKey] = host
@@ -386,15 +402,15 @@ func (t *browserTool) Execute(ctx context.Context, raw json.RawMessage, _ *agent
 	case "query_logins":
 		return t.queryLogins(a.Filter, a.Host, a.Page), nil
 	case "type":
-		return t.afterAct(ctx, t.typeInto(ctx, a.Ref, a.Text)), nil
+		return t.afterAct(ctx, t.typeInto(ctx, a.Ref, a.Text, key)), nil
 	case "click":
-		return t.afterAct(ctx, t.click(ctx, a.Ref)), nil
+		return t.afterAct(ctx, t.click(ctx, a.Ref, key)), nil
 	case "press":
 		return t.afterAct(ctx, t.press(ctx, a.Key, key)), nil
 	case "select":
-		return t.afterAct(ctx, t.selectOption(ctx, a.Ref, a.Option)), nil
+		return t.afterAct(ctx, t.selectOption(ctx, a.Ref, a.Option, key)), nil
 	case "submit":
-		return t.afterAct(ctx, t.submit(ctx, a.Ref)), nil
+		return t.afterAct(ctx, t.submit(ctx, a.Ref, key)), nil
 	case requestHumanStepOp:
 		return t.requestHumanStep(ctx, a.Kind, a.Prompt, a.Ref, key), nil
 	default:
@@ -1034,7 +1050,7 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 //
 // The tool result never echoes text (filled or not): it names the ref only, so a
 // successful fill leaves no secret in the result, the transcript, or any log.
-func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.Result {
+func (t *browserTool) typeInto(ctx context.Context, ref, text, callKey string) agenttool.Result {
 	if ref == "" {
 		return errResult("type requires a ref")
 	}
@@ -1045,6 +1061,9 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	// The host the page is actually on — the ONLY host a placeholder may name
 	// (rule 1). Read before the ref resolve; empty (about:blank) fails rule 1.
 	pageHost := t.sess.CurrentHost()
+	// The host this call was authorized for. A type spans two critical
+	// sections (the vault fetch runs between them), so it is checked in both.
+	authorized, noted := t.sess.takeAuthorizedHost(callKey)
 
 	// Resolve the ref to a backend node and read whether it is a password input,
 	// in one browser round-trip.
@@ -1052,6 +1071,11 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 	var inputIsPassword bool
 	var handled *agenttool.Result
 	if runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
+		if movedFrom(c, authorized, noted) {
+			r := movedResult("type")
+			handled = &r
+			return nil
+		}
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			r := errResult("ref %s is stale; call read again", ref)
@@ -1090,10 +1114,25 @@ func (t *browserTool) typeInto(ctx context.Context, ref, text string) agenttool.
 
 	// Replace the field's contents with the (possibly substituted) text.
 	// InsertText fires the page's input events, so onchange/oninput handlers run.
+	// The page may have moved while the lock was released for the fill, so the
+	// host and the ref are checked again before anything is inserted.
 	if runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
+		if movedFrom(c, authorized, noted) || hostInLock(c) != pageHost {
+			r := movedResult("type")
+			handled = &r
+			return nil
+		}
+		if e, ok := t.sess.lookupRef(ref); !ok || e.backendNodeID != backendNodeID {
+			r := errResult("ref %s is stale; call read again", ref)
+			handled = &r
+			return nil
+		}
 		return replaceFieldText(c, backendNodeID, filled)
 	}); runErr != nil {
 		return errResult("type failed: %v", runErr)
+	}
+	if handled != nil {
+		return *handled
 	}
 
 	// Record the field for C5's blanking pass IFF a credential actually landed in
@@ -1122,12 +1161,16 @@ func isPasswordInput(node *cdp.Node) bool {
 // firing its onclick handler and any form submission a submit button triggers.
 // The snapshot's refs are dropped afterward: a click may navigate or rebuild the
 // DOM, so every ref it described must be re-minted by a fresh read.
-func (t *browserTool) click(ctx context.Context, ref string) agenttool.Result {
+func (t *browserTool) click(ctx context.Context, ref, callKey string) agenttool.Result {
 	if ref == "" {
 		return errResult("click requires a ref")
 	}
 	var out agenttool.Result
 	runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
+		if authorized, noted := t.sess.takeAuthorizedHost(callKey); movedFrom(c, authorized, noted) {
+			out = movedResult("click")
+			return nil
+		}
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			out = errResult("ref %s is stale; call read again", ref)
@@ -1196,7 +1239,7 @@ func (t *browserTool) press(ctx context.Context, key, callKey string) agenttool.
 // matches option, firing input + change so the page's handlers run. A ref that is
 // not a <select>, or an option that matches nothing, is a tool error. Refs are
 // dropped afterward since a change handler may rebuild the DOM.
-func (t *browserTool) selectOption(ctx context.Context, ref, option string) agenttool.Result {
+func (t *browserTool) selectOption(ctx context.Context, ref, option, callKey string) agenttool.Result {
 	if ref == "" {
 		return errResult("select requires a ref")
 	}
@@ -1226,6 +1269,10 @@ func (t *browserTool) selectOption(ctx context.Context, ref, option string) agen
 }`, optJSON)
 	var out agenttool.Result
 	runErr := t.sess.doPage(ctx, shortTimeout, func(c context.Context) error {
+		if authorized, noted := t.sess.takeAuthorizedHost(callKey); movedFrom(c, authorized, noted) {
+			out = movedResult("select")
+			return nil
+		}
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			out = errResult("ref %s is stale; call read again", ref)
@@ -1264,7 +1311,7 @@ func (t *browserTool) selectOption(ctx context.Context, ref, option string) agen
 // fields are gone and nothing redacts them on the new page; the stale blanked
 // ids just linger harmlessly (at worst over-refusing screenshot) until the next
 // navigation clears them (see Session.clearBlanked).
-func (t *browserTool) submit(ctx context.Context, ref string) agenttool.Result {
+func (t *browserTool) submit(ctx context.Context, ref, callKey string) agenttool.Result {
 	if ref == "" {
 		return errResult("submit requires a ref")
 	}
@@ -1275,6 +1322,10 @@ func (t *browserTool) submit(ctx context.Context, ref string) agenttool.Result {
 }`
 	var out agenttool.Result
 	runErr := t.sess.doPage(ctx, navigateTimeout, func(c context.Context) error {
+		if authorized, noted := t.sess.takeAuthorizedHost(callKey); movedFrom(c, authorized, noted) {
+			out = movedResult("submit")
+			return nil
+		}
 		e, ok := t.sess.lookupRef(ref)
 		if !ok {
 			out = errResult("ref %s is stale; call read again", ref)
