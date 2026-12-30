@@ -222,7 +222,7 @@ func (s *checkRunSurface) Claim(ctx context.Context) (channelkinds.TriggerClaim,
 			return channelkinds.TriggerClaim{
 				Ref:       s.ref(existing.ID),
 				Concluded: true,
-				Outcome:   outcomeFromConclusion(existing.Conclusion),
+				Outcome:   outcomeOf(existing),
 				Target:    sha,
 			}, nil
 		}
@@ -342,7 +342,12 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 			// would be admitted again, so the check run says so and what
 			// brings the review back, instead of being left as it was. The
 			// verdict itself is still not published under the old one.
-			if errors.Is(err, errCohortConfigChanged) {
+			// Not when the caller named a report link: that closure would
+			// drop the link and answer success, and a delivery would be
+			// recorded for a report never published. It is refused below
+			// instead, and a retry without the link closes the run.
+			namedLink := c.DetailsURL != "" && !c.DetailsURLOptional
+			if errors.Is(err, errCohortConfigChanged) && (c.Outcome != channelkinds.TriggerOutcomeCouldNotFinish || !namedLink) {
 				log.FromContext(ctx).Info("github: closing a workflow cohort's check run superseded by a configuration change; asks for a CI rerun",
 					"repository", s.repo.String(), "pullRequest", s.number, "cohort", s.cohort, "outcome", string(c.Outcome), "err", err.Error())
 				return s.closeConfigChanged(ctx, token, sha, existing, c.Outcome, err)
@@ -356,8 +361,11 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 			if c.Outcome == channelkinds.TriggerOutcomeCouldNotFinish && c.DetailsURLOptional {
 				c.DetailsURL = ""
 			}
-			if c.Outcome != channelkinds.TriggerOutcomeCouldNotFinish || c.DetailsURL != "" {
+			if c.Outcome != channelkinds.TriggerOutcomeCouldNotFinish {
 				return fmt.Errorf("github: cohort no longer current: %w", err)
+			}
+			if c.DetailsURL != "" {
+				return fmt.Errorf("github: cohort no longer current, so the named report link cannot be published on it; nothing was written, conclude could_not_finish without the link to close the check run: %w", err)
 			}
 			log.FromContext(ctx).Info("github: closing a superseded workflow cohort's check run as could_not_finish, without a report",
 				"repository", s.repo.String(), "pullRequest", s.number, "cohort", s.cohort, "err", err.Error())
@@ -365,13 +373,7 @@ func (s *checkRunSurface) Conclude(ctx context.Context, c channelkinds.TriggerCo
 	}
 	if c.Outcome == channelkinds.TriggerOutcomeCouldNotFinish && existing != nil && existing.Completed() &&
 		blocksRequiredCheck(existing.Conclusion) {
-		kept := &channelkinds.TriggerAnswerKeptError{Kept: outcomeFromConclusion(existing.Conclusion)}
-		// A blocking conclusion this kind does not write reads back as
-		// could_not_finish, which alone would not say why it was protected.
-		if kept.Kept != channelkinds.TriggerOutcomeProblemsFound {
-			kept.Detail = fmt.Sprintf("a blocking `%s` conclusion", existing.Conclusion)
-		}
-		return fmt.Errorf("github: check run on %s#%d not changed: %w", s.repo, s.number, kept)
+		return fmt.Errorf("github: check run on %s#%d not changed: %w", s.repo, s.number, keptAnswer(existing))
 	}
 	write := checkruns.Write{
 		Status:      "completed",
@@ -419,11 +421,7 @@ func (s *checkRunSurface) closeConfigChanged(ctx context.Context, token, sha str
 	if existing != nil && existing.Completed() && blocksRequiredCheck(existing.Conclusion) {
 		// The same answer the ordinary path gives, so a caller closing the
 		// run out (the operator) reads it as answered and stops retrying.
-		kept := &channelkinds.TriggerAnswerKeptError{Kept: outcomeFromConclusion(existing.Conclusion)}
-		if kept.Kept != channelkinds.TriggerOutcomeProblemsFound {
-			kept.Detail = fmt.Sprintf("a blocking `%s` conclusion", existing.Conclusion)
-		}
-		return fmt.Errorf("github: check run on %s#%d not changed after a configuration change: %w", s.repo, s.number, kept)
+		return fmt.Errorf("github: check run on %s#%d not changed after a configuration change: %w", s.repo, s.number, keptAnswer(existing))
 	}
 	write := checkruns.Write{
 		Status:      "completed",
@@ -614,6 +612,32 @@ func outcomeFromConclusion(conclusion string) channelkinds.TriggerOutcome {
 	default:
 		return channelkinds.TriggerOutcomeCouldNotFinish
 	}
+}
+
+// outcomeOf reads a completed run this kind wrote back into the framework's
+// vocabulary. Two closures are written action_required only so they keep a
+// required check blocked, not because anything was found: a cohort superseded
+// by a configuration change, and a draft that waited too long. They are told
+// apart from findings by their title and read as could_not_finish, so neither
+// the agent nor the completion record is told findings stand that no review
+// produced.
+func outcomeOf(run *checkruns.Run) channelkinds.TriggerOutcome {
+	if run.Conclusion == "action_required" && (run.Title == configChangedTitle || run.Title == draftClosedTitle) {
+		return channelkinds.TriggerOutcomeCouldNotFinish
+	}
+	return outcomeFromConclusion(run.Conclusion)
+}
+
+// keptAnswer is the refusal for overwriting a completed run whose conclusion
+// blocks a required check.
+func keptAnswer(existing *checkruns.Run) *channelkinds.TriggerAnswerKeptError {
+	kept := &channelkinds.TriggerAnswerKeptError{Kept: outcomeOf(existing)}
+	// A blocking result that is not findings reads back as could_not_finish,
+	// which alone would not say why it was protected.
+	if kept.Kept != channelkinds.TriggerOutcomeProblemsFound {
+		kept.Detail = fmt.Sprintf("a blocking `%s` conclusion", existing.Conclusion)
+	}
+	return kept
 }
 
 // blocksRequiredCheck reports whether a completed check run with this

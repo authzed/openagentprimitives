@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -262,12 +263,16 @@ func TestTriggerConclusion_ConfigChangeClosesCheckAskingForRerun(t *testing.T) {
 		name      string
 		outcome   channelkinds.TriggerOutcome
 		existing  string
+		namedLink bool
 		wantErr   bool
 		wantWrite bool
+		wantKept  channelkinds.TriggerOutcome
 	}{
 		{name: "verdict: not published, run closed asking for a rerun, error says so", outcome: channelkinds.TriggerOutcomeClean, existing: `"status":"in_progress"`, wantErr: true, wantWrite: true},
 		{name: "could_not_finish: run closed asking for a rerun", outcome: channelkinds.TriggerOutcomeCouldNotFinish, existing: `"status":"in_progress"`, wantWrite: true},
-		{name: "blocking result already on the run: kept, nothing written", outcome: channelkinds.TriggerOutcomeCouldNotFinish, existing: `"status":"completed","conclusion":"action_required"`, wantErr: true},
+		{name: "could_not_finish with a named report link: refused, nothing written", outcome: channelkinds.TriggerOutcomeCouldNotFinish, existing: `"status":"in_progress"`, namedLink: true, wantErr: true},
+		{name: "blocking result already on the run: kept, nothing written", outcome: channelkinds.TriggerOutcomeCouldNotFinish, existing: `"status":"completed","conclusion":"action_required"`, wantErr: true, wantKept: channelkinds.TriggerOutcomeProblemsFound},
+		{name: "earlier config-change closure on the run: kept and read as could_not_finish, not findings", outcome: channelkinds.TriggerOutcomeCouldNotFinish, existing: `"status":"completed","conclusion":"action_required","output":{"title":"` + configChangedTitle + `"}`, wantErr: true, wantKept: channelkinds.TriggerOutcomeCouldNotFinish},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var written map[string]any
@@ -284,7 +289,7 @@ func TestTriggerConclusion_ConfigChangeClosesCheckAskingForRerun(t *testing.T) {
 			defer server.Close()
 			surface := &checkRunSurface{repo: checkruns.Repo{Owner: "synthetic", Name: "unit"}, number: 7, name: "check", revision: "source", cohort: "cohort", minter: revalidationMinter{}, api: checkruns.New(checkruns.WithBaseURL(server.URL)),
 				revalidate: func(context.Context, string) error { return fmt.Errorf("%w (test)", errCohortConfigChanged) }}
-			err := surface.Conclude(context.Background(), channelkinds.TriggerConclusion{Outcome: tc.outcome, Summary: "Synthetic result", DetailsURL: "https://reports.invalid/report", DetailsURLOptional: true})
+			err := surface.Conclude(context.Background(), channelkinds.TriggerConclusion{Outcome: tc.outcome, Summary: "Synthetic result", DetailsURL: "https://reports.invalid/report", DetailsURLOptional: !tc.namedLink})
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -293,7 +298,13 @@ func TestTriggerConclusion_ConfigChangeClosesCheckAskingForRerun(t *testing.T) {
 			if !tc.wantWrite {
 				assert.Zero(t, writes)
 				var kept *channelkinds.TriggerAnswerKeptError
-				assert.ErrorAs(t, err, &kept, "a kept result is reported as answered, so the operator stops retrying")
+				if tc.wantKept == "" {
+					assert.False(t, errors.As(err, &kept), "a refusal is not an answer: the caller retries without the link")
+					assert.Contains(t, err.Error(), "without the link")
+					return
+				}
+				require.ErrorAs(t, err, &kept, "a kept result is reported as answered, so the operator stops retrying")
+				assert.Equal(t, tc.wantKept, kept.Kept)
 				return
 			}
 			require.Equal(t, 1, writes)
@@ -351,4 +362,40 @@ func TestWorkflowRevalidationDraftIsNotSupersession(t *testing.T) {
 	var stored api.Channel
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(ch), &stored))
 	assert.Nil(t, stored.Spec.GitHub.SkipDrafts, "only revalidation's own copy has draft holding turned off")
+}
+
+// A run closed action_required only to keep a required check blocked (a
+// configuration-change or draft-wait closure) reads back as could_not_finish,
+// not as findings, when a later delivery claims it.
+func TestCohortClaimReadsABlockingClosureAsCouldNotFinish(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		title string
+		want  channelkinds.TriggerOutcome
+	}{
+		{name: "config-change closure: could_not_finish", title: configChangedTitle, want: channelkinds.TriggerOutcomeCouldNotFinish},
+		{name: "draft-wait closure: could_not_finish", title: draftClosedTitle, want: channelkinds.TriggerOutcomeCouldNotFinish},
+		{name: "findings: problems_found", title: titleFor(channelkinds.TriggerOutcomeProblemsFound), want: channelkinds.TriggerOutcomeProblemsFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					fmt.Fprintf(w, `{"total_count":1,"check_runs":[{"id":5,"name":"check","external_id":"workflow-cohort:cohort","head_sha":"source","status":"completed","conclusion":"action_required","output":{"title":%q}}]}`, tc.title)
+					return
+				}
+				t.Errorf("unexpected write %s %s", r.Method, r.URL.Path)
+			}))
+			defer server.Close()
+			surface := &checkRunSurface{repo: checkruns.Repo{Owner: "synthetic", Name: "unit"}, number: 7, name: "check", revision: "source", cohort: "cohort", minter: revalidationMinter{}, api: checkruns.New(checkruns.WithBaseURL(server.URL))}
+			claim, err := surface.Claim(context.Background())
+			require.NoError(t, err)
+			assert.True(t, claim.Concluded)
+			assert.Equal(t, tc.want, claim.Outcome)
+
+			err = surface.Conclude(context.Background(), channelkinds.TriggerConclusion{Outcome: channelkinds.TriggerOutcomeCouldNotFinish, Summary: "Synthetic result"})
+			var kept *channelkinds.TriggerAnswerKeptError
+			require.ErrorAs(t, err, &kept, "could_not_finish still does not overwrite a blocking result")
+			assert.Equal(t, tc.want, kept.Kept)
+		})
+	}
 }

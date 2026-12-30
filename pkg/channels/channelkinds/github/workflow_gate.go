@@ -499,7 +499,7 @@ func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun,
 		logr.FromContextOrDiscard(ctx).Info("github: workflow admission finished; pull request stayed a draft past the wait limit",
 			"repository", repo, "pullRequest", draft.Number, "runID", run.ID, "cohort", cohort)
 		*checks = append(*checks, cohortCheck{SHA: sha, Cohort: cohort, Conclusion: "action_required",
-			Title:   "Review not started: still a draft",
+			Title:   draftClosedTitle,
 			Summary: fmt.Sprintf("CI finished for this commit, but the pull request stayed a draft for %s, so its review was not started. Mark it ready for review, then re-run the workflows (or push a new commit) to start one.", draftWait)})
 		return channelkinds.WebhookAdmission{Done: true, Reason: reason}
 	}
@@ -514,6 +514,11 @@ func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun,
 	}
 	return result
 }
+
+// draftClosedTitle is the title of a waiting notice closed because its pull
+// request stayed a draft too long. Read back by the trigger surface, which
+// must not take its action_required for findings.
+const draftClosedTitle = "Review not started: still a draft"
 
 // maxDraftRecheck is the admission queue's longest retry spacing, which is how
 // often a waiting draft is rechecked once its backoff has grown. Stated here
