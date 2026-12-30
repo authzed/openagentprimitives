@@ -38,6 +38,7 @@ func TestCompareRefusesIncompatibleMeasurement(t *testing.T) {
 		{"instrumentation differs", func(b, _ *Report) { b.Measurement.Instrumentation = "go-cover-v2" }, "instrumentation"},
 		{"measurement definition differs", func(b, _ *Report) { b.Measurement.Definition = `{"hash":"sha256:other"}` }, "measurement definition differs"},
 		{"base measured at another revision", func(b, _ *Report) { b.Measurement.HeadSHA, b.Measurement.TestedSHA = headSHA, headSHA }, "base revision"},
+		{"base is another PR's merge checkout of the expected base", func(b, _ *Report) { b.Measurement.HeadSHA = headSHA }, "stacked pull request has no baseline"},
 		{"current names no base revision", func(_, c *Report) { c.Measurement.BaseSHA = "" }, "base revision"},
 	} {
 		t.Run(tc.name+": incompatible, no delta", func(t *testing.T) {

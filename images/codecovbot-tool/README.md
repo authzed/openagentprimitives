@@ -95,6 +95,8 @@ incompatible schema/analyzer/policy, a missing measurement on either report, a
 differing or unrecorded scope or toolchain, differing instrumentation or
 measurement definition/hash (both unrecorded is allowed, since they are
 optional), a base not measured at exactly the current report's `base_sha`, a
+base whose tested revision is the exact base but was measured as another pull
+request's merge checkout (a stacked pull request, which has no baseline), a
 functional comparison where either report has warnings, and zero or invalid
 denominators produce `compatible: false`, `regression: false`, `drop_pp: null`
 and a `reason`. The tool compares the recorded metadata; callers must still

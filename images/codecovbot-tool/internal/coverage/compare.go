@@ -97,7 +97,13 @@ func measurementMismatch(current, base *Measurement) string {
 	if measured == "" {
 		measured = base.HeadSHA
 	}
-	if current.BaseSHA == "" || measured != current.BaseSHA || (base.TestedSHA != "" && base.HeadSHA != base.TestedSHA) {
+	// A PR stacked on another PR's generated merge is tested on that merge, and
+	// the only report measuring it is the lower PR's own. That report measured
+	// the lower PR, not a revision of the base branch, so it is not a baseline.
+	if current.BaseSHA != "" && measured == current.BaseSHA && base.TestedSHA != "" && base.HeadSHA != base.TestedSHA {
+		return fmt.Sprintf("tested base %q is another pull request's merge checkout (head %q); a stacked pull request has no baseline", measured, base.HeadSHA)
+	}
+	if current.BaseSHA == "" || measured != current.BaseSHA {
 		return fmt.Sprintf("base revision differs (expected %q, base measured %q)", current.BaseSHA, measured)
 	}
 	return ""

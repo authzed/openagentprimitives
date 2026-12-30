@@ -159,6 +159,12 @@ request API reports, and a pull request stacked on another can be tested on that
 pull request's generated merge. Either is accepted when the tested base is on
 the pull request's base branch, or is a merge whose second parent is.
 
+A stacked pull request tested on the lower pull request's generated merge gets
+current coverage, but **no baseline**. The only report that measured that merge
+is the lower pull request's own, and it measured the lower pull request rather
+than a revision of the base branch, so the comparison refuses it with a reason
+saying the tested base is another pull request's merge checkout.
+
 Compare only an artifact for the **exact tested base SHA** with compatible
 measurement scope, instrumentation/toolchain, measurement definition/hash,
 analyzer version and policy hash. `codecovbot-tool analyze --measurement`
