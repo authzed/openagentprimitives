@@ -10,6 +10,7 @@ import (
 
 	api "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -93,6 +94,15 @@ func revalidateWorkflowCohort(ctx context.Context, c client.Reader, key client.O
 	body, err := json.Marshal(event)
 	if err != nil {
 		return err
+	}
+	// Draft state is not part of the cohort (see holdDraft), so a pull request
+	// converted to draft mid-review is still the same cohort. Admission would
+	// hold it instead of answering Ready, which would read as supersession and
+	// refuse the verdict; the draft check is turned off on this call's copy.
+	if current.Spec.GitHub != nil {
+		gh := *current.Spec.GitHub
+		gh.SkipDrafts = ptr.To(false)
+		current.Spec.GitHub = &gh
 	}
 	ready, err := admitWorkflow(ctx, &current, body, provider, identity)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -329,4 +330,25 @@ func TestCohortClaimAdoptsTheWaitingNotice(t *testing.T) {
 	assert.False(t, claim.Concluded)
 	assert.Equal(t, []string{"PATCH /repos/synthetic/unit/check-runs/5"}, methods, "the waiting notice is adopted, never a second run created")
 	assert.Equal(t, "in_progress", written["status"])
+}
+
+// Converting a pull request to draft during its review does not change the
+// cohort, so revalidation still finds it current and the verdict publishes.
+func TestWorkflowRevalidationDraftIsNotSupersession(t *testing.T) {
+	ch, f, body := draftGate(t, time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
+	ch.Name, ch.Namespace, ch.Generation, ch.UID = "input", "default", 1, "channel-identity"
+	f.prs[0].PullRequest.Draft = false
+	ready, err := admitWorkflow(context.Background(), ch, body, f)
+	require.NoError(t, err)
+	require.Len(t, ready.Ready, 1)
+	binding := &api.ChannelBinding{Key: ready.Ready[0].ChannelKey, External: ready.Ready[0].External}
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ch).Build()
+
+	f.prs[0].PullRequest.Draft = true
+	assert.NoError(t, revalidateWorkflowCohort(context.Background(), c, client.ObjectKeyFromObject(ch), binding, f))
+	var stored api.Channel
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(ch), &stored))
+	assert.Nil(t, stored.Spec.GitHub.SkipDrafts, "only revalidation's own copy has draft holding turned off")
 }
