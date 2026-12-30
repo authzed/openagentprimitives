@@ -44,10 +44,10 @@ func TestDesktopBakeImages(t *testing.T) {
 	assert.ElementsMatch(t, append(append(AlwaysOnImages(), Websearchd), Toolchains...), dev)
 }
 
-// TestResolveSidecarImage also pins IsPortableFirstPartyImage, which must
+// TestResolveSidecarImage also pins PortableFirstPartyImage, which must
 // answer for exactly the refs ResolveSidecarImage resolves (registry aside): a
-// ref it is true for has its pin baseline follow platform rebuilds, so a ref
-// that slipped in here would lose strict digest pinning.
+// ref it accepts can have its pin baseline moved to the platform's digest, so
+// a ref that slipped in here would be pinned less strictly.
 func TestResolveSidecarImage(t *testing.T) {
 	const reg = "myreg.io/ap"
 	cases := []struct {
@@ -67,7 +67,42 @@ func TestResolveSidecarImage(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ResolveSidecarImage(tc.declared, tc.registry))
-			assert.Equal(t, tc.firstParty, IsPortableFirstPartyImage(tc.declared))
+			_, firstParty := PortableFirstPartyImage(tc.declared)
+			assert.Equal(t, tc.firstParty, firstParty)
+		})
+	}
+}
+
+// TestPlatformDigests: only a ref the install planted under this operator's
+// own registry, with a sha256 digest, yields a platform digest. Anything else
+// is skipped, so the pin it would have moved falls back to drift handling.
+func TestPlatformDigests(t *testing.T) {
+	const (
+		reg = "myreg.io/ap"
+		d   = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	)
+	cases := []struct {
+		name, registry, ref, wantDigest string
+	}{
+		{"digest-pinned under this registry: recovered", reg, Websearchd.DigestRef(reg, d), d},
+		{"registry ref with no digest (--no-digest-pin): skipped", reg, Websearchd.RegistryRef(reg), ""},
+		{"bare local ref (local/desktop): skipped", "", Websearchd.LocalRef(), ""},
+		{"no registry known, even with a digest ref: skipped", "", Websearchd.DigestRef(reg, d), ""},
+		{"digest ref under another registry: skipped", reg, Websearchd.DigestRef("other.io/ap", d), ""},
+		{"non-sha256 digest: skipped", reg, Websearchd.RegistryRef(reg) + "@md5:abc", ""},
+		{"empty sha256 digest: skipped", reg, Websearchd.RegistryRef(reg) + "@sha256:", ""},
+		{"not a catalog image: skipped", reg, reg + "/third-party:dev@" + d, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			digests, skipped := PlatformDigests(tc.registry, []string{tc.ref})
+			if tc.wantDigest == "" {
+				assert.Empty(t, digests)
+				assert.Equal(t, []string{tc.ref}, skipped)
+				return
+			}
+			assert.Equal(t, map[string]string{Websearchd.Name: tc.wantDigest}, digests)
+			assert.Empty(t, skipped)
 		})
 	}
 }

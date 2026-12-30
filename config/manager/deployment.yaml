@@ -33,6 +33,9 @@ spec:
           args:
             - --runner-image=agentprimitives-runner:dev
             - --sandbox-image=spicebox-sandbox:dev
+            # Rewritten by `oap install` to the digest it pinned; a toolbox
+            # naming ap-websearchd:dev follows this digest, and only this one.
+            - --platform-sidecar-image=ap-websearchd:dev
             - --leader-elect=true
             - --metrics-bind-address=127.0.0.1:8080
             - --health-probe-bind-address=:8081

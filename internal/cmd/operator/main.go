@@ -746,6 +746,7 @@ type config struct {
 	gatewayAddr            string
 	runnerImage            string
 	sandboxImage           string
+	platformSidecarImages  []string
 	imagePullSecret        string
 	channelsdTokenFile     string
 	webdTokenFile          string
@@ -874,6 +875,8 @@ func newCommand() *cobra.Command {
 	fs.StringVar(&cfg.gatewayAddr, "gateway-bind-address", ":8443", "Address for the streaming gRPC gateway. Empty to disable.")
 	fs.StringVar(&cfg.runnerImage, "runner-image", apimage.Runner.LocalRef(), "Container image for the agent runner pod.")
 	fs.StringVar(&cfg.sandboxImage, "sandbox-image", apimage.Sandbox.LocalRef(), "Default container image for sandbox/bundle pods of a SpiceboxClass that does not pin spec.image.")
+	fs.StringArrayVar(&cfg.platformSidecarImages, "platform-sidecar-image", nil,
+		"A first-party sidecar image as `oap install` planted it (repeatable). config/manager/deployment.yaml names each one bare (ap-websearchd:dev) and the install rewrites it to <registry>/<name>:<version>@<digest>; that digest is the only one a portably named toolbox image's pin baseline may move to without an `oap pin update`.")
 	fs.StringVar(&cfg.imagePullSecret, "image-pull-secret", "", "Optional imagePullSecret name added to operator-synthesized runner + sidecar pods (private registries).")
 	fs.StringVar(&cfg.natsURL, "nats-url", "nats://spicebox-nats.agentprimitives-system.svc:4222", "NATS connection URL passed to runner pods.")
 	fs.DurationVar(&cfg.defaultChannelArchiveAfter, "default-channel-archive-after", 4*time.Hour,
@@ -1542,6 +1545,19 @@ func run(cfg *config) {
 	// identical question.
 	trustedImageRegistry := trustedImageRegistryFrom(apimage.Sandbox, cfg.sandboxImage)
 
+	// platformImageDigests: the digest `oap install` pinned each first-party
+	// sidecar image at, recovered from --platform-sidecar-image the same way
+	// trustedImageRegistry is recovered from --sandbox-image (the install's
+	// byte-level rewrite of the bare literal). It is what makes a platform
+	// upgrade, and only an upgrade, move a first-party toolbox pin. A value with
+	// no digest under this registry — local, desktop, --no-digest-pin — leaves
+	// that image with none, and its pin is then held to ordinary drift.
+	platformImageDigests, unpinnedSidecarImages := apimage.PlatformDigests(trustedImageRegistry, cfg.platformSidecarImages)
+	for _, ref := range unpinnedSidecarImages {
+		log.Info("no platform digest for first-party sidecar image; a new digest under its tag is treated as drift",
+			"image", ref, "registry", trustedImageRegistry)
+	}
+
 	if err := (&sidecartoolbox.Reconciler{
 		Client:          mgr.GetClient(),
 		APIReader:       mgr.GetAPIReader(), // uncached probe-Pod reads; the cache lags on loaded clusters
@@ -1550,6 +1566,7 @@ func run(cfg *config) {
 		// Resolves a portably named first-party sidecar image for the
 		// admission probe, as the AgentSession reconciler does for a session.
 		TrustedImageRegistry: trustedImageRegistry,
+		PlatformImageDigests: platformImageDigests,
 		// Admission-probe ingress stamping keys off the SAME opt-in as the
 		// per-session policies: both halves of one posture (the probe policy
 		// admits the operator to probe pods that a namespace default-deny

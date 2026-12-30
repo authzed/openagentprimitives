@@ -1,6 +1,7 @@
 package manifests
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
@@ -52,4 +53,32 @@ func TestSubstitute_DigestPinsRemote(t *testing.T) {
 	assert.Contains(t, s, "myreg.io/ap/agentprimitives-runner:dev@sha256:2222")
 	assert.Contains(t, s, "myreg.io/ap/agentprimitives-webd:dev") // no digest → tag
 	assert.NotContains(t, s, "agentprimitives-webd:dev@")
+}
+
+// TestSubstitute_PlatformSidecarImageCarriesTheInstallDigest: the operator
+// learns the digest the install pinned ap-websearchd at only through its
+// --platform-sidecar-image arg, which the install's rewrite of the embedded
+// bundle turns into a digest ref. Round-trip it the way the operator does
+// (apimage.PlatformDigests over the operator's own registry), so a bundle edit
+// that dropped the arg, or a rewrite that stopped reaching it, fails here
+// rather than silently leaving every upgrade reported as drift.
+func TestSubstitute_PlatformSidecarImageCarriesTheInstallDigest(t *testing.T) {
+	const (
+		reg    = "myreg.io/ap"
+		digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	)
+	const flag = "--platform-sidecar-image="
+	require.Contains(t, string(Install), flag+apimage.Websearchd.LocalRef(), "the bundle names the image bare so the install can rewrite it")
+
+	out, err := Substitute(Install, Tags{Registry: reg, Digests: map[string]string{apimage.Websearchd.Name: digest}})
+	require.NoError(t, err)
+	var refs []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if _, v, ok := strings.Cut(line, flag); ok {
+			refs = append(refs, strings.TrimSpace(v))
+		}
+	}
+	got, skipped := apimage.PlatformDigests(reg, refs)
+	assert.Empty(t, skipped)
+	assert.Equal(t, map[string]string{apimage.Websearchd.Name: digest}, got)
 }

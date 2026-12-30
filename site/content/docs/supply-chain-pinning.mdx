@@ -36,9 +36,12 @@ letting the new behavior through silently.
 Container images pin by digest: a sidecar toolbox's image resolves to the digest the kubelet actually pulled,
 and a re-resolved tag that yields a new digest shows as drift. First-party platform images are digest-pinned at
 install, and an image that can't be resolved **fails the install closed** rather than running an unverified tag.
-A sidecar toolbox that names a first-party image the portable way (`ap-websearchd:dev`) is the one exception to
-drift: that image is rebuilt with the platform under the same tag, so its baseline follows the new digest after
-an upgrade instead of holding sessions on the old one. Every other image, including a first-party one named with
+A sidecar toolbox that names a first-party image the portable way (`ap-websearchd:dev`) has one exception:
+`oap install` hands the operator the digest it pinned that image at, and when the image's tag moves to exactly
+that digest — an upgrade — the baseline follows it instead of holding sessions on the old one. A new digest
+pushed under the tag outside an upgrade is ordinary drift, and pinning mode `block` refuses it. So is every
+move on an install that pinned no digest for the image (local, OAP Desktop, `--no-digest-pin`, or an install
+from before this); accept it with `oap pin update`. Every other image, including a first-party one named with
 an explicit registry, keeps strict digest pinning.
 Delegation pins too: a subagent roster entry can be written as `name@sha256:…`, and a cluster can **require**
 those digest pins — a ratchet any tier can turn on — so an agent can only hand work to a subagent whose exact

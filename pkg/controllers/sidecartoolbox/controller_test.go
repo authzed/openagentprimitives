@@ -747,32 +747,48 @@ func TestPinCheck_RegistryChange_Rebaselines(t *testing.T) {
 	assert.Equal(t, spiceboxv1alpha1.ReasonPinMatch, cond.Reason)
 }
 
-// TestPinCheck_PlatformRebuild: a first-party image a bundle names portably is
-// rebuilt with the platform under the same registry and tag, and its pin
-// baseline follows that rebuild — PinDrift stays True/PinMatch, which is what
-// the AgentSession block gate (imagePinGateViolation, which refuses only on
-// PinDrifted) admits, so no session is refused and nobody has to run
-// `oap pin update`. A toolbox already wedged in PinDrifted by the old behavior
-// heals on its next reconcile. Anything else — a third-party image, or a
-// first-party name already qualified with a registry — keeps strict pinning:
-// the same digest move is drift, and the baseline stays.
-func TestPinCheck_PlatformRebuild(t *testing.T) {
-	const reg = "myreg.example/ap"
+// TestPinCheck_PlatformUpgrade: a portably named first-party sidecar image's
+// pin baseline moves only to the digest the installed platform pinned it at
+// (Reconciler.PlatformImageDigests). Any other new digest under the tag — a
+// push to the registry with no upgrade — stays PinDrifted, which is what
+// pinning mode block refuses a session on; so does every move when the install
+// pinned no digest, and every move of an image that is not named portably.
+func TestPinCheck_PlatformUpgrade(t *testing.T) {
+	const (
+		reg        = "myreg.example/ap"
+		pinDigest3 = "sha256:cccc0000111122223333444455556666aaaabbbbccccdddd0000111122223333"
+	)
+	platform := map[string]string{"ap-websearchd": pinDigest2}
 	cases := []struct {
 		name, image, priorRef string
+		platformDigests       map[string]string
+		probed                string
 		wantFollow            bool
 	}{
 		{
-			name:  "first-party portable name: baseline follows the rebuild, PinMatch, no refusal",
-			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev", wantFollow: true,
+			name:  "first-party portable name, moved to the platform's digest: baseline follows, PinMatch",
+			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: platform, probed: pinDigest2, wantFollow: true,
 		},
 		{
-			name:  "third-party image: still drift, baseline kept, refused under block",
+			name:  "first-party portable name, moved to a digest the platform did not pin: drift, baseline kept",
+			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: platform, probed: pinDigest3,
+		},
+		{
+			name:  "first-party portable name, no platform digest known: drift, baseline kept",
+			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: nil, probed: pinDigest2,
+		},
+		{
+			name:  "third-party image: drift, baseline kept",
 			image: "ghcr.io/example/echo-mcp:v1", priorRef: "ghcr.io/example/echo-mcp:v1",
+			platformDigests: platform, probed: pinDigest2,
 		},
 		{
-			name:  "first-party name with an explicit registry: pinned strictly, still drift",
+			name:  "first-party name with an explicit registry: pinned strictly, drift",
 			image: reg + "/ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: platform, probed: pinDigest2,
 		},
 	}
 	for _, tc := range cases {
@@ -784,7 +800,7 @@ func TestPinCheck_PlatformRebuild(t *testing.T) {
 				Kind: "image", Strength: "named", Digest: pinDigest1, Version: "dev", ObservedAt: &prior,
 				Details: map[string]string{"declaredRef": tc.priorRef},
 			}
-			// Start drifted: an install the old behavior already wedged.
+			// Start drifted: an upgrade must clear it, a push must not.
 			cr.Status.Conditions = []metav1.Condition{{
 				Type: spiceboxv1alpha1.PinDriftCondition, Status: metav1.ConditionFalse,
 				Reason: spiceboxv1alpha1.ReasonPinDrifted, Message: "drifted", LastTransitionTime: prior,
@@ -793,7 +809,8 @@ func TestPinCheck_PlatformRebuild(t *testing.T) {
 			r := &sidecartoolbox.Reconciler{
 				Client:               c,
 				TrustedImageRegistry: reg,
-				ProbeFunc:            makeProbeFunc(pinDigest2),
+				PlatformImageDigests: tc.platformDigests,
+				ProbeFunc:            makeProbeFunc(tc.probed),
 			}
 
 			reconcileNN(t, r, "default", "box")
@@ -803,13 +820,13 @@ func TestPinCheck_PlatformRebuild(t *testing.T) {
 			cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.PinDriftCondition)
 			require.NotNil(t, cond)
 			if tc.wantFollow {
-				assert.Equal(t, pinDigest2, got.Status.Pin.Digest, "the rebuilt digest is the new baseline")
+				assert.Equal(t, tc.probed, got.Status.Pin.Digest, "the platform's digest is the new baseline")
 				assert.NotContains(t, got.Status.Pin.Details, "observedDriftDigest")
 				assert.Equal(t, metav1.ConditionTrue, cond.Status)
 				assert.Equal(t, spiceboxv1alpha1.ReasonPinMatch, cond.Reason)
 			} else {
 				assert.Equal(t, pinDigest1, got.Status.Pin.Digest, "baseline must not change on drift")
-				assert.Equal(t, pinDigest2, got.Status.Pin.Details["observedDriftDigest"])
+				assert.Equal(t, tc.probed, got.Status.Pin.Details["observedDriftDigest"])
 				assert.Equal(t, metav1.ConditionFalse, cond.Status)
 				assert.Equal(t, spiceboxv1alpha1.ReasonPinDrifted, cond.Reason)
 			}

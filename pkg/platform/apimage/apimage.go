@@ -255,31 +255,24 @@ func ResolveSidecarImage(declared, registry string) string {
 	if registry == "" {
 		return declared
 	}
-	if im, ok := portableCatalogImage(declared); ok {
+	if im, ok := PortableFirstPartyImage(declared); ok {
 		return im.RegistryRef(registry)
 	}
 	return declared
 }
 
-// IsPortableFirstPartyImage reports whether a SidecarToolbox's declared image
-// names a first-party catalog image the portable way — exactly the set
-// ResolveSidecarImage resolves under a registry, on any install, including one
-// with no registry at all.
+// PortableFirstPartyImage returns the first-party catalog image a
+// SidecarToolbox's declared image names the portable way — the bare catalog
+// name, or that name at Version or at the local-development tag. That is
+// exactly the set ResolveSidecarImage resolves under a registry, and it is
+// answered the same on any install, including one with no registry at all.
+// Every other ref (a registry-qualified one, a digest, another tag, any
+// third-party image) is not.
 //
-// Such an image is built and shipped with the platform, so its pin baseline
-// follows the platform's own rebuilds rather than freezing on the first digest
-// seen (see the SidecarToolbox reconciler's pinCheck). Every other ref — a
-// registry-qualified one, a digest, another tag, any third-party image — is
-// false, so it keeps strict digest pinning.
-func IsPortableFirstPartyImage(declared string) bool {
-	_, ok := portableCatalogImage(declared)
-	return ok
-}
-
-// portableCatalogImage is the one matcher behind ResolveSidecarImage and
-// IsPortableFirstPartyImage: the bare catalog name, or that name at Version or
-// at the local-development tag.
-func portableCatalogImage(declared string) (Image, bool) {
+// Such an image is shipped with the platform, so the SidecarToolbox
+// reconciler lets its pin baseline move to the digest the installed platform
+// pinned it at (PlatformDigests), and to no other.
+func PortableFirstPartyImage(declared string) (Image, bool) {
 	if declared == "" {
 		return Image{}, false
 	}
@@ -289,6 +282,48 @@ func portableCatalogImage(declared string) (Image, bool) {
 		}
 	}
 	return Image{}, false
+}
+
+// PlatformDigests recovers, from the image refs `oap install` planted, the
+// digest the install pinned each first-party image at, keyed by catalog
+// image name. A planted ref is Image.DigestRef's composition,
+// <registry>/<name>:<Version>@<digest>; the install writes it by rewriting the
+// bare <name>:<Version> literal in the manifest, so the value is a pure
+// function of the install's inputs.
+//
+// Only refs under registry (the one this operator was installed with) with a
+// sha256 digest count. Every other ref is returned in skipped, unparsed: a
+// bare <name>:<Version> (a local or desktop install, which has no registry),
+// a registry ref with no digest (--no-digest-pin), one under another
+// registry, or one naming no catalog image. The caller decides how to report
+// them; for each, no platform digest is known.
+func PlatformDigests(registry string, refs []string) (digests map[string]string, skipped []string) {
+	digests = map[string]string{}
+	for _, ref := range refs {
+		name, digest, ok := platformDigest(registry, ref)
+		if !ok {
+			skipped = append(skipped, ref)
+			continue
+		}
+		digests[name] = digest
+	}
+	return digests, skipped
+}
+
+func platformDigest(registry, ref string) (name, digest string, ok bool) {
+	if registry == "" {
+		return "", "", false
+	}
+	base, digest, found := strings.Cut(ref, "@")
+	if !found || !strings.HasPrefix(digest, "sha256:") || len(digest) == len("sha256:") {
+		return "", "", false
+	}
+	for _, im := range Catalog() {
+		if base == im.RegistryRef(registry) {
+			return im.Name, digest, true
+		}
+	}
+	return "", "", false
 }
 
 // SnapshotImage is the operator's workspace snapshot/restore helper image
