@@ -126,13 +126,17 @@ const slackSectionTextMax = 3000
 
 // detailItemText renders one details item as section mrkdwn: the label in
 // bold over the text, both through inertProse so neither can mention anyone
-// or auto-link a bare URL. A text whose swept form would pass Slack's section
+// or auto-link a bare URL. The label carries no backtick at all, so it cannot
+// open a fence that the text closes. A text whose swept form would pass Slack's section
 // limit is cut BEFORE the sweep, shorter until it fits, so the cut never lands
 // inside an entity or between the backticks around a defused link.
 func detailItemText(it v1.SessionOpeningDetailItem) string {
 	head := ""
 	if it.Label != "" {
-		head = "*" + inertProse(it.Label) + "*\n"
+		// The label's backticks are defanged before the sweep: a fence opened
+		// in the label would otherwise pair with one in the text once the two
+		// are joined, and leave a URL in the text outside any fence.
+		head = "*" + inertProse(neutralizeBackticks(it.Label)) + "*\n"
 	}
 	raw := []rune(it.Text)
 	out := head + inertProse(it.Text)

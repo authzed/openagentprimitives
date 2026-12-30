@@ -221,6 +221,17 @@ func TestDetailsModal_BareURLsAreDefused(t *testing.T) {
 	assert.Contains(t, text, "`https://label.example`")
 }
 
+// A fence in the label cannot pair with one in the text: the label is
+// rendered with no backtick, so the text's own fences stay paired around its
+// URL.
+func TestDetailsModal_LabelCannotOpenAFence(t *testing.T) {
+	out := detailItemText(v1.SessionOpeningDetailItem{Label: "Post ```", Text: "``` https://evil.example/login ```"})
+	head, body, ok := strings.Cut(out, "\n")
+	require.True(t, ok, "the label is its own line")
+	assert.NotContains(t, head, "`", "the label opens no code span or fence")
+	assert.Equal(t, "``` https://evil.example/login ```", body, "the URL stays inside the text's own fence")
+}
+
 func TestDetailsClick(t *testing.T) {
 	cases := []struct {
 		name    string
