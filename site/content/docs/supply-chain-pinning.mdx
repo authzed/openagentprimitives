@@ -38,11 +38,13 @@ and a re-resolved tag that yields a new digest shows as drift. First-party platf
 install, and an image that can't be resolved **fails the install closed** rather than running an unverified tag.
 A sidecar toolbox that names a first-party image the portable way (`ap-websearchd:dev`) has one exception:
 `oap install` hands the operator the digest it pinned that image at, and when the image's tag moves to exactly
-that digest — an upgrade — the baseline follows it instead of holding sessions on the old one. A new digest
-pushed under the tag outside an upgrade is ordinary drift, and pinning mode `block` refuses it. So is every
-move on an install that pinned no digest for the image (local, OAP Desktop, `--no-digest-pin`, or an install
-from before this); accept it with `oap pin update`. Every other image, including a first-party one named with
-an explicit registry, keeps strict digest pinning.
+that digest — an upgrade — the baseline follows it instead of holding sessions on the old one. Once the toolbox
+has a baseline, a new digest pushed under the tag outside an upgrade is ordinary drift, and pinning mode `block`
+refuses it. So is every move on an install that pinned no digest for the image (local, OAP Desktop,
+`--no-digest-pin`, or an install from before this); accept it with `oap pin update`. The first baseline is
+trust-on-first-use, as for any tag: it is whatever the tag serves when the toolbox is first checked, and is not
+compared with the digest `oap install` pinned. Every other image, including a first-party one named with an
+explicit registry, keeps strict digest pinning.
 Delegation pins too: a subagent roster entry can be written as `name@sha256:…`, and a cluster can **require**
 those digest pins — a ratchet any tier can turn on — so an agent can only hand work to a subagent whose exact
 installed bundle matches.

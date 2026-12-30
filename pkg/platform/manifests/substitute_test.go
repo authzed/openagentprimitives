@@ -1,6 +1,7 @@
 package manifests
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -56,21 +57,27 @@ func TestSubstitute_DigestPinsRemote(t *testing.T) {
 }
 
 // TestSubstitute_PlatformSidecarImageCarriesTheInstallDigest: the operator
-// learns the digest the install pinned ap-websearchd at only through its
-// --platform-sidecar-image arg, which the install's rewrite of the embedded
-// bundle turns into a digest ref. Round-trip it the way the operator does
-// (apimage.PlatformDigests over the operator's own registry), so a bundle edit
-// that dropped the arg, or a rewrite that stopped reaching it, fails here
-// rather than silently leaving every upgrade reported as drift.
+// learns the digest the install pinned a first-party sidecar image at only
+// through that image's --platform-sidecar-image arg, which the install's
+// rewrite of the embedded bundle turns into a digest ref. Round-trip every
+// first-party image a SidecarToolbox runs, the way the operator does
+// (apimage.PlatformDigests over the operator's own registry), so an image with
+// no arg, or a rewrite that stopped reaching one, fails here rather than
+// silently leaving every upgrade of that image reported as drift.
 func TestSubstitute_PlatformSidecarImageCarriesTheInstallDigest(t *testing.T) {
 	const (
-		reg    = "myreg.io/ap"
-		digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		reg  = "myreg.io/ap"
+		flag = "--platform-sidecar-image="
 	)
-	const flag = "--platform-sidecar-image="
-	require.Contains(t, string(Install), flag+apimage.Websearchd.LocalRef(), "the bundle names the image bare so the install can rewrite it")
+	// A distinct digest per image, so one image's arg cannot stand in for another's.
+	want := map[string]string{}
+	for i, im := range append([]apimage.Image{apimage.Websearchd}, apimage.WorkshopSidecarImages...) {
+		want[im.Name] = fmt.Sprintf("sha256:%064x", i+1)
+		assert.True(t, strings.Contains(string(Install), flag+im.LocalRef()),
+			"the bundle must pass %s%s, named bare so the install can rewrite it", flag, im.LocalRef())
+	}
 
-	out, err := Substitute(Install, Tags{Registry: reg, Digests: map[string]string{apimage.Websearchd.Name: digest}})
+	out, err := Substitute(Install, Tags{Registry: reg, Digests: want})
 	require.NoError(t, err)
 	var refs []string
 	for _, line := range strings.Split(string(out), "\n") {
@@ -80,5 +87,5 @@ func TestSubstitute_PlatformSidecarImageCarriesTheInstallDigest(t *testing.T) {
 	}
 	got, skipped := apimage.PlatformDigests(reg, refs)
 	assert.Empty(t, skipped)
-	assert.Equal(t, map[string]string{apimage.Websearchd.Name: digest}, got)
+	assert.Equal(t, want, got)
 }

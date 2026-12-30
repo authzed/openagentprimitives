@@ -45,12 +45,13 @@ cluster installed with `--image-registry`, the operator runs it from that
 registry (the image `oap install` already resolved and checked for it), so the
 bundle needs no edit per cluster. Its pin moves only with the platform: an
 `oap install` upgrade hands the operator the image's new digest, and sessions
-move to it without an `oap pin update`. A different image pushed under the same
-tag is drift, which pinning mode `block` refuses. On an install that pinned no
-digest (local, OAP Desktop, `--no-digest-pin`), every new digest is drift. OAP
-Desktop has the image baked in. A local cluster with no registry runs the image
-loaded into its nodes: `oap build all` includes it, and `oap build websearchd`
-builds and loads it on its own.
+move to it without an `oap pin update`. The first pin is whatever the tag serves
+when the toolbox is first checked; after that, a different image pushed under
+the same tag is drift, which pinning mode `block` refuses. On an install that
+pinned no digest (local, OAP Desktop, `--no-digest-pin`), every new digest is
+drift. OAP Desktop has the image baked in. A local cluster with no registry runs
+the image loaded into its nodes: `oap build all` includes it, and
+`oap build websearchd` builds and loads it on its own.
 
 ## Try it
 

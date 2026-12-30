@@ -80,10 +80,11 @@ var (
 	//
 	// Install-time digest pinning (Catalog, below) resolves and verifies
 	// APIAdapter's digest same as every other first-party image, but plants it
-	// nowhere — no manifest under config/ names this image — so a running
-	// adapter's spec.source.image stays whatever tag the builder wrote, and
-	// its immutability is instead the SidecarToolbox pin baseline's job
-	// (pkg/controllers/sidecartoolbox's status.pin TOFU/drift check).
+	// only in the operator's --platform-sidecar-image arg, never in a workload
+	// image, so a running adapter's spec.source.image stays whatever tag the
+	// builder wrote. Its immutability is the SidecarToolbox pin baseline's job
+	// (pkg/controllers/sidecartoolbox's status.pin TOFU/drift check), and that
+	// arg is what lets the baseline follow a platform upgrade.
 	APIAdapter = Image{Target: "apiadapter", Name: "ap-api-adapter", Dockerfile: "Dockerfile.services", Context: ".", Stage: "apiadapter",
 		WorkshopPurpose: "turn a service's REST API into tools by writing a configuration — the adapter tier"}
 	// Websearchd is the client-dispatched search+fetch sidecar
@@ -116,7 +117,9 @@ var All = []Image{Operator, Sandbox, Runner, Channelsd, Webd, Authzd, Extractord
 // truth for that set: the workshop admission webhook's allowlist enforces it
 // and the workshop sidecar's `inventory` tool reports it, so what a builder is
 // told it may use and what admission will accept cannot drift apart. Adding a
-// third is a one-line change here.
+// third takes a line here and a --platform-sidecar-image arg in
+// config/manager/deployment.yaml, without which its pin cannot follow a
+// platform upgrade (pkg/platform/manifests's substitute_test.go checks it).
 var WorkshopSidecarImages = []Image{Workshop, APIAdapter}
 
 // AlwaysOnImages returns the first-party images every running install needs
