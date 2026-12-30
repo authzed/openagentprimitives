@@ -1076,3 +1076,53 @@ func TestSendAppliedWaitsForATickInFlight(t *testing.T) {
 	assert.Contains(t, last, "Approved", "the note's final state is the outcome")
 	assert.NotContains(t, last, `"action_id"`, "with no live button left on it")
 }
+
+// TestFailedDirectMessageDoesNotStopTheNote verifies one approver whose direct
+// message Slack refuses does not stop everyone else from being asked: the note
+// is still posted and recorded for an approver in the conversation, whichever
+// order the approvers come in. Only when that refusal leaves nobody asked does
+// the send fail.
+func TestFailedDirectMessageDoesNotStopTheNote(t *testing.T) {
+	const (
+		in  = "U_IN"
+		out = "U_OUT"
+	)
+	withRealCategories(t)
+	cases := []struct {
+		name      string
+		approvers []string
+		wantErr   bool
+	}{
+		{name: "in-channel approver first: no error, the note is posted and recorded", approvers: []string{in, out}},
+		{name: "in-channel approver last: no error, the note is posted and recorded", approvers: []string{out, in}},
+		{name: "only the unreachable approver: the send fails and no note is recorded", approvers: []string{out}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeSlackClient{openConversationErr: errors.New("cannot_dm_user")}
+			s := &interactionSender{
+				client: fc, delivery: newInteractionDeliveryStore(),
+				members: &fakeChannelMembers{members: []string{in}}, membersFingerprint: t.Name(),
+			}
+			_, err := s.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"),
+				interactionEnvelope(t, channelevents.KindInteractionRequest, noteCarryingRequest(t, categories.ToolApproval, tc.approvers...)))
+
+			assert.Equal(t, []string{out}, fc.openConvCalls, "a direct message is attempted for the approver not in the conversation")
+			posts := publicPosts(t, fc, "CHAN")
+			_, note, recorded := s.delivery.get("r1")
+			if tc.wantErr {
+				require.Error(t, err, "a send that reached nobody fails")
+				assert.ErrorContains(t, err, "cannot_dm_user")
+				assert.False(t, recorded, "nobody was asked, so there is nothing to record")
+				require.Len(t, posts, 1, "only the undeliverable notice is posted")
+				assert.Contains(t, posts[0], "couldn't reach anyone who can approve it")
+				return
+			}
+			require.NoError(t, err, "one refused direct message does not fail the send")
+			require.Len(t, posts, 1, "the note is posted")
+			assert.Contains(t, posts[0], publicNoteCopy)
+			assert.True(t, recorded, "the delivery is recorded so resolution can edit the note")
+			assert.Equal(t, "CHAN", note.ChannelID, "the recorded note is the one in the conversation")
+		})
+	}
+}

@@ -73,6 +73,7 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -357,6 +358,10 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 	// canonical. Keep the answers so the public note below re-uses them instead
 	// of paying for the same lookups a second time.
 	resolvedIDs := make(map[identity.CanonicalUserID]string, len(recipients))
+	// Per-recipient prompt-delivery failures. They fail the send only when
+	// nobody at all was reached; otherwise the request goes ahead for whoever
+	// was, and each failure has already been logged.
+	var deliverErrs []error
 	for _, r := range recipients {
 		// "idp" is NOT a channel transport kind — it is a channel-agnostic
 		// IdP/email identity (identity.KindIdP). The runner addresses a
@@ -428,7 +433,17 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 		}
 		ref, err := s.deliverPrompt(ctx, sess, slackUserID, recipientSurface, blocks, p.Lead)
 		if err != nil {
-			return fmt.Errorf("interaction sender: %w (requestRef=%s)", err, p.RequestRef)
+			// A fourth per-recipient failure, and like the three skips above it
+			// must not stop the fan-out. Returning here left every later
+			// approver unasked, the prompts already sent unrecorded (so
+			// resolution never edits them), and — for a request offered from a
+			// note — the note unposted, which is the ONLY prompt an approver in
+			// the conversation gets. Kept, so a fan-out that reached nobody
+			// still fails the send below.
+			logger.Info("interaction sender: prompt delivery to recipient failed; skipped",
+				"requestRef", p.RequestRef, "category", p.Category, "slackUserID", slackUserID, "err", err.Error())
+			deliverErrs = append(deliverErrs, err)
+			continue
 		}
 		prompts = append(prompts, promptDelivery{Ref: ref, SlackUserID: slackUserID})
 		delivered = true
@@ -440,6 +455,12 @@ func (s *interactionSender) sendRequest(ctx context.Context, sess channelkinds.S
 	// configuration.
 	if !delivered && len(recipients) > 0 {
 		s.reportUndeliverable(ctx, sess, p, recipients)
+	}
+	// Slack refused every prompt this kind tried to send: an error, so the
+	// Channel is marked undeliverable rather than reported as having asked
+	// somebody.
+	if !delivered && len(deliverErrs) > 0 {
+		return fmt.Errorf("interaction sender: %w (requestRef=%s)", errors.Join(deliverErrs...), p.RequestRef)
 	}
 	publicNote := deliveryRef{}
 	// Both the public-note post and the delivery record are gated on delivered.
