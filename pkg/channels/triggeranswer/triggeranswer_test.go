@@ -265,6 +265,25 @@ func TestAnswerCouldNotFinish(t *testing.T) {
 	}
 }
 
+// TestAnswerCouldNotFinish_ConcludesWhatItClaimed: the answer is addressed to
+// the target the claim reported, so a trigger that moves between the claim and
+// the conclusion (a push to the pull request) is answered where it was claimed.
+func TestAnswerCouldNotFinish_ConcludesWhatItClaimed(t *testing.T) {
+	k := reset(t)
+	k.standing = &channelkinds.TriggerClaim{Ref: "fixture run 1", Target: "claimed-commit"}
+
+	rep, err := triggeranswer.Trigger{
+		Client:             cluster(t, true, true),
+		Namespace:          taNS,
+		Binding:            binding(taKindName),
+		ProviderAPIBaseURL: "https://provider.test",
+	}.AnswerCouldNotFinish(context.Background(), "stopped")
+	require.NoError(t, err)
+	assert.Equal(t, triggeranswer.Answered, rep.Result)
+	require.Len(t, k.published, 1)
+	assert.Equal(t, "claimed-commit", k.published[0].Target)
+}
+
 // TestAnswerCouldNotFinish_ChannelWithoutACredentialsSecretIsUnanswerable: a
 // Channel naming no Secret is refused before any read, as a failure retrying
 // cannot fix, rather than as a Get of an empty name.

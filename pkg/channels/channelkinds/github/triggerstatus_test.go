@@ -54,12 +54,16 @@ type fakeGitHub struct {
 	// no check run has been opened for this commit yet.
 	existing []map[string]any
 
+	// head is the pull request's head as GitHub reports it now. Defaults to
+	// fxHeadSHA; a case moves it to stand for a push that landed mid-review.
+	head string
+
 	requests []recordedRequest
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	t.Helper()
-	g := &fakeGitHub{t: t}
+	g := &fakeGitHub{t: t, head: fxHeadSHA}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", func(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +76,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", func(w http.ResponseWriter, r *http.Request) {
 		g.record(r)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"head":{"sha":"` + fxHeadSHA + `"}}`))
+		_, _ = w.Write([]byte(`{"head":{"sha":"` + g.head + `"}}`))
 	})
 
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", func(w http.ResponseWriter, r *http.Request) {
@@ -444,6 +448,110 @@ func TestTriggerSurface_ConcludeWithNoClaimStillWritesTheAnswer(t *testing.T) {
 	assert.Equal(t, "completed", writes[0].Body["status"])
 	assert.Equal(t, "success", writes[0].Body["conclusion"])
 	assert.Equal(t, fxHeadSHA, writes[0].Body["head_sha"])
+}
+
+// TestTriggerSurface_ClaimReportsTheCommitItClaimed: the claimed commit is what
+// a later Conclude is pointed back at, so every claim path reports it — an
+// opened run, an adopted one, and an already-answered one a re-review is
+// about to answer again.
+func TestTriggerSurface_ClaimReportsTheCommitItClaimed(t *testing.T) {
+	cases := []struct {
+		name     string
+		existing []map[string]any
+	}{
+		{name: "a newly opened run reports the head it was opened on"},
+		{name: "an adopted in-progress run reports its head", existing: []map[string]any{
+			{"id": 4242, "name": fxAppSlug, "status": "in_progress"},
+		}},
+		{name: "an already-answered run reports its head", existing: []map[string]any{
+			{"id": 4242, "name": fxAppSlug, "status": "completed", "conclusion": "success"},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newFakeGitHub(t)
+			g.existing = tc.existing
+
+			claim, err := newSurface(t, g).Claim(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, fxHeadSHA, claim.Target)
+		})
+	}
+}
+
+// TestTriggerSurface_TargetedConcludeAnswersForTheClaimedCommit is the
+// moved-head case. A push landed while the review ran, so the pull request's
+// head is no longer the commit that was claimed and reviewed. The verdict must
+// land on the claimed commit's run: re-reading the head would publish it on the
+// newer commit, which nobody reviewed — a `clean` that satisfies a required
+// check for code nobody read.
+func TestTriggerSurface_TargetedConcludeAnswersForTheClaimedCommit(t *testing.T) {
+	const pushedMidReview = "fedcba9876543210fedcba9876543210fedcba98"
+	cases := []struct {
+		name       string
+		existing   []map[string]any
+		wantMethod string
+		wantPath   string
+	}{
+		{
+			name:       "the claimed commit's open run is concluded in place",
+			existing:   []map[string]any{{"id": 4242, "name": fxAppSlug, "status": "in_progress"}},
+			wantMethod: http.MethodPatch,
+			wantPath:   "/repos/" + fxOwner + "/" + fxRepo + "/check-runs/4242",
+		},
+		{
+			name:       "with no run on the claimed commit, one is opened there, not on the head",
+			wantMethod: http.MethodPost,
+			wantPath:   "/repos/" + fxOwner + "/" + fxRepo + "/check-runs",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newFakeGitHub(t)
+			g.existing = tc.existing
+			g.head = pushedMidReview
+
+			err := newSurface(t, g).Conclude(context.Background(), channelkinds.TriggerConclusion{
+				Outcome: channelkinds.TriggerOutcomeClean,
+				Summary: "Nothing blocking.",
+				Target:  fxHeadSHA,
+			})
+			require.NoError(t, err)
+
+			writes := g.writes()
+			require.Len(t, writes, 1)
+			assert.Equal(t, tc.wantMethod, writes[0].Method)
+			assert.Equal(t, tc.wantPath, writes[0].Path)
+			assert.Equal(t, fxHeadSHA, writes[0].Body["external_id"],
+				"the answer records the commit that was reviewed")
+			if tc.wantMethod == http.MethodPost {
+				assert.Equal(t, fxHeadSHA, writes[0].Body["head_sha"])
+			}
+			for _, r := range g.requests {
+				assert.NotContains(t, r.Path, pushedMidReview, "nothing may address the commit nobody reviewed")
+				assert.NotEqual(t, "/repos/"+fxOwner+"/"+fxRepo+"/pulls/42", r.Path,
+					"a targeted conclusion has no reason to ask where the head is now")
+			}
+		})
+	}
+}
+
+// TestTriggerSurface_ConcludeRefusesATargetThatIsNotACommit: the target has
+// lived in session state since the claim reported it, and it is about to name
+// an API path. Anything that is not a commit id is refused before any request.
+func TestTriggerSurface_ConcludeRefusesATargetThatIsNotACommit(t *testing.T) {
+	for _, target := range []string{"main", "../../pulls/7", strings.ToUpper(fxHeadSHA), fxHeadSHA[:39]} {
+		t.Run(target, func(t *testing.T) {
+			g := newFakeGitHub(t)
+			err := newSurface(t, g).Conclude(context.Background(), channelkinds.TriggerConclusion{
+				Outcome: channelkinds.TriggerOutcomeClean,
+				Summary: "Nothing blocking.",
+				Target:  target,
+			})
+			require.Error(t, err)
+			assert.Empty(t, g.requests, "refused before minting a token or touching GitHub")
+		})
+	}
 }
 
 // TestTriggerSurface_ConcludeRefusesWhatItCannotPublish: the two arguments a
