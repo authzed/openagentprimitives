@@ -64,6 +64,22 @@ func (s *Session) CaptureRedacted(ctx context.Context) ([]byte, error) {
 			return fmt.Errorf("redact: %w", err)
 		}
 		blanked := s.filledNodesIn(loader)
+		// back or forward to a page Chrome did not keep in its back-forward
+		// cache (a no-store page, or one evicted) loads a NEW document and
+		// refills its form from session history, so a secret typed into the
+		// earlier document can be on screen with nothing recorded against this
+		// loader. When a secret was typed into another document, refuse a
+		// history-loaded (or reloaded) one. A back-forward cache restore keeps its original
+		// loader and navigation type, so it still captures, painted.
+		if s.filledInOtherDoc(loader) {
+			fromHistory, err := loadedFromHistory(c)
+			if err != nil {
+				return fmt.Errorf("redact: %w", err)
+			}
+			if fromHistory {
+				return fmt.Errorf("redact: the page was reloaded from history after a secret was typed into it, so its fields may be refilled; no screenshot until the next navigation")
+			}
+		}
 		// Device pixel ratio: CaptureScreenshot pixels are DPR * CSS pixels,
 		// while GetBoxModel returns CSS pixels, so boxes must be scaled.
 		var dpr float64 = 1
@@ -205,4 +221,52 @@ func sameRects(a, b []image.Rectangle) bool {
 		}
 	}
 	return true
+}
+
+// navigationTypeJS reads how the current document was loaded.
+const navigationTypeJS = `(function(){var e=performance.getEntriesByType("navigation")[0];return e?e.type:"";})()`
+
+// loadedFromHistory reports whether the main frame's document was loaded by a
+// back/forward navigation or a reload, either of which can refill its form. It evaluates in an isolated world, which the page's
+// own scripts cannot reach, so a page that replaces performance.getEntriesByType
+// cannot claim a fresh load. Any failure, including an unreadable type, is an
+// error: the caller fails closed.
+func loadedFromHistory(c context.Context) (bool, error) {
+	var navType string
+	err := runAction(c, func(ac context.Context) error {
+		tree, err := page.GetFrameTree().Do(ac)
+		if err != nil {
+			return err
+		}
+		if tree == nil || tree.Frame == nil {
+			return fmt.Errorf("the main frame is unknown")
+		}
+		world, err := page.CreateIsolatedWorld(tree.Frame.ID).WithWorldName("oap-redact").Do(ac)
+		if err != nil {
+			return err
+		}
+		r, exc, err := runtime.Evaluate(navigationTypeJS).WithContextID(world).WithReturnByValue(true).Do(ac)
+		if err != nil {
+			return err
+		}
+		if exc != nil {
+			return fmt.Errorf("evaluation threw: %s", exc.Text)
+		}
+		if r == nil || r.Value == nil {
+			return fmt.Errorf("no navigation type")
+		}
+		return json.Unmarshal(r.Value, &navType)
+	})
+	if err != nil {
+		return false, fmt.Errorf("read how the page was loaded: %w", err)
+	}
+	switch navType {
+	case "navigate":
+		return false, nil
+	case "back_forward", "reload":
+		// A reload can restore form state the same way a history load does.
+		return true, nil
+	default:
+		return false, fmt.Errorf("read how the page was loaded: unknown navigation type %q", navType)
+	}
 }

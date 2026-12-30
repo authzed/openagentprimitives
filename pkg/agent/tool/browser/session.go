@@ -769,6 +769,20 @@ func (s *Session) filledNodesIn(loader cdp.LoaderID) []int64 {
 	return out
 }
 
+// filledInOtherDoc reports whether a secret was typed into a field of any
+// document other than loader, so a history reload of that document (a new
+// loader, its form refilled from session history) may show it unrecorded.
+func (s *Session) filledInOtherDoc(loader cdp.LoaderID) bool {
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+	for l, nodes := range s.filledByDoc {
+		if l != loader && len(nodes) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // blankedNodes returns a snapshot of the backend node IDs a credential was
 // typed into (for C5). The returned slice is a copy; the caller may mutate it.
 func (s *Session) blankedNodes() []int64 {

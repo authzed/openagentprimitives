@@ -28,11 +28,17 @@ import (
 // "/other". Neither page has an unload handler or a no-store header, so Chrome
 // may keep "/" in its back-forward cache.
 func navigationGlyphSite() http.Handler {
+	return navigationGlyphSiteWith("")
+}
+
+// navigationGlyphSiteWith is navigationGlyphSite with extra markup (a script)
+// on the field page.
+func navigationGlyphSiteWith(extra string) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", glyphFieldPage(`height:40px;padding:0;font-size:24px;`,
 		`<a href="#help" style="position:absolute;left:400px;top:10px;">Help</a>`+
 			`<a href="/other" style="position:absolute;left:480px;top:10px;">Other</a>`+
-			`<p id="help" style="position:absolute;left:400px;top:140px;margin:0;">help text</p>`))
+			`<p id="help" style="position:absolute;left:400px;top:140px;margin:0;">help text</p>`+extra))
 	mux.HandleFunc("/other", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`<!doctype html><html><body style="background:#ffffff;">` +
 			`<p>another page</p></body></html>`))
@@ -45,7 +51,13 @@ func navigationGlyphSite() http.Handler {
 // request, so a secret can be typed either way.
 func navigationRedactFixture(t *testing.T) (tools []agenttool.Tool, sess *Session, siteBase string) {
 	t.Helper()
-	fx := startFixture(t, navigationGlyphSite())
+	return navigationRedactFixtureWith(t, navigationGlyphSite())
+}
+
+// navigationRedactFixtureWith is navigationRedactFixture over site.
+func navigationRedactFixtureWith(t *testing.T, site http.Handler) (tools []agenttool.Tool, sess *Session, siteBase string) {
+	t.Helper()
+	fx := startFixture(t, site)
 	fx.rt.Spec.Interaction = "act"
 	fx.rt.IdentityName = "site-identity"
 	fx.rt.Catalog = []spiceboxv1alpha1.BrowserLoginRef{{
@@ -187,6 +199,85 @@ func TestCaptureRedacted_NavigationKeepsVisibleFieldRedacted(t *testing.T) {
 				defer cancel()
 				shot, err := sess.CaptureRedacted(ctx)
 				require.NoError(t, err, "the capture must succeed")
+				img, err := png.Decode(bytes.NewReader(shot))
+				require.NoError(t, err)
+				assert.Zero(t, redPixels(img, border), "no glyph pixel of the typed secret may be visible in the field's box %v", border)
+			})
+		}
+	}
+}
+
+// noStore serves h with Cache-Control: no-store, so Chrome keeps no page of it
+// in its back-forward cache and `back` loads a new document, refilling its
+// form from session history.
+func noStore(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		h.ServeHTTP(w, r)
+	})
+}
+
+// TestCaptureRedacted_HistoryReloadNeverShowsTypedSecret pins the case the
+// loader-keyed record cannot see: `back` to a page Chrome reloads loads a new
+// document whose field is refilled with the typed secret, and nothing was
+// recorded against that document. The capture must fail closed or show the
+// field painted over (Chrome may still serve the page from a cache), including
+// when the page lies about how it was loaded.
+func TestCaptureRedacted_HistoryReloadNeverShowsTypedSecret(t *testing.T) {
+	fillers := []struct {
+		name string
+		fill func(t *testing.T, tools []agenttool.Tool, ref string)
+	}{
+		{
+			name: "credential typed",
+			fill: func(t *testing.T, tools []agenttool.Tool, ref string) {
+				res := run(t, toolBy(t, tools, "type"), map[string]any{"ref": ref, "text": "{{login.site.test.username}}"})
+				require.False(t, res.IsError, "type: %s", res.Content)
+			},
+		},
+		{
+			name: "human's code entered",
+			fill: func(t *testing.T, tools []agenttool.Tool, ref string) {
+				res := run(t, toolBy(t, tools, "request_human_step"), map[string]any{"kind": "code", "prompt": "enter the code", "ref": ref})
+				require.False(t, res.IsError, "request_human_step: %s", res.Content)
+			},
+		},
+	}
+	sites := []struct {
+		name string
+		site http.Handler
+	}{
+		{name: "no-store page", site: noStore(navigationGlyphSite())},
+		{name: "no-store page that replaces performance.getEntriesByType", site: noStore(navigationGlyphSiteWith(
+			`<script>performance.getEntriesByType=function(){return [{type:"navigate"}];};</script>`))},
+	}
+	for _, f := range fillers {
+		for _, st := range sites {
+			t.Run(f.name+", "+st.name+": back never shows the secret", func(t *testing.T) {
+				tools, sess, siteBase := navigationRedactFixtureWith(t, st.site)
+				require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": siteBase + "/"}).IsError)
+				secretRef := refByName(t, tools, "SecretField")
+				entry, ok := sess.lookupRef(secretRef)
+				require.True(t, ok)
+				border := borderBoxScreenshotRect(t, sess, entry.backendNodeID)
+				require.False(t, border.Empty())
+				f.fill(t, tools, secretRef)
+
+				res := run(t, toolBy(t, tools, "follow"), map[string]any{"ref": refByName(t, tools, "Other")})
+				require.False(t, res.IsError, "follow: %s", res.Content)
+				res = run(t, toolBy(t, tools, "back"), map[string]any{})
+				require.False(t, res.IsError, "back: %s", res.Content)
+				require.Eventually(t, func() bool {
+					return evalPage(t, sess, `(function(){var e=document.getElementById("secret");return !!e && e.value.length>0;})()`) == "true"
+				}, 10*time.Second, 100*time.Millisecond, "precondition: the reloaded field must be refilled with the typed value")
+
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				shot, err := sess.CaptureRedacted(ctx)
+				if err != nil {
+					assert.Nil(t, shot, "a refused capture ships no bytes")
+					return
+				}
 				img, err := png.Decode(bytes.NewReader(shot))
 				require.NoError(t, err)
 				assert.Zero(t, redPixels(img, border), "no glyph pixel of the typed secret may be visible in the field's box %v", border)
