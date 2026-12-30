@@ -215,3 +215,22 @@ func TestConnectErrorDoesNotLeakToken(t *testing.T) {
 	assert.True(t, res.IsError)
 	assert.NotContains(t, res.Content, "SECRET-TOKEN", "the tool result never carries the token")
 }
+
+// TestReadBrowserIDRedactsTheGateToken pins that a failed instance-id read,
+// whose url.Error quotes the /json/version?t=<token> URL, never carries the
+// gate token into the error maybeInject logs.
+func TestReadBrowserIDRedactsTheGateToken(t *testing.T) {
+	s := newSession("http://127.0.0.1:1", "SECRET-GATE-TOKEN")
+
+	_, err := s.readBrowserID(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read browser version")
+	assert.NotContains(t, err.Error(), "SECRET-GATE-TOKEN")
+	assert.Nil(t, errors.Unwrap(err), "no wrapped error carries the token")
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = s.readBrowserID(cancelled)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "SECRET-GATE-TOKEN", "a cancelled read is redacted too")
+}

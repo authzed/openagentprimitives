@@ -274,6 +274,52 @@ func TestBrowserFailedLoadDoesNotEraseSavedCookies(t *testing.T) {
 	assert.Contains(t, gotCookie, "login_session=saved-login", "the saved cookie is restored once a Load succeeds")
 }
 
+// dropDuringFirstLoadStore is a fakeStateStore whose first Load drops the
+// session's browser connection before returning the saved state, as a gate
+// websocket closing in the middle of the restore would. The restore that
+// follows fails against the cancelled connection.
+type dropDuringFirstLoadStore struct {
+	fakeStateStore
+	sess    *Session
+	dropped bool
+}
+
+func (f *dropDuringFirstLoadStore) Load(ctx context.Context) ([]byte, error) {
+	f.mu.Lock()
+	first := !f.dropped
+	f.dropped = true
+	f.mu.Unlock()
+	if first && f.sess.browseCl != nil {
+		f.sess.browseCl() // Load runs under the session lock, inside maybeInject
+	}
+	return f.fakeStateStore.Load(ctx)
+}
+
+// TestBrowserFailedRestoreDoesNotEraseSavedCookies pins that a cookie restore
+// which fails after the saved state loaded is not recorded as done: the
+// reconnect reaches the SAME Chrome (so its id is unchanged), restores the
+// cookies again, and the next capture keeps the stored login.
+func TestBrowserFailedRestoreDoesNotEraseSavedCookies(t *testing.T) {
+	fx := startFixture(t, siteHandler())
+	sess := newSession(fx.gateURL, chromeToken)
+	store := &dropDuringFirstLoadStore{fakeStateStore: fakeStateStore{data: savedSessionCookie(t)}, sess: sess}
+	sess.store = store
+	sess.logName = "failed-restore"
+	t.Cleanup(sess.Close)
+
+	// The first call's restore fails: the connection drops during Load.
+	require.NoError(t, sess.do(context.Background(), shortTimeout, func(context.Context) error { return nil }))
+	require.True(t, store.dropped, "precondition: the connection dropped during the first Load")
+
+	navSession(t, sess, fx.siteBase+"/") // reconnects to the same Chrome
+	require.NoError(t, sess.captureAndPersist(context.Background()))
+	assert.True(t, hasCookie(storedBlob(t, store), "login_session", "saved-login"),
+		"a capture after a failed restore must keep the saved session cookie")
+	var gotCookie string
+	evalOn(t, sess, `document.cookie`, &gotCookie)
+	assert.Contains(t, gotCookie, "login_session=saved-login", "the restore is retried on the reconnect")
+}
+
 // TestBrowserEphemeralCapturesNothing proves a nil store (ephemeral toolbox)
 // never writes anything, even after an explicit capture call.
 func TestBrowserEphemeralCapturesNothing(t *testing.T) {

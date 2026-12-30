@@ -152,19 +152,24 @@ type Session struct {
 	// reconnect to the SAME Chrome (an interrupt) restores nothing: the live
 	// jar is newer, and restoring could undo a logout. A different browserID
 	// means Chrome restarted, and a restart loses every session cookie, so the
-	// saved ones are restored again. It is set only once the saved state was
-	// loaded, and captureAndPersist refuses to save until it matches the
-	// current browserID, so a jar that was never restored is never saved over
-	// the stored one.
+	// saved ones are restored again. It is set only once the saved cookies
+	// were actually restored (or there were none to restore), and
+	// captureAndPersist refuses to save until it matches the current
+	// browserID, so a jar that was never restored — including one whose
+	// restore failed partway — is never saved over the stored one. A failed
+	// restore is retried on the next call; only missing cookies are set, so a
+	// retry never undoes what the live jar already holds.
 	cookiesRestoredTo string
-	// seedAttempted guards the localStorage seed script, which is per TARGET: it
-	// is cleared whenever the target is torn down (Close), so the next connection
-	// registers it again. Like the fields above it is guarded by mu (set inside
-	// do(), which holds mu), so a concurrent first tool call injects exactly
-	// once. It is set once the saved state was loaded, even if registering the
-	// seed then fails, so a persistently bad blob cannot wedge every subsequent
-	// call behind a retry; a failed Load is retried on the next call.
-	seedAttempted bool
+	// seedRegistered records that the localStorage seed script is registered
+	// on the current target. The script is per TARGET: this is cleared whenever
+	// the target is torn down (Close), so the next connection registers it
+	// again. Like the fields above it is guarded by mu (set inside do(), which
+	// holds mu), so a concurrent first tool call injects exactly once. It is set
+	// only when registering succeeded (or there was nothing to seed); until
+	// then each call retries, and captureAndPersist saves no localStorage, so
+	// the saved keys of an origin are kept rather than replaced by a page that
+	// never got them back.
+	seedRegistered bool
 }
 
 // heldCred is one Fetched credential kept briefly in the §5.3 hold so repeated
@@ -300,6 +305,15 @@ func (s *Session) redact(msg string) string {
 	return strings.ReplaceAll(msg, s.token, "REDACTED")
 }
 
+// redactQuery is redact for a message that may quote the token query-escaped,
+// as a URL built with url.QueryEscape does.
+func (s *Session) redactQuery(msg string) string {
+	if s.token == "" {
+		return msg
+	}
+	return strings.ReplaceAll(s.redact(msg), url.QueryEscape(s.token), "REDACTED")
+}
+
 // errPageLost is what a page operation returns when no page the agent opened
 // is in the tab: none has been opened by this browser session yet, or the
 // connection was reset and the reconnect opened a fresh blank tab. Either way
@@ -361,7 +375,7 @@ func (s *Session) run(ctx context.Context, timeout time.Duration, needPage bool,
 // browser-wide, so the saved cookies are restored once per Chrome INSTANCE
 // (see cookiesRestoredTo), and only those the live jar does not already hold;
 // the localStorage seed script belongs to the target and is registered once
-// per connection (Close clears seedAttempted). A nil store disables it; an
+// per connection (Close clears seedRegistered). A nil store disables it; an
 // empty blob (first boot) injects nothing. Failures are LOGGED with context and
 // swallowed (repo rule: never crash the turn on a best-effort restore — the
 // login simply isn't present and the model re-logs-in, spec §5.5).
@@ -382,7 +396,8 @@ func (s *Session) maybeInject(ctx context.Context) {
 		}
 	}
 	cookies := s.browserID != "" && s.cookiesRestoredTo != s.browserID
-	if !cookies && s.seedAttempted {
+	seed := !s.seedRegistered
+	if !cookies && !seed {
 		return
 	}
 	data, err := s.store.Load(ctx)
@@ -393,31 +408,65 @@ func (s *Session) maybeInject(ctx context.Context) {
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
 		return
 	}
-	s.seedAttempted = true
-	if cookies {
-		s.cookiesRestoredTo = s.browserID
+	// markDone records a step that needs no retry: it succeeded, or there is
+	// nothing it could ever restore from this blob.
+	markDone := func(cookiesDone, seedDone bool) {
+		if cookies && cookiesDone {
+			s.cookiesRestoredTo = s.browserID
+		}
+		if seed && seedDone {
+			s.seedRegistered = true
+		}
 	}
 	blob, err := unmarshalBlob(data)
 	if err != nil {
+		// Retrying cannot fix the stored bytes, so both steps are marked done
+		// and the next capture replaces the unreadable blob.
 		slog.Warn("browser: persisted state is unreadable; starting with a clean session",
 			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+		markDone(true, true)
 		return
 	}
-	if len(blob.Cookies) == 0 && len(blob.Origins) == 0 {
-		return // first boot: nothing to inject.
-	}
-	ictx, cancel := context.WithTimeout(s.browseCtx, shortTimeout)
-	defer cancel()
 	if cookies {
-		if err := restoreMissingCookies(ictx, blob); err != nil {
-			slog.Warn("browser: inject persisted cookies failed; the model may need to log in again",
+		// Each step gets its own deadline, so a slow cookie restore cannot also
+		// time out the seed registration.
+		if err := restoreCookiesBounded(s.browseCtx, blob); err != nil {
+			slog.Warn("browser: inject persisted cookies failed; will retry on the next call, and the stored login is not saved over until it succeeds",
 				"toolbox", s.logName, "gate", s.gateURL, "browser", s.browserID, "err", err.Error())
+		} else {
+			markDone(true, false)
 		}
 	}
-	if err := registerLocalStorageSeed(ictx, blob); err != nil {
-		slog.Warn("browser: restore persisted localStorage failed; the model may need to log in again",
-			"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+	if seed {
+		if err := registerSeedBounded(s.browseCtx, blob); err != nil {
+			slog.Warn("browser: restore persisted localStorage failed; will retry on the next call, and saved localStorage is not replaced until it succeeds",
+				"toolbox", s.logName, "gate", s.gateURL, "err", err.Error())
+		} else {
+			markDone(false, true)
+		}
 	}
+}
+
+// restoreCookiesBounded restores the blob's missing cookies under its own
+// shortTimeout. An empty jar restores nothing and succeeds.
+func restoreCookiesBounded(parent context.Context, blob stateBlob) error {
+	if len(blob.Cookies) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, shortTimeout)
+	defer cancel()
+	return restoreMissingCookies(ctx, blob)
+}
+
+// registerSeedBounded registers the blob's localStorage seed under its own
+// shortTimeout. A blob with no origins has nothing to seed and succeeds.
+func registerSeedBounded(parent context.Context, blob stateBlob) error {
+	if len(blob.Origins) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, shortTimeout)
+	defer cancel()
+	return registerLocalStorageSeed(ctx, blob)
 }
 
 // errStateNotRestored refuses a capture while the saved state has not been
@@ -435,13 +484,16 @@ const browserIDPrefix = "/devtools/browser/"
 func (s *Session) readBrowserID(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, shortTimeout)
 	defer cancel()
+	// The request URL carries the gate token as ?t=, and a url.Error quotes
+	// the URL, so both errors are redacted and deliberately NOT wrapped (as in
+	// ensureConnected): the caller logs this error.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.gateURL+"/json/version?t="+url.QueryEscape(s.token), nil)
 	if err != nil {
-		return "", fmt.Errorf("build browser version request: %w", err)
+		return "", errors.New(s.redactQuery("build browser version request: " + err.Error()))
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("read browser version: %w", err)
+		return "", errors.New(s.redactQuery("read browser version: " + err.Error()))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -489,7 +541,16 @@ func (s *Session) captureAndPersist(ctx context.Context) error {
 		if s.browserID == "" || s.cookiesRestoredTo != s.browserID {
 			return errStateNotRestored
 		}
-		return captureInto(c, &captured)
+		if err := captureInto(c, &captured); err != nil {
+			return err
+		}
+		if !s.seedRegistered {
+			// The page never got the saved localStorage back, so its storage
+			// is not a newer version of the saved keys: leave Origins empty
+			// and mergeBlob keeps every saved origin as it was.
+			captured.Origins = nil
+		}
+		return nil
 	}); err != nil {
 		return fmt.Errorf("capture browser state: %w", err)
 	}
@@ -783,7 +844,7 @@ func (s *Session) teardownLocked() {
 	// The localStorage seed script went with the target; the next connection
 	// registers it again. Cookies are browser-wide: the next connection reads
 	// which Chrome it reached, and restores them only if that is a new one.
-	s.seedAttempted = false
+	s.seedRegistered = false
 	s.browserID = ""
 
 	// Drop every held credential and the blanked set: a closed session must
