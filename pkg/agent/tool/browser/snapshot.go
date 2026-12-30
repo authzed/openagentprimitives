@@ -25,8 +25,12 @@ type snapNode struct {
 // refNumbering hands out refs that stay attached to one DOM node across
 // snapshots of a page. A node keeps the ref it was first given for as long as
 // it is in the tree; a new node always gets a number no earlier snapshot used.
-// So a ref either resolves to the element it was minted for or is stale; it
-// never moves to a different element when the page changes underneath it.
+// So, within one Session, a ref either resolves to the element it was minted
+// for or is stale; it never moves to a different element when the page changes
+// underneath it. Backend node IDs are unique only within one renderer, so the
+// table must not outlive the document it was built on: Session drops it on
+// every new document (clearRefs, syncDocumentLocked). A new Session starts the
+// counter at e1 again, with no page open until a navigate.
 type refNumbering struct {
 	byBackend map[int64]string
 	next      int
