@@ -546,3 +546,78 @@ func TestUndecidedDeliveryIsHeldUntilTheReceiversHoldPasses(t *testing.T) {
 	}
 	assert.Equal(t, "done", phase(), "given up once the hold passed")
 }
+
+// A hold outlives one failed attempt. The hold is stored on the record, so a
+// draft held for days is not finished by a single provider or delivery error
+// once it is older than maxPending; it is delivered when it becomes ready.
+func TestHeldDeliverySurvivesOneFailedAttemptPastMaxPending(t *testing.T) {
+	cases := []struct {
+		name string
+		// failAdmit fails the admission; otherwise the delivery of the ready
+		// result fails.
+		failAdmit bool
+	}{
+		{name: "admission error after 3 days held: kept, then delivered when ready", failAdmit: true},
+		{name: "delivery error as it becomes ready after 3 days held: kept, then delivered", failAdmit: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ch := &api.Channel{ObjectMeta: meta.ObjectMeta{Name: "ci-input", Namespace: "test", UID: "uid1"}}
+			cli := queueTestClient(t, nil, ch)
+			require.NoError(t, Enqueue(ctx, cli, ch, "workflow_run", "", []byte(`{"id":1}`)))
+			var records api.WebhookAdmissionList
+			require.NoError(t, cli.List(ctx, &records))
+			start := records.Items[0].Spec.EnqueuedAt.Time
+			hold := start.Add(7 * 24 * time.Hour)
+			now := start
+			state := "held"
+			delivered := 0
+			q := &Queue{Client: cli, Logger: logr.Discard(), Now: func() time.Time { return now },
+				Admit: func(context.Context, *api.Channel, string, []byte) (channelkinds.WebhookAdmission, error) {
+					switch {
+					case state == "failing" && tc.failAdmit:
+						return channelkinds.WebhookAdmission{}, fmt.Errorf("provider returned 502")
+					case state == "held":
+						return channelkinds.WebhookAdmission{Reason: "waiting for ready for review", HoldUntil: hold}, nil
+					}
+					return channelkinds.WebhookAdmission{Done: true, Ready: []channelkinds.AdmittedWebhook{{ChannelKey: "cohort", MessageText: "ready"}}}, nil
+				},
+				Deliver: func(context.Context, channelkinds.InboundEvent) error {
+					if state == "failing" {
+						return fmt.Errorf("session API unavailable")
+					}
+					delivered++
+					return nil
+				}}
+			status := func() api.WebhookAdmissionStatus {
+				var records api.WebhookAdmissionList
+				require.NoError(t, cli.List(ctx, &records))
+				for _, r := range records.Items {
+					if r.Spec.RecordType == "delivery" {
+						return r.Status
+					}
+				}
+				t.Fatal("delivery record disappeared")
+				return api.WebhookAdmissionStatus{}
+			}
+			for now.Before(start.Add(3 * 24 * time.Hour)) {
+				require.NoError(t, q.Process(ctx))
+				now = now.Add(time.Hour)
+			}
+			require.WithinDuration(t, hold, status().HoldUntil.Time, time.Second, "the hold is stored on the record")
+
+			state = "failing"
+			require.Error(t, q.Process(ctx))
+			st := status()
+			assert.NotEqual(t, "done", st.Phase, "one failed attempt does not end the hold")
+			assert.WithinDuration(t, hold, st.HoldUntil.Time, time.Second, "a failed attempt leaves the stored hold alone")
+
+			state = "ready"
+			now = st.LeaseUntil.Time
+			require.NoError(t, q.Process(ctx))
+			assert.Equal(t, 1, delivered, "delivered once it is ready")
+			assert.Equal(t, "done", status().Phase)
+		})
+	}
+}

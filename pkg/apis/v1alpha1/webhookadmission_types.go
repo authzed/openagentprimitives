@@ -88,6 +88,12 @@ type WebhookAdmissionStatus struct {
 	// and acts as retry-not-before after a transient provider or delivery error.
 	// +optional
 	LeaseUntil metav1.Time `json:"leaseUntil,omitempty"`
+	// HoldUntil is how long the receiver asked, at the last attempt that
+	// reached it, for the delivery to be kept undecided past the usual limit
+	// (a draft pull request waiting to be marked ready). Kept across a failed
+	// attempt, so one transient error does not end the hold.
+	// +optional
+	HoldUntil metav1.Time `json:"holdUntil,omitempty"`
 }
 
 func init() { SchemeBuilder.Register(&WebhookAdmission{}, &WebhookAdmissionList{}) }
