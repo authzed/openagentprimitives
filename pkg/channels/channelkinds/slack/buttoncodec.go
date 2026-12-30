@@ -29,6 +29,13 @@ const (
 	// InteractionRequestPayload.Details is populated. Decoded by
 	// handleInteractionDetailsAction (interaction_details.go).
 	discInteractionDetails = "interaction_details"
+	// discInteractionReview discriminates the Review button a public
+	// approval note carries when the request's card is private
+	// (interaction_review.go). R is the requestRef, C the category, S the
+	// session. It is deliberately NOT discInteraction: a Review click decides
+	// nothing, and sharing the decision discriminator would send it down the
+	// decision pipe as an action called "review".
+	discInteractionReview = "interaction_review"
 )
 
 // approvalButtonValue is the compact JSON blob carried as a block-action value.
@@ -67,6 +74,13 @@ func encodeInteractionButtonValue(requestRef, actionID, category, sessRef string
 	return string(blob)
 }
 
+// encodeInteractionReviewButtonValue encodes a public note's Review button:
+// which request to open (R), under which category (C), for which session (S).
+func encodeInteractionReviewButtonValue(requestRef, category, sessRef string) string {
+	blob, _ := json.Marshal(approvalButtonValue{V: discInteractionReview, R: requestRef, C: category, S: sessRef})
+	return string(blob)
+}
+
 // decodeApprovalButtonValue parses a button value and reports whether it is one
 // of the known surviving discriminators.
 func decodeApprovalButtonValue(raw string) (approvalButtonValue, bool) {
@@ -75,7 +89,7 @@ func decodeApprovalButtonValue(raw string) (approvalButtonValue, bool) {
 		return approvalButtonValue{}, false
 	}
 	switch v.V {
-	case discShowSettings, discInteraction, discInteractionDetails, discSessionInstructions:
+	case discShowSettings, discInteraction, discInteractionDetails, discInteractionReview, discSessionInstructions:
 		return v, true
 	default:
 		return approvalButtonValue{}, false

@@ -53,6 +53,13 @@ const (
 	// fetches — check it only on the one app an operator actually intends
 	// to use for the sync.
 	DirectorySync Feature = "directory.sync"
+	// ApproverPresence: the transport can be asked who is in a conversation,
+	// so an approval can tell which approvers will see the request where it
+	// was raised and which must be reached privately instead. It is asked
+	// for at setup (see Recommended) and never REQUIRED: a channel without it
+	// still delivers every approval, by reaching more approvers privately
+	// than it strictly needed to.
+	ApproverPresence Feature = "approver.presence"
 )
 
 // All returns every Feature in declaration order.
@@ -62,5 +69,6 @@ func All() []Feature {
 		ThreadHistory, ChannelHistory,
 		UserLookup, MessageDelivery, StatusIndicator,
 		CredentialPortal, SessionViews, DirectorySync,
+		ApproverPresence,
 	}
 }

@@ -220,10 +220,11 @@ func TestInteractionDeliveryStore_DetailsRoundTrip(t *testing.T) {
 
 	// recordDetails is independent of record(): calling one does not clobber
 	// the other's field on the same entry.
-	st.record("r1", deliveryRef{ChannelID: "C1", TS: "1.1"}, deliveryRef{})
-	prompt, _, ok := st.get("r1")
+	st.record("r1", soloPrompt(deliveryRef{ChannelID: "C1", TS: "1.1"}), deliveryRef{})
+	prompts, _, ok := st.get("r1")
 	require.True(t, ok)
-	assert.Equal(t, "C1", prompt.ChannelID)
+	require.Len(t, prompts, 1)
+	assert.Equal(t, "C1", prompts[0].Ref.ChannelID)
 	raw, ok = st.getDetails("r1")
 	require.True(t, ok, "recordDetails' write survives a later record() call")
 	assert.JSONEq(t, `{"permission":"repo_write"}`, string(raw))

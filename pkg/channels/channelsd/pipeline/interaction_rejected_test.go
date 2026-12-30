@@ -34,11 +34,14 @@ func TestHandleInteractionDecision_PublishesRejection(t *testing.T) {
 		name         string
 		wantClass    string
 		promptCached bool
+		// standing says the clicker passes the DecideApprovers check. What the
+		// request has become is only ever told to somebody who does.
+		standing bool
 		// arrange registers the category/categories, binds a handler that would
 		// resolve if reached (so a wrongly-admitted click surfaces as an Applied),
 		// seeds any cache state, and returns the decision envelope to feed. It runs
-		// against a pipeline whose Engine DENIES standing (checkApproveResult:false)
-		// so the DecideApprovers path rejects.
+		// against a pipeline whose Engine DENIES standing unless the case sets
+		// standing, so the DecideApprovers path rejects.
 		arrange func(t *testing.T, p *Pipeline, sessKey client.ObjectKey, mem memory.Memory, calls *int) channelevents.Envelope
 	}{
 		{
@@ -71,8 +74,31 @@ func TestHandleInteractionDecision_PublishesRejection(t *testing.T) {
 			},
 		},
 		{
-			name:         "already-resolved spectator → already_resolved rejection with original decider/outcome",
+			name:         "already-resolved spectator with standing → already_resolved rejection with original decider/outcome",
 			wantClass:    "already_resolved",
+			promptCached: true,
+			standing:     true,
+			arrange: func(t *testing.T, p *Pipeline, sessKey client.ObjectKey, mem memory.Memory, calls *int) channelevents.Envelope {
+				registerInteractionCategory(t, channelinteractions.DecideApprovers)
+				channelinteractions.Bind(fixtureInteractionCategory,
+					trackingHandler(calls, channelinteractions.Outcome{Result: channelevents.OutcomeApproved}, nil))
+				first := channelevents.ExternalIdentity{Kind: "slack", ExternalID: "U_FIRST", Email: "first@example.com"}
+				notePendingInteractionRequest(t, mem, sessKey, fixtureInteractionCategory, "req-1", approversFixtureRequest(first))
+				// Seed the resolvedCache directly so the later click is a spectator.
+				// p.Now is a fixed 2026-04-28 stub; the cache's TTL check uses the real
+				// wall clock, so a stub-stamped entry would read back already-expired —
+				// stamp the real clock here (mirrors the spectator test in
+				// interaction_decision_test.go).
+				// Keyed by CATEGORY too: a resolution under one category no longer
+				// blocks another's click on the same id (see resolvedKey).
+				p.resolvedCache.put(fixtureInteractionCategory, "req-1", resolvedDecision{Approver: first, Decision: channelevents.OutcomeApproved, ResolvedAt: time.Now()})
+				late := channelevents.ExternalIdentity{Kind: "slack", ExternalID: "U_LATE", Email: "late@example.com"}
+				return mustBuildInteractionDecision(t, sessKey, fixtureInteractionCategory, "req-1", "approve", late)
+			},
+		},
+		{
+			name:         "already-resolved request, clicker without standing → not_authorized rejection naming nobody",
+			wantClass:    "not_authorized",
 			promptCached: true,
 			arrange: func(t *testing.T, p *Pipeline, sessKey client.ObjectKey, mem memory.Memory, calls *int) channelevents.Envelope {
 				registerInteractionCategory(t, channelinteractions.DecideApprovers)
@@ -122,7 +148,7 @@ func TestHandleInteractionDecision_PublishesRejection(t *testing.T) {
 			cli := newFakeK8sClientWithExistingSession(t, "U_ALICE")
 			sessKey := sessKeyForFixture()
 			natsRec := &fakeNATS{}
-			az := &fakeAuthz{checkApproveResult: false} // DecideApprovers standing DENIED
+			az := &fakeAuthz{checkApproveResult: tc.standing} // DecideApprovers standing
 			p := newTestPipeline(t, cli, az, natsRec)
 			mem := newTestMemory(t)
 			p.Mem = mem
@@ -147,6 +173,9 @@ func TestHandleInteractionDecision_PublishesRejection(t *testing.T) {
 				require.NotNil(t, rej.OriginalDecider, "already_resolved names the original decider")
 				assert.Equal(t, "U_FIRST", string(rej.OriginalDecider.ExternalID), "original decider carried")
 				assert.Equal(t, string(channelevents.OutcomeApproved), rej.OriginalOutcome, "original outcome carried")
+			} else {
+				assert.Nil(t, rej.OriginalDecider, "no other rejection says who decided")
+				assert.Empty(t, rej.OriginalOutcome, "or how")
 			}
 
 			if tc.promptCached {

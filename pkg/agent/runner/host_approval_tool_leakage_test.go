@@ -132,7 +132,8 @@ func TestBuildToolCallPending_BuildsInteractionRequest(t *testing.T) {
 		fields[f.Label] = f.Value
 	}
 	assert.Contains(t, fields, "Why")
-	assert.Contains(t, fields, "What")
+	assert.NotContains(t, fields, "What", "what is being asked is the card's body, not a row")
+	assert.Contains(t, pl.Body, " wants to ", "the body says who wants to do what")
 	// Human copy, not wire identifiers. This card used to print the raw tool id
 	// and permission name in backticks, on a surface a person decides from,
 	// while the plan-gate card beside it resolved both to declared phrases.
@@ -240,7 +241,7 @@ func TestBuildToolCallPending_NamesTheRequester(t *testing.T) {
 	widgetViewer := channelevents.ExternalIdentity{
 		Kind: identity.KindIdP, Email: "viewer@corp.example", ExternalID: "viewer@corp.example",
 	}
-	cardRows := []string{"Why", "What", "Tool", "Permission"}
+	cardRows := []string{"Why", "Permission", "Tool"}
 
 	cases := []struct {
 		name      string
@@ -283,6 +284,12 @@ func TestBuildToolCallPending_NamesTheRequester(t *testing.T) {
 			labels := make([]string, 0, len(pl.Fields))
 			for _, f := range pl.Fields {
 				labels = append(labels, f.Label)
+			}
+			// The requester is for the approver's private card only: the
+			// public note the whole conversation reads names nobody.
+			assert.Nil(t, pl.Audience.PublicNoteRequester, "the public note carries no requester")
+			if tc.wantValue != "" {
+				assert.NotContains(t, pl.Audience.PublicNoteBody, tc.wantValue, "the public note never names the requester")
 			}
 			if tc.wantValue == "" {
 				assert.Equal(t, cardRows, labels, "an unknown requester must leave the card exactly as it was")

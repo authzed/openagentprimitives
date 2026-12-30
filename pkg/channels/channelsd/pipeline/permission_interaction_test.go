@@ -96,7 +96,13 @@ func TestHandlePermissionDenyPublishesInteractionRequest(t *testing.T) {
 	// back to the base64 canonical blob in ExternalID.
 	assert.Equal(t, "verified-owner@example.com", req.Audience.Approvers[0].Email.String(), "approver Email = verified owner email from AnnotationStartedByEmail")
 	assert.True(t, req.Audience.PublicNote, "PublicNote")
-	assert.Contains(t, req.Audience.PublicNoteBody, "awaiting approval", "PublicNoteBody carries the neutral 'awaiting approval' framing")
+	// The note states the request as a fact, never as a status: the surface
+	// says "asked to join this session" while it is pending and restates it
+	// as the outcome once decided, so nothing here may read as pending.
+	assert.Equal(t, "join this session", req.Audience.PublicNoteAction, "what was asked for")
+	require.NotNil(t, req.Audience.PublicNoteRequester, "who asked")
+	assert.Equal(t, "UREQ", req.Audience.PublicNoteRequester.ExternalID.String())
+	assert.Empty(t, req.Audience.PublicNoteBody, "no free-text status to contradict a later outcome (no attachments here)")
 	// The note names neither party in its TEXT. Asserting "<@UREQ>" / "<@UOWNER>"
 	// here would read as coverage and be none: the string is the pre-render wire
 	// value, and every surface renders PublicNoteBody inert, so such mentions

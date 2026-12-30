@@ -7,6 +7,14 @@
 // buildToolCallPending / buildLeakagePending), so their resurfaced prompts
 // render through interactionSender.sendRequest and pick the button up here.
 //
+// The button belongs on a PRIVATE surface only. It is appended to the card a
+// recipient is sent privately; it is never put on a public approval note. An
+// approver who is reached by the note, and so gets no card, is offered it in
+// a private in-channel message instead (offerInterruptPrivately,
+// interaction_public_note.go). The envelope does not say which returning user
+// prompted the re-show, so the button goes to the request's own recipients,
+// exactly as it did when every one of them was sent the card.
+//
 // It needs NO routing of its own. The button carries the same
 // discInteraction codec (encodeInteractionButtonValue) and the same category
 // (categories.QueuedMessages) as the enqueue-ack's own interrupt button, so a

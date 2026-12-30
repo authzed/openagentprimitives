@@ -83,6 +83,27 @@ func (*Kind) FeatureSupport() map[channelfeatures.Feature]channelkinds.FeatureRe
 			Setup:    "no extra Slack permission required",
 			Degrades: "nothing on the Slack side",
 		},
+		// conversations.members, to learn which approvers are in the channel an
+		// approval was raised in (interaction_presence.go). channels:read
+		// covers public channels and groups:read private ones; a 1:1 or group
+		// DM is never asked about, so im:read and mpim:read are not needed.
+		//
+		// This feature is in channelfeatures.Recommended, not in the baseline
+		// or under any capability, and that placement is the point: a new
+		// app's manifest requests these scopes, while the missing-scope check
+		// (scopes.go, built from channelfeatures.ActiveFor) never asks for
+		// them. An app installed before this existed therefore still reports
+		// ScopesValid=True, and its approvals fall back to the directory
+		// sync's membership data — which, unlike Slack's own answer, can be
+		// stale — or to messaging every approver directly.
+		channelfeatures.ApproverPresence: {
+			Scopes: []string{"channels:read", "groups:read"},
+			Setup:  oauthScopesURL,
+			Degrades: "an approval cannot ask Slack who is in the channel it was raised in. It then goes by the directory " +
+				"sync's record of the channel's members, which can be out of date — an approver who has left the channel " +
+				"since the last sync is not sent a direct message — and, with no such record, sends every approver a " +
+				"direct message as well as asking in the channel",
+		},
 		// relsync_kind.go's SyncKind is what this feature exists for, and this
 		// is the WHOLE call set it makes, not the half of it that enumerates:
 		// ListScopes calls conversations.list requesting BOTH public_channel

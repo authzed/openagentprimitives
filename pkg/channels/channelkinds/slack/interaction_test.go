@@ -3,6 +3,8 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,9 +12,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	slackapi "github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions"
@@ -460,9 +464,56 @@ func TestSendRequestApproversScopeDMOnly(t *testing.T) {
 	require.NoError(t, err, "Send")
 	assert.True(t, fc.openedDM, "DM-only approver prompt opens a DM")
 
-	prompt, _, ok := s.delivery.get("r1")
+	prompts, _, ok := s.delivery.get("r1")
 	require.True(t, ok, "delivery recorded")
-	assert.NotEmpty(t, prompt.TS)
+	require.Len(t, prompts, 1, "one approver, one prompt recorded")
+	assert.NotEmpty(t, prompts[0].Ref.TS)
+	assert.Equal(t, slackID, prompts[0].SlackUserID, "the prompt is recorded under its recipient")
+	assert.False(t, prompts[0].Ref.Ephemeral, "a DM is recorded as editable by ref")
+}
+
+// approvalRequestFor returns an approvers-scope request of the given category
+// carrying Approve/Deny, addressed to the given raw Slack user ids. A raw,
+// email-less slack ExternalID resolves to its user id with no Slack lookup.
+func approvalRequestFor(category string, slackIDs ...string) channelevents.InteractionRequestPayload {
+	approvers := make([]channelevents.ExternalIdentity, 0, len(slackIDs))
+	for _, id := range slackIDs {
+		approvers = append(approvers, channelevents.ExternalIdentity{Kind: "slack", ExternalID: identity.RawExternalID(id)})
+	}
+	return channelevents.InteractionRequestPayload{
+		Category: category, RequestRef: "r1", Lead: "Approval needed",
+		Actions: []channelevents.InteractionAction{
+			{ID: "approve", Label: "Approve", Style: channelevents.ActionStylePrimary, Kind: channelevents.ActionKindDecision},
+			{ID: "deny", Label: "Deny", Style: channelevents.ActionStyleDanger, Kind: channelevents.ActionKindDecision},
+		},
+		Audience: channelevents.InteractionAudience{Scope: channelevents.AudienceApprovers, Approvers: approvers},
+	}
+}
+
+// TestSendRequestRecordsEveryRecipientsPrompt verifies a fan-out with no public
+// note keeps one delivery per recipient, each under its own Slack user and
+// marked with the surface it landed on — the record a resolution needs to
+// settle every prompt and not only the last one delivered.
+func TestSendRequestRecordsEveryRecipientsPrompt(t *testing.T) {
+	// The first approver is in the channel; the second is not, and falls back
+	// to a DM.
+	withRealCategories(t)
+	fc := &fakeSlackClient{postEphemeralErrs: []error{nil, slackapi.SlackErrorResponse{Err: "user_not_in_channel"}}}
+	s := &interactionSender{client: fc, delivery: newInteractionDeliveryStore()}
+	_, err := s.Send(context.Background(), sessionWithChannel("CHAN", "1700000000.000001"),
+		interactionEnvelope(t, channelevents.KindInteractionRequest,
+			approvalRequestFor(categories.ToolApproval, "U_INCHANNEL", "U_ELSEWHERE")))
+	require.NoError(t, err, "Send")
+
+	prompts, _, ok := s.delivery.get("r1")
+	require.True(t, ok, "delivery recorded")
+	require.Len(t, prompts, 2, "one prompt per recipient")
+	assert.Equal(t, "U_INCHANNEL", prompts[0].SlackUserID)
+	assert.Equal(t, "CHAN", prompts[0].Ref.ChannelID)
+	assert.True(t, prompts[0].Ref.Ephemeral, "the in-channel prompt is an ephemeral")
+	assert.Equal(t, "U_ELSEWHERE", prompts[1].SlackUserID)
+	assert.Equal(t, "DU_ELSEWHERE", prompts[1].Ref.ChannelID)
+	assert.False(t, prompts[1].Ref.Ephemeral, "the fallback is a DM, editable by ref")
 }
 
 // TestSendRequestApproversAllNonSlackRecipientsRecordsNothing verifies the
@@ -600,10 +651,12 @@ func TestInteractionSender_Request_ParticipantsScope_BroadcastsPlainToChannel(t 
 	require.NoError(t, err, "UnsafeApplyMsgOptions")
 	assert.Equal(t, threadTS, vals.Get("thread_ts"), "broadcast must carry thread_ts so it lands in the session thread")
 
-	prompt, _, ok := s.delivery.get("r1")
+	prompts, _, ok := s.delivery.get("r1")
 	require.True(t, ok, "broadcast with a decision action must record a delivery ref (deliveryEditable)")
-	assert.Equal(t, chanID, prompt.ChannelID, "recorded delivery ref must carry the broadcast channel")
-	assert.NotEmpty(t, prompt.TS, "recorded delivery ref must carry the broadcast ts")
+	require.Len(t, prompts, 1, "a broadcast is one public post")
+	assert.Equal(t, chanID, prompts[0].Ref.ChannelID, "recorded delivery ref must carry the broadcast channel")
+	assert.NotEmpty(t, prompts[0].Ref.TS, "recorded delivery ref must carry the broadcast ts")
+	assert.Empty(t, prompts[0].SlackUserID, "a broadcast is addressed to nobody")
 }
 
 // TestInteractionSender_Applied_Resolved_PostsConnectedNotice verifies that
@@ -759,7 +812,7 @@ func TestDecisionAppliedEditsPromptAndPublicNote(t *testing.T) {
 	fc := &fakeSlackClient{}
 	s := &interactionSender{client: fc, delivery: newInteractionDeliveryStore()}
 	// Simulate a prior request that recorded both refs.
-	s.delivery.record("r1", deliveryRef{ChannelID: "DOWNER", TS: "1.1"}, deliveryRef{ChannelID: "CHAN", TS: "2.2"})
+	s.delivery.record("r1", soloPrompt(deliveryRef{ChannelID: "DOWNER", TS: "1.1"}), deliveryRef{ChannelID: "CHAN", TS: "2.2"})
 
 	p := channelevents.InteractionAppliedPayload{
 		Category: "permission_request", RequestRef: "r1",
@@ -773,6 +826,201 @@ func TestDecisionAppliedEditsPromptAndPublicNote(t *testing.T) {
 	assert.Contains(t, fc.updatedRefs, "CHAN:2.2", "public note edited to outcome")
 	_, _, ok := s.delivery.get("r1")
 	assert.False(t, ok, "delivery record dropped once the interaction resolved")
+}
+
+// TestDecisionAppliedSettlesEverySurface verifies how a resolved decision
+// settles what its request produced.
+//
+// A request offered from a public note leaves that note, plus a direct
+// message for each approver who was not in the conversation. Whoever resolves
+// it, and from wherever — the note, a direct message, or nobody at all (a
+// timeout) — the note and EVERY direct message are edited to the outcome by
+// ref. The clicked message is also edited through its response_url, and
+// nothing is ever deleted.
+//
+// A request with no public note keeps its older shape: the clicker's own card
+// is edited through the response_url and not a second time by ref, and another
+// recipient's private in-channel prompt is never attempted, because Slack
+// offers no way to reach it.
+func TestDecisionAppliedSettlesEverySurface(t *testing.T) {
+	const (
+		inChannelUser = "U_INCHANNEL"
+		firstDMUser   = "U_FIRSTDM"
+		secondDMUser  = "U_SECONDDM"
+		thirdDMUser   = "U_THIRDDM"
+	)
+	var (
+		ephemeral = promptDelivery{SlackUserID: inChannelUser, Ref: deliveryRef{ChannelID: "CHAN", TS: "1.1", Ephemeral: true}}
+		firstDM   = promptDelivery{SlackUserID: firstDMUser, Ref: deliveryRef{ChannelID: "DFIRST", TS: "3.1"}}
+		secondDM  = promptDelivery{SlackUserID: secondDMUser, Ref: deliveryRef{ChannelID: "DSECOND", TS: "3.2"}}
+		thirdDM   = promptDelivery{SlackUserID: thirdDMUser, Ref: deliveryRef{ChannelID: "DTHIRD", TS: "3.3"}}
+		note      = deliveryRef{ChannelID: "CHAN", TS: "2.2"}
+	)
+	cases := []struct {
+		name    string
+		prompts []promptDelivery
+		note    deliveryRef
+		// unrecorded resolves a request this process has no delivery record
+		// for, as after a restart.
+		unrecorded bool
+		// clicker is the Slack user whose click resolved the request. Empty
+		// means nobody clicked: the request timed out, so the resolution
+		// carries neither a decider nor a response_url.
+		clicker string
+		// responseStatus is what the response_url server answers; zero is 200.
+		responseStatus int
+		// updateErrs are returned by successive UpdateMessageContext calls; the
+		// note edit, when there is a note, is always the first one.
+		updateErrs []error
+		// wantPosts is how many response_url POSTs are attempted.
+		wantPosts int
+		// wantUpdated is every chat.update attempted, in order.
+		wantUpdated []string
+		// wantLogged, when set, must appear in the sender's log output.
+		wantLogged []string
+	}{
+		{
+			name:        "note with two direct messages, resolved from the note by an approver in the channel: note and every direct message edited",
+			prompts:     []promptDelivery{firstDM, secondDM},
+			note:        note,
+			clicker:     inChannelUser,
+			wantPosts:   1,
+			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
+		},
+		{
+			name:        "note with two direct messages, resolved from a direct message: note and both direct messages edited",
+			prompts:     []promptDelivery{firstDM, secondDM},
+			note:        note,
+			clicker:     firstDMUser,
+			wantPosts:   1,
+			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
+		},
+		{
+			name:        "note only, every approver in the channel, resolved from the note: note edited",
+			note:        note,
+			clicker:     inChannelUser,
+			wantPosts:   1,
+			wantUpdated: []string{"CHAN:2.2"},
+		},
+		{
+			name:           "note with direct messages, response_url returns 500: note and every direct message still edited by ref",
+			prompts:        []promptDelivery{firstDM, secondDM},
+			note:           note,
+			clicker:        inChannelUser,
+			responseStatus: http.StatusInternalServerError,
+			wantPosts:      1,
+			wantUpdated:    []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
+		},
+		{
+			name:        "note with direct messages, timeout: note and every direct message edited, nothing posted",
+			prompts:     []promptDelivery{firstDM, secondDM},
+			note:        note,
+			wantPosts:   0,
+			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2"},
+		},
+		{
+			name:        "note with direct messages, timeout, one edit fails: the rest are still edited and the failure is logged with its recipient",
+			prompts:     []promptDelivery{firstDM, secondDM, thirdDM},
+			note:        note,
+			updateErrs:  []error{nil, errors.New("boom")},
+			wantPosts:   0,
+			wantUpdated: []string{"CHAN:2.2", "DFIRST:3.1", "DSECOND:3.2", "DTHIRD:3.3"},
+			wantLogged:  []string{"edit prompt failed", `"requestRef"="r1"`, `"recipient"="` + firstDMUser + `"`, "boom"},
+		},
+		{
+			name:        "no delivery record (after a restart), resolved by a click: the clicked message is edited through its response_url",
+			unrecorded:  true,
+			clicker:     inChannelUser,
+			wantPosts:   1,
+			wantUpdated: nil,
+		},
+		{
+			name:        "no public note, recipient clicks their private in-channel prompt: edited through the response_url, not by ref",
+			prompts:     []promptDelivery{ephemeral},
+			clicker:     inChannelUser,
+			wantPosts:   1,
+			wantUpdated: nil,
+		},
+		{
+			name:        "no public note, mixed fan-out, the direct-message recipient clicks: their card is not edited twice, the other private prompt is not attempted",
+			prompts:     []promptDelivery{firstDM, ephemeral},
+			clicker:     firstDMUser,
+			wantPosts:   1,
+			wantUpdated: nil,
+		},
+		{
+			name:        "no public note, two direct messages, one recipient clicks: the other's is edited by ref",
+			prompts:     []promptDelivery{firstDM, secondDM},
+			clicker:     firstDMUser,
+			wantPosts:   1,
+			wantUpdated: []string{"DSECOND:3.2"},
+		},
+		{
+			name:           "no public note, response_url returns 500: the clicker's direct message is edited by ref instead",
+			prompts:        []promptDelivery{firstDM},
+			clicker:        firstDMUser,
+			responseStatus: http.StatusInternalServerError,
+			wantPosts:      1,
+			wantUpdated:    []string{"DFIRST:3.1"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bodies := &capturedBodies{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if !assert.NoError(t, err, "read response_url request body") {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				bodies.add(string(b))
+				if tc.responseStatus != 0 {
+					w.WriteHeader(tc.responseStatus)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			var logged strings.Builder
+			ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+				logged.WriteString(args)
+				logged.WriteString("\n")
+			}, funcr.Options{}))
+
+			fc := &fakeSlackClient{updateErrs: tc.updateErrs}
+			s := &interactionSender{client: fc, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
+			if !tc.unrecorded {
+				s.delivery.record("r1", tc.prompts, tc.note)
+			}
+
+			p := channelevents.InteractionAppliedPayload{
+				Category: "permission_request", RequestRef: "r1",
+				Outcome: channelevents.OutcomeExpired,
+			}
+			if tc.clicker != "" {
+				p.Outcome, p.OutcomeText = channelevents.OutcomeApproved, "approved"
+				p.DecidedBy = &channelevents.ExternalIdentity{Kind: identity.KindSlack, ExternalID: identity.RawExternalID(tc.clicker)}
+				p.ResponseRef = testResponseURL
+			}
+			_, err := s.Send(ctx, channelkinds.SessionInfo{Namespace: "default", Name: "s1"},
+				interactionEnvelope(t, channelevents.KindInteractionApplied, p))
+			require.NoError(t, err, "Send")
+
+			got := bodies.values()
+			require.Len(t, got, tc.wantPosts, "response_url POST count")
+			for _, body := range got {
+				assert.Contains(t, body, `"replace_original":true`, "the clicked message is edited in place")
+				assert.NotContains(t, body, `"delete_original"`, "nothing is ever deleted")
+			}
+			assert.Equal(t, tc.wantUpdated, fc.updatedRefs,
+				"the note is edited first, then every card reachable by ref")
+			for _, want := range tc.wantLogged {
+				assert.Contains(t, logged.String(), want)
+			}
+			assert.Empty(t, fc.postEphemeralCalls, "a settled request sends nobody a fallback notice")
+			_, _, ok := s.delivery.get("r1")
+			assert.False(t, ok, "delivery record dropped once the interaction resolved")
+		})
+	}
 }
 
 // TestDecisionAppliedResponseURLFailureStillEditsNoteAndDrops verifies the
@@ -794,7 +1042,7 @@ func TestDecisionAppliedResponseURLFailureStillEditsNoteAndDrops(t *testing.T) {
 	fc := &fakeSlackClient{}
 	s := &interactionSender{client: fc, httpClient: responseURLClient(srv), delivery: newInteractionDeliveryStore()}
 	// Simulate a prior request that recorded both refs.
-	s.delivery.record("r1", deliveryRef{ChannelID: "DOWNER", TS: "1.1"}, deliveryRef{ChannelID: "CHAN", TS: "2.2"})
+	s.delivery.record("r1", soloPrompt(deliveryRef{ChannelID: "DOWNER", TS: "1.1"}), deliveryRef{ChannelID: "CHAN", TS: "2.2"})
 
 	p := channelevents.InteractionAppliedPayload{
 		Category: "permission_request", RequestRef: "r1",
