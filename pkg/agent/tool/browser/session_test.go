@@ -102,7 +102,7 @@ func TestPageLostRefusesPageOperationsUntilNavigate(t *testing.T) {
 			res, err := tool.Execute(context.Background(), []byte(tc.args), nil)
 			require.NoError(t, err)
 			assert.True(t, res.IsError)
-			assert.Contains(t, res.Content, "call navigate again")
+			assert.Contains(t, res.Content, "call navigate first")
 		})
 	}
 
@@ -110,6 +110,39 @@ func TestPageLostRefusesPageOperationsUntilNavigate(t *testing.T) {
 	require.NoError(t, s.do(context.Background(), shortTimeout, func(context.Context) error { ran = true; return nil }),
 		"navigate's path is not refused")
 	assert.True(t, ran)
+}
+
+// TestFreshSessionRefusesPageOperationsBeforeNavigate pins that a newly built
+// Session (a fresh runner process, or one built for a recreated browser pod)
+// has no page open: every page operation refuses and points at navigate, rather
+// than reading the blank tab as if it were the page the agent had open.
+func TestFreshSessionRefusesPageOperationsBeforeNavigate(t *testing.T) {
+	s := newSession("http://127.0.0.1:1", "tok")
+	live, liveCancel := context.WithCancel(context.Background())
+	t.Cleanup(liveCancel)
+	s.browseCtx = live
+	s.connected = true
+
+	for _, tc := range []struct {
+		op   string
+		args string
+	}{
+		{op: "read", args: `{}`},
+		{op: "find", args: `{"text":"x"}`},
+		{op: "follow", args: `{"ref":"e1"}`},
+		{op: "scroll", args: `{"direction":"down"}`},
+		{op: "back", args: `{}`},
+		{op: "wait_for", args: `{"ref":"e1","timeout_seconds":1}`},
+		{op: "screenshot", args: `{}`},
+	} {
+		t.Run(tc.op+": refused before any navigate", func(t *testing.T) {
+			tool := &browserTool{name: "web_" + tc.op, op: tc.op, sess: s}
+			res, err := tool.Execute(context.Background(), []byte(tc.args), nil)
+			require.NoError(t, err)
+			assert.True(t, res.IsError)
+			assert.Contains(t, res.Content, "call navigate first")
+		})
+	}
 }
 
 // TestConnectErrorDoesNotLeakToken pins that a failed connect, whose underlying

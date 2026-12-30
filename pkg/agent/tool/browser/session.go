@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 )
@@ -57,11 +58,26 @@ type Session struct {
 	// reset on navigation along with refs.
 	numbering refNumbering
 
-	// pageLost is set when a live connection is torn down (a Chrome or gate
-	// restart, Cancel, Close). The reconnect opens a fresh blank tab, so every
-	// page operation but navigate refuses until the agent navigates again,
-	// instead of reading an empty page as if it were the one it had open.
+	// pageLost means no page the agent opened is in the tab: it starts true (a
+	// new Session, built by a fresh runner process or for a recreated browser
+	// pod, has only a blank tab, while the agent may still hold the old page in
+	// its transcript) and is set again when a live connection is torn down (a
+	// Chrome or gate restart, Cancel, Close). Every page operation but navigate
+	// refuses until a navigate succeeds, instead of reading an empty page as if
+	// it were the one the agent had open.
 	pageLost bool
+
+	// docLoader is the main frame's loader ID when the current refs were
+	// minted, or "" when no ref has been minted since the last clearRefs. A page
+	// that navigates itself (a script redirect, a meta refresh) loads a new
+	// document without any tool clearing the refs, and backend node IDs are
+	// unique only within one renderer, so a cross-site document can reuse the
+	// old page's IDs. run compares the live loader with this before every page
+	// operation and drops the refs when it changed.
+	docLoader cdp.LoaderID
+	// refGen counts clearRefs calls, so an operation that resolves a ref and
+	// then releases mu (wait_for's polling) can tell the refs were reset since.
+	refGen uint64
 
 	// netMu guards the network-event capture below. It is SEPARATE from mu
 	// because the chromedp event listener fires on its own goroutine while mu is
@@ -83,7 +99,7 @@ type refEntry struct {
 // "http://<BrowserPodIP>:<GatePort>"; the connection is not made until the
 // first tool call.
 func newSession(gateURL, token string) *Session {
-	s := &Session{gateURL: gateURL, token: token, refs: map[string]refEntry{}, numbering: newRefNumbering()}
+	s := &Session{gateURL: gateURL, token: token, refs: map[string]refEntry{}, numbering: newRefNumbering(), pageLost: true}
 	s.newAllocator = func(parent context.Context) (context.Context, context.CancelFunc) {
 		// The gate rewrites /json/version's webSocketDebuggerUrl back to itself
 		// WITH the token, so chromedp stays on the authenticated gate rather than
@@ -156,10 +172,11 @@ func (s *Session) redact(msg string) string {
 	return strings.ReplaceAll(msg, s.token, "REDACTED")
 }
 
-// errPageLost is what a page operation returns after the browser connection
-// was reset: the reconnect opened a fresh blank tab, and the refs the agent
-// holds describe a page that no longer exists.
-var errPageLost = errors.New("the browser connection was reset and the page was lost; call navigate again")
+// errPageLost is what a page operation returns when no page the agent opened
+// is in the tab: none has been opened by this browser session yet, or the
+// connection was reset and the reconnect opened a fresh blank tab. Either way
+// the refs and page the agent may remember do not exist here.
+var errPageLost = errors.New("no page is open in the browser (none has been opened yet, or the browser session was reset); call navigate first")
 
 // do runs fn against the browser tab, honoring the caller's ctx for
 // cancellation and applying a per-call timeout. It serializes all browser
@@ -171,8 +188,11 @@ func (s *Session) do(ctx context.Context, timeout time.Duration, fn func(ctx con
 
 // doPage is do for an operation on the page the agent already has open (read,
 // find, follow, scroll, back, wait_for, screenshot). It refuses with
-// errPageLost when the connection was reset since the last navigate. The check
+// errPageLost until a navigate has succeeded on this connection. The check
 // runs after ensureConnected because that is where a lost connection is found.
+// It also drops the refs when the page loaded a new document by itself since
+// they were minted (see docLoader), so a ref never resolves on a document it
+// was not read from.
 func (s *Session) doPage(ctx context.Context, timeout time.Duration, fn func(ctx context.Context) error) error {
 	return s.run(ctx, timeout, true, fn)
 }
@@ -192,6 +212,11 @@ func (s *Session) run(ctx context.Context, timeout time.Duration, needPage bool,
 	// into the chromedp run, which is parented on the long-lived browser ctx.
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
+	if needPage {
+		if err := s.syncDocumentLocked(runCtx); err != nil {
+			return err
+		}
+	}
 	return fn(runCtx)
 }
 
@@ -253,14 +278,34 @@ func (s *Session) setRefs(refs map[string]refEntry) {
 	s.refs = refs
 }
 
+// syncDocumentLocked drops the refs when the main frame now shows a different
+// document from the one they were minted on, and records the live document as
+// the one the refs (about to be) minted belong to. A same-document change (a
+// fragment, pushState) keeps the loader, and so the refs. Must be called with
+// s.mu held, with a context bound to the browser.
+func (s *Session) syncDocumentLocked(c context.Context) error {
+	loader, err := mainFrameLoaderID(c)
+	if err != nil {
+		return err
+	}
+	if s.docLoader != "" && s.docLoader != loader {
+		s.clearRefs()
+	}
+	s.docLoader = loader
+	return nil
+}
+
 // clearRefs drops the ref map; any ref presented afterward is stale. Called on
-// every navigation (navigate / successful follow / back), because the page the
-// refs described is gone. The node table is reset too, but the ref counter is
-// not: a ref minted on the old page is never handed out again, so it reports
-// stale rather than resolving to an element on the new page.
+// every navigation (navigate / successful follow / back), and by run when the
+// page loaded a new document by itself, because the page the refs described is
+// gone. The node table and the recorded document are reset too, but the ref
+// counter is not: a ref minted on the old page is never handed out again, so it
+// reports stale rather than resolving to an element on the new page.
 func (s *Session) clearRefs() {
 	s.refs = map[string]refEntry{}
 	s.numbering.reset()
+	s.docLoader = ""
+	s.refGen++
 }
 
 // pageLoaded records a successful navigation: the agent has a real page open

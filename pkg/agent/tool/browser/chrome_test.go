@@ -289,6 +289,46 @@ func TestStaleRefRefused(t *testing.T) {
 	assert.Contains(t, stale.Content, "is stale")
 }
 
+// TestPageInitiatedNavigationMakesRefsStale pins that a page which loads a new
+// document by itself (a script redirect, a meta refresh) makes the refs read on
+// the old document stale, even though no tool navigated. Backend node IDs are
+// reused across renderers, so an old ref could otherwise open an unrelated link
+// on the new page.
+func TestPageInitiatedNavigationMakesRefsStale(t *testing.T) {
+	fx := startFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/next" {
+			_, _ = w.Write([]byte(`<!doctype html><html><body><a href="/delete">DELETE</a></body></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<!doctype html><html><body><a href="/alpha">alpha</a></body></html>`))
+	}))
+	tools := fx.synthTools(t, false)
+	require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": fx.siteBase + "/"}).IsError)
+
+	read := run(t, toolBy(t, tools, "read"), map[string]any{})
+	require.False(t, read.IsError, "read: %s", read.Content)
+	linkRef := refForRole(t, read.Content, "link")
+
+	sess := toolBy(t, tools, "read").(*browserTool).sess
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var ignore string
+	require.NoError(t, sess.do(ctx, shortTimeout, func(c context.Context) error {
+		return chromedp.Run(c, chromedp.Evaluate(`location.href = "/next"; ""`, &ignore))
+	}))
+	require.Eventually(t, func() bool {
+		var loc string
+		err := sess.do(ctx, shortTimeout, func(c context.Context) error {
+			return chromedp.Run(c, chromedp.Location(&loc))
+		})
+		return err == nil && strings.HasSuffix(loc, "/next")
+	}, 15*time.Second, 100*time.Millisecond, "the page never navigated itself to /next")
+
+	stale := run(t, toolBy(t, tools, "follow"), map[string]any{"ref": linkRef})
+	assert.True(t, stale.IsError, "follow: %s", stale.Content)
+	assert.Contains(t, stale.Content, "is stale")
+}
+
 func TestRedirectToBlockedHostSurfacesDenial(t *testing.T) {
 	fx := startFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/r" {
