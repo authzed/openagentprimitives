@@ -13,11 +13,13 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"
 )
 
-// Two Channels may share one GitHub App: one reviewing pull requests, one
-// started by finished workflows. Both file their check run under the App's
-// slug, so on one commit the name cannot say whose a run is. These cases pin
-// that each kind of session finds, adopts, concludes and protects only its
-// own run, whichever of the two was filed first.
+// Install refuses to point one GitHub App at two Channels, but one commit can
+// still carry a pull-request review's run and a workflow cohort's run under
+// the same App slug: a Channel whose trigger was switched from one kind to the
+// other, or an App moved to a new Channel, leaves its earlier runs behind. On
+// such a commit the name cannot say whose a run is. These cases pin that each
+// kind of session finds, adopts, concludes and protects only its own run,
+// whichever of the two was filed first.
 
 // The ids are fixed per owner so a case reads at a glance: a write to
 // /check-runs/10 touched the pull request's run, one to /check-runs/50 the

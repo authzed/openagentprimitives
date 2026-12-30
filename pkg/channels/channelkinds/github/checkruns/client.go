@@ -89,6 +89,9 @@ type Run struct {
 	Status string
 	// Conclusion is set only on a completed run.
 	Conclusion string
+	// Title is the run's output title, which tells apart two answers written
+	// with the same conclusion (a verdict, and a closure that only blocks).
+	Title string
 }
 
 // Completed reports whether this run already carries an answer.
@@ -175,6 +178,9 @@ func (c *Client) FindByName(ctx context.Context, token string, repo Repo, sha, n
 				ExternalID string `json:"external_id"`
 				Status     string `json:"status"`
 				Conclusion string `json:"conclusion"`
+				Output     struct {
+					Title string `json:"title"`
+				} `json:"output"`
 			} `json:"check_runs"`
 		}
 		// Escaped rather than concatenated raw: the name comes from a CRD field, so
@@ -196,7 +202,7 @@ func (c *Client) FindByName(ctx context.Context, token string, repo Repo, sha, n
 				continue
 			}
 			if found == nil || r.ID > found.ID {
-				found = &Run{ID: r.ID, Status: r.Status, Conclusion: r.Conclusion}
+				found = &Run{ID: r.ID, Status: r.Status, Conclusion: r.Conclusion, Title: r.Output.Title}
 			}
 		}
 		if len(resp.Runs) < 100 {
@@ -256,6 +262,9 @@ func (c *Client) FindByIdentity(ctx context.Context, token string, repo Repo, sh
 				ExternalID string `json:"external_id"`
 				Status     string `json:"status"`
 				Conclusion string `json:"conclusion"`
+				Output     struct {
+					Title string `json:"title"`
+				} `json:"output"`
 			} `json:"check_runs"`
 		}
 		if err := c.do(ctx, http.MethodGet, endpoint, token, nil, &response); err != nil {
@@ -274,7 +283,7 @@ func (c *Client) FindByIdentity(ctx context.Context, token string, repo Repo, sh
 			if found != nil {
 				return nil, fmt.Errorf("ambiguous check runs for CI cohort")
 			}
-			found = &Run{ID: r.ID, Status: r.Status, Conclusion: r.Conclusion}
+			found = &Run{ID: r.ID, Status: r.Status, Conclusion: r.Conclusion, Title: r.Output.Title}
 		}
 		if page*100 >= response.Total {
 			return found, nil

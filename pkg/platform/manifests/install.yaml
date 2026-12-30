@@ -25472,6 +25472,14 @@ spec:
             description: WebhookAdmissionStatus holds the durable worker lease and
               admission result.
             properties:
+              holdUntil:
+                description: |-
+                  HoldUntil is how long the receiver asked, at the last attempt that
+                  reached it, for the delivery to be kept undecided past the usual limit
+                  (a draft pull request waiting to be marked ready). Kept across a failed
+                  attempt, so one transient error does not end the hold.
+                format: date-time
+                type: string
               leaseUntil:
                 description: |-
                   LeaseUntil serializes workers using status resource-version comparisons
@@ -32110,6 +32118,39 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
+  name: agentsession-channelsd-mint.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConditions:
+  - expression: '[''agentprimitives.authzed.com/channelsd-minted-for''].exists(k,
+      request.operation == ''CREATE'' ? (has(object.metadata.annotations) && k in
+      object.metadata.annotations) : ((has(object.metadata.annotations) && k in object.metadata.annotations)
+      != (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations)
+      || (has(object.metadata.annotations) && k in object.metadata.annotations &&
+      object.metadata.annotations[k] != oldObject.metadata.annotations[k])))'
+    name: touches-channelsd-mint-mark
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - agentprimitives.authzed.com
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - agentsessions
+  validations:
+  - expression: request.userInfo.username in [ 'system:serviceaccount:agentprimitives-system:spicebox-channelsd',
+      'system:serviceaccount:agentprimitives-system:spicebox-operator']
+    messageExpression: '''only channelsd and the agentprimitives operator may set,
+      change or remove the agentprimitives.authzed.com/channelsd-minted-for annotation;
+      '' + request.userInfo.username + '' may not.'''
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
   name: agentsession-finalizer.agentprimitives.authzed.com
 spec:
   failurePolicy: Fail
@@ -32169,6 +32210,15 @@ spec:
       the agentprimitives.authzed.com/operator-start-hold and agentprimitives.authzed.com/operator-created-by
       annotations; '' + request.userInfo.username + '' may not.'''
     reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-channelsd-mint.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-channelsd-mint.agentprimitives.authzed.com
+  validationActions:
+  - Deny
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

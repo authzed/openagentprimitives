@@ -13,10 +13,12 @@ its backoff has passed. Every undecided attempt, whether the provider said "not
 yet" or could not be reached, doubles the wait from 30 seconds up to 15 minutes;
 only a decision resets it. A delivery still undecided a day after it arrived is
 finished without starting a session, with the last reason recorded: about a
-hundred attempts, not one per poll for the retention period. Admission status
-records the latest reason, retry count and lease, and the record keeps the
-provider's delivery id so its log lines can be matched to the provider's
-delivery log. A ten-minute status lease, acquired by resource-version
+hundred attempts, not one per poll for the retention period. A receiver may ask
+for a longer hold (a draft pull request waiting to be marked ready); the hold is
+stored on the record, so an attempt that fails in between does not end it.
+Admission status records the latest reason, retry count and lease, and the
+record keeps the provider's delivery id so its log lines can be matched to the
+provider's delivery log. A ten-minute status lease, acquired by resource-version
 comparison, coordinates replicas; individual admission calls have a two-minute
 deadline. The provider returns a normalized context separately from the signed
 body, which remains the trigger audit record.

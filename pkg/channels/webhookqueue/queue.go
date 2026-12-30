@@ -196,7 +196,7 @@ func (q *Queue) processPage(ctx context.Context, items []api.WebhookAdmission) e
 		logger := q.Logger.WithValues("namespace", record.Namespace, "record", record.Name, "deliveryID", record.Spec.DeliveryID)
 		record.Status.LeaseUntil = meta.Time{}
 		workCtx, cancel := context.WithTimeout(logr.NewContext(ctx, logger), 2*time.Minute)
-		holdUntil, err := q.processRecord(workCtx, record)
+		err = q.processRecord(workCtx, record)
 		cancel()
 		if err != nil {
 			record.Status.Reason = err.Error()
@@ -207,7 +207,10 @@ func (q *Queue) processPage(ctx context.Context, items []api.WebhookAdmission) e
 		// webd kept accepting) gets its real attempt first, and a receiver
 		// that asked to hold it longer (HoldUntil) is given that long, since
 		// it finishes the delivery itself, visibly, when its own limit passes.
-		if pending := q.now().Sub(record.Spec.EnqueuedAt.Time); record.Status.Phase != "done" && pending > maxPending && !q.now().Before(holdUntil) {
+		// The hold is read from the record, where the last attempt that
+		// reached a decision stored it, so a failed attempt in between (a
+		// provider 502, a delivery error) does not count as the hold ending.
+		if pending := q.now().Sub(record.Spec.EnqueuedAt.Time); record.Status.Phase != "done" && pending > maxPending && !q.now().Before(record.Status.HoldUntil.Time) {
 			record.Status.Phase = "done"
 			record.Status.Reason = fmt.Sprintf("undecided after %s, so finished without starting a session; last reason: %s", pending.Round(time.Minute), record.Status.Reason)
 			logger.Info("webhook admission gave up", "pending", pending.Round(time.Second).String(), "reason", record.Status.Reason)
@@ -248,22 +251,23 @@ func (q *Queue) claim(ctx context.Context, record *api.WebhookAdmission) (bool, 
 	return true, nil
 }
 
-// processRecord admits one delivery and records the result on it. It returns
-// the time the receiver asked the delivery be held until, if any.
-func (q *Queue) processRecord(ctx context.Context, record *api.WebhookAdmission) (time.Time, error) {
+// processRecord admits one delivery and records the result on it, including
+// how long the receiver asked the delivery be held. An attempt that errors
+// leaves the stored hold as it was: it learned nothing about the delivery.
+func (q *Queue) processRecord(ctx context.Context, record *api.WebhookAdmission) error {
 	var ch api.Channel
 	if err := q.Client.Get(ctx, client.ObjectKey{Namespace: record.Namespace, Name: record.Spec.ChannelName}, &ch); err != nil {
 		if kerrors.IsNotFound(err) {
 			record.Status.Phase = "done"
 			record.Status.Reason = "channel deleted"
-			return time.Time{}, nil
+			return nil
 		}
-		return time.Time{}, err
+		return err
 	}
 	if ch.UID != record.Spec.ChannelUID {
 		record.Status.Phase = "done"
 		record.Status.Reason = "channel replaced"
-		return time.Time{}, nil
+		return nil
 	}
 	admit := q.Admit
 	if admit == nil {
@@ -271,18 +275,19 @@ func (q *Queue) processRecord(ctx context.Context, record *api.WebhookAdmission)
 	}
 	admission, err := admit(ctx, &ch, record.Spec.Event, record.Spec.Body)
 	if err != nil {
-		return time.Time{}, err
+		return err
 	}
 	for _, ready := range admission.Ready {
 		if err := q.deliverCohort(ctx, &ch, record, ready); err != nil {
-			return time.Time{}, err
+			return err
 		}
 	}
 	record.Status.Reason = admission.Reason
+	record.Status.HoldUntil = meta.Time{Time: admission.HoldUntil}
 	if admission.Done {
 		record.Status.Phase = "done"
 	}
-	return admission.HoldUntil, nil
+	return nil
 }
 func (q *Queue) admit(ctx context.Context, ch *api.Channel, event string, body []byte) (channelkinds.WebhookAdmission, error) {
 	recv, ok := q.receiver(ch)

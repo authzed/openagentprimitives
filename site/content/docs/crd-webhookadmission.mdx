@@ -35,6 +35,7 @@ Status is controller-owned (observed state).
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `status.holdUntil` | `string (date-time)` | HoldUntil is how long the receiver asked, at the last attempt that reached it, for the delivery to be kept undecided past the usual limit (a draft pull request waiting to be marked ready). Kept across a failed attempt, so one transient error does not end the hold. |
 | `status.leaseUntil` | `string (date-time)` | LeaseUntil serializes workers using status resource-version comparisons and acts as retry-not-before after a transient provider or delivery error. |
 | `status.phase` | `string` | Phase is pending until the delivery or cohort was processed conclusively. _(enum: pending \| done)_ |
 | `status.reason` | `string` | Reason records deferral, expiry, provider failure, or supersession evidence. |

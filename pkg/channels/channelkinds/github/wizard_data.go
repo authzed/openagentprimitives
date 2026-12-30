@@ -456,9 +456,13 @@ func (w *wizard) requireUnsharedApp(ctx context.Context, in channelkinds.WizardI
 	if !ok || (ns == in.Namespace && name == channelName) {
 		return nil
 	}
+	// Refused even when that Channel looks gone: it may live in another
+	// cluster this install cannot see. The message says how to move the App
+	// over when the operator knows it is gone.
 	return fmt.Errorf("github wizard: GitHub App %s already delivers its webhooks to Channel %s/%s (%s). "+
-		"An App has one webhook URL, so it cannot serve two Channels: register a separate GitHub App for Channel %s/%s",
-		appID, ns, name, cfg.WebhookURL, in.Namespace, channelName)
+		"An App has one webhook URL, so it cannot serve two Channels: register a separate GitHub App for Channel %s/%s. "+
+		"If Channel %s/%s no longer exists anywhere, change the App's webhook URL in its GitHub settings to end in %s instead, then run the install again",
+		appID, ns, name, cfg.WebhookURL, in.Namespace, channelName, ns, name, channelevents.WebhookPathFor("github", in.Namespace, channelName))
 }
 
 // webhookRouteTarget names the Channel a webhook URL's path routes to, when

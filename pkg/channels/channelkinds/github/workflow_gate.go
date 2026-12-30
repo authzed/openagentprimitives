@@ -1,6 +1,7 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -240,6 +241,23 @@ func applyCohortChecks(ctx context.Context, client *checkruns.Client, token, rep
 			if existing != nil {
 				continue
 			}
+			// A notice an earlier cohort left on this commit (a CI rerun or
+			// a configuration edit during the hold changed the cohort) is
+			// moved over to this one rather than a second notice created
+			// beside it. Not closed: on the current head a completed run
+			// would read as an answer, and a neutral one passes a required
+			// check.
+			queued, err := client.QueuedByName(ctx, token, target, c.SHA, name, isCohortExternalID)
+			if err != nil {
+				return fmt.Errorf("github: read queued cohort check runs on %s@%s: %w", repo, c.SHA, err)
+			}
+			if len(queued) > 0 {
+				newest := slices.MaxFunc(queued, func(a, b checkruns.Run) int { return cmp.Compare(a.ID, b.ID) })
+				if err := client.Update(ctx, token, target, newest.ID, checkruns.Write{ExternalID: cohortExternalID(c.Cohort), Output: output}); err != nil {
+					return fmt.Errorf("github: move waiting notice %d on %s@%s to its current cohort: %w", newest.ID, repo, c.SHA, err)
+				}
+				continue
+			}
 			if _, err := client.Create(ctx, token, target, checkruns.Write{Name: name, HeadSHA: c.SHA, Status: "queued", ExternalID: cohortExternalID(c.Cohort), Output: output}); err != nil {
 				return fmt.Errorf("github: leave a waiting notice on %s@%s: %w", repo, c.SHA, err)
 			}
@@ -321,6 +339,9 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 				authenticated.ID, ev.Repository.FullName, authenticated.HeadSHA, why)
 			logr.FromContextOrDiscard(ctx).Info("github: workflow run admission rejected; no pull request to report on",
 				"repository", ev.Repository.FullName, "runID", authenticated.ID, "runAttempt", authenticated.RunAttempt, "reason", reason)
+			// A fork pull request that got a push, or was closed, while its
+			// draft waited: the notice on this commit will never be picked up.
+			*checks = append(*checks, noticeNotStarted(authenticated.HeadSHA))
 			return channelkinds.WebhookAdmission{Done: true, Reason: reason}, nil
 		}
 		association.Number = found.Number
@@ -383,9 +404,19 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 		current = append(current, pr)
 	}
 	if len(current) != 1 {
+		// The pull request was closed, or its head or base moved, while a
+		// draft waited: close the notice this commit was left.
+		*checks = append(*checks, noticeNotStarted(authenticated.HeadSHA))
 		return channelkinds.WebhookAdmission{Done: true, Reason: "no unambiguous current PR for tested revision/base"}, nil
 	}
 	var selected []workflowRun
+	// finished is when the newest run in the cohort finished, which is what a
+	// draft's wait is counted from: a rerun during the hold restarts it, so an
+	// older attempt's delivery does not close the newer cohort's notice early.
+	var finished time.Time
+	if authenticated.UpdatedAt != nil {
+		finished = *authenticated.UpdatedAt
+	}
 	for _, path := range paths {
 		runs, err := provider.Runs(ctx, ev.Repository.FullName, path, authenticated.HeadSHA)
 		if err != nil {
@@ -429,6 +460,10 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 			return channelkinds.WebhookAdmission{Reason: "waiting for " + path}, nil
 		}
 		latest.Path = path
+		if latest.UpdatedAt != nil && latest.UpdatedAt.After(finished) {
+			finished = *latest.UpdatedAt
+		}
+		// Kept out of the snapshot: it is not part of the cohort's identity.
 		latest.UpdatedAt = nil
 		selected = append(selected, latest)
 	}
@@ -448,7 +483,7 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 	digest := sha256.Sum256(snapshot)
 	cohort := hex.EncodeToString(digest[:])
 	if draft := current[0]; draft.PullRequest.Draft && (cfg.SkipDrafts == nil || *cfg.SkipDrafts) {
-		return holdDraft(ctx, ev.Repository.FullName, draft, authenticated, cohort, checks), nil
+		return holdDraft(ctx, ev.Repository.FullName, draft, authenticated, finished, cohort, checks), nil
 	}
 	result := channelkinds.WebhookAdmission{Done: true, Reason: "all selected workflows completed"}
 	for _, pr := range current {
@@ -485,21 +520,22 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 // marked ready (the cohort does not depend on draft state, so it is the same
 // one). No subscription to ready_for_review is needed: the recheck finds it.
 //
-// Bounded by draftWait from when the run finished. Past it the delivery is
-// finished and the notice closed as action_required, which keeps a required
-// check blocked and tells the author what restarts the review.
-func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun, cohort string, checks *[]cohortCheck) channelkinds.WebhookAdmission {
+// Bounded by draftWait from finished, when the cohort's newest run finished.
+// Past it the delivery is finished and the notice closed as action_required,
+// which keeps a required check blocked and tells the author what restarts the
+// review.
+func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun, finished time.Time, cohort string, checks *[]cohortCheck) channelkinds.WebhookAdmission {
 	sha := draft.PullRequest.Head.SHA
 	var deadline time.Time
-	if run.UpdatedAt != nil && !run.UpdatedAt.IsZero() {
-		deadline = run.UpdatedAt.Add(draftWait)
+	if !finished.IsZero() {
+		deadline = finished.Add(draftWait)
 	}
 	if !deadline.IsZero() && !workflowNow().Before(deadline) {
 		reason := fmt.Sprintf("pull request #%d stayed a draft for %s after its CI finished, so its review was not started", draft.Number, draftWait)
 		logr.FromContextOrDiscard(ctx).Info("github: workflow admission finished; pull request stayed a draft past the wait limit",
 			"repository", repo, "pullRequest", draft.Number, "runID", run.ID, "cohort", cohort)
 		*checks = append(*checks, cohortCheck{SHA: sha, Cohort: cohort, Conclusion: "action_required",
-			Title:   "Review not started: still a draft",
+			Title:   draftClosedTitle,
 			Summary: fmt.Sprintf("CI finished for this commit, but the pull request stayed a draft for %s, so its review was not started. Mark it ready for review, then re-run the workflows (or push a new commit) to start one.", draftWait)})
 		return channelkinds.WebhookAdmission{Done: true, Reason: reason}
 	}
@@ -513,6 +549,26 @@ func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun,
 		result.HoldUntil = deadline.Add(time.Hour)
 	}
 	return result
+}
+
+// draftClosedTitle is the title of a waiting notice closed because its pull
+// request stayed a draft too long. Read back by the trigger surface, which
+// must not take its action_required for findings.
+const draftClosedTitle = "Review not started: still a draft"
+
+// noticeNotStartedTitle is the title of a waiting notice closed because its
+// commit is no longer the head of one open pull request.
+const noticeNotStartedTitle = "Review not started: pull request changed"
+
+// noticeNotStarted closes every queued cohort notice on sha when admission
+// finds the commit no longer belongs to exactly one open pull request. It is
+// action_required, not neutral: which of the reasons applies (a closed pull
+// request, a push, a new base) is not known here, and on a commit that is
+// still a head, or becomes one again when a pull request is reopened, neutral
+// would pass a required check nobody reviewed.
+func noticeNotStarted(sha string) cohortCheck {
+	return cohortCheck{SHA: sha, Conclusion: "action_required", Title: noticeNotStartedTitle,
+		Summary: "This commit is no longer the head of an open pull request, so the review it was waiting for will not start. If the pull request is open on this commit, re-run the workflows (or push a new commit) to start one."}
 }
 
 // maxDraftRecheck is the admission queue's longest retry spacing, which is how
