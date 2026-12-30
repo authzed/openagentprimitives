@@ -303,7 +303,12 @@ func (p *ConsentPublisher) noticeDecision(ctx context.Context, g domain.Goal, fi
 		args.Lead = lead + string(title)
 		args.Fields = []channelevents.InteractionField{{Label: by, Value: email, Mentions: []channelevents.ExternalIdentity{decider}}}
 		if firstRun != nil {
-			args.Fields = append(args.Fields, channelevents.InteractionField{Label: run, Value: firstRun.UTC().Format("Mon 2 Jan 2006, 15:04 UTC")})
+			// The first window was fixed when the approval was asked for; one
+			// decided late (or a renewal, whose window 0 may already have
+			// run) names the next window still ahead, or no time at all.
+			if next, ok := p.nextRunAfter(ctx, g, *firstRun); ok {
+				args.Fields = append(args.Fields, channelevents.InteractionField{Label: run, Value: next.UTC().Format("Mon 2 Jan 2006, 15:04 UTC")})
+			}
 		} else {
 			args.Fields = append(args.Fields, channelevents.InteractionField{Label: "Runs", Value: "When the event it watches for happens"})
 		}
@@ -323,6 +328,31 @@ func (p *ConsentPublisher) noticeDecision(ctx context.Context, g domain.Goal, fi
 	if err := n.Publish(p.Publish, channelevents.SessionRef{Namespace: ns, Name: name}, "goaldecision-notice-"+c.Digest); err != nil {
 		log.FromContext(ctx).Info("goal decision could not be announced; the decision stands", "goal", g.ID, "session", c.Session, "approved", c.Decision.Approved, "error", err)
 	}
+}
+
+// nextRunAfter is firstRun when it is still ahead, else the first of the
+// approval's windows that is (the same choice the management view makes for
+// its next run). ok is false when none is left or the windows cannot be
+// resolved; the latter is logged.
+func (p *ConsentPublisher) nextRunAfter(ctx context.Context, g domain.Goal, firstRun time.Time) (time.Time, bool) {
+	now := time.Now()
+	if p.Service != nil && p.Service.Now != nil {
+		now = p.Service.Now()
+	}
+	if firstRun.After(now) {
+		return firstRun, true
+	}
+	windows, err := g.Execution.Terms.ExecutionWindows()
+	if err != nil {
+		log.FromContext(ctx).Info("goal decision notice: approved runs not resolvable; leaving out the run time", "goal", g.ID, "error", err.Error())
+		return time.Time{}, false
+	}
+	for _, w := range windows {
+		if w.DueAt.After(now) {
+			return w.DueAt, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // validateApprovedGroup re-runs the group rules for an approved group goal,

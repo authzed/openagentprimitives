@@ -262,3 +262,45 @@ func TestGroupRenewalApprovalIsAnnouncedAsRenewed(t *testing.T) {
 	_, ok = field(n, "First run")
 	assert.False(t, ok, "a renewal has no first run")
 }
+
+// A decision made after the approval's first window has passed names the
+// next window still ahead, never one already gone: for a first approval and
+// for a renewal alike.
+func TestDecisionNoticeNeverNamesAPastRun(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) *groupConsentFlow
+		label string
+	}{
+		{name: "first approval decided late: First run is still ahead", label: "First run", setup: func(t *testing.T) *groupConsentFlow {
+			c := newGroupConsentFlowTerms(t, nil, dailyTerms)
+			_, err := c.click(t, "alice@example.com")
+			require.NoError(t, err)
+			return c
+		}},
+		{name: "renewal approved late: Next run is still ahead", label: "Next run", setup: func(t *testing.T) *groupConsentFlow {
+			c := newApprovedSeries(t)
+			c.renew(t)
+			_, err := c.click(t, "carol@example.com")
+			require.NoError(t, err)
+			return c
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.setup(t)
+			g := c.current(t)
+			c.notices = nil
+			decidedAt := time.Now().Add(72 * time.Hour)
+			c.f.s.Service.Now = func() time.Time { return decidedAt }
+
+			require.NoError(t, c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"}))
+
+			_, n := decidedNotice(t, c)
+			f, ok := field(n, tc.label)
+			require.True(t, ok, "a run is left in the series, so it is named")
+			at, err := time.Parse("Mon 2 Jan 2006, 15:04 UTC", f.Value)
+			require.NoError(t, err)
+			assert.True(t, at.After(decidedAt), "%s %s is after the decision at %s", tc.label, at, decidedAt)
+		})
+	}
+}
