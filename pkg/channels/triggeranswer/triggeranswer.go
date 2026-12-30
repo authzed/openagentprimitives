@@ -207,9 +207,13 @@ func (t Trigger) AnswerCouldNotFinish(ctx context.Context, summary string) (Repo
 		return rep, nil
 	}
 
+	// Answer for what was just claimed rather than locating the trigger a
+	// second time: a push landing between the two calls would otherwise split
+	// them, claiming one commit and concluding another.
 	if err := surface.Conclude(ctx, channelkinds.TriggerConclusion{
 		Outcome: channelkinds.TriggerOutcomeCouldNotFinish,
 		Summary: summary,
+		Target:  claim.Target,
 	}); err != nil {
 		return rep, fmt.Errorf("conclude %s: %w", rep.Surface, err)
 	}

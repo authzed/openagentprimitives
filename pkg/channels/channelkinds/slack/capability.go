@@ -4,11 +4,13 @@
 // one should be able to do.
 //
 // It is what makes the rest of the flow specific to the operator in front of
-// it. The answer decides two things:
+// it. The answer decides three things:
 //
 //   - the scopes the generated app manifest requests, via
-//     channelkinds.ScopesFor over the selected features plus the baseline; and
-//   - the bound AgentClass's spec.capabilities, via capabilityPatch.
+//     channelkinds.ScopesFor over the selected features plus the baseline;
+//   - the bound AgentClass's spec.capabilities, via capabilityPatch; and
+//   - the Channel's own spec.attachments.enabled, when attachments is checked
+//     (agentOutput).
 //
 // Without it the wizard would print every optional scope caveat to everybody —
 // the files:read warning to an operator who never sends the agent a file, the
@@ -35,6 +37,10 @@ import (
 // a caller seeding answers from flags for a non-interactive run addresses the
 // question by it.
 const keyCapabilities = "capabilities"
+
+// attachmentsCapability is the one offered capability the Channel gates a
+// second time, on its own spec.attachments.enabled.
+const attachmentsCapability = "attachments"
 
 // capabilityPrompt is the question text, a named constant so a test asserting
 // what the operator is asked compares against the string the question carries

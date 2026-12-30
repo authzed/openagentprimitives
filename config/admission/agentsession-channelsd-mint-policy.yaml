@@ -1,0 +1,75 @@
+# Only channelsd and the operator may set, change or remove channelsd's creator
+# mark on an AgentSession.
+#
+# Why this exists. channelsd names a session it mints for a conversation
+# deterministically from (channel, key), and stamps
+# agentprimitives.authzed.com/channelsd-minted-for on the create, naming that
+# conversation. When a later mint for the same conversation meets
+# AlreadyExists, channelsd joins the session under the name only if it carries
+# that mark for exactly this conversation (and the matching channel labels):
+# then it is another channelsd replica's mint of the same conversation. Joining
+# anything else would deliver the person's message into a session nobody
+# started for them, and record them as its starter.
+#
+# The channel labels cannot prove that, because whoever creates a session
+# writes its labels. The mark can only if nobody else can write it: anyone
+# able to create an AgentSession could otherwise create one carrying a forged
+# mark under the name a conversation is about to use and receive its messages,
+# and anyone able to update one could move a mark onto it. So a CREATE carrying
+# the mark, and an UPDATE that adds, changes or removes it, is refused unless
+# the caller is channelsd's or the operator's service account. Every write that
+# leaves it as it was is not evaluated at all (matchConditions).
+#
+# A ValidatingAdmissionPolicy and not a webhook, for the reason the finalizer
+# policy beside this one gives: it runs inside the apiserver and fails closed
+# without making every AgentSession write depend on the operator pod.
+#
+# The service-account names are spelled out because CEL cannot read
+# kustomize's namespace. They must match config/manager/serviceaccount.yaml
+# and pkg/platform/manifests/channelsd/serviceaccount.yaml.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentsession-channelsd-mint.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["agentprimitives.authzed.com"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        # The main resource only. A status write cannot change
+        # metadata.annotations, so agentsessions/status is not matched.
+        resources: ["agentsessions"]
+  matchConditions:
+    # True only for a write that touches the mark: present on a CREATE; on an
+    # UPDATE, present on one side only (added or removed), or present on both
+    # with different values (changed). oldObject is null on CREATE, so the
+    # operation is tested first.
+    - name: touches-channelsd-mint-mark
+      expression: >-
+        ['agentprimitives.authzed.com/channelsd-minted-for'].exists(k,
+        request.operation == 'CREATE' ?
+        (has(object.metadata.annotations) && k in object.metadata.annotations) :
+        ((has(object.metadata.annotations) && k in object.metadata.annotations) !=
+        (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations) ||
+        (has(object.metadata.annotations) && k in object.metadata.annotations &&
+        object.metadata.annotations[k] != oldObject.metadata.annotations[k])))
+  validations:
+    - expression: >-
+        request.userInfo.username in [
+        'system:serviceaccount:agentprimitives-system:spicebox-channelsd',
+        'system:serviceaccount:agentprimitives-system:spicebox-operator']
+      reason: Forbidden
+      messageExpression: >-
+        'only channelsd and the agentprimitives operator may set, change or
+        remove the agentprimitives.authzed.com/channelsd-minted-for annotation; '
+        + request.userInfo.username + ' may not.'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-channelsd-mint.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-channelsd-mint.agentprimitives.authzed.com
+  validationActions: ["Deny"]

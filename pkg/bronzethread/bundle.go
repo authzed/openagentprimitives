@@ -579,6 +579,15 @@ type Trigger struct {
 	// StatusName is the name the provider files the status under — github's
 	// check-run name, which the kind takes from the Channel's app slug.
 	StatusName string `json:"statusName,omitempty"`
+
+	// PushedDuringReview is a commit the pull request's head moves to the
+	// moment the claim opens its status: a push that lands while the review of
+	// HeadSHA is still running. Optional.
+	//
+	// When set, the driver also asserts that nothing was published on this
+	// commit. Its own push starts its own review; a verdict from the round
+	// that reviewed HeadSHA landing here would mark code nobody read.
+	PushedDuringReview string `json:"pushedDuringReview,omitempty"`
 }
 
 // TriggerStatusAssertions are claims about the status the run left on the
