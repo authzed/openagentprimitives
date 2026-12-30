@@ -386,6 +386,13 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 		return channelkinds.WebhookAdmission{Done: true, Reason: "no unambiguous current PR for tested revision/base"}, nil
 	}
 	var selected []workflowRun
+	// finished is when the newest run in the cohort finished, which is what a
+	// draft's wait is counted from: a rerun during the hold restarts it, so an
+	// older attempt's delivery does not close the newer cohort's notice early.
+	var finished time.Time
+	if authenticated.UpdatedAt != nil {
+		finished = *authenticated.UpdatedAt
+	}
 	for _, path := range paths {
 		runs, err := provider.Runs(ctx, ev.Repository.FullName, path, authenticated.HeadSHA)
 		if err != nil {
@@ -429,6 +436,10 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 			return channelkinds.WebhookAdmission{Reason: "waiting for " + path}, nil
 		}
 		latest.Path = path
+		if latest.UpdatedAt != nil && latest.UpdatedAt.After(finished) {
+			finished = *latest.UpdatedAt
+		}
+		// Kept out of the snapshot: it is not part of the cohort's identity.
 		latest.UpdatedAt = nil
 		selected = append(selected, latest)
 	}
@@ -448,7 +459,7 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 	digest := sha256.Sum256(snapshot)
 	cohort := hex.EncodeToString(digest[:])
 	if draft := current[0]; draft.PullRequest.Draft && (cfg.SkipDrafts == nil || *cfg.SkipDrafts) {
-		return holdDraft(ctx, ev.Repository.FullName, draft, authenticated, cohort, checks), nil
+		return holdDraft(ctx, ev.Repository.FullName, draft, authenticated, finished, cohort, checks), nil
 	}
 	result := channelkinds.WebhookAdmission{Done: true, Reason: "all selected workflows completed"}
 	for _, pr := range current {
@@ -485,14 +496,15 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 // marked ready (the cohort does not depend on draft state, so it is the same
 // one). No subscription to ready_for_review is needed: the recheck finds it.
 //
-// Bounded by draftWait from when the run finished. Past it the delivery is
-// finished and the notice closed as action_required, which keeps a required
-// check blocked and tells the author what restarts the review.
-func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun, cohort string, checks *[]cohortCheck) channelkinds.WebhookAdmission {
+// Bounded by draftWait from finished, when the cohort's newest run finished.
+// Past it the delivery is finished and the notice closed as action_required,
+// which keeps a required check blocked and tells the author what restarts the
+// review.
+func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun, finished time.Time, cohort string, checks *[]cohortCheck) channelkinds.WebhookAdmission {
 	sha := draft.PullRequest.Head.SHA
 	var deadline time.Time
-	if run.UpdatedAt != nil && !run.UpdatedAt.IsZero() {
-		deadline = run.UpdatedAt.Add(draftWait)
+	if !finished.IsZero() {
+		deadline = finished.Add(draftWait)
 	}
 	if !deadline.IsZero() && !workflowNow().Before(deadline) {
 		reason := fmt.Sprintf("pull request #%d stayed a draft for %s after its CI finished, so its review was not started", draft.Number, draftWait)

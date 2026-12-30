@@ -503,3 +503,28 @@ func TestWorkflowGateSupersededDraftClosesItsWaitingNotice(t *testing.T) {
 	assert.Empty(t, checks[0].Cohort, "every queued cohort notice on that commit")
 	assert.Equal(t, "neutral", checks[0].Conclusion)
 }
+
+// A rerun during the hold restarts the draft wait: the delivery of the first
+// attempt computes the rerun's cohort, and counts the wait from when the
+// rerun finished, not from its own finish, so it does not close the newer
+// cohort's notice as "still a draft" days early.
+func TestWorkflowGateDraftWaitCountsFromTheNewestRun(t *testing.T) {
+	finished := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	rerunFinished := finished.Add(6 * 24 * time.Hour)
+	setWorkflowNow(t, finished.Add(draftWait+time.Minute))
+	ch, f, body := draftGate(t, finished)
+	delivered := f.runs[".github/workflows/test.yml"][0]
+	rerun := delivered
+	rerun.RunAttempt, rerun.UpdatedAt = 2, &rerunFinished
+	f.runs[".github/workflows/test.yml"] = []workflowRun{delivered, rerun}
+	verified := delivered
+	verified.Repository.FullName = "acme/widget"
+	provider := &mergeGateFixture{gateFixture: f, verified: verified}
+
+	result, checks, err := admitWorkflowWithChecks(context.Background(), ch, body, provider)
+	require.NoError(t, err)
+	assert.False(t, result.Done, "still held: the rerun finished a day ago")
+	assert.Equal(t, rerunFinished.Add(draftWait+time.Hour), result.HoldUntil)
+	require.Len(t, checks, 1)
+	assert.True(t, checks[0].Queue, "the only check is the queued waiting notice")
+}
