@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github/appprovision"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/wizardkeys"
@@ -42,7 +43,8 @@ func TestWizardRefusesAnAppAlreadyServingAnotherChannel(t *testing.T) {
 	}{
 		{name: "webhook names another Channel: refused, says to use a separate App",
 			source: appSourceExisting, cfg: fixedAppConfig{url: "https://oap.example.test/webhooks/github/team/pr-review"},
-			wantErr: []string{"already delivers its webhooks to Channel team/pr-review", "register a separate GitHub App for Channel team/ci-review"}},
+			wantErr: []string{"already delivers its webhooks to Channel team/pr-review", "register a separate GitHub App for Channel team/ci-review",
+				"If Channel team/pr-review no longer exists", channelevents.WebhookPathFor("github", "team", "ci-review")}},
 		{name: "webhook names another Channel behind a path prefix: refused",
 			source: appSourceExisting, cfg: fixedAppConfig{url: "https://oap.example.test/oap/webhooks/github/other/pr-review"},
 			wantErr: []string{"Channel other/pr-review"}},

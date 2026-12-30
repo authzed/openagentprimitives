@@ -724,10 +724,12 @@ func boundSummary(s string) string {
 
 // cohortExternalIDPrefix marks a check run as belonging to a workflow cohort.
 //
-// Two Channels may share one GitHub App — one reviewing pull requests, one
-// started by finished workflows — and the App's slug names both their check
-// runs, so on one commit the name alone cannot say whose a run is. The
-// external id can. A pull-request run's is empty until it concludes and the
+// Install refuses to point one GitHub App at two Channels (an App has one
+// webhook URL), but one commit can still carry both kinds of run under the
+// App's slug: a Channel whose trigger was switched between pull requests and
+// finished workflows, or an App moved to a new Channel, leaves its earlier
+// runs on the commits it already reported on. The name alone cannot say whose
+// a run is; the external id can. A pull-request run's is empty until it concludes and the
 // commit it answers for afterwards; a cohort run's carries this prefix from
 // the moment it is created. A bare digest would not do: a cohort is 64 hex
 // characters, and so is a commit in a SHA-256 repository.
