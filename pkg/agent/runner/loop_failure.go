@@ -76,7 +76,19 @@ func (l *Loop) fail(ctx context.Context, reason, message string) error {
 // workComplete is true only where the agent actually concluded its work
 // (agent_work_complete, or a resumed round that closed through it); the
 // blocked, recovery, timeout and refusal exits pass false. See idleExitCause.
+//
+// A goal run always publishes its exit cause, even when it is already paused:
+// a run whose await_user_message timed out was paused as awaiting_reply, and
+// emitActivity's dedupe would otherwise drop the end and leave "Waiting for
+// your reply" on a run that takes no reply. Other sessions keep the dedupe,
+// since an idle after awaiting_reply would close an ordinary session's reply
+// prompt.
 func (l *Loop) fireIdleSessionEnd(ctx context.Context, workComplete bool) {
+	if l.GoalRun {
+		l.planActivityMu.Lock()
+		l.lastPlanPaused = nil
+		l.planActivityMu.Unlock()
+	}
 	l.emitActivity(ctx, true, l.idleExitCause(workComplete))
 	l.runSessionEnd(ctx, "idle")
 }

@@ -227,8 +227,8 @@ func TestGoalRunIdleExitCauseByWayOut(t *testing.T) {
 	cases := []struct {
 		name  string
 		group bool
-		steps []llmfake.Step // nil keeps groupRunLoop's script
-		tools []tool.Tool    // added to meta.Load() when steps is set
+		steps []llmfake.Step            // nil keeps groupRunLoop's script
+		tools func(l *Loop) []tool.Tool // added to meta.Load() when steps is set
 		want  string
 	}{
 		{
@@ -247,8 +247,12 @@ func TestGoalRunIdleExitCauseByWayOut(t *testing.T) {
 		{
 			name:  "await_user_message timeout: ended, not finished",
 			steps: []llmfake.Step{{Resp: llm.Response{Content: []llm.ContentBlock{{Type: "tool_use", ToolUse: &llm.ToolUseBlock{ID: "tu_a", Name: "await_user_message", Input: json.RawMessage(`{}`)}}}, StopReason: "tool_use"}}},
-			tools: []tool.Tool{meta.NewAwait(meta.AwaitConfig{IdleTTL: 0})},
-			want:  channelevents.PauseCauseEnded,
+			// Wired as production wires it, so the wait publishes
+			// awaiting_reply before it times out.
+			tools: func(l *Loop) []tool.Tool {
+				return []tool.Tool{meta.NewAwait(meta.AwaitConfig{IdleTTL: 0, OnYield: l.OnAwaitYield, OnResume: l.OnAwaitResume})}
+			},
+			want: channelevents.PauseCauseEnded,
 		},
 	}
 	for _, tc := range cases {
@@ -257,7 +261,10 @@ func TestGoalRunIdleExitCauseByWayOut(t *testing.T) {
 			l.GoalRun = true
 			if tc.steps != nil {
 				l.Provider = llmfake.New(tc.steps)
-				l.Tools = append(meta.Load(), tc.tools...)
+				l.Tools = meta.Load()
+				if tc.tools != nil {
+					l.Tools = append(l.Tools, tc.tools(l)...)
+				}
 			}
 			var (
 				mu     sync.Mutex
