@@ -3,6 +3,8 @@ package browser
 import (
 	"context"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 
 	v1 "github.com/authzed/authzed-go/proto/authzed/api/v1"
@@ -291,6 +293,75 @@ func TestPressEnvelopedStillLandsOnlyOnTheAuthorizedHost(t *testing.T) {
 			assert.True(t, refused.IsError, "an enveloped press authorized for another host must not land: %s", refused.Content)
 			after := run(t, toolBy(t, tools, "read"), map[string]any{})
 			assert.Contains(t, after.Content, "idle", "no keystroke reached the page")
+		})
+	}
+}
+
+// refNamed returns the ref of the outline line whose accessible name is name.
+func refNamed(t *testing.T, outline, name string) string {
+	t.Helper()
+	for _, line := range strings.Split(outline, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[e") && strings.Contains(trimmed+" ", " "+strconv.Quote(name)+" ") {
+			return trimmed[1:strings.Index(trimmed, "]")]
+		}
+	}
+	t.Fatalf("no line named %q in outline:\n%s", name, outline)
+	return ""
+}
+
+// TestActingByRefLandsOnlyOnTheHostItWasAuthorizedFor pins that type, click,
+// select and submit, like press, act only while the page is on the host the
+// call was authorized for. An approval wait can last minutes; a page that moved
+// to another site meanwhile must not receive the action, whatever its refs say.
+func TestActingByRefLandsOnlyOnTheHostItWasAuthorizedFor(t *testing.T) {
+	fx := startFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<!doctype html><html><body>` +
+			`<script>function mark(v){document.getElementById('out').textContent=v}</script>` +
+			`<form onsubmit="mark('submitted');return false">` +
+			`<input type="text" aria-label="query" oninput="mark('typed')">` +
+			`<select aria-label="fruit" onchange="mark('picked')"><option value="a">Apple</option><option value="b">Banana</option></select>` +
+			`<button type="submit">Send</button></form>` +
+			`<button onclick="mark('clicked')">Go</button>` +
+			`<p id="out">idle</p></body></html>`))
+	}))
+	fx.rt.Spec.Interaction = "act"
+	tools := fx.synthTools(t, false)
+
+	for _, tc := range []struct {
+		op   string
+		name string
+		args map[string]any
+	}{
+		{op: "type", name: "query", args: map[string]any{"text": "hello"}},
+		{op: "click", name: "Go", args: map[string]any{}},
+		{op: "select", name: "fruit", args: map[string]any{"option": "Banana"}},
+		{op: "submit", name: "Send", args: map[string]any{}},
+	} {
+		t.Run(tc.op+": authorized for another host, refused and the page is unchanged", func(t *testing.T) {
+			require.False(t, run(t, toolBy(t, tools, "navigate"), map[string]any{"url": fx.siteBase + "/"}).IsError)
+			read := run(t, toolBy(t, tools, "read"), map[string]any{})
+			require.False(t, read.IsError, "read: %s", read.Content)
+			tc.args["ref"] = refNamed(t, read.Content, tc.name)
+
+			tool := toolBy(t, tools, tc.op)
+			bt := tool.(*browserTool)
+			live := bt.sess.currentHost
+			bt.sess.currentHost = func() string { return "elsewhere.test" }
+			_, ok := bt.NamedArgs(tc.args)
+			bt.sess.currentHost = live
+			require.True(t, ok)
+
+			refused := run(t, tool, tc.args)
+			assert.True(t, refused.IsError, "%s authorized for another host must not land: %s", tc.op, refused.Content)
+			assert.Contains(t, refused.Content, "moved to another site")
+			after := run(t, toolBy(t, tools, "read"), map[string]any{})
+			assert.Contains(t, after.Content, `"idle"`, "nothing reached the page")
+
+			_, ok = bt.NamedArgs(tc.args)
+			require.True(t, ok)
+			landed := run(t, tool, tc.args)
+			assert.False(t, landed.IsError, "%s authorized for this page lands: %s", tc.op, landed.Content)
 		})
 	}
 }
