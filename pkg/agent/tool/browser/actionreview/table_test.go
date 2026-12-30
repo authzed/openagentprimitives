@@ -101,8 +101,8 @@ type namedReviewable struct {
 func (n namedReviewable) Name() string { return n.name }
 
 // TestTable_ReviewCallsCarryTheProviderPolicy: the review judge sends the
-// session's OpenRouter provider preferences, without the main turn's model
-// choices.
+// session's OpenRouter provider preferences and allowed models, without the
+// main turn's fallback models and cost/quality hint.
 func TestTable_ReviewCallsCarryTheProviderPolicy(t *testing.T) {
 	allow := false
 	tradeoff := 3.0
@@ -129,7 +129,8 @@ func TestTable_ReviewCallsCarryTheProviderPolicy(t *testing.T) {
 	assert.Equal(t, &allow, j.Routing.AllowFallbacks)
 	assert.Equal(t, &llm.OpenRouterMaxPrice{Prompt: 1}, j.Routing.MaxPrice)
 	assert.Nil(t, j.Routing.Models, "the main turn's fallback models are not the reviewer's")
-	assert.Nil(t, j.Routing.AllowedModels)
+	assert.Equal(t, []string{"auto-candidate"}, j.Routing.AllowedModels,
+		"the session's allowed models bind a review too: the auto router must not pick a model the policy excludes")
 	assert.Nil(t, j.Routing.CostQualityTradeoff)
 	assert.Equal(t, []string{"fallback-model"}, routing.Models, "the session's routing is not changed")
 
@@ -138,4 +139,5 @@ func TestTable_ReviewCallsCarryTheProviderPolicy(t *testing.T) {
 	reqs := p.Requests()
 	require.Len(t, reqs, 1)
 	assert.Equal(t, "deny", reqs[0].ProviderRouting.DataCollection)
+	assert.Equal(t, []string{"auto-candidate"}, reqs[0].ProviderRouting.AllowedModels, "the review request carries the allowed models")
 }

@@ -44,15 +44,18 @@ func NewTable(provider llm.Provider, eff *spiceboxv1alpha1.EffectiveSettings, ro
 // routing (sort, order, only, ignore, fallbacks, required parameters, data
 // collection, price caps): they say where any request of this session may be
 // sent, and a review call carries the page URL, element text and the values
-// being typed. It drops the fallback model list and the auto-router hints,
-// which choose models for the main turn, not where a request goes.
+// being typed. It also keeps the allowed-models list: with no review model
+// configured the session's own model reviews, and when that is the auto
+// router the list is what keeps a review off a model the session's policy
+// excludes. For any other review model OpenRouter ignores it. It drops the
+// fallback model list and the cost/quality hint, which choose models for the
+// main turn, not where a request may go.
 func reviewRouting(r *llm.OpenRouterRouting) *llm.OpenRouterRouting {
 	if r == nil {
 		return nil
 	}
 	out := *r
 	out.Models = nil
-	out.AllowedModels = nil
 	out.CostQualityTradeoff = nil
 	return &out
 }
