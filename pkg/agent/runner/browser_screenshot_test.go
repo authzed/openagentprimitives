@@ -109,14 +109,38 @@ func TestWithScreenshot_NoteRidesTheFieldsOnlyWithoutALink(t *testing.T) {
 
 	link, fields := withScreenshot(context.Background(), func(context.Context, string) (string, string) {
 		return "https://webd.example/interaction-screenshot?request=r&session=ns%2Fs", ""
-	}, "r", base)
+	}, "r", base, 0)
 	assert.NotEmpty(t, link)
 	assert.Equal(t, base, fields)
 
 	link, fields = withScreenshot(context.Background(), func(context.Context, string) (string, string) {
 		return "", "Not available: this installation has no storage for screenshots."
-	}, "r", base)
+	}, "r", base, 0)
 	assert.Empty(t, link)
 	require.Len(t, fields, 2)
 	assert.Equal(t, screenshotUnavailableLabel, fields[1].Label)
+}
+
+// TestWithScreenshot_NoteNeverFollowsPlanConsentTerms pins that the "no
+// screenshot" note on a plan card that re-asks reminder consent lands BEFORE
+// the consent terms, which ValidatePlanConsents (and channelsd on arrival)
+// requires to be the card's last fields.
+func TestWithScreenshot_NoteNeverFollowsPlanConsentTerms(t *testing.T) {
+	consents := []channelevents.InteractionRequestPayload{{
+		Lead:   "Send a reminder every Monday",
+		Fields: []channelevents.InteractionField{{Label: "Channel", Value: "#team"}},
+	}}
+	terms := channelevents.PlanConsentFields(consents)
+	require.NotEmpty(t, terms)
+	base := append([]channelevents.InteractionField{{Label: "Site", Value: "example.com"}}, terms...)
+
+	_, fields := withScreenshot(context.Background(), func(context.Context, string) (string, string) {
+		return "", "Not available: the page could not be captured."
+	}, "r", base, len(terms))
+
+	require.Len(t, fields, len(base)+1)
+	assert.Equal(t, terms, fields[len(fields)-len(terms):], "the consent terms are still the last fields")
+	assert.Equal(t, screenshotUnavailableLabel, fields[len(fields)-len(terms)-1].Label, "the note sits just before them")
+	assert.Equal(t, "Site", fields[0].Label)
+	assert.Len(t, base, 1+len(terms), "the caller's slice is not modified")
 }

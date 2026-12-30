@@ -65,7 +65,7 @@ func (h *runnerHost) buildBrowserActionPending(ctx context.Context, reqID string
 		Interruptible: true,
 	}
 	if h.captureScreenshot != nil {
-		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields)
+		pl.ScreenshotURL, pl.Fields = withScreenshot(ctx, h.captureScreenshot, reqID, pl.Fields, 0)
 	}
 	env, err := channelevents.BuildEnvelope(sessNS, sessName, channelevents.KindInteractionRequest, pl)
 	if err != nil {
