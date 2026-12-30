@@ -612,6 +612,9 @@ func (t *browserTool) navigateTo(ctx context.Context, rawURL string) agenttool.R
 	var out agenttool.Result
 	runErr := t.sess.do(ctx, navigateTimeout, func(c context.Context) error {
 		t.sess.resetBlocked()
+		// The page the refs describe is gone once the navigation starts, even if
+		// it then fails on Chrome's error page, so drop them up front.
+		t.sess.clearRefs()
 		var navErrText string
 		if e := runAction(c, func(ac context.Context) error {
 			_, _, et, _, e := page.Navigate(rawURL).Do(ac)
@@ -648,7 +651,6 @@ func (t *browserTool) navigateTo(ctx context.Context, rawURL string) agenttool.R
 			return nil
 		}
 		finalURL, title := t.locationTitle(c)
-		t.sess.clearRefs()
 		// A navigate/back leaves the old page behind, and with it any field a
 		// credential placeholder was typed into — clear the blanking alongside
 		// refs so a fresh page is read/screenshotted normally (spec §3.6).
@@ -942,7 +944,11 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	}
 
 	// Resolve a ref target once up front; a stale ref is refused immediately.
+	// refGen records the refs it was resolved against: the backend id names an
+	// element only on that document, so if the refs are reset while polling (the
+	// page loaded a new document, or another call navigated), the ref is stale.
 	var targetBackend int64
+	var refGen uint64
 	if ref != "" {
 		var staleRes *agenttool.Result
 		if e := t.sess.doPage(ctx, shortTimeout, func(context.Context) error {
@@ -953,6 +959,7 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 				return nil
 			}
 			targetBackend = entry.backendNodeID
+			refGen = t.sess.refGen
 			return nil
 		}); e != nil {
 			return errResult("wait_for failed: %v", e)
@@ -965,8 +972,12 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 	deadline := time.Now().Add(d)
 	needle := strings.ToLower(text)
 	for {
-		var found bool
+		var found, stale bool
 		if e := t.sess.doPage(ctx, snapshotTimeout, func(c context.Context) error {
+			if ref != "" && t.sess.refGen != refGen {
+				stale = true
+				return nil
+			}
 			lines, refs, se := snapshot(c, &t.sess.numbering, 0, t.sess.snapValues())
 			if se != nil {
 				return se
@@ -985,6 +996,9 @@ func (t *browserTool) waitFor(ctx context.Context, text, ref string, seconds int
 			return nil
 		}); e != nil {
 			return errResult("wait_for failed: %v", e)
+		}
+		if stale {
+			return errResult("ref %s is stale (the page loaded a new document); call read again", ref)
 		}
 		if found {
 			return okResult(fmt.Sprintf("found%s", suffix))
