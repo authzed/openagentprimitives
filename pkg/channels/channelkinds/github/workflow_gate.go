@@ -1,6 +1,7 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -240,6 +241,23 @@ func applyCohortChecks(ctx context.Context, client *checkruns.Client, token, rep
 			if existing != nil {
 				continue
 			}
+			// A notice an earlier cohort left on this commit (a CI rerun or
+			// a configuration edit during the hold changed the cohort) is
+			// moved over to this one rather than a second notice created
+			// beside it. Not closed: on the current head a completed run
+			// would read as an answer, and a neutral one passes a required
+			// check.
+			queued, err := client.QueuedByName(ctx, token, target, c.SHA, name, isCohortExternalID)
+			if err != nil {
+				return fmt.Errorf("github: read queued cohort check runs on %s@%s: %w", repo, c.SHA, err)
+			}
+			if len(queued) > 0 {
+				newest := slices.MaxFunc(queued, func(a, b checkruns.Run) int { return cmp.Compare(a.ID, b.ID) })
+				if err := client.Update(ctx, token, target, newest.ID, checkruns.Write{ExternalID: cohortExternalID(c.Cohort), Output: output}); err != nil {
+					return fmt.Errorf("github: move waiting notice %d on %s@%s to its current cohort: %w", newest.ID, repo, c.SHA, err)
+				}
+				continue
+			}
 			if _, err := client.Create(ctx, token, target, checkruns.Write{Name: name, HeadSHA: c.SHA, Status: "queued", ExternalID: cohortExternalID(c.Cohort), Output: output}); err != nil {
 				return fmt.Errorf("github: leave a waiting notice on %s@%s: %w", repo, c.SHA, err)
 			}
@@ -321,6 +339,9 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 				authenticated.ID, ev.Repository.FullName, authenticated.HeadSHA, why)
 			logr.FromContextOrDiscard(ctx).Info("github: workflow run admission rejected; no pull request to report on",
 				"repository", ev.Repository.FullName, "runID", authenticated.ID, "runAttempt", authenticated.RunAttempt, "reason", reason)
+			// A fork pull request that got a push, or was closed, while its
+			// draft waited: the notice on this commit will never be picked up.
+			*checks = append(*checks, noticeNotStarted(authenticated.HeadSHA))
 			return channelkinds.WebhookAdmission{Done: true, Reason: reason}, nil
 		}
 		association.Number = found.Number
@@ -383,6 +404,9 @@ func admitWorkflowInto(ctx context.Context, ch *api.Channel, body []byte, provid
 		current = append(current, pr)
 	}
 	if len(current) != 1 {
+		// The pull request was closed, or its head or base moved, while a
+		// draft waited: close the notice this commit was left.
+		*checks = append(*checks, noticeNotStarted(authenticated.HeadSHA))
 		return channelkinds.WebhookAdmission{Done: true, Reason: "no unambiguous current PR for tested revision/base"}, nil
 	}
 	var selected []workflowRun
@@ -531,6 +555,21 @@ func holdDraft(ctx context.Context, repo string, draft prEvent, run workflowRun,
 // request stayed a draft too long. Read back by the trigger surface, which
 // must not take its action_required for findings.
 const draftClosedTitle = "Review not started: still a draft"
+
+// noticeNotStartedTitle is the title of a waiting notice closed because its
+// commit is no longer the head of one open pull request.
+const noticeNotStartedTitle = "Review not started: pull request changed"
+
+// noticeNotStarted closes every queued cohort notice on sha when admission
+// finds the commit no longer belongs to exactly one open pull request. It is
+// action_required, not neutral: which of the reasons applies (a closed pull
+// request, a push, a new base) is not known here, and on a commit that is
+// still a head, or becomes one again when a pull request is reopened, neutral
+// would pass a required check nobody reviewed.
+func noticeNotStarted(sha string) cohortCheck {
+	return cohortCheck{SHA: sha, Conclusion: "action_required", Title: noticeNotStartedTitle,
+		Summary: "This commit is no longer the head of an open pull request, so the review it was waiting for will not start. If the pull request is open on this commit, re-run the workflows (or push a new commit) to start one."}
+}
 
 // maxDraftRecheck is the admission queue's longest retry spacing, which is how
 // often a waiting draft is rechecked once its backoff has grown. Stated here

@@ -375,6 +375,7 @@ func TestCohortClaimReadsABlockingClosureAsCouldNotFinish(t *testing.T) {
 	}{
 		{name: "config-change closure: could_not_finish", title: configChangedTitle, want: channelkinds.TriggerOutcomeCouldNotFinish},
 		{name: "draft-wait closure: could_not_finish", title: draftClosedTitle, want: channelkinds.TriggerOutcomeCouldNotFinish},
+		{name: "pull-request-changed closure: could_not_finish", title: noticeNotStartedTitle, want: channelkinds.TriggerOutcomeCouldNotFinish},
 		{name: "findings: problems_found", title: titleFor(channelkinds.TriggerOutcomeProblemsFound), want: channelkinds.TriggerOutcomeProblemsFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

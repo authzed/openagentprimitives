@@ -528,3 +528,35 @@ func TestWorkflowGateDraftWaitCountsFromTheNewestRun(t *testing.T) {
 	require.Len(t, checks, 1)
 	assert.True(t, checks[0].Queue, "the only check is the queued waiting notice")
 }
+
+// A fork pull request's draft that gets a push while it waits: rechecking the
+// old delivery finds no pull request for the old commit, finishes it, and
+// closes every queued notice on that commit, blocking rather than neutral.
+func TestWorkflowGateForkPushClosesTheOldCommitsWaitingNotice(t *testing.T) {
+	ch, f, body := draftGate(t, time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
+	f.prs = nil // no open pull request has the old commit as its head any more
+	verified := f.runs[".github/workflows/test.yml"][0]
+	verified.PullRequests = nil
+	verified.Repository.FullName = "acme/widget"
+	result, checks, err := admitWorkflowWithChecks(context.Background(), ch, body, &mergeGateFixture{gateFixture: f, verified: verified})
+	require.NoError(t, err)
+	assert.True(t, result.Done)
+	require.Len(t, checks, 1)
+	assert.Equal(t, "abc", checks[0].SHA)
+	assert.Empty(t, checks[0].Cohort, "every queued cohort notice on the old commit")
+	assert.Equal(t, "action_required", checks[0].Conclusion)
+	assert.Equal(t, noticeNotStartedTitle, checks[0].Title)
+}
+
+// A draft closed while it waits: the notice on its commit is closed too.
+func TestWorkflowGateClosedDraftClosesItsWaitingNotice(t *testing.T) {
+	ch, f, body := draftGate(t, time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
+	f.prs[0].PullRequest.State = "closed"
+	result, checks, err := admitWorkflowWithChecks(context.Background(), ch, body, f)
+	require.NoError(t, err)
+	assert.True(t, result.Done)
+	require.Len(t, checks, 1)
+	assert.Equal(t, "abc", checks[0].SHA)
+	assert.Empty(t, checks[0].Cohort)
+	assert.Equal(t, "action_required", checks[0].Conclusion)
+}

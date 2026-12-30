@@ -296,6 +296,17 @@ func TestApplyCohortChecks(t *testing.T) {
 			listing: `{"total_count":1,"check_runs":[{"id":5,"name":"bot","head_sha":"abc","external_id":"workflow-cohort:c1","status":"in_progress"}]}`,
 			check:   cohortCheck{SHA: "abc", Cohort: "c1", Queue: true, Title: "t", Summary: "s"},
 			verify:  func(t *testing.T, writes []recordedWrite) { assert.Empty(t, writes) }},
+		{name: "queue over an earlier cohort's queued notice: that notice is moved to this cohort, nothing created",
+			listing: `{"total_count":1,"check_runs":[{"id":5,"name":"bot","head_sha":"abc","external_id":"workflow-cohort:c0","status":"queued"}]}`,
+			check:   cohortCheck{SHA: "abc", Cohort: "c1", Queue: true, Title: "Waiting for ready for review", Summary: "s"},
+			verify: func(t *testing.T, writes []recordedWrite) {
+				require.Len(t, writes, 1)
+				assert.Equal(t, http.MethodPatch, writes[0].method)
+				assert.Contains(t, writes[0].path, "/check-runs/5")
+				assert.Equal(t, cohortExternalID("c1"), writes[0].body["external_id"])
+				assert.Nil(t, writes[0].body["status"], "left queued: never closed on the current head")
+				assert.Nil(t, writes[0].body["conclusion"])
+			}},
 		{name: "close every queued notice on a superseded commit: only queued cohort runs",
 			listing: `{"total_count":3,"check_runs":[` +
 				`{"id":5,"name":"bot","external_id":"workflow-cohort:c1","status":"queued"},` +

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -614,15 +615,20 @@ func outcomeFromConclusion(conclusion string) channelkinds.TriggerOutcome {
 	}
 }
 
+// blockingClosureTitles are the titles of the runs written action_required
+// only to keep a required check blocked, with no review behind them.
+var blockingClosureTitles = []string{configChangedTitle, draftClosedTitle, noticeNotStartedTitle}
+
 // outcomeOf reads a completed run this kind wrote back into the framework's
 // vocabulary. Two closures are written action_required only so they keep a
 // required check blocked, not because anything was found: a cohort superseded
-// by a configuration change, and a draft that waited too long. They are told
+// by a configuration change, a draft that waited too long, and a waiting
+// notice whose pull request changed (blockingClosureTitles). They are told
 // apart from findings by their title and read as could_not_finish, so neither
 // the agent nor the completion record is told findings stand that no review
 // produced.
 func outcomeOf(run *checkruns.Run) channelkinds.TriggerOutcome {
-	if run.Conclusion == "action_required" && (run.Title == configChangedTitle || run.Title == draftClosedTitle) {
+	if run.Conclusion == "action_required" && slices.Contains(blockingClosureTitles, run.Title) {
 		return channelkinds.TriggerOutcomeCouldNotFinish
 	}
 	return outcomeFromConclusion(run.Conclusion)
