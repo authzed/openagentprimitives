@@ -50,11 +50,11 @@ import (
 )
 
 const (
-	// Generous next to a typical widget document (well under 100 KiB): identity
-	// passthrough does no transformation work, so there is no processing-cost
-	// reason to cap tighter. Purely a sanity ceiling.
-	maxInput  = 1 << 20 // 1 MiB
-	maxOutput = 1 << 20 // 1 MiB
+	// A widget page has to be self-contained, so one that bundles a charting
+	// library and its data is a few MiB. Identity passthrough does no
+	// transformation work, so output is bounded by input.
+	maxInput  = channelassets.MaxWidgetBytes
+	maxOutput = channelassets.MaxWidgetBytes
 )
 
 // Renderer is the identity mcpui renderer. Stateless; safe to share across

@@ -3,18 +3,26 @@ package runner
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
+
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -31,14 +39,26 @@ type uiResourceStatusWriter interface {
 
 // uiResourceDeps bundles the backend wiring applyUIResource needs to turn a
 // widget into a durable artifact. Client and Artifacts are Loop.Client /
-// Loop.Artifacts (either may be nil — see their doc comments); Status is
-// Loop.Status (satisfies uiResourceStatusWriter); PollInterval <= 0 defaults
-// to uiResourcePollInterval.
+// Loop.Artifacts (either may be nil — see their doc comments); Inputs is
+// Loop.RenderInputs; Status is Loop.Status (satisfies uiResourceStatusWriter);
+// PollInterval <= 0 defaults to uiResourcePollInterval.
 type uiResourceDeps struct {
 	Client       k8sclient.Client
 	Artifacts    *artifacts.Service
+	Inputs       renderinput.Uploader
 	Status       uiResourceStatusWriter
 	PollInterval time.Duration
+	// Mu, when set, is held while a widget is recorded and offered. A widget's
+	// own refresh does that off the loop goroutine, and AppendActiveWidget reads
+	// the list before writing it.
+	Mu sync.Locker
+	// Claim, when set, is asked under Mu whether a saved widget with this key
+	// may still be shown. It may not when a later one already is. When it may,
+	// record is called, still under Mu, once the widget is in the session's
+	// status, and not when that write fails, so a failed save does not make an
+	// earlier request's page look out of date. Each call is one request, so a
+	// caller that numbers requests takes one number per call.
+	Claim func(key string) (record func(), ok bool)
 }
 
 // uiResourcePollInterval / uiResourceRenderTimeout mirror artifact_prepare's
@@ -52,10 +72,12 @@ const (
 )
 
 // applyUIResource reacts to a tool result carrying an interactive ui:// widget
-// (Result.UIResource, set by MCP dispatch). It never touches r.Content — that
-// already holds a trusted, LLM-safe summary — and always clears the side-band
-// field before returning, on every path, so the widget HTML never leaks to a
-// later dispatch or reaches the LLM.
+// (Result.UIResource, set by MCP dispatch). r.Content already holds a trusted,
+// LLM-safe summary saying the widget was shown; it is left alone when that is
+// true, and a note is appended when the widget could not be stored, so the agent
+// does not tell the user about a page they cannot see. The side-band field is
+// always cleared before returning, on every path, so the widget HTML never
+// leaks to a later dispatch or reaches the LLM.
 //
 // Three things happen, in order, for a non-nil UIResource:
 //
@@ -64,11 +86,13 @@ const (
 //     artifact_prepare uses (create the CR with Kind:"mcpui" — the identity
 //     renderer, pkg/channels/channelassets/mcpui — poll to Ready,
 //     FinalizeRevision). Failure (deps.Client/deps.Artifacts nil, CR
-//     create/poll/finalize error) degrades: logged, no durable ref, no
-//     widget_offer — but step 3 still runs, because the escalation anchor
-//     should open the page even when this widget failed to persist.
+//     create/poll/finalize error, a page over channelassets.MaxWidgetBytes)
+//     degrades: logged, noted in r.Content, no durable ref, no widget_offer —
+//     but step 3 still runs, because the escalation anchor should open the page
+//     even when this widget failed to persist.
 //  2. Record + signal: the artifact ref is appended to status.activeWidgets
-//     (durable — a user clicking the anchor minutes later still sees it) and a
+//     (durable — a user clicking the anchor minutes later still sees it),
+//     taking the place of an earlier widget with the same widgetKey, and a
 //     KindWidgetOffer envelope is published (live). Unlike step 3 this is NOT
 //     soft-muted: every persisted widget gets its own ref + live offer.
 //  3. Escalate: the KindSessionViewOffer anchor publish, unconditional on step
@@ -99,29 +123,61 @@ func applyUIResource(
 	case deps.Client == nil || deps.Artifacts == nil:
 		logger.Info("widget_offer: no persistence backend wired; widget not durably stored",
 			"session", sessionRef)
+		r.Content = withWidgetNote(r.Content, widgetNotSavedNote)
 	default:
-		artifactID, err := persistWidget(ctx, deps, ns, name, sessionUID, widget)
+		key := widgetKey(ctx, widget)
+		artifactID, err := persistWidget(ctx, deps, ns, name, sessionUID, widget, key)
 		if err != nil {
 			logger.Info("widget_offer: persisting widget failed; session_view_offer anchor still published",
-				"session", sessionRef, "err", err.Error())
+				"session", sessionRef, "tool", widget.Tool, "bytes", len(widget.HTML), "err", err.Error())
+			note := widgetNotSavedNote
+			if errors.Is(err, channelassets.ErrTooLarge) {
+				note = fmt.Sprintf("The interactive widget was NOT shown to the user: its page is %s and the limit is %s. Ask for a smaller one, for example with less embedded data.",
+					humanize.IBytes(uint64(len(widget.HTML))), humanize.IBytes(uint64(channelassets.MaxWidgetBytes)))
+			}
+			r.Content = withWidgetNote(r.Content, note)
 		} else {
+			if deps.Mu != nil {
+				deps.Mu.Lock()
+				defer deps.Mu.Unlock()
+			}
+			record := func() {}
+			if key != "" && deps.Claim != nil {
+				rec, ok := deps.Claim(key)
+				if !ok {
+					// Its render is deleted like any other replaced one.
+					logger.Info("widget_offer: a later page is already shown; this one is dropped",
+						"session", sessionRef, "artifactID", artifactID)
+					return r
+				}
+				record = rec
+			}
 			if deps.Status != nil {
 				// Origin travels with the ref because the browser has to be
 				// told which server authored this widget, and only the runner
 				// knows: it is on the resource spec here and is dropped
 				// everywhere downstream. webd resolves it back from this list
 				// to pin the widget's app-tool calls to its own server.
-				if serr := deps.Status.AppendActiveWidget(ctx, spiceboxv1alpha1.WidgetRef{
+				ref := spiceboxv1alpha1.WidgetRef{
 					ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind,
 					Origin: widget.Origin,
-				}); serr != nil {
+				}
+				if key != "" {
+					now := metav1.Now()
+					ref.Key, ref.RecordedAt, ref.LeadPage = key, &now, widget.LeadPage
+				}
+				if serr := deps.Status.AppendActiveWidget(ctx, ref); serr != nil {
 					logger.Info("widget_offer: recording status.activeWidgets failed",
 						"session", sessionRef, "artifactID", artifactID, "err", serr.Error())
+				} else {
+					record()
 				}
+			} else {
+				record()
 			}
 			if publish != nil {
 				if perr := signer.PublishOut(publish, ns, name, channelevents.KindWidgetOffer,
-					channelevents.WidgetOfferPayload{ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind}); perr != nil {
+					channelevents.WidgetOfferPayload{ArtifactID: artifactID, Tool: widget.Tool, RendererKind: rendererKind, Key: key, LeadPage: key != "" && widget.LeadPage}); perr != nil {
 					logger.Info("widget_offer: publish failed", "session", sessionRef, "err", perr.Error())
 				}
 			}
@@ -151,11 +207,51 @@ func applyUIResource(
 	return r
 }
 
+// widgetNotSavedNote is fixed text: the underlying error is for the log, since
+// the model can act only on whether the user saw the widget.
+const widgetNotSavedNote = "The interactive widget was NOT shown to the user: it could not be saved. " +
+	"Do not tell the user to look at it. You can call the tool once more, or answer in text."
+
+// withWidgetNote appends note to a tool result's content.
+func withWidgetNote(content, note string) string {
+	if content == "" {
+		return note
+	}
+	return content + "\n\n" + note
+}
+
+// uiDeps returns the loop's widget backend. l.Status is a *StatusPatcher, so it
+// is assigned only when non-nil: a nil one in the interface field would pass
+// applyUIResource's nil check and then panic.
+func (l *Loop) uiDeps() uiResourceDeps {
+	deps := uiResourceDeps{Client: l.Client, Artifacts: l.Artifacts, Inputs: l.RenderInputs, Mu: &l.widgetsMu}
+	// The agent showing a widget counts as the latest request for it, so a
+	// viewer's earlier refresh still waiting or saving does not undo it.
+	// One ticket for the check and the record: claim is called once per widget.
+	deps.Claim = func(key string) (func(), bool) { return l.widgetSaves.claim(key, l.widgetSaves.ticket()) }
+	if l.Status != nil {
+		deps.Status = l.Status
+	}
+	return deps
+}
+
+func (l *Loop) sessionUID() types.UID {
+	if l.AgentSession == nil {
+		return ""
+	}
+	return l.AgentSession.UID
+}
+
 // persistWidget creates an ArtifactRender{Kind:"mcpui"} CR for widget, polls
 // it to Ready/Failed, and finalizes the revision — mirroring the
 // CR-create+poll+finalize dance in pkg/agent/tool/meta/artifact_prepare.go.
-// Returns the finalized artifact head ID.
-func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, sessionUID types.UID, widget *tool.UIResourceSpec) (string, error) {
+// key is the widget's widgetKey, labelled onto the render so the operator can
+// tell which renders a later one replaces. Returns the finalized artifact head
+// ID.
+func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, sessionUID types.UID, widget *tool.UIResourceSpec, key string) (string, error) {
+	if size := int64(len(widget.HTML)); size > channelassets.MaxWidgetBytes {
+		return "", fmt.Errorf("%w: widget page is %d bytes, limit %d", channelassets.ErrTooLarge, size, channelassets.MaxWidgetBytes)
+	}
 	scope := memory.Scope{Kind: "session", ID: ns + "/" + name}
 	headID := deps.Artifacts.NewArtifactID()
 
@@ -168,10 +264,12 @@ func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, se
 			Kind:           "mcpui",
 			Filename:       "widget.html",
 			TimeoutSeconds: int32(uiResourceRenderTimeout / time.Second),
-			Payload:        widget.HTML,
 			CSP:            widgetDeclaredCSP(ctx, widget.Meta),
 		}, nil)
-	if err := deps.Client.Create(ctx, cr); err != nil {
+	if key != "" {
+		cr.Labels[artifacts.LabelWidgetKey] = key
+	}
+	if err := renderinput.Create(ctx, deps.Client, deps.Inputs, name, cr, widget.HTML); err != nil {
 		return "", fmt.Errorf("create ArtifactRender: %w", err)
 	}
 
@@ -205,6 +303,48 @@ func persistWidget(ctx context.Context, deps uiResourceDeps, ns, name string, se
 		time.Sleep(pollInterval)
 	}
 	return "", fmt.Errorf("timed out waiting for ArtifactRender to complete")
+}
+
+// metaReplaceKey is the resource `_meta` key a widget sets to true to be
+// updated in place: the next widget from the same server with the same ui://
+// address replaces it.
+//
+// It is opt-in because the address alone does not say which is meant. Servers
+// commonly return one constant address for every call of a tool, so replacing on
+// the address would make a second chart silently delete the first.
+//
+// examples/dashboard-export emits it; see that plugin's AGENTS.md before changing it.
+const metaReplaceKey = "agentprimitives.authzed.com/replace"
+
+// widgetKey returns the v1alpha1.WidgetRef.Key for widget, or "" when it did
+// not opt in through metaReplaceKey, or carries no origin or address to
+// identify it by. The digest covers the origin, so a server can only ever name
+// its own widgets, and keeps an untrusted address of any length usable as a
+// label value.
+func widgetKey(ctx context.Context, widget *tool.UIResourceSpec) string {
+	if len(widget.Meta) == 0 || widget.Origin == "" || widget.URI == "" {
+		return ""
+	}
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(widget.Meta, &parsed); err != nil {
+		// widgetDeclaredCSP logs the malformed _meta itself.
+		return ""
+	}
+	raw, ok := parsed[metaReplaceKey]
+	if !ok {
+		return ""
+	}
+	var replace bool
+	if err := json.Unmarshal(raw, &replace); err != nil {
+		ctrllog.FromContext(ctx).Info("widget_offer: _meta replace flag is not a boolean; keeping the widget separate",
+			"origin", widget.Origin, "err", err.Error())
+		return ""
+	}
+	if !replace {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(widget.Origin + "\x00" + widget.URI))
+	return hex.EncodeToString(sum[:16])
 }
 
 // widgetDeclaredCSP looks for the mcp-ui / MCP Apps `_meta.ui.csp` shape —

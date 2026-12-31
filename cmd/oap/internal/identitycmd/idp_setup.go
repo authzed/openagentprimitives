@@ -11,7 +11,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	// Blank imports register the idp kinds.
@@ -272,34 +274,70 @@ func runIdpWizard(
 }
 
 // ApplySecret creates or updates the Secret in-place.
+//
+// Like ApplyClusterIdentityProvider below, the update is a read-modify-write
+// on an object this command is not the only writer of: the provider's
+// controller adopts the Secret its spec references, a metadata write that
+// bumps the Secret's resourceVersion. A conflict re-reads the Secret and
+// re-applies the caller's type and data onto it, keeping whatever metadata the
+// other writer added.
 func ApplySecret(ctx context.Context, c client.Client, secret *corev1.Secret) error {
-	existing := &corev1.Secret{}
-	err := c.Get(ctx, types.NamespacedName{Name: secret.Name, Namespace: secret.Namespace}, existing)
-	if apierrors.IsNotFound(err) {
-		return c.Create(ctx, secret)
-	}
-	if err != nil {
-		return err
-	}
-	existing.Type = secret.Type
-	existing.Data = secret.Data
-	return c.Update(ctx, existing)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing := &corev1.Secret{}
+		err := c.Get(ctx, types.NamespacedName{Name: secret.Name, Namespace: secret.Namespace}, existing)
+		if apierrors.IsNotFound(err) {
+			cerr := c.Create(ctx, secret)
+			if apierrors.IsAlreadyExists(cerr) {
+				// Created between the read and this create: the same lost
+				// race as a conflicting update, so report it as one and let
+				// the retry re-read and take the update path.
+				return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, secret.Name, cerr)
+			}
+			return cerr
+		}
+		if err != nil {
+			return err
+		}
+		existing.Type = secret.Type
+		existing.Data = secret.Data
+		return c.Update(ctx, existing)
+	})
 }
 
 // ApplyClusterIdentityProvider creates or replaces-spec on ClusterIdentityProvider "default".
+//
+// The update is a read-modify-write, and the provider's own controller writes
+// status conditions to the same object whenever it validates it — which is
+// exactly when a setup is being re-run. Either write can land between this
+// function's read and its update, so a resourceVersion conflict re-reads the
+// object and re-applies the spec rather than failing the command with "object
+// was modified". The spec written is the caller's on every attempt; only the
+// resourceVersion (and whatever status the controller wrote) is refreshed.
+// Finding the object already created by the time of a first-time create is
+// handled the same way.
 func ApplyClusterIdentityProvider(ctx context.Context, c client.Client, spec spiceboxv1alpha1.ClusterIdentityProviderSpec) error {
 	name := spiceboxv1alpha1.ClusterIdentityProviderName
-	existing := &spiceboxv1alpha1.ClusterIdentityProvider{}
-	err := c.Get(ctx, types.NamespacedName{Name: name}, existing)
-	if apierrors.IsNotFound(err) {
-		return c.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec:       spec,
-		})
-	}
-	if err != nil {
-		return err
-	}
-	existing.Spec = spec
-	return c.Update(ctx, existing)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing := &spiceboxv1alpha1.ClusterIdentityProvider{}
+		err := c.Get(ctx, types.NamespacedName{Name: name}, existing)
+		if apierrors.IsNotFound(err) {
+			cerr := c.Create(ctx, &spiceboxv1alpha1.ClusterIdentityProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec:       spec,
+			})
+			if apierrors.IsAlreadyExists(cerr) {
+				// Someone created it between the read and this create. That
+				// is the same lost race as a conflicting update, so report it
+				// as one: the retry re-reads and takes the update path.
+				return apierrors.NewConflict(
+					schema.GroupResource{Group: spiceboxv1alpha1.GroupName, Resource: "clusteridentityproviders"}, name, cerr)
+			}
+			return cerr
+		}
+		if err != nil {
+			return err
+		}
+		existing.Spec = spec
+		return c.Update(ctx, existing)
+	})
 }

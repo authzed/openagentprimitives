@@ -21,3 +21,16 @@ func Derive(hasOpening, concluded bool, outcome, body, link string) *v1alpha1.Pi
 	}
 	return &v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeInProgress, Body: body}
 }
+
+// DeriveDeclined returns the projection for a round whose agent finished
+// WITHOUT answering its trigger: could_not_finish, with the agent's reason in
+// its own field rather than in Body, because the reason is untrusted and every
+// surface renders it inert. reason may be empty — a reason the leakage gate
+// refused still leaves a round that could not finish, just without the why.
+// Nil when this session has no opening message, exactly like Derive.
+func DeriveDeclined(hasOpening bool, reason string) *v1alpha1.PinnedMessageStatus {
+	if !hasOpening {
+		return nil
+	}
+	return &v1alpha1.PinnedMessageStatus{Badge: v1alpha1.OpeningBadgeCouldNotFinish, Reason: reason}
+}

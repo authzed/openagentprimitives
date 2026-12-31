@@ -261,6 +261,9 @@ type UIResourceSpec struct {
 	Origin string
 	// Tool is the LLM-facing name of the tool that returned the resource.
 	Tool string
+	// LeadPage is mcpUiWidgets.leadPage from the server's CR. Unlike Meta, it is
+	// the operator's choice and not the server's.
+	LeadPage bool
 }
 
 // AgentResult mirrors v1alpha1.AgentResult but is import-cycle-safe.
@@ -300,6 +303,21 @@ type SessionContext struct {
 	// than re-derived from spec.parent because a Check sees only the
 	// SessionContext, never the CR.
 	IsDelegatedChild bool
+
+	// AgentClass is the name of the AgentClass this session runs (spec.class,
+	// in the session's own namespace). With ActingSubject it is the half of a
+	// document revision's author the memory server cannot check against the
+	// bearer, so it comes from here and never from a tool argument.
+	AgentClass string
+
+	// ActingSubject returns the subject an action taken NOW is attributed to:
+	// the requester of the current turn where there is one, otherwise the
+	// subject the session runs as (its starter, or a `service:` or
+	// `agentsession:` subject for a session no human started). A func rather
+	// than a string because the requester moves from turn to turn in a shared
+	// thread; the value is read when the action happens. Empty, or a nil func, means no subject is
+	// known, and a tool that must name one refuses.
+	ActingSubject func() string
 
 	// AgentSessionUID is the UID of the owning AgentSession CR. Used by
 	// sandbox tools to set OwnerReferences on ToolCall CRs so cascade GC

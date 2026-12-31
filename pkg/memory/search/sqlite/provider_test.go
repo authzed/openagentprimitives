@@ -292,3 +292,20 @@ func TestProvider_SearchFieldsAreDropped(t *testing.T) {
 	assert.Equal(t, []string{"status"}, res.DroppedFilters)
 	assert.False(t, p.SearchCapabilities().FieldFilters)
 }
+
+func TestProvider_SearchHonoursExcludeKinds(t *testing.T) {
+	p, backend, _ := newProvider(t)
+	ctx := context.Background()
+	scope := memory.Scope{Kind: "session", ID: "ns/a"}
+	now := time.Now()
+	// Both rows are indexed directly, as a pre-existing index would hold them.
+	putIndexedFull(t, p, backend, scope, "document_revision", "docrev-1", "shared search term", nil, now)
+	putIndexedFull(t, p, backend, scope, "observation", "obs-1", "shared search term", nil, now)
+
+	res, err := p.Search(ctx, memory.SearchRequest{
+		Scopes: []memory.Scope{scope}, Text: "shared", ExcludeKinds: []string{"document_revision"},
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Entries, 1)
+	assert.Equal(t, "obs-1", res.Entries[0].Entry.ID)
+}

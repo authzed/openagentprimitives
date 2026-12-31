@@ -72,6 +72,23 @@ export type TimelineItem =
 export interface SessionOpening {
   summary: string;
   instructions: string;
+  // body is the agent's own line under the summary (update_opening_summary).
+  body?: string;
+  // details is the platform's account of why the run started and under what
+  // terms. Every value is display text.
+  details?: SessionOpeningDetails;
+}
+
+// SessionOpeningDetails mirrors channelevents.SessionOpeningDetails (Go).
+export interface SessionOpeningDetails {
+  purpose?: string;
+  sections?: { heading: string; items?: SessionOpeningDetailItem[] }[];
+  references?: SessionOpeningDetailItem[];
+}
+
+export interface SessionOpeningDetailItem {
+  label?: string;
+  text: string;
 }
 
 // MessagesResponse is the GET .../messages response body: the ordered timeline
@@ -328,7 +345,8 @@ export interface TurnActivityPayload {
   // answer), "idle" (the agent finished; the session is parked and open for a
   // next message nobody owes it), "awaiting_approval",
   // "awaiting_leakage_approval", "awaiting_identity_choice", "awaiting_retry",
-  // "complete", "failed", "stopped". Only awaiting_reply is a question.
+  // "complete", "ended" (a goal run that is over without finishing),
+  // "failed", "stopped". Only awaiting_reply is a question.
   cause?: string;
 }
 

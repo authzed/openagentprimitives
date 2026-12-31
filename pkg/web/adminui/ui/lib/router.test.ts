@@ -25,6 +25,12 @@ describe("parseLocation", () => {
       type: "detail", entity: "session", id: "ns/name", tab: "activity",
     });
   });
+  it("/admin/document/<type>:<id>/<name> → document detail, ':' and the second segment intact", () => {
+    expect(parseLocation("/admin/document/dossier:acme/lore", "?tab=revisions")).toEqual({
+      type: "detail", entity: "document", id: "dossier:acme/lore", tab: "revisions",
+    });
+    expect(viewForRoute(parseLocation("/admin/document/dossier:acme/lore", ""))).toBe("documents");
+  });
   it("unknown first segment → overview (fail-safe)", () => {
     expect(parseLocation("/admin/nope", "")).toEqual({ type: "view", view: "overview" });
   });
@@ -41,6 +47,9 @@ describe("buildPath round-trips parseLocation", () => {
     { type: "detail", entity: "agent", id: "default/x" },
     { type: "detail", entity: "provider", id: "okta" },
     { type: "detail", entity: "session", id: "ns/name", tab: "activity" },
+    { type: "detail", entity: "document", id: "dossier:acme/lore" },
+    { type: "detail", entity: "document", id: "dossier:acme/lore", tab: "revisions" },
+    { type: "view", view: "documents" },
   ];
   for (const r of cases) {
     it(`round-trips ${JSON.stringify(r)}`, () => {

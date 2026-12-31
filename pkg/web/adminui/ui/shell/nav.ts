@@ -2,14 +2,14 @@ import type { LucideIcon } from "lucide-react";
 import {
   LayoutDashboard, Activity, Terminal, Shield,
   Bot, Wrench, Sparkles, GitBranch, FolderSync, Hash, KeyRound, Users, Lock, SlidersHorizontal, KeySquare,
-  ScrollText, History, File, Database, Network, Wallet, Hammer,
+  ScrollText, History, File, FileText, Database, Network, Wallet, Hammer,
 } from "lucide-react";
 
 export type ViewId =
   | "overview"
   | "sessions" | "toolcalls" | "approvals" | "workshops"
   | "agents" | "tools" | "skills" | "sources" | "directory" | "channels" | "identity" | "users" | "access" | "tokens" | "settings"
-  | "logs" | "sessionsAudit" | "budget" | "artifacts" | "memory" | "knowledge";
+  | "logs" | "sessionsAudit" | "budget" | "artifacts" | "memory" | "documents" | "knowledge";
 
 export interface NavItem {
   id: ViewId;
@@ -51,6 +51,7 @@ export const NAV: NavGroup[] = [
     { id: "budget",       label: "Budget",    icon: Wallet    },
     { id: "artifacts",    label: "Artifacts", icon: File      },
     { id: "memory",       label: "Memory",    icon: Database  },
+    { id: "documents",    label: "Documents", icon: FileText  },
     { id: "knowledge",    label: "Knowledge", icon: Network   },
   ]},
 ];
@@ -77,5 +78,6 @@ export const VIEW_META: Record<ViewId, { title: string; sub: string }> = {
   budget:       { title: "Budget",            sub: "Estimated spend by model, agent, session, user" },
   artifacts:    { title: "Artifacts",         sub: "Rendered outputs agents produced · oap artifact" },
   memory:       { title: "Memory",            sub: "The searchable, authorized memory store · oap memory" },
+  documents:    { title: "Documents",         sub: "Named, revisable documents on resources — every revision, who wrote it, and what changed" },
   knowledge:    { title: "Knowledge",         sub: "The knowledge graph — entities, facts, communities · oap kg" },
 };

@@ -364,6 +364,55 @@ func TestAppendActiveWidget_CapsAtMostRecentTen(t *testing.T) {
 	assert.Equal(t, "artifact-11", out.Status.ActiveWidgets[9].ArtifactID, "newest entry must be kept")
 }
 
+func TestAppendActiveWidget_Placement(t *testing.T) {
+	ref := func(id, key string) spiceboxv1alpha1.WidgetRef {
+		return spiceboxv1alpha1.WidgetRef{ArtifactID: id, Key: key}
+	}
+	var full, allKeyed []spiceboxv1alpha1.WidgetRef
+	full = append(full, ref("dash", "k"))
+	for i := range 9 {
+		full = append(full, ref(fmt.Sprintf("chart-%d", i), ""))
+	}
+	for i := range 10 {
+		allKeyed = append(allKeyed, ref(fmt.Sprintf("d%d", i), fmt.Sprintf("k%d", i)))
+	}
+	cases := []struct {
+		name string
+		have []spiceboxv1alpha1.WidgetRef
+		add  spiceboxv1alpha1.WidgetRef
+		want []string
+	}{
+		{name: "same key: takes the earlier one's position", have: []spiceboxv1alpha1.WidgetRef{ref("a", "k"), ref("b", "")}, add: ref("a2", "k"), want: []string{"a2", "b"}},
+		{name: "different key: added last", have: []spiceboxv1alpha1.WidgetRef{ref("a", "k")}, add: ref("b", "k2"), want: []string{"a", "b"}},
+		{name: "no key: never replaces another without one", have: []spiceboxv1alpha1.WidgetRef{ref("a", "")}, add: ref("b", ""), want: []string{"a", "b"}},
+		{name: "full: the oldest one-off goes, not the dashboard before it", have: full, add: ref("new", ""),
+			want: []string{"dash", "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6", "chart-7", "chart-8", "new"}},
+		{name: "full, same key: replaced with nothing dropped", have: full, add: ref("dash2", "k"),
+			want: []string{"dash2", "chart-0", "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6", "chart-7", "chart-8"}},
+		{name: "full of keyed ones: the oldest goes", have: allKeyed, add: ref("new", ""),
+			want: []string{"d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "new"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sess := newFakeClientWithSession(t)
+			sp := runner.NewStatusPatcher(c, client.ObjectKeyFromObject(sess))
+			ctx := context.Background()
+			for _, w := range tc.have {
+				require.NoError(t, sp.AppendActiveWidget(ctx, w))
+			}
+			require.NoError(t, sp.AppendActiveWidget(ctx, tc.add))
+
+			var out spiceboxv1alpha1.AgentSession
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sess), &out))
+			var got []string
+			for _, w := range out.Status.ActiveWidgets {
+				got = append(got, w.ArtifactID)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestAppendActiveWidget_UnaffectedByConcurrentFieldWrite(t *testing.T) {
 	// A merge patch scoped to status.activeWidgets must not disturb a
 	// different status field (e.g. runnerNotes) another writer set — mirrors

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/authzed/openagentprimitives/pkg/channels/channelassets"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifacts"
 	"github.com/authzed/openagentprimitives/pkg/web/webui"
 	"github.com/authzed/openagentprimitives/pkg/web/webui/artifactview"
@@ -1125,4 +1126,21 @@ func TestShell_MalformedSessionRef_Forbidden(t *testing.T) {
 			assert.False(t, probed, "a malformed ref must be refused before it reaches the store")
 		})
 	}
+}
+
+// Retrying cannot help an artifact over the limit, so the page must say what is
+// wrong instead of offering the 502's "please retry".
+func TestContent_OverTheSizeLimit_SaysTooLarge(t *testing.T) {
+	av := fakeAV()
+	av.fetchRender = func(context.Context, string, string, string) ([]byte, string, error) {
+		return nil, "", fmt.Errorf("webd: read artifact body: %w", channelassets.ErrTooLarge)
+	}
+	s := newServer(t, "user:abc", av)
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req(sandboxHost, "/content?ct=tok"))
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	assert.Contains(t, rec.Body.String(), "over the 10 MiB limit")
+	assert.NotContains(t, rec.Body.String(), "retry")
 }

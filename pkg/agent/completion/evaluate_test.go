@@ -99,6 +99,28 @@ func TestEvaluate_CheckErrorFailsClosed(t *testing.T) {
 	assert.Contains(t, err.Error(), "no client on this session")
 }
 
+// A bypass over the synthetic check-failed entry bypasses the requirements
+// whose Check errored, so the entry must name them — an unknown key has no
+// registered kind to tell, and a met one was not bypassed at all.
+func TestCheckFailedUnmet_NamesTheRequirementsWhoseCheckErrored(t *testing.T) {
+	withRegistry(t,
+		fakeRequirement{key: "errs", err: errors.New("no client on this session")},
+		fakeRequirement{key: "met", finding: completion.Finding{Met: true}},
+		fakeRequirement{key: "unmet", finding: completion.Finding{Missing: "U"}},
+	)
+
+	unmet, err := completion.Evaluate(context.Background(), []string{"errs", "met", "unmet", "typo"}, completion.Input{})
+	require.Error(t, err)
+	failed := completion.CheckFailedUnmet(err)
+	assert.Equal(t, completion.KeyCheckFailed, failed.Key)
+	assert.Equal(t, []string{"errs"}, failed.RequirementKeys())
+	require.Len(t, unmet, 1)
+	assert.Equal(t, []string{"unmet"}, unmet[0].RequirementKeys(), "a real entry stands for itself")
+
+	assert.Empty(t, completion.CheckFailedUnmet(errors.New("foreign")).RequirementKeys(),
+		"an error Evaluate did not produce names nothing")
+}
+
 func TestRegister_DuplicateKeyPanics(t *testing.T) {
 	withRegistry(t, fakeRequirement{key: "dup"})
 	assert.Panics(t, func() { completion.Register(fakeRequirement{key: "dup"}) },

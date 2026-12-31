@@ -29,6 +29,7 @@ type MCPTool struct {
 	toolName    string // server-side name
 	llmName     string // <serverName>_<toolName>, normalized
 	description string
+	leadPage    bool // MCPServerSpec.MCPUIWidgets.LeadPage
 
 	url string
 	// authMu guards header+value: Execute mutates them on a reauth retry,

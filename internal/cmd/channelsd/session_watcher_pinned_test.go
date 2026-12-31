@@ -234,6 +234,32 @@ func TestSessionWatcher_PinnedOpening_FullTransitionSequence(t *testing.T) {
 	}, gotBadges, "edits must fire in transition order")
 }
 
+// TestSessionWatcher_PinnedOpening_ChangedDeclineReasonReRenders: a second
+// round can decline for a different reason before the poll ever sees the
+// in_progress projection between them. The badge is could_not_finish both
+// times and Idle is not terminal, so only the hot-path hash can notice the new
+// reason — it must, or the thread keeps showing the first round's reason.
+func TestSessionWatcher_PinnedOpening_ChangedDeclineReasonReRenders(t *testing.T) {
+	ed := &fakeEditor{}
+	sess := anchoredSession(spiceboxv1alpha1.AgentSessionPhaseIdle, &spiceboxv1alpha1.PinnedMessageStatus{
+		Badge:  spiceboxv1alpha1.OpeningBadgeCouldNotFinish,
+		Reason: "the model provider was unavailable",
+	})
+	cli := fake.NewClientBuilder().WithScheme(makeScheme()).WithObjects(sess).
+		WithStatusSubresource(&spiceboxv1alpha1.AgentSession{}).Build()
+	w := newSessionWatcher(cli, &fixedResolver{s: ed}, nil)
+
+	w.maybeEditOpeningMessage(context.Background(), testr.New(t), sess)
+	require.Len(t, ed.calls, 1, "the first decline renders")
+	assert.Equal(t, "the model provider was unavailable", ed.calls[0].Reason)
+
+	sess.Status.PinnedMessage.Reason = "the repository could not be cloned"
+	w.maybeEditOpeningMessage(context.Background(), testr.New(t), sess)
+	require.Len(t, ed.calls, 2, "a changed reason under an unchanged badge must re-render")
+	assert.Equal(t, spiceboxv1alpha1.OpeningBadgeCouldNotFinish, ed.calls[1].Badge)
+	assert.Equal(t, "the repository could not be cloned", ed.calls[1].Reason)
+}
+
 // TestSessionWatcher_PinnedOpening_TerminalFailed_InProgressNoOutcome_UnfinishedEdit
 // covers the terminal-failure case named separately by Task 12: a session
 // that goes Failed having never recorded an outcome. Unlike

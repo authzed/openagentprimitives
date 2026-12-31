@@ -10,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -255,4 +256,81 @@ func TestAuthorize_ReadFailureIsUnavailableNotNotFound(t *testing.T) {
 	assert.NotContains(t, msg, "cannot read this namespace",
 		"the browser-facing message must not carry the control-plane cause")
 	assert.NotContains(t, msg, "agentsessions", "nor any Kubernetes vocabulary")
+}
+
+// scheduledSessionCR is a session no browser opened: a schedule started it, and
+// its class sends the output to the session view through a role=output browser
+// Channel every run shares.
+func scheduledSessionCR(name, outputKind string) *spiceboxv1alpha1.AgentSession {
+	sess := chatSessionCR(newChatSessionNamespace, name, "service:demo-cron", "demo-agent", "run the digest",
+		spiceboxv1alpha1.AgentSessionPhaseIdle, time.Now())
+	sess.Labels[spiceboxv1alpha1.LabelChannelKind] = "bento"
+	sess.Spec.InputChannel = &spiceboxv1alpha1.ChannelBinding{Name: "cron-in", Kind: "bento"}
+	sess.Spec.OutputChannel = &spiceboxv1alpha1.ChannelBinding{Name: "view", Kind: outputKind}
+	return sess
+}
+
+// TestAuthorize_OpensAScheduledSessionWithSessionViewOutput: choosing the
+// session view as the output is only worth something if the view opens the
+// session, live as well as for reading: an approval nobody can act on would
+// hang. The Channel the live half binds is the OUTPUT one; the input belongs to
+// the schedule.
+func TestAuthorize_OpensAScheduledSessionWithSessionViewOutput(t *testing.T) {
+	const name, owner = "digest-1111", "user:alice@example.com"
+	key := sessionKey{Namespace: newChatSessionNamespace, Name: name}
+	viewCh := &spiceboxv1alpha1.Channel{
+		ObjectMeta: metav1.ObjectMeta{Name: "view", Namespace: newChatSessionNamespace},
+		Spec:       spiceboxv1alpha1.ChannelSpec{Kind: browser.KindName, AgentClass: "demo-agent", Role: spiceboxv1alpha1.ChannelRoleOutput},
+	}
+
+	t.Run("an owner opens it, for reading and live", func(t *testing.T) {
+		k8s := newFakeK8sClient(t, scheduledSessionCR(name, browser.KindName), viewCh.DeepCopy())
+		reg := newRegistryWithBuilder(&fakeDeps{k8s: k8s, checkInteract: checkInteractOnlyFor(owner)}, newFakeBuilder().build)
+		t.Cleanup(func() { reg.teardown(key, terminalNotice{Reason: "test"}) })
+
+		_, err := reg.authorizeRead(context.Background(), key, owner)
+		require.NoError(t, err)
+		_, err = reg.authorize(context.Background(), key, owner)
+		require.NoError(t, err)
+	})
+
+	t.Run("a subject with no interact is refused", func(t *testing.T) {
+		k8s := newFakeK8sClient(t, scheduledSessionCR(name, browser.KindName), viewCh.DeepCopy())
+		reg := newRegistryWithBuilder(&fakeDeps{k8s: k8s, checkInteract: checkInteractOnlyFor(owner)}, newFakeBuilder().build)
+
+		_, err := reg.authorizeRead(context.Background(), key, "user:mallory@example.com")
+		assert.ErrorIs(t, err, ErrForbidden)
+		_, err = reg.authorize(context.Background(), key, "user:mallory@example.com")
+		assert.ErrorIs(t, err, ErrForbidden)
+	})
+
+	t.Run("a schedule that replies elsewhere is still not a chat conversation", func(t *testing.T) {
+		k8s := newFakeK8sClient(t, scheduledSessionCR(name, "slack"))
+		reg := newRegistryWithBuilder(&fakeDeps{k8s: k8s, checkInteract: checkInteractOnlyFor(owner)}, newFakeBuilder().build)
+
+		_, err := reg.authorizeRead(context.Background(), key, owner)
+		assert.ErrorIs(t, err, ErrSessionNotFound)
+	})
+}
+
+// TestDeleteChatK8sObjects_KeepsASharedOutputChannel: a browser Channel a host
+// process minted belongs to one conversation and goes with it. A role=output
+// one is authored, and every run of the schedule posts through it, so closing
+// one conversation must not break the rest.
+func TestDeleteChatK8sObjects_KeepsASharedOutputChannel(t *testing.T) {
+	sess := scheduledSessionCR("digest-1111", browser.KindName)
+	viewCh := &spiceboxv1alpha1.Channel{
+		ObjectMeta: metav1.ObjectMeta{Name: "view", Namespace: newChatSessionNamespace},
+		Spec:       spiceboxv1alpha1.ChannelSpec{Kind: browser.KindName, AgentClass: "demo-agent", Role: spiceboxv1alpha1.ChannelRoleOutput},
+	}
+	creds := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "view-creds", Namespace: newChatSessionNamespace}}
+	k8s := newFakeK8sClient(t, sess, viewCh, creds)
+
+	deleteChatK8sObjects(context.Background(), &fakeDeps{k8s: k8s}, sess, viewCh, creds)
+
+	ctx := context.Background()
+	assert.NoError(t, k8s.Get(ctx, client.ObjectKeyFromObject(viewCh), &spiceboxv1alpha1.Channel{}), "the shared output Channel must survive")
+	assert.NoError(t, k8s.Get(ctx, client.ObjectKeyFromObject(creds), &corev1.Secret{}), "and so must its Secret")
+	err := k8s.Get(ctx, client.ObjectKeyFromObject(sess), &spiceboxv1alpha1.AgentSession{})
+	assert.True(t, apierrors.IsNotFound(err), "the conversation itself must be deleted; err=%v", err)
 }

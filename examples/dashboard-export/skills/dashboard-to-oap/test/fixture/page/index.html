@@ -1,0 +1,14 @@
+<meta name="dash-one-writer">
+<link rel="stylesheet" href="page.css">
+<h1>Widget signups</h1>
+<p><b id="total" data-draw="total" data-source="total">—</b> signups</p>
+<p id="issues" data-draw="issues" data-source="issues">—</p>
+<select id="view" class="dash-select"><option value="all">All</option><option value="big">Over 5</option></select>
+<script src="calcs.js"></script>
+<script>
+const shared = 'scoped';
+dash.loader('issues', {description: 'Issues', fn: ({answer}) => answer.nodes.map((n) => ({id: n.id}))});
+dash.draw('total', (el) => { const d = dash.data('total'); el.textContent = d.status === 'ok' ? String(d.data) : '—'; });
+dash.draw('issues', {mount: (el) => el.appendChild(document.createElement('i')), update: (el, i) => { i.textContent = dash.data('issues').data.length + ' open </script'.slice(0, 5); }});
+document.querySelector('#view').addEventListener('change', (e) => dash.setParams({view: e.target.value}));
+</script>

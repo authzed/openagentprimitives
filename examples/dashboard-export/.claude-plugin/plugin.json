@@ -1,0 +1,8 @@
+{
+  "name": "oap-dashboard-export",
+  "version": "0.1.0",
+  "description": "Move a Claude dashboard artifact onto an OAP cluster, where it runs on a schedule with its own credentials.",
+  "author": {
+    "name": "AuthZed"
+  }
+}

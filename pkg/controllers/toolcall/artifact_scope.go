@@ -2,7 +2,6 @@ package toolcall
 
 import (
 	"fmt"
-	"strings"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/platform/artifactstore"
@@ -24,9 +23,7 @@ import (
 // may read.
 //
 // Refs whose scope cannot be established are refused rather than passed
-// through — a foreign store base, a malformed key, a nil store. An
-// unparseable ref proves nothing about who owns it, and reading "unknown" as
-// "fine" is the shape of the original defect.
+// through (see artifactstore.RequireSessionScope).
 func validateInputArtifactRefs(store artifactstore.Store, namespace, session string, refs []string) error {
 	if len(refs) == 0 {
 		return nil
@@ -34,16 +31,9 @@ func validateInputArtifactRefs(store artifactstore.Store, namespace, session str
 	if store == nil {
 		return fmt.Errorf("no artifact store configured, so the scope of %d input artifact ref(s) cannot be established", len(refs))
 	}
-	want := namespace + "/" + session + "/"
 	for _, ref := range refs {
-		key, err := store.Key(artifactstore.Ref(ref))
-		if err != nil {
-			return fmt.Errorf("input artifact ref %q does not resolve in this artifact store, so it cannot be shown to belong to %s/%s: %w",
-				ref, namespace, session, err)
-		}
-		if !strings.HasPrefix(key, want) {
-			return fmt.Errorf("input artifact %q belongs to another session (key %q is not under %q): a session may only hydrate its own artifacts",
-				ref, key, want)
+		if err := artifactstore.RequireSessionScope(store, namespace, session, artifactstore.Ref(ref)); err != nil {
+			return fmt.Errorf("input artifact refused, a session may only hydrate its own artifacts: %w", err)
 		}
 	}
 	return nil

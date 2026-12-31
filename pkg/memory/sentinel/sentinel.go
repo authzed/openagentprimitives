@@ -22,6 +22,7 @@ import (
 	"net/http"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/kinds/documentrevision"
 )
 
 // Header carries the machine-readable discriminator naming which sentinel a
@@ -88,6 +89,13 @@ var Table = []Mapping{
 		Code:   "no_search_providers",
 	},
 	{
+		// The search names a Kind that opted out of search (document_revision).
+		// The request is wrong on its own merits and no retry changes that.
+		Err:    memory.ErrKindNotSearchable,
+		Status: http.StatusBadRequest,
+		Code:   "kind_not_searchable",
+	},
+	{
 		// This deployment's KGProvider has no endpoint that can answer the
 		// call. Not a fault and not the caller's error, same family as
 		// ErrNoSearchProviders — a retry cannot install a capability the
@@ -120,6 +128,26 @@ var Table = []Mapping{
 		Err:    memory.ErrKindNotSessionReadable,
 		Status: http.StatusForbidden,
 		Code:   "kind_not_session_readable",
+	},
+	{
+		// A document revision that does not follow the document's latest: the
+		// writer skipped a number. The same 409 as a stale write (which Put
+		// answers with ErrAppendOnlyConflict) because to the writer both mean
+		// "read the document again"; on the wire, unlike that one, so a
+		// caller can tell a bad revision number from a lost race. Declared in
+		// the Kind's own package, which is why the drift test scans it too.
+		Err:    documentrevision.ErrDocumentRevisionGap,
+		Status: http.StatusConflict,
+		Code:   "document_revision_gap",
+	},
+	{
+		// A document read naming a document, or a revision of one, the pool
+		// does not hold. On the wire because 404 alone is ambiguous: a server
+		// without the document routes answers an unstamped 404 too, and the
+		// client must not read that as "no such document".
+		Err:    documentrevision.ErrDocumentNotFound,
+		Status: http.StatusNotFound,
+		Code:   "document_not_found",
 	},
 }
 

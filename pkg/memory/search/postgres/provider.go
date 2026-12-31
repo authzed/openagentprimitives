@@ -205,6 +205,9 @@ func BuildSearchQuery(req memory.SearchRequest, hasVector bool) (string, []inter
 	if len(req.Kinds) > 0 {
 		where = append(where, fmt.Sprintf("kind = ANY(%s)", b.next(req.Kinds)))
 	}
+	if len(req.ExcludeKinds) > 0 {
+		where = append(where, fmt.Sprintf("NOT (kind = ANY(%s))", b.next(req.ExcludeKinds)))
+	}
 	if len(req.Tags) > 0 {
 		where = append(where, fmt.Sprintf("tags @> %s::text[]", b.next(req.Tags)))
 	}

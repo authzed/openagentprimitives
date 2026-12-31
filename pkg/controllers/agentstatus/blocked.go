@@ -20,6 +20,7 @@ var notReadyGates = []string{
 	spiceboxv1alpha1.AgentSessionConditionFailed,
 	spiceboxv1alpha1.AgentSessionConditionCredentialsReady,
 	spiceboxv1alpha1.AgentSessionConditionClassResolved,
+	spiceboxv1alpha1.AgentSessionConditionAgentIdentityResolved,
 	spiceboxv1alpha1.AgentSessionConditionSettingsAccepted,
 	spiceboxv1alpha1.AgentSessionConditionSandboxScheduling,
 	spiceboxv1alpha1.AgentSessionConditionBundlesReady,

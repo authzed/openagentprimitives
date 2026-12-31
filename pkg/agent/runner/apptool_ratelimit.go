@@ -9,8 +9,9 @@ import (
 // AppToolRateLimiter caps autonomous app-tool calls per MCPServer origin
 // (mcpUiAppTools.maxCallsPerMin). It is enforced ONLY on the app-tool path
 // (HandleAppToolCall), deliberately NOT via toolguard — so a server's circuit
-// breaker and its LLM-visible tools' guards are untouched. Origins without a
-// configured limit are unlimited. Concurrency-safe (rate.Limiter is; the map
+// breaker and its LLM-visible tools' guards are untouched. Origins it was
+// not given are unlimited; AppToolSources gives it every origin that has app
+// tools, with a default where the CR sets no limit. Concurrency-safe (rate.Limiter is; the map
 // is built once and read-only).
 type AppToolRateLimiter struct {
 	limiters map[string]*rate.Limiter // origin ("mcpserver/<name>") → limiter

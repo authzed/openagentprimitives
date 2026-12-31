@@ -42,6 +42,43 @@ The Bento kind is the scheduled sibling: instead of an inbound webhook it fires 
 interval, starting a session on a cron. Same model — a non-human input that opens a governed session — with the
 schedule as the trigger.
 
+No person starts a scheduled session, so say who owns it. Owners approve what the agent asks to do, fork the
+session, and manage its scope. `oap channel create --kind bento` asks for a group, such as
+`group:data-leads#member`, and writes it to `spec.owner.ownerless.permission`; a script passes it as
+`--answer owner=group:data-leads#member`. Leave it blank only when the agent has exactly one output channel and
+its members can be determined, such as a Slack channel with a default channel ID, and the AgentClass sets no
+`ownerCeiling`. Everyone in that channel then owns the session.
+
+## Reading the result without Slack
+
+A triggered session needs an output channel, and forgetting one is refused when the channel is applied. If the
+result is only meant to be read in the [session view](/docs/browser-chat), say so with a `browser` channel in
+the output role:
+
+```yaml
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: Channel
+metadata:
+  name: digest-view
+spec:
+  kind: browser
+  role: output
+  agentClass: digest
+  credentialsRef: { secretName: "" } # this kind has no credential
+```
+
+An agent bundle declares the same thing as `requires.channels: [{ kind: browser, role: output }]`, and
+`oap agent install` creates it without asking anything. Two things differ from a Slack output:
+
+- **Name the owner.** A Slack channel's members can own the sessions; the session view has no members. Set
+  `spec.owner.explicit` on the trigger's channel, or `spec.owner.ownerless.permission` for a group, and `spec.authz.session.interactPermission` on the agent.
+- **Nobody is notified.** The reply, and any approval the run is waiting for, stay in the session until someone
+  opens it.
+
+It can't be combined with `informationLeakage` in `enforcing` mode: nobody started the run, so there is no
+audience to check a reply against, and every reply is refused. The agent's `InformationLeakageReady` condition
+reports this.
+
 <Callout kind="security" title="Verified first, then translated">
   A triggered session runs under the same tools, identity, and authorization as any other. The one extra
   discipline is at the door: the event is verified before it's translated into a prompt, and the parts an

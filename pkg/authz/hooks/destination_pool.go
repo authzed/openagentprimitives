@@ -5,36 +5,45 @@ import (
 	"fmt"
 
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
-	"github.com/authzed/openagentprimitives/pkg/memory"
 )
 
-// PoolDestination is a resource's memory pool as an egress destination.
+// PoolDestination is a resource's memory pool, or its documents, as an egress
+// destination.
 //
-// Its audience is whoever holds view_memory on the resource — derived live,
-// never stored — which is the whole premise of resource-scoped memory: the
-// pool's readers are a property of the resource's permissions at read time,
-// not of anything recorded when the entry was written.
+// Its audience is whoever holds permission on the resource — view_memory for
+// the pool, view_document for its documents — derived live, never stored,
+// which is the whole premise of resource-scoped memory: the readers are a
+// property of the resource's permissions at read time, not of anything
+// recorded when the entry was written.
 //
 // Deliberately NOT the slot permission the writing session holds. A session
 // may hold (dossier, write_memory) while the pool's readers are whoever has
 // view_memory; gating on the slot would compare against the wrong set and
 // nothing downstream would notice.
-func PoolDestination(lookup func(ctx context.Context, resource, permission string) ([]string, error), objType, objID string) Destination {
-	return &poolDestination{lookup: lookup, ref: objType + ":" + objID}
+//
+// permission has no default here. The one default (a write declaration naming
+// none means view_memory) belongs to ToolWritesDecl, and an empty permission
+// reaching this far is refused as an unknown audience rather than guessed at.
+func PoolDestination(lookup func(ctx context.Context, resource, permission string) ([]string, error), objType, objID, permission string) Destination {
+	return &poolDestination{lookup: lookup, ref: objType + ":" + objID, permission: permission}
 }
 
 type poolDestination struct {
-	lookup func(ctx context.Context, resource, permission string) ([]string, error)
-	ref    string
+	lookup     func(ctx context.Context, resource, permission string) ([]string, error)
+	ref        string
+	permission string
 }
 
 func (d *poolDestination) Audience(ctx context.Context) ([]string, error) {
 	if d.lookup == nil {
 		return nil, fmt.Errorf("info-leakage: no subject lookup wired; the audience of %s is unknown", d.ref)
 	}
-	subs, err := d.lookup(ctx, d.ref, memory.PermissionViewMemory)
+	if d.permission == "" {
+		return nil, fmt.Errorf("info-leakage: no audience permission named; the audience of %s is unknown", d.ref)
+	}
+	subs, err := d.lookup(ctx, d.ref, d.permission)
 	if err != nil {
-		return nil, fmt.Errorf("info-leakage: expanding %s#%s: %w", d.ref, memory.PermissionViewMemory, err)
+		return nil, fmt.Errorf("info-leakage: expanding %s#%s: %w", d.ref, d.permission, err)
 	}
 	return subs, nil
 }

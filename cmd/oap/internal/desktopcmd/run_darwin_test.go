@@ -313,3 +313,84 @@ func TestDoneFired(t *testing.T) {
 		assert.False(t, doneFired(nil))
 	})
 }
+
+// The first-run form builds a Config from its own fields only, so a re-run of
+// setup must carry over every setting the form does not show, or submitting
+// it silently resets them (an allowlist that was off would come back on).
+func TestOnConfigSubmit_KeepsSettingsTheSetupFormDoesNotShow(t *testing.T) {
+	off := false
+	linksOff := []desktop.InstallSource{}
+	custom := []desktop.InstallSource{{Prefix: "ghcr.io/acme/agents/"}}
+	malformed := []desktop.InstallSource{{Prefix: "ghcr.io/acme/agents"}}
+	submitted := desktop.Config{Model: desktop.ModelConfig{Provider: "anthropic", APIKey: "sk-new"}}
+	cases := []struct {
+		name     string
+		existing *desktop.Config
+		check    func(t *testing.T, got desktop.Config)
+	}{
+		{
+			name: "install links turned off: stay off",
+			existing: &desktop.Config{
+				Model: desktop.ModelConfig{Provider: "anthropic", APIKey: "sk-old"}, InstallSources: &linksOff,
+			},
+			check: func(t *testing.T, got desktop.Config) {
+				require.NotNil(t, got.InstallSources, "an explicit empty list must not become nil (the default allowlist)")
+				assert.Empty(t, *got.InstallSources)
+			},
+		},
+		{
+			name: "custom allowlist, ngrok token and health preference: all kept",
+			existing: &desktop.Config{
+				Model:               desktop.ModelConfig{Provider: "anthropic", APIKey: "sk-old"},
+				InstallSources:      &custom,
+				Ngrok:               &desktop.NgrokConfig{AuthToken: "ngrok-token"},
+				HealthNotifications: &off,
+			},
+			check: func(t *testing.T, got desktop.Config) {
+				require.NotNil(t, got.InstallSources)
+				assert.Equal(t, custom, *got.InstallSources)
+				require.NotNil(t, got.Ngrok)
+				assert.Equal(t, "ngrok-token", got.Ngrok.AuthToken)
+				assert.False(t, got.HealthNotificationsEnabled())
+			},
+		},
+		{
+			name: "malformed allowlist entry: kept as stored, so links stay refused rather than reset to the default",
+			existing: &desktop.Config{
+				Model: desktop.ModelConfig{Provider: "anthropic", APIKey: "sk-old"}, InstallSources: &malformed,
+			},
+			check: func(t *testing.T, got desktop.Config) {
+				require.NotNil(t, got.InstallSources)
+				assert.Equal(t, malformed, *got.InstallSources)
+			},
+		},
+		{
+			name: "no previous config: defaults (nil) everywhere",
+			check: func(t *testing.T, got desktop.Config) {
+				assert.Nil(t, got.InstallSources)
+				assert.Nil(t, got.Ngrok)
+				assert.Nil(t, got.HealthNotifications)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.existing != nil {
+				require.NoError(t, tc.existing.Save(dir))
+			}
+			s := stateForTest(t)
+			s.support = dir
+			s.timeline = setupui.NewTimeline(nil)
+			s.bringUpOnce.Do(func() {}) // the test is about what is saved, not bring-up
+
+			require.NoError(t, s.onConfigSubmit(submitted, "correct-horse"))
+
+			got, err := desktop.Load(dir)
+			require.NoError(t, err)
+			assert.Equal(t, "sk-new", got.Model.APIKey, "the form's own fields win")
+			assert.NotEmpty(t, got.AdminPasswordHash)
+			tc.check(t, got)
+		})
+	}
+}

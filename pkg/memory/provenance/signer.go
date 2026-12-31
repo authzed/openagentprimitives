@@ -149,11 +149,41 @@ func (s *Signer) SeedFromMemory(ctx context.Context, mem memory.Memory, scope me
 // and the next accepted append would skip a seq (gap) and link its prevHash to
 // a digest that was never stored (fork). Re-seeding rebuilds the head to the
 // highest seq that actually landed — the right answer whether the lost entry
-// was the chain tail or an older position being re-put.
+// was the chain tail or an older position being re-put. A refusal that
+// provably stored nothing can use Rewind instead, which reads nothing.
 func (s *Signer) InvalidateSeed(scope memory.Scope) {
 	s.mu.Lock()
 	delete(s.seeded, scope)
 	s.mu.Unlock()
+}
+
+// Rewind undoes the Sign that produced e, for a write the store refused
+// without storing anything: the chain head for e.Scope goes back to the
+// position e was signed on top of (Seq-1, PrevHash), so the next Sign mints
+// the same position again and nothing has to be re-read from storage.
+//
+// It is a compare-and-swap. It rewinds only when the head is still exactly
+// the one e's Sign left — same publisher and key, Seq, and digest — and
+// otherwise changes nothing and reports false: another Sign has moved the
+// head since, and stepping it back would hand out a position twice. The
+// caller must then InvalidateSeed instead.
+//
+// Only for a refusal that provably stored nothing. When the outcome is unknown
+// (a timeout, a 5xx), e may have landed, and rewinding would sign the next
+// entry over the same position: a fork. Those still InvalidateSeed.
+func (s *Signer) Rewind(e memory.Entry) bool {
+	p := e.Provenance
+	if p == nil || p.Seq == 0 || p.Publisher != s.publisher || p.KeyID != s.keyID {
+		return false
+	}
+	digest := EntryDigest(e)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := s.chains[e.Scope]; st.seq != p.Seq || st.lastHash != digest {
+		return false
+	}
+	s.chains[e.Scope] = chainState{seq: p.Seq - 1, lastHash: p.PrevHash}
+	return true
 }
 
 // EnsureSeeded runs SeedFromMemory at most once per scope. Subsequent

@@ -2,6 +2,7 @@ package completion
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -19,13 +20,34 @@ const KeyCheckFailed = "requirement-check-failed"
 
 // CheckFailedUnmet renders an Evaluate error as the synthetic Unmet entry
 // callers fold in alongside the real ones.
+//
+// When err is Evaluate's own, the entry also names which declared requirements
+// errored (Unmet.Failed), so a bypass over it reaches them.
 func CheckFailedUnmet(err error) Unmet {
+	var failed []string
+	var ee *EvaluateError
+	if errors.As(err, &ee) {
+		failed = ee.Failed
+	}
 	return Unmet{
-		Key:   KeyCheckFailed,
-		Title: "the agent's completion checks could not run",
+		Key:    KeyCheckFailed,
+		Failed: failed,
+		Title:  "the agent's completion checks could not run",
 		Missing: err.Error() +
 			". This is a configuration fault in how this agent was set up, not something you did.",
 	}
+}
+
+// EvaluateError is Evaluate's error: what could not be evaluated, and which
+// registered requirements errored in Check. An unknown key is not in Failed —
+// there is no registered kind to tell about a bypass of it.
+type EvaluateError struct {
+	Failed   []string
+	problems []string
+}
+
+func (e *EvaluateError) Error() string {
+	return "completion requirements could not be evaluated: " + strings.Join(e.problems, "; ")
 }
 
 // Evaluate resolves each declared key through Get and returns the requirements
@@ -44,7 +66,7 @@ func CheckFailedUnmet(err error) Unmet {
 // wedging the session.
 func Evaluate(ctx context.Context, keys []string, in Input) ([]Unmet, error) {
 	var unmet []Unmet
-	var problems []string
+	var problems, failed []string
 	for _, key := range keys {
 		req, ok := Get(key)
 		if !ok {
@@ -56,6 +78,7 @@ func Evaluate(ctx context.Context, keys []string, in Input) ([]Unmet, error) {
 		f, err := req.Check(ctx, in)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%q could not be checked: %v", key, err))
+			failed = append(failed, key)
 			continue
 		}
 		if f.Met {
@@ -64,8 +87,7 @@ func Evaluate(ctx context.Context, keys []string, in Input) ([]Unmet, error) {
 		unmet = append(unmet, Unmet{Key: key, Title: req.Title(), Missing: f.Missing})
 	}
 	if len(problems) > 0 {
-		return unmet, fmt.Errorf("completion requirements could not be evaluated: %s",
-			strings.Join(problems, "; "))
+		return unmet, &EvaluateError{Failed: failed, problems: problems}
 	}
 	return unmet, nil
 }

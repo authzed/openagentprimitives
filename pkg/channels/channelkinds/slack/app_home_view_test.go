@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	slackapi "github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -72,6 +73,64 @@ func TestBuildAppHomeView_OperatorIdentityMode(t *testing.T) {
 		"operator-mode agents don't surface the Manage button — there's nothing for the user to manage")
 	assert.NotContains(t, body, "Your connections",
 		"operator-mode agents don't surface connection state")
+}
+
+// TestBuildAppHomeView_DocsButton pins the Documentation button: present with
+// the class's link under this package's own label in both identity modes, and
+// absent when the class has no link.
+func TestBuildAppHomeView_DocsButton(t *testing.T) {
+	const docsURL = "https://docs.example.com/agents/triage#usage"
+	cases := []struct {
+		name         string
+		identityMode string
+		docsURL      string
+		wantButton   bool
+	}{
+		{name: "operator mode with a link: button rendered", docsURL: docsURL, wantButton: true},
+		{
+			name:         "passthrough mode with a link: button rendered",
+			identityMode: spiceboxv1alpha1.IdentityModeUserPassthrough,
+			docsURL:      docsURL,
+			wantButton:   true,
+		},
+		{name: "no link: no button"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := buildAppHomeView(appHomeViewInput{
+				Agent: &appHomeAgent{
+					Name:         "triage",
+					DisplayName:  "Triage Bot",
+					Description:  "Routes bug reports to the right team",
+					IdentityMode: tc.identityMode,
+					DocsURL:      tc.docsURL,
+				},
+			})
+
+			var docsButtons []*slackapi.ButtonBlockElement
+			for _, blk := range view.Blocks.BlockSet {
+				actions, ok := blk.(*slackapi.ActionBlock)
+				if !ok {
+					continue
+				}
+				for _, el := range actions.Elements.ElementSet {
+					if btn, ok := el.(*slackapi.ButtonBlockElement); ok && btn.ActionID == "home:docs:triage" {
+						docsButtons = append(docsButtons, btn)
+					}
+				}
+			}
+
+			if !tc.wantButton {
+				assert.Empty(t, docsButtons)
+				assert.NotContains(t, mustMarshal(t, view.Blocks.BlockSet), "Documentation")
+				return
+			}
+			require.Len(t, docsButtons, 1)
+			assert.Equal(t, docsURL, docsButtons[0].URL, "the link is carried verbatim in the URL slot")
+			assert.Equal(t, "Documentation", docsButtons[0].Text.Text, "the label is fixed, not class-supplied")
+			assert.Equal(t, slackapi.PlainTextType, docsButtons[0].Text.Type)
+		})
+	}
 }
 
 // TestBuildAppHomeView_Passthrough_AllLinked pins the happy passthrough

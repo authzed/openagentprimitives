@@ -38,7 +38,7 @@ func TestRespond_RecordsDeliveryAfterThePublish(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ar-deliver-1", Namespace: "default",
 			OwnerReferences: []metav1.OwnerReference{{
-				Kind: "AgentSession", Name: "sess-deliver", UID: sessUID,
+				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess-deliver", UID: sessUID,
 			}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{
@@ -120,7 +120,7 @@ func TestRespond_RecordsTheArtifactIDNotOnlyTheRenderName(t *testing.T) {
 			// The label respond_to_user reads the logical artifact id from.
 			Labels: map[string]string{artifacts.LabelArtifactID: "artifact-report"},
 			OwnerReferences: []metav1.OwnerReference{{
-				Kind: "AgentSession", Name: "sess-deliver-id", UID: sessUID,
+				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: "sess-deliver-id", UID: sessUID,
 			}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{

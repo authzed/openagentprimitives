@@ -94,12 +94,19 @@ func (s *Store) Key(ref artifactstore.Ref) (string, error) {
 }
 
 func (s *Store) Put(ctx context.Context, key string, r io.Reader) (artifactstore.Ref, error) {
-	w, err := s.bucket.NewWriter(ctx, key, nil)
+	// Closing a blob writer COMMITS what was written so far; cancelling its
+	// context first is how gocloud aborts. Without the cancel, a reader that
+	// fails part way (an upload over its limit, a dropped connection) leaves a
+	// truncated object stored under key.
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	w, err := s.bucket.NewWriter(wctx, key, nil)
 	if err != nil {
 		return "", fmt.Errorf("artifactstore: open writer for %q: %w", key, err)
 	}
 	if _, err := io.Copy(w, r); err != nil {
-		_ = w.Close() // best-effort abort; the copy error is the real failure
+		cancel()
+		_ = w.Close() // returns the cancellation; the copy error is the real failure
 		return "", fmt.Errorf("artifactstore: write %q: %w", key, err)
 	}
 	if err := w.Close(); err != nil {

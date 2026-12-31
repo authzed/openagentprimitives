@@ -162,6 +162,24 @@ type MCPServerSpec struct {
 	// synthesized into NEITHER registry.
 	// +optional
 	MCPUIAppTools *MCPUIAppToolsSpec `json:"mcpUiAppTools,omitempty"`
+
+	// MCPUIWidgets says how the session view shows the MCP-UI widgets this
+	// server's tools return. Absent: they appear in the conversation.
+	// +optional
+	MCPUIWidgets *MCPUIWidgetsSpec `json:"mcpUiWidgets,omitempty"`
+}
+
+// MCPUIWidgetsSpec says how the session view shows one server's widgets. It is
+// read from this spec alone: nothing the server sends can turn it on.
+type MCPUIWidgetsSpec struct {
+	// LeadPage puts a widget this server updates in place at the top of the
+	// session view, with the conversation closed below it. Meant for a dashboard.
+	// A widget counts as updated in place when the server sets
+	// "agentprimitives.authzed.com/replace": true in its _meta; the server's
+	// other widgets stay in the conversation. A change applies to widgets shown
+	// by runs that start after it.
+	// +optional
+	LeadPage bool `json:"leadPage,omitempty"`
 }
 
 // MCPUIAppToolsSpec configures MCP-UI app-visible tool calls for this MCPServer.
@@ -169,16 +187,23 @@ type MCPUIAppToolsSpec struct {
 	// Enabled turns the capability on; no app-visible tool is callable without it.
 	Enabled bool `json:"enabled"`
 
-	// MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+	// MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+	// viewing a session. Unset means 120; there is no unlimited value, so set a
+	// high number for a page that needs more.
 	// Enforced by a DEDICATED per-origin limiter on the app-tool call path
 	// (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
 	// deliberately NOT a toolguard rule, which would also gate this
-	// MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-	// unlimited.
+	// MCPServer's LLM-visible tools and strip its circuit breaker.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	MaxCallsPerMin *int32 `json:"maxCallsPerMin,omitempty"`
 }
+
+// DefaultAppToolCallsPerMin applies when MaxCallsPerMin is unset. A viewer's
+// clicks reach the server's upstream with no model in between, so leaving it out
+// must not mean no limit. It leaves room for several people using a page that
+// reads from many tools at once: a full minute's calls may arrive together.
+const DefaultAppToolCallsPerMin int32 = 120
 
 // SpiceDBSchemaFragment is a SpiceDB schema fragment contributed by an MCPServer or a channel kind.
 type SpiceDBSchemaFragment struct {

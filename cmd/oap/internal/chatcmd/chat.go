@@ -21,7 +21,6 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/spf13/cobra"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -782,7 +781,7 @@ func watchChatSessionPhase(ctx context.Context, b *kube.Bundle, sessionName stri
 			}
 			switch s.Status.Phase {
 			case spiceboxv1alpha1.AgentSessionPhaseFailed:
-				reason, message := sessionFailureDetail(&s)
+				reason, message := apcmd.SessionFailureDetail(&s)
 				program.Send(msgSessionPhase{
 					Phase:          "Failed",
 					FailureReason:  reason,
@@ -795,22 +794,6 @@ func watchChatSessionPhase(ctx context.Context, b *kube.Bundle, sessionName stri
 			}
 		}
 	}
-}
-
-// sessionFailureDetail extracts the operator-facing failure reason and
-// message from a Failed AgentSession. It prefers the Failed condition's
-// Reason+Message (which carries the human-readable "what" — e.g.
-// "runner restarted 5 times") and falls back to Status.FailureReason
-// when no condition is present.
-func sessionFailureDetail(s *spiceboxv1alpha1.AgentSession) (reason, message string) {
-	reason = s.Status.FailureReason
-	if c := meta.FindStatusCondition(s.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionFailed); c != nil {
-		if c.Reason != "" {
-			reason = c.Reason
-		}
-		message = c.Message
-	}
-	return reason, message
 }
 
 // dialNATSForChat connects to the port-forwarded NATS with indefinite

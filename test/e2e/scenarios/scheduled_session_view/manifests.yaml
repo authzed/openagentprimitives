@@ -1,0 +1,42 @@
+# A scheduled agent with no Slack: its output is read in the session view.
+apiVersion: v1
+kind: Secret
+metadata: { name: digest-placeholder, namespace: default }
+type: Opaque
+stringData: { api-key: unused }
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata: { name: demo-digest, namespace: default }
+spec:
+  model:
+    provider: test
+    name: scripted
+    apiKey: { name: digest-placeholder, key: api-key }
+  systemPrompt: { inline: "E2E fixture; never deploy this class." }
+  authz:
+    session: { interactPermission: "group:demo-digest-readers#member" }
+  budget: { maxTurns: 5, maxTokens: 100000, maxDuration: "1h" }
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: Channel
+metadata: { name: demo-digest-view, namespace: default }
+spec:
+  kind: browser
+  role: output
+  agentClass: demo-digest
+  credentialsRef: { secretName: "" }
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: Channel
+metadata: { name: demo-digest-cron, namespace: default }
+spec:
+  kind: bento
+  role: input
+  agentClass: demo-digest
+  authzSubject: "service:demo-digest-cron"
+  owner: { explicit: "user:b3duZXJAZXhhbXBsZS5jb20" }
+  credentialsRef: { secretName: digest-placeholder }
+  bento:
+    # Fires once when the stream starts; the next firing is far past the test.
+    generate: { interval: "1h", mapping: 'root = "run the digest"' }

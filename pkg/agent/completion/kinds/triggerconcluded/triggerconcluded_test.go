@@ -219,3 +219,62 @@ func TestTriggerConcluded_FailsClosedWhenItCannotAnswer(t *testing.T) {
 		})
 	}
 }
+
+// TestTriggerConcluded_ObserveBypassRecordsADeclineOnlyWhereATriggerWasOwed:
+// the gate calls ObserveBypass for a requirement whose Check ERRORED too, so a
+// bypass after a transient read failure must not mark a session that never owed
+// an answer as "couldn't finish". Where the binding cannot be read at all, the
+// decline is recorded anyway and the error says so.
+func TestTriggerConcluded_ObserveBypassRecordsADeclineOnlyWhereATriggerWasOwed(t *testing.T) {
+	cases := []struct {
+		name         string
+		sess         func(t *testing.T) *tool.SessionContext
+		wantDeclined bool
+		wantErr      bool
+	}{
+		{
+			name:         "reporting input kind: the decline is recorded",
+			sess:         func(t *testing.T) *tool.SessionContext { return sessionWith(t, tcReportingKind, "") },
+			wantDeclined: true,
+		},
+		{
+			name: "ObserveBypass on a session with a non-reporter input kind records no decline",
+			sess: func(t *testing.T) *tool.SessionContext { return sessionWith(t, fake.Kind{}.Name(), "") },
+		},
+		{
+			name: "kubectl-driven session with no input binding records no decline",
+			sess: func(t *testing.T) *tool.SessionContext { return sessionWith(t, "", "") },
+		},
+		{
+			name: "binding unreadable: the decline is recorded and the error says it was unconfirmed",
+			sess: func(t *testing.T) *tool.SessionContext {
+				t.Helper()
+				s := sessionWith(t, tcReportingKind, "")
+				s.K8sClient = nil
+				return s
+			},
+			wantDeclined: true,
+			wantErr:      true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := tc.sess(t)
+			err := triggerconcluded.Requirement{}.ObserveBypass(context.Background(), sess, "provider outage")
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "without confirming")
+			} else {
+				require.NoError(t, err)
+			}
+
+			store, ok := triggerstatus.TryFrom(sess)
+			require.True(t, ok)
+			reason, declined := store.Declined()
+			assert.Equal(t, tc.wantDeclined, declined)
+			if tc.wantDeclined {
+				assert.Equal(t, "provider outage", reason)
+			}
+		})
+	}
+}

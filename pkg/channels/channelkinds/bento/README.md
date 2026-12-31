@@ -20,6 +20,12 @@ Channel that provides the response surface.
   `AuthzSubject`, which the pipeline uses verbatim as the session's `started_by`
   subject and for subsequent permission checks. The AgentClass validator
   enforces its presence on a bento Channel.
+- **A session still needs an owner, and the schedule cannot supply one.** Owners
+  approve what the agent asks for, fork the session and manage its scope. Name a
+  group in `spec.owner.ownerless.permission` (the wizard's `owner` answer, for
+  example `group:data-leads#member`). Without it the Channel is valid only when
+  the owner can be derived from the members of the agent's one output Channel;
+  otherwise the controller reports `Valid=False`.
 - **The output binding is validated at apply time.** The Channel controller
   reports an unresolvable binding as `Valid=False` via
   [`../outputbind`](../outputbind/), so a misconfiguration surfaces on

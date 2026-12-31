@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
+	"github.com/authzed/openagentprimitives/pkg/memory/memtest"
 	mempostgres "github.com/authzed/openagentprimitives/pkg/memory/postgres"
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
 	"github.com/authzed/openagentprimitives/test/testpostgres"
@@ -451,4 +452,8 @@ func TestPostgres_Status(t *testing.T) {
 	st, err = b.Status(ctx, scope)
 	require.NoError(t, err)
 	assert.Equal(t, memory.StatusLive, st.State)
+}
+
+func TestPostgres_QueryOmitContentKeys(t *testing.T) {
+	memtest.CheckContentProjection(t, newTestBackend(t))
 }

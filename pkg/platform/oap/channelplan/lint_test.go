@@ -19,7 +19,9 @@ import (
 	// The kinds the declarations below name. This is a TEST binary; the `oap`
 	// binary gets them from cmd/oap/internal/agentcmd's own blank imports.
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/bento"
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/browser"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/github"
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/local"
 	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack"
 )
 
@@ -394,6 +396,9 @@ func TestLintRequiredChannels_TheDeliveryRuleFiresOnlyOnTheCombination(t *testin
 		name:     "input plus output: the shape the rule exists to bless",
 		fragment: `requires: {channels: [{kind: github, role: input, name: demo-agent-gh}, {kind: slack, role: output, name: demo-agent-out}]}`,
 	}, {
+		name:     "input plus a browser output: the result is read in the session view",
+		fragment: `requires: {channels: [{kind: bento, role: input, name: demo-agent-trigger}, {kind: browser, role: output, name: demo-agent-view}]}`,
+	}, {
 		name:     "two inputs and one output: one delivery target serves them all",
 		fragment: `requires: {channels: [{kind: github, role: input, name: demo-agent-gh}, {kind: bento, role: input, name: demo-agent-trigger}, {kind: slack, role: output, name: demo-agent-out}]}`,
 	}}
@@ -403,6 +408,37 @@ func TestLintRequiredChannels_TheDeliveryRuleFiresOnlyOnTheCombination(t *testin
 			findings, err := channelplan.LintRequiredChannels(bundleWith(t, tc.fragment))
 			require.NoError(t, err)
 			assert.Empty(t, findings)
+		})
+	}
+}
+
+// TestLintRequiredChannels_AnOutputTheControllerWouldRefuseIsRejected: having a
+// role=output channel is not the same as having one the Channel controller will
+// bind, and the lint has to make the controller's call.
+func TestLintRequiredChannels_AnOutputTheControllerWouldRefuseIsRejected(t *testing.T) {
+	cases := []struct {
+		name, fragment, wantPath string
+		wantReason               []string
+	}{{
+		name:       "a kind with no outbound anchor: rejected on its kind",
+		fragment:   `requires: {channels: [{kind: bento, role: input, name: demo-agent-trigger}, {kind: local, role: output, name: demo-agent-out}]}`,
+		wantPath:   "requires.channels[1].kind",
+		wantReason: []string{`kind "local"`, "OutputBindingUnresolvable", "browser"},
+	}, {
+		name:       "two outputs: rejected as ambiguous",
+		fragment:   `requires: {channels: [{kind: bento, role: input, name: demo-agent-trigger}, {kind: slack, role: output, name: demo-agent-out}, {kind: browser, role: output, name: demo-agent-view}]}`,
+		wantPath:   "requires.channels[2].role",
+		wantReason: []string{`"demo-agent-view" is the second role "output"`, "OutputBindingUnresolvable"},
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := channelplan.LintRequiredChannels(bundleWith(t, tc.fragment))
+			require.NoError(t, err)
+			require.Len(t, findings, 1)
+			assert.Equal(t, tc.wantPath, findings[0].Path)
+			for _, want := range tc.wantReason {
+				assert.Contains(t, findings[0].Reason, want)
+			}
 		})
 	}
 }

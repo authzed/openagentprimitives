@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/authzed/openagentprimitives/cmd/oap/internal/apcmd"
@@ -49,27 +50,50 @@ re-prompt the user to re-link it via the "Connect your accounts" flow.
 // namespace, leaving all other credentials untouched.
 //
 // The spec edit is a typed get-modify-update: the client's Update carries the
-// read resourceVersion, so a concurrent spec change conflicts (and surfaces as
-// an error) rather than silently clobbering the wrong entry. The spec is
-// updated before the Secret is deleted so a mid-operation failure leaves an
-// orphan Secret (harmless, GC-able) rather than a credential pointing at a
-// now-missing Secret. It refuses with a non-zero exit when the credential is
-// not present, rather than silently no-oping.
+// read resourceVersion, so a concurrent change conflicts rather than being
+// silently overwritten. A conflict is retried from a fresh read, with the
+// credential looked up by name again, so the edit is always made against the
+// list as it now stands and never replayed from the stale one.
+//
+// The retry is needed because status on a UserIdentity is written routinely by
+// its controller (each scheduled token refresh records its outcome there), and
+// any such write between this command's read and its update bumps the
+// resourceVersion. Without the retry the command failed whenever one landed.
+//
+// A credential that is gone by the time of the re-read is reported the same
+// way as one that was never there: a non-zero exit, never a silent no-op.
+//
+// The spec is updated before the Secret is deleted, so a failure between the
+// two leaves an orphan Secret (harmless, GC-able) rather than a credential
+// pointing at a Secret that no longer exists.
 func runUserIdentityDeleteToken(ctx context.Context, out io.Writer, c client.Client,
 	uiName, credName string) error {
 
-	var ui spiceboxv1alpha1.UserIdentity
-	if err := c.Get(ctx, client.ObjectKey{Name: uiName}, &ui); err != nil {
-		return fmt.Errorf("get UserIdentity %s: %w", uiName, err)
-	}
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ui spiceboxv1alpha1.UserIdentity
+		if err := c.Get(ctx, client.ObjectKey{Name: uiName}, &ui); err != nil {
+			return fmt.Errorf("get UserIdentity %s: %w", uiName, err)
+		}
 
-	remaining, found := removeCredential(ui.Spec.Credentials, credName)
-	if !found {
-		return fmt.Errorf("UserIdentity %s has no credential named %q", uiName, credName)
-	}
-	ui.Spec.Credentials = remaining
-	if err := c.Update(ctx, &ui); err != nil {
-		return fmt.Errorf("update UserIdentity %s: %w", uiName, err)
+		remaining, found := removeCredential(ui.Spec.Credentials, credName)
+		if !found {
+			return fmt.Errorf("UserIdentity %s has no credential named %q", uiName, credName)
+		}
+		ui.Spec.Credentials = remaining
+		if err := c.Update(ctx, &ui); err != nil {
+			if apierrors.IsConflict(err) {
+				// Unwrapped, so RetryOnConflict recognizes it; it is given its
+				// context below if the retries run out.
+				return err
+			}
+			return fmt.Errorf("update UserIdentity %s: %w", uiName, err)
+		}
+		return nil
+	}); err != nil {
+		if apierrors.IsConflict(err) {
+			return fmt.Errorf("update UserIdentity %s: %w", uiName, err)
+		}
+		return err
 	}
 	fmt.Fprintf(out, "UserIdentity %s: removed credential %q\n", uiName, credName)
 

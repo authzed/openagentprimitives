@@ -18,6 +18,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/completion"
 	"github.com/authzed/openagentprimitives/pkg/agent/llm"
 	"github.com/authzed/openagentprimitives/pkg/agent/modality"
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/plans"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/meta"
@@ -111,6 +112,11 @@ type RunnerEnv struct {
 	// Artifacts resolves logical/tag attachment handles to ArtifactRender CR
 	// names for respond_to_user. Mirrors internal/cmd/runner's `artifactSvc` local.
 	Artifacts *artifacts.Service
+
+	// RenderInputs uploads the input of a render too large to sit inside the
+	// ArtifactRender CR. Nil leaves every input inline, so a large one fails at
+	// the API server's object limit.
+	RenderInputs renderinput.Uploader
 
 	// SubjectPrefix is the NATS subject prefix for this session's channel
 	// binding (ChannelBinding.NATSSubjectPrefix). Mirrors internal/cmd/runner's
@@ -271,13 +277,13 @@ type RunnerEnv struct {
 	// FileBridge is the provider-native bridge moving bytes between artifactstore
 	// and a provider code-execution container. Always nil today, which is what
 	// keeps mount_artifact from being offered (see tool.Result.ContainerUpload).
-	// Only files-in would use it; files-out inlines bytes via FileDownloader,
-	// because the runner has no artifactstore write access.
+	// Only files-in would use it; files-out pulls bytes through FileDownloader
+	// into an artifact render.
 	FileBridge modality.Bridge
 
 	// FileDownloader downloads a provider code-execution file by id so
-	// artifact_prepare(source=container_file) can inline its bytes into the
-	// ArtifactRender CR. nil unless native file handling is active; a
+	// artifact_prepare(source=container_file) can use its bytes as the render's
+	// input. nil unless native file handling is active; a
 	// container_file request with a nil FileDownloader fails closed.
 	FileDownloader meta.FileDownloader
 

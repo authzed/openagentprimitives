@@ -31,3 +31,10 @@ inbound `Listener` and the single-user `AudienceResolver` — lives in
   side translates an envelope into its own host's language — websocket JSON
   here, `tea.Msg` values there — so collapsing them would mean rewriting both
   consumers, not sharing a behaviour.
+- **A `role=output` browser Channel is the exception to "one Channel per
+  conversation".** A person (or a bundle) authors it to say "this agent's output
+  is read in the session view", so a schedule or webhook needs no Slack.
+  `anchor.go` gives it a destination and `wizard.go` creates it; every other
+  role is refused there. It has no membership group, so the input Channel must
+  set `spec.owner.explicit`, and channelsd has no sender for it: replies and
+  parked approvals are durable and wait for someone to open the session.

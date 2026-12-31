@@ -35,6 +35,7 @@ var gatePhrases = map[string]gatePhrase{
 	spiceboxv1alpha1.ReasonRunnerPodRefused:            {phrase: "the agent was not allowed the resources it needs to start"},
 	spiceboxv1alpha1.ReasonAgentSessionImagePinDrifted: {phrase: "a pinned image changed and is blocked"},
 	"AgentClassMissing":                                {phrase: "the agent's configuration is missing"},
+	spiceboxv1alpha1.ReasonAgentIdentityMissing:        {phrase: "the identity the agent runs as does not exist"},
 	"MissingStarterSubject":                            {phrase: "the session has no starting user"},
 	"FederatedIdPSecretMissing":                        {phrase: "an identity credential is missing"},
 	"CredentialLinkTimeout":                            {phrase: "credential linking timed out"},

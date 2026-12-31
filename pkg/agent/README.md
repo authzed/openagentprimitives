@@ -17,8 +17,10 @@ component reads about a session (`agentcaps`, `restartmarker`).
 | [`harness`](./harness/)             | The swappable component that runs a session's outer loop. Registry with one registered backend, `ap-native`.                                                      |
 | [`llm`](./llm/)                     | Provider-neutral request/response/streaming types, plus one subpackage per provider and the name→provider registry.                                               |
 | [`modality`](./modality/)           | Capability-aware surfaces (tools + prompt text) that plug into a turn when the resolved model supports them — today, native file in/out.                          |
+| [`outage`](./outage/)               | Waits out an API server that cannot complete a write, such as while the operator serving an admission webhook restarts.                                           |
 | [`postsession`](./postsession/)     | End-of-session reporters, registered as `SessionEnd` pipeline hooks.                                                                                              |
 | [`preview`](./preview/)             | Isolated secondary-LLM helpers for artifact previews.                                                                                                             |
+| [`renderinput`](./renderinput/)     | Creates an ArtifactRender with its input attached: inline up to 256 KiB, uploaded to the operator above that.                                                     |
 | [`restartmarker`](./restartmarker/) | Signs and verifies `AgentSession.status.pendingRestart`, the fork/takeover marker channelsd writes and the operator acts on.                                      |
 | [`runner`](./runner/)               | The turn loop itself: replay, dispatch, approvals, status, lifecycle sequencing, pipeline wiring.                                                                 |
 | [`secretout`](./secretout/)         | Per-session out-of-band store for tool-produced secret values. The model only ever sees opaque handles.                                                           |

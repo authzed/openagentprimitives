@@ -28,7 +28,7 @@ type Finding struct {
 	Reason string
 
 	// Informational marks a finding worth printing but not worth failing an
-	// install over — today only an AgentUI naming an origin (MCPServer) the
+	// install over — today only an AgentUI naming an origin the
 	// bundle does not carry, legitimate when the target cluster already has it.
 	// Every other Finding here is a real authoring defect and leaves this false.
 	// `oap agent lint` gates on this field, never on the Reason text.
@@ -48,13 +48,14 @@ func (f Finding) String() string {
 // mistake that trips both is reported once under Gate A's more specific message.
 //
 // It ALSO checks three things the reconciler structurally cannot, because they
-// depend on an MCPServer reached only through an AgentClass's spec.mcpServers
-// ref that the namespace-scoped reconciler has no reason to read:
+// depend on an MCPServer or SidecarToolbox reached only through an AgentClass's
+// spec.mcpServers or spec.sidecarToolboxes ref that the namespace-scoped
+// reconciler has no reason to read:
 //
 //   - every tool in spec.tools decomposes as "<prefix>_<upstream>", where
-//     <prefix> is a bundled AgentClass's spec.mcpServers[i].name referencing
-//     this AgentUI and <upstream> is a tool that MCPServer declares;
-//   - that MCPServer opted in (spec.mcpUiAppTools.enabled) and marked the tool
+//     <prefix> is a bundled AgentClass's reference name on a class using
+//     this AgentUI and <upstream> is a tool that origin declares;
+//   - that origin opted in (spec.mcpUiAppTools.enabled) and marked the tool
 //     app-visible (visibility contains "app" and not "model" — a tool declaring
 //     both stays LLM-visible and never reaches the browser registry);
 //   - spec.tools[j].args.allowedFields covers every top-level argument key the
@@ -65,13 +66,14 @@ func (f Finding) String() string {
 //     of pkg/tools/mcp/validator's checkAllowedFields at call time — so an unset
 //     list is a finding, not a default read as allow-all.
 //
-// An AgentUI naming an MCPServer the bundle does not carry yields an
+// An AgentUI naming an origin the bundle does not carry yields an
 // INFORMATIONAL finding, never an error: a bundle may legitimately expect a
 // pre-existing origin on the target cluster. It is still reported, because
 // silence there is indistinguishable from "checked and fine".
 //
 // A nil bundle, an undecodable manifest stream, or an AgentUI/AgentClass/
-// MCPServer CR whose bytes will not decode into its typed v1alpha1 shape is a
+// MCPServer/SidecarToolbox CR whose bytes will not decode into its typed
+// v1alpha1 shape is a
 // returned error — never a skip that reads as clean.
 //
 // Bundle.Validate neither calls this nor is called by it, so an authoring
@@ -88,7 +90,7 @@ func LintAgentUIs(b *Bundle) ([]Finding, error) {
 
 	var uis []*spiceboxv1alpha1.AgentUI
 	var classes []*spiceboxv1alpha1.AgentClass
-	mcpServers := map[string]*spiceboxv1alpha1.MCPServer{}
+	servers := map[string]originSpec{}
 	for _, cr := range crs {
 		switch cr.GetKind() {
 		case "AgentUI":
@@ -103,18 +105,24 @@ func LintAgentUIs(b *Bundle) ([]Finding, error) {
 				return nil, fmt.Errorf("oap: LintAgentUIs: AgentClass %q: %w", cr.GetName(), err)
 			}
 			classes = append(classes, &ac)
-		case "MCPServer":
+		case kindMCPServer:
 			var m spiceboxv1alpha1.MCPServer
 			if err := DecodeBundledCR(cr, &m); err != nil {
 				return nil, fmt.Errorf("oap: LintAgentUIs: MCPServer %q: %w", cr.GetName(), err)
 			}
-			mcpServers[m.Name] = &m
+			servers[originKey(kindMCPServer, m.Name)] = originSpec{tools: m.Spec.Tools, appTools: m.Spec.MCPUIAppTools}
+		case kindSidecarToolbox:
+			var tb spiceboxv1alpha1.SidecarToolbox
+			if err := DecodeBundledCR(cr, &tb); err != nil {
+				return nil, fmt.Errorf("oap: LintAgentUIs: SidecarToolbox %q: %w", cr.GetName(), err)
+			}
+			servers[originKey(kindSidecarToolbox, tb.Name)] = originSpec{tools: tb.Spec.Tools, appTools: tb.Spec.MCPUIAppTools}
 		}
 	}
 
 	var findings []Finding
 	for _, ui := range uis {
-		fs, err := lintOneAgentUI(ui, classes, mcpServers)
+		fs, err := lintOneAgentUI(ui, classes, servers)
 		if err != nil {
 			return nil, err
 		}
@@ -145,34 +153,74 @@ func DecodeBundledCR(cr *unstructured.Unstructured, out any) error {
 	return nil
 }
 
-// mcpOrigin is one AgentClass.spec.mcpServers entry that references THIS
-// AgentUI's owning class(es): the LLM-prefix a bundle author chose plus the
-// MCPServer CR name it points at.
-type mcpOrigin struct {
-	prefix string // AgentClassMCPServerRef.Name, the LLM-prefix
-	ref    string // AgentClassMCPServerRef.Ref, the MCPServer CR name
+// The two kinds that can serve a widget and the tools it calls.
+const (
+	kindMCPServer      = "MCPServer"
+	kindSidecarToolbox = "SidecarToolbox"
+)
+
+// toolOrigin is one AgentClass.spec.mcpServers or spec.sidecarToolboxes entry of
+// a class that references THIS AgentUI: the LLM-prefix a bundle author chose
+// plus the CR it points at.
+type toolOrigin struct {
+	prefix string // the reference's Name, the LLM-prefix
+	kind   string // kindMCPServer or kindSidecarToolbox
+	ref    string // the reference's Ref, the CR name
+}
+
+func (o toolOrigin) String() string { return originKey(o.kind, o.ref) }
+
+// originKey names an origin CR, as a map key and in findings. The kind is part
+// of it because an MCPServer and a SidecarToolbox may share a name.
+func originKey(kind, name string) string { return kind + "/" + name }
+
+// classOrigins is what one AgentClass contributes to the AgentUI it references.
+// Kept per class because a runner serves one class: the same prefix may name a
+// different origin on each, and neither is wrong.
+type classOrigins struct {
+	granted []string              // agentUI.grantedTools
+	origins map[string]toolOrigin // by normalized prefix
+}
+
+// originSpec is the part of an origin CR the lint reads; both kinds declare it
+// with the same types.
+type originSpec struct {
+	tools    []spiceboxv1alpha1.MCPServerTool
+	appTools *spiceboxv1alpha1.MCPUIAppToolsSpec
 }
 
 // lintOneAgentUI runs every check for one AgentUI: the reconciler-mirroring
 // ones (ExplainCeiling, Gate A, Validate, in that order) plus the three
 // lint-only checks over the tool vocabulary. Findings accumulate rather than
 // stopping at the first, so an author sees every problem in one pass.
-func lintOneAgentUI(ui *spiceboxv1alpha1.AgentUI, classes []*spiceboxv1alpha1.AgentClass, mcpServers map[string]*spiceboxv1alpha1.MCPServer) ([]Finding, error) {
+func lintOneAgentUI(ui *spiceboxv1alpha1.AgentUI, classes []*spiceboxv1alpha1.AgentClass, servers map[string]originSpec) ([]Finding, error) {
 	var findings []Finding
 
-	// The union of the DEPLOYMENT half of the grant, plus the origins this UI's
-	// referencing AgentClass(es) declare — mirrors the reconciler's
-	// unionDeploymentGrants, computed from the bundle's bytes, not a List call.
+	// The union of the DEPLOYMENT half of the grant — mirrors the reconciler's
+	// unionDeploymentGrants, computed from the bundle's bytes, not a List call —
+	// plus, per class, the origins it declares.
 	var granted []string
-	origins := map[string]mcpOrigin{}
+	var perClass []classOrigins
 	for _, ac := range classes {
 		if ac.Spec.AgentUI == nil || ac.Spec.AgentUI.Ref != ui.Name {
 			continue
 		}
 		granted = append(granted, ac.Spec.AgentUI.GrantedTools...)
+		origins := map[string]toolOrigin{}
 		for _, ref := range ac.Spec.MCPServers {
-			origins[synthesize.NormalizeName(ref.Name)] = mcpOrigin{prefix: ref.Name, ref: ref.Ref}
+			origins[synthesize.NormalizeName(ref.Name)] = toolOrigin{prefix: ref.Name, kind: kindMCPServer, ref: ref.Ref}
 		}
+		for _, ref := range ac.Spec.SidecarToolboxes {
+			key := synthesize.NormalizeName(ref.Name)
+			tb := toolOrigin{prefix: ref.Name, kind: kindSidecarToolbox, ref: ref.Ref}
+			if prev, taken := origins[key]; taken && prev.kind != tb.kind {
+				findings = append(findings, Finding{UI: ui.Name, Path: "spec.tools", Reason: fmt.Sprintf(
+					"%s and %s are both referenced as %q by AgentClass/%s; a tool name cannot say which one it means, so the runner registers neither's when they clash", prev, tb, ref.Name, ac.Name)})
+				continue
+			}
+			origins[key] = tb
+		}
+		perClass = append(perClass, classOrigins{granted: ac.Spec.AgentUI.GrantedTools, origins: origins})
 	}
 
 	// The ToolsGranted-equivalent: uigrant.ExplainCeiling is the exact function
@@ -217,13 +265,13 @@ func lintOneAgentUI(ui *spiceboxv1alpha1.AgentUI, classes []*spiceboxv1alpha1.Ag
 	}
 
 	// The three lint-only checks, independent of whether Gate A/Validate
-	// found anything above — they inspect a DIFFERENT object (the MCPServer
-	// an origin points at), which the reconciler never reads at all.
+	// found anything above — they inspect a DIFFERENT object (the CR an
+	// origin points at), which the reconciler never reads at all.
 	argKeys, err := collectArgKeysByTool(decl, synthesize.NormalizeName)
 	if err != nil {
 		return nil, fmt.Errorf("oap: LintAgentUIs: AgentUI %q: %w", ui.Name, err)
 	}
-	findings = append(findings, lintToolVocabulary(ui, origins, mcpServers, argKeys)...)
+	findings = append(findings, lintToolVocabulary(ui, perClass, servers, argKeys)...)
 
 	return findings, nil
 }
@@ -313,7 +361,12 @@ func collectArgKeysByTool(decl uicomponents.Declaration, normalize func(string) 
 // ui.Spec.Tools. Gate A and Validate already require every binding and action
 // tool to be a member of that list, so checking it alone covers every tool the
 // document could name.
-func lintToolVocabulary(ui *spiceboxv1alpha1.AgentUI, origins map[string]mcpOrigin, mcpServers map[string]*spiceboxv1alpha1.MCPServer, argKeys map[string][]string) []Finding {
+//
+// A tool is checked against each class that grants it, since the others never
+// register it. One that no class grants is checked against all of them, so its
+// author sees the remaining problems along with the missing grant. A fault two
+// classes share is reported once.
+func lintToolVocabulary(ui *spiceboxv1alpha1.AgentUI, classes []classOrigins, servers map[string]originSpec, argKeys map[string][]string) []Finding {
 	var findings []Finding
 	seen := map[string]struct{}{}
 	for _, t := range ui.Spec.Tools {
@@ -321,19 +374,40 @@ func lintToolVocabulary(ui *spiceboxv1alpha1.AgentUI, origins map[string]mcpOrig
 			continue
 		}
 		seen[t] = struct{}{}
-		findings = append(findings, lintOneTool(ui.Name, t, origins, mcpServers, argKeys[t])...)
+		grants := func(c classOrigins) bool { return slices.Contains(c.granted, t) }
+		anyGrants := slices.ContainsFunc(classes, grants)
+		declared := false
+		for _, c := range classes {
+			if anyGrants && !grants(c) {
+				continue
+			}
+			fs, ok := lintOneTool(ui.Name, t, c.origins, servers, argKeys[t])
+			declared = declared || ok
+			for _, f := range fs {
+				if !slices.Contains(findings, f) {
+					findings = append(findings, f)
+				}
+			}
+		}
+		if !declared {
+			reason := fmt.Sprintf("tool %q names a prefix no bundled AgentClass declares for this UI", t)
+			if anyGrants {
+				reason = fmt.Sprintf("tool %q names a prefix that no bundled AgentClass granting it declares for this UI", t)
+			}
+			findings = append(findings, Finding{UI: ui.Name, Path: "spec.tools", Reason: reason})
+		}
 	}
 	return findings
 }
 
 // lintOneTool decomposes tool (a spec.Tools entry, already in the NormalizeName
-// alphabet per the CRD pattern) against origins — the mcpServers[i].name every
-// AgentClass referencing this UI declares — and, on a match, checks the
-// MCPServer that prefix points at for app-visibility, the mcpUiAppTools opt-in,
+// alphabet per the CRD pattern) against origins — the reference names one
+// AgentClass using this UI declares — and, on a match, checks the
+// CR that prefix points at for app-visibility, the mcpUiAppTools opt-in,
 // and allowedFields coverage. origins is iterated in sorted key order so an
 // ambiguous match (one declared prefix a literal prefix of another) resolves
-// the same way every run.
-func lintOneTool(uiName, tool string, origins map[string]mcpOrigin, mcpServers map[string]*spiceboxv1alpha1.MCPServer, keys []string) []Finding {
+// the same way every run. declared is false when no prefix matches.
+func lintOneTool(uiName, tool string, origins map[string]toolOrigin, servers map[string]originSpec, keys []string) (findings []Finding, declared bool) {
 	for _, normPrefix := range slices.Sorted(maps.Keys(origins)) {
 		o := origins[normPrefix]
 		full := normPrefix + "_"
@@ -341,39 +415,39 @@ func lintOneTool(uiName, tool string, origins map[string]mcpOrigin, mcpServers m
 			continue
 		}
 
-		mcp, present := mcpServers[o.ref]
+		origin, present := servers[o.String()]
 		if !present {
 			return []Finding{{
 				UI:            uiName,
 				Path:          "spec.tools",
-				Reason:        fmt.Sprintf("tool %q names origin %q (MCPServer/%s), which is not carried by this bundle; the target cluster must already have it installed", tool, o.prefix, o.ref),
+				Reason:        fmt.Sprintf("tool %q names origin %q (%s), which is not carried by this bundle; the target cluster must already have it installed", tool, o.prefix, o),
 				Informational: true,
-			}}
+			}}, true
 		}
 
 		var found *spiceboxv1alpha1.MCPServerTool
-		for i := range mcp.Spec.Tools {
-			if synthesize.NormalizeName(o.prefix+"_"+mcp.Spec.Tools[i].Name) == tool {
-				found = &mcp.Spec.Tools[i]
+		for i := range origin.tools {
+			if synthesize.NormalizeName(o.prefix+"_"+origin.tools[i].Name) == tool {
+				found = &origin.tools[i]
 				break
 			}
 		}
 		if found == nil {
 			return []Finding{{UI: uiName, Path: "spec.tools", Reason: fmt.Sprintf(
-				"MCPServer/%s does not expose a tool that normalizes to %q", o.ref, tool)}}
+				"%s does not expose a tool that normalizes to %q", o, tool)}}, true
 		}
 
 		var out []Finding
 		appVisible := slices.Contains(found.Visibility, "app") && !slices.Contains(found.Visibility, "model")
 		if !appVisible {
 			out = append(out, Finding{UI: uiName, Path: "spec.tools", Reason: fmt.Sprintf(
-				"tool %q is not app-visible on MCPServer/%s (spec.tools[].visibility must include \"app\" and not \"model\"); it would go to the LLM, never the browser",
-				tool, o.ref)})
+				"tool %q is not app-visible on %s (spec.tools[].visibility must include \"app\" and not \"model\"); it would go to the LLM, never the browser",
+				tool, o)})
 		}
-		if mcp.Spec.MCPUIAppTools == nil || !mcp.Spec.MCPUIAppTools.Enabled {
+		if origin.appTools == nil || !origin.appTools.Enabled {
 			out = append(out, Finding{UI: uiName, Path: "spec.tools", Reason: fmt.Sprintf(
-				"MCPServer/%s has not opted into spec.mcpUiAppTools.enabled; none of its tools are browser-callable",
-				o.ref)})
+				"%s has not opted into spec.mcpUiAppTools.enabled; none of its tools are browser-callable",
+				o)})
 		}
 		if len(keys) > 0 && !found.Args.UnconstrainedArgs {
 			allowed := make(map[string]bool, len(found.Args.AllowedFields))
@@ -385,8 +459,8 @@ func lintOneTool(uiName, tool string, origins map[string]mcpOrigin, mcpServers m
 			// going to be sent, which is what makes the refusal a finding here.
 			if mcpspec.RefusesEveryArgument(found.Args.AllowedFields, found.Args.UnconstrainedArgs) {
 				out = append(out, Finding{UI: uiName, Path: "spec.tools", Reason: fmt.Sprintf(
-					"MCPServer/%s tool %q has no allowedFields configured; it denies every argument the UI's args templates would send (%s) — set allowedFields or unconstrainedArgs",
-					o.ref, found.Name, strings.Join(keys, ", "))})
+					"%s tool %q has no allowedFields configured; it denies every argument the UI's args templates would send (%s) — set allowedFields or unconstrainedArgs",
+					o, found.Name, strings.Join(keys, ", "))})
 			} else {
 				var missing []string
 				for _, k := range keys {
@@ -396,13 +470,12 @@ func lintOneTool(uiName, tool string, origins map[string]mcpOrigin, mcpServers m
 				}
 				if len(missing) > 0 {
 					out = append(out, Finding{UI: uiName, Path: "spec.tools", Reason: fmt.Sprintf(
-						"MCPServer/%s tool %q: allowedFields %v does not cover %s sent by the UI's args templates",
-						o.ref, found.Name, found.Args.AllowedFields, strings.Join(missing, ", "))})
+						"%s tool %q: allowedFields %v does not cover %s sent by the UI's args templates",
+						o, found.Name, found.Args.AllowedFields, strings.Join(missing, ", "))})
 				}
 			}
 		}
-		return out
+		return out, true
 	}
-	return []Finding{{UI: uiName, Path: "spec.tools", Reason: fmt.Sprintf(
-		"tool %q names a prefix no bundled AgentClass declares for this UI", tool)}}
+	return nil, false
 }

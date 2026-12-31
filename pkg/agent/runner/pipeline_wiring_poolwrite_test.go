@@ -19,6 +19,11 @@ func TestOnlyABuiltInDeclarationCanCarryAWriteDestination(t *testing.T) {
 	assert.Nil(t, l.memoryPoolWritesDecl("some_mcp_tool"))
 	require.NotNil(t, l.memoryPoolWritesDecl(meta.RecordObservationToolName))
 	assert.Equal(t, "resource", l.memoryPoolWritesDecl(meta.RecordObservationToolName).DestinationArg)
+	require.NotNil(t, l.memoryPoolWritesDecl(meta.WriteDocumentToolName))
+	assert.Equal(t, hooks.ToolWritesDecl{DestinationArg: "resource", AudiencePermission: memory.PermissionViewDocument},
+		*l.memoryPoolWritesDecl(meta.WriteDocumentToolName))
+	assert.Nil(t, l.memoryPoolWritesDecl(meta.ReadDocumentToolName), "reading a document writes nowhere")
+	assert.Nil(t, l.memoryPoolWritesDecl(meta.ListDocumentsToolName), "listing documents writes nowhere")
 }
 
 // The declaration has to actually reach the hook. A built-in lookup nothing
@@ -33,5 +38,8 @@ func TestTheWriteDeclarationIsWiredIntoTheAudienceHook(t *testing.T) {
 	got := d.LookupWrites(meta.RecordObservationToolName)
 	require.NotNil(t, got)
 	assert.Equal(t, hooks.ToolWritesDecl{DestinationArg: "resource"}, *got)
+	got = d.LookupWrites(meta.WriteDocumentToolName)
+	require.NotNil(t, got)
+	assert.Equal(t, hooks.ToolWritesDecl{DestinationArg: "resource", AudiencePermission: memory.PermissionViewDocument}, *got)
 	assert.Nil(t, d.LookupWrites("some_mcp_tool"))
 }

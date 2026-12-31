@@ -21,7 +21,12 @@ func NormalizeOutputIdentity(out *channelkinds.WizardOutput, namespace, channelN
 		out.ChannelManifest.Name = channelName
 		out.ChannelManifest.Namespace = namespace
 		out.ChannelManifest.Spec.AgentClass = agentClass
-		out.ChannelManifest.Spec.CredentialsRef.SecretName = credentialName
+		// Only when the kind referenced a Secret. A kind that holds no
+		// credential leaves this empty, and pointing it at a name nothing
+		// writes would leave its Channel Valid=False over a missing Secret.
+		if out.ChannelManifest.Spec.CredentialsRef.SecretName != "" {
+			out.ChannelManifest.Spec.CredentialsRef.SecretName = credentialName
+		}
 	}
 	if out.CapabilityPatch != nil {
 		out.CapabilityPatch.SetName(agentClass)

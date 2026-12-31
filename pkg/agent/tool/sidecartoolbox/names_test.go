@@ -74,7 +74,8 @@ func TestLLMToolNames_MatchesWhatSynthesizeActuallyNames(t *testing.T) {
 			for _, tt := range tc.rt.Spec.Tools {
 				live = append(live, probe.Tool{Name: tt.Name, InputSchema: []byte(`{"type":"object"}`)})
 			}
-			tools, err := Synthesize(tc.rt, live, nil)
+			toolsRes, err := Synthesize(tc.rt, live, nil)
+			tools := toolsRes.LLMTools
 			require.NoError(t, err, "Synthesize")
 			got := make([]string, 0, len(tools))
 			for _, tt := range tools {

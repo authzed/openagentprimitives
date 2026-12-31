@@ -13,6 +13,7 @@ import (
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/channel_msg_ref"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/coldstarttask"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/contentguardaudit"
+	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/documentrevision"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/envelopefact"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/extracted_entity"
 	_ "github.com/authzed/openagentprimitives/pkg/memory/kinds/extraction_state"

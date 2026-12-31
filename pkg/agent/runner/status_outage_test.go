@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/outage"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
@@ -167,7 +168,7 @@ func alwaysFails(t *testing.T, err error) (client.Client, *atomic.Int32) {
 func TestStatusPatcherOutageHandling(t *testing.T) {
 	// Fast schedule: same shape as production (initial, doubling, cap, budget),
 	// three orders of magnitude smaller so the bound is observable in a unit test.
-	fast := outageWait{initial: time.Millisecond, cap: 4 * time.Millisecond, budget: 40 * time.Millisecond}
+	fast := outage.Schedule{Initial: time.Millisecond, Cap: 4 * time.Millisecond, Budget: 40 * time.Millisecond}
 
 	cases := []struct {
 		name         string
@@ -204,7 +205,7 @@ func TestStatusPatcherOutageHandling(t *testing.T) {
 
 			require.Error(t, err, "an unrecoverable write must surface, not be swallowed")
 			assert.ErrorContains(t, err, tc.wantErrPart, "the surfaced error must name the real cause")
-			assert.Less(t, elapsed, 30*fast.budget, "the wait must be bounded by the budget, not open-ended")
+			assert.Less(t, elapsed, 30*fast.Budget, "the wait must be bounded by the budget, not open-ended")
 			tc.wantAttempts(t, attempts.Load())
 		})
 	}
@@ -242,6 +243,6 @@ func TestStatusPatcherRetriesConflictsWithoutWaiting(t *testing.T) {
 	require.NoError(t, sp.WriteIdle(context.Background(), spiceboxv1alpha1.ReasonAgentSessionAwaitingUserMsg),
 		"a contended write must still land")
 	assert.Equal(t, int32(3), attempts.Load(), "each conflict must re-read and re-apply")
-	assert.Less(t, time.Since(start), defaultOutageWait.initial,
+	assert.Less(t, time.Since(start), outage.Default.Initial,
 		"conflicts must retry immediately; the outage backoff must not leak onto the contended path")
 }

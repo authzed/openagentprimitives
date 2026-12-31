@@ -473,3 +473,39 @@ func TestValidateSlotDeclarations_MultiOccupancyAllowsSeveralDefaults(t *testing
 	_, reason, msg := validateSlotDeclarations(ac)
 	assert.Empty(t, reason, "unexpected rejection: %s", msg)
 }
+
+// A slot on a memory AUDIENCE permission would make the schema composer fail
+// the global composition, wedging every schema write in the cluster. It is
+// refused when the class's slots are first validated — before the reconciler
+// writes them to the class's AgentSessionGrants, which is what composition
+// reads — for this class alone, with the permission named, whether the slot
+// names it in Permission or in Permissions.
+func TestValidateSlotDeclarations_refusesAudiencePermissionSlots(t *testing.T) {
+	for _, perm := range []string{"view_document", "view_memory"} {
+		slots := map[string]spiceboxv1alpha1.AuthzSlot{
+			"in permission": {ResourceType: "dossier", Description: "a dossier", Permission: perm},
+			"in permissions": {
+				ResourceType: "dossier", Description: "a dossier", Permission: "read",
+				Permissions: []string{"read", perm},
+			},
+		}
+		for name, slot := range slots {
+			t.Run(perm+" "+name, func(t *testing.T) {
+				got, reason, msg := validateSlotDeclarations(slotClass(slot))
+				assert.Nil(t, got)
+				assert.Equal(t, spiceboxv1alpha1.ReasonSlotDeclarationInvalid, reason)
+				assert.Contains(t, msg, "authz.slots[dossier]")
+				assert.Contains(t, msg, `"`+perm+`"`, "the message names the permission")
+				assert.Contains(t, msg, "audience")
+			})
+		}
+	}
+
+	for _, perm := range []string{"read", "write_memory", "write_document"} {
+		t.Run(perm+" is admitted", func(t *testing.T) {
+			_, reason, msg := validateSlotDeclarations(slotClass(
+				spiceboxv1alpha1.AuthzSlot{ResourceType: "dossier", Description: "a dossier", Permission: perm}))
+			assert.Empty(t, reason, "msg=%s", msg)
+		})
+	}
+}

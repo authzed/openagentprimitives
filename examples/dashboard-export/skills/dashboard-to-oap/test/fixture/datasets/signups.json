@@ -1,0 +1,1 @@
+{"title":"Signups per day","langs":{"query":"sql"},"source":{"kind":"call","connector":"BigQuery","tool":"run_query","args":{"projectId":"demo-project","query":"-- Signups\nSELECT day, n FROM `demo-project.app.signups` WHERE region = '{{region}}'"},"rules":{"region":{"enum":["EMEA","APAC"]}}}}

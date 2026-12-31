@@ -34,9 +34,10 @@ func contentHandler(av Deps) http.Handler {
 			// The user already sees the 502 page, but the REAL reason (the
 			// operator's status + body, carried on the error) would otherwise
 			// exist nowhere, leaving a blank live-view frame undiagnosable.
-			av.Logger().Error(err, "artifactview content: FetchRender errored; returning 502",
+			av.Logger().Error(err, "artifactview content: FetchRender errored",
 				"render", renderName, "session", ns+"/"+sess)
-			webui.RenderInlineError(w, http.StatusBadGateway, "Could not load content", "The artifact render is temporarily unavailable. Please retry.")
+			status, msg := webui.ArtifactFetchFailure(err, "The artifact render is temporarily unavailable. Please retry.")
+			webui.RenderInlineError(w, status, "Could not load content", msg)
 			return
 		}
 		if mime == "" {

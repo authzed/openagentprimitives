@@ -185,8 +185,8 @@ func mcpuiContentHandler(d Deps) http.Handler {
 		if err != nil {
 			d.Logger().Error(err, "sessionview mcpui-content: FetchWidget failed",
 				"ns", ns, "sess", sess, "artifactID", artifactID)
-			webui.RenderInlineError(w, http.StatusBadGateway, "Could not load widget",
-				"This widget is temporarily unavailable. Please retry.")
+			status, msg := webui.ArtifactFetchFailure(err, "This widget is temporarily unavailable. Please retry.")
+			webui.RenderInlineError(w, status, "Could not load widget", msg)
 			return
 		}
 		// mcpui is a pass-through renderer whose only declared output MIME is
@@ -221,8 +221,8 @@ func mcpuiHostHandler(d Deps) http.Handler {
 		if err != nil {
 			d.Logger().Error(err, "sessionview mcpui-host: FetchWidget failed",
 				"ns", ns, "sess", sess, "artifactID", artifactID)
-			webui.RenderInlineError(w, http.StatusBadGateway, "Could not load widget",
-				"This widget is temporarily unavailable. Please retry.")
+			status, msg := webui.ArtifactFetchFailure(err, "This widget is temporarily unavailable. Please retry.")
+			webui.RenderInlineError(w, status, "Could not load widget", msg)
 			return
 		}
 		// meta.CSP carries the widget's declared `_meta.ui.csp` when the runner

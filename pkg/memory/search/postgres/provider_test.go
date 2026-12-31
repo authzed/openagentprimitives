@@ -152,3 +152,29 @@ func TestBuildSearchQuery_MultiScope(t *testing.T) {
 	}, false)
 	assert.Contains(t, sql, "OR")
 }
+
+// Runs without a database: it pins that the query refuses an excluded kind,
+// in the structured-only and the text paths alike, and binds the kinds as
+// an argument rather than splicing them into the SQL.
+func TestBuildSearchQuery_ExcludeKinds(t *testing.T) {
+	for name, text := range map[string]string{"structured": "", "text": "shared"} {
+		t.Run(name, func(t *testing.T) {
+			sql, args, _ := pgsearch.BuildSearchQuery(memory.SearchRequest{
+				Scopes:       []memory.Scope{{Kind: "session", ID: "ns/a"}},
+				Text:         text,
+				ExcludeKinds: []string{"document_revision"},
+				Limit:        5,
+			}, false)
+			assert.Contains(t, sql, "NOT (kind = ANY(")
+			assert.NotContains(t, sql, "document_revision")
+			assert.Contains(t, args, []string{"document_revision"})
+		})
+	}
+}
+
+func TestBuildSearchQuery_NoExcludeKindsAddsNoClause(t *testing.T) {
+	sql, _, _ := pgsearch.BuildSearchQuery(memory.SearchRequest{
+		Scopes: []memory.Scope{{Kind: "session", ID: "ns/a"}},
+	}, false)
+	assert.NotContains(t, sql, "NOT (kind")
+}

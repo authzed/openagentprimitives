@@ -99,12 +99,12 @@ func TestGatherLiveSecrets_MarksOnlyTheDeclaredPublicKeys(t *testing.T) {
 		},
 		{
 			name: "the identity credential alone declares: same answer",
-			in:   steelthread.FixtureInput{Identity: ghIdentity},
+			in:   steelthread.FixtureInput{Identities: []*spiceboxv1alpha1.AgentIdentity{ghIdentity}},
 		},
 		{
 			name: "both declare the same Secret: unioned, still the same answer",
 			in: steelthread.FixtureInput{
-				Channels: []*spiceboxv1alpha1.Channel{ghChannel}, Identity: ghIdentity,
+				Channels: []*spiceboxv1alpha1.Channel{ghChannel}, Identities: []*spiceboxv1alpha1.AgentIdentity{ghIdentity},
 			},
 		},
 	}

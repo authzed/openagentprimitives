@@ -1,6 +1,6 @@
 {
   "name": "slot-approval-by-second-user",
-  "description": "The whole multiplayer shape, end to end: user A lists the companies, asks for the contacts of one, is refused because A has no standing on it, a SECOND user (the company's owner) approves, and A then sees the results. This is the ordinary case — the requester is usually NOT the owner of the record they are asking about. The approval mints the slot grant, and the grant is what lets the re-dispatched call through, per-requester, without A ever gaining standing on the company itself.\n\nRead the assertions together: the recorded decision is `denied` because that is the Check that FIRED THE APPROVAL, and the re-dispatch after approval is not re-Checked into the log. What proves A actually saw the data is the tool result — contacts present, isError false. Asserting only on the agent's words would prove nothing, since the scripted reply says `Jane Smith` either way.",
+  "description": "The whole multiplayer shape, end to end: user A lists the companies, asks for the contacts of one, is refused because A has no standing on it, a SECOND user (the company's owner) approves, and A then sees the results. The card the owner decides on names A as the person asking. This is the ordinary case — the requester is usually NOT the owner of the record they are asking about. The approval mints the slot grant, and the grant is what lets the re-dispatched call through, per-requester, without A ever gaining standing on the company itself.\n\nRead the assertions together: the recorded decision is `denied` because that is the Check that FIRED THE APPROVAL, and the re-dispatch after approval is not re-Checked into the log. What proves A actually saw the data is the tool result — contacts present, isError false. Asserting only on the agent's words would prove nothing, since the scripted reply says `Jane Smith` either way.",
 
   "agentDir": "../testdata/agent-centerdot-companies",
   "agentClass": "centerdot-companies",
@@ -69,6 +69,7 @@
       "Northwind Trading",
       "Jane Smith"
     ],
+    "approvalCardRequestedBy": "user@example.com",
     "authz": {
       "decisions": {
         "crm_company:4210#contact_access": "denied"

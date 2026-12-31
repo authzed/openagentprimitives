@@ -668,8 +668,9 @@ func (t *respondTool) resolveDelegatedHandle(
 	return "", fmt.Errorf("respond_to_user: attached handle %q: delegation %q returned no artifact %q — deliver only what it handed back, or ask it again with reply_to_subagent", handle, delegation, returned)
 }
 
-// ownedBySessionNamed reports whether refs carry an AgentSession owner of the
-// given name.
+// ownedBySessionNamed reports whether refs carry exactly one AgentSession
+// owner and it has the given name — the same one-owner rule as
+// tool.OwnedBySession (v1alpha1.SoleAgentSessionOwner), minus the UID.
 //
 // By NAME alone, where tool.OwnedBySession also matches the UID, because the
 // caller checking a delegated handle holds no UID to match: status.childRef is
@@ -687,12 +688,8 @@ func (t *respondTool) resolveDelegatedHandle(
 // name-only match here stops being sufficient — silently, since nothing on
 // this path would change.
 func ownedBySessionNamed(refs []metav1.OwnerReference, name string) bool {
-	for _, r := range refs {
-		if r.Kind == "AgentSession" && r.Name == name {
-			return true
-		}
-	}
-	return false
+	owner, ok := spiceboxv1alpha1.SoleAgentSessionOwner(refs)
+	return ok && owner.Name == name
 }
 
 // normalizeOptionalBlocks returns nil for a blocks value the model meant as

@@ -80,10 +80,12 @@ func allMetaTools(t *testing.T) map[string]tool.Tool {
 			Kind: &stubKind{supports: []channelkinds.MentionLookupKind{channelkinds.MentionLookupEmail}},
 		}),
 		"NewGetPreferences":       meta.NewGetPreferences(nil),
+		"NewListDocuments":        meta.NewListDocuments(),
 		"NewQueryKnowledge":       meta.NewQueryKnowledge(),
 		"NewQueryMemory":          meta.NewQueryMemory(),
 		"NewReadChannelHistory":   meta.NewReadChannelHistory(meta.ReadChannelHistoryConfig{}),
 		"NewReadHistory":          meta.NewReadHistory(meta.ReadHistoryConfig{}),
+		"NewReadDocument":         meta.NewReadDocument(),
 		"NewReadView":             meta.NewReadView(meta.ReadViewConfig{}),
 		"NewRecordObservation":    meta.NewRecordObservation(),
 		"NewReturnResult":         meta.NewReturnResult(meta.CompletionConfig{}),
@@ -101,6 +103,7 @@ func allMetaTools(t *testing.T) map[string]tool.Tool {
 		"NewUpdatePlan":           meta.NewUpdatePlan(meta.UpdatePlanConfig{}),
 		"NewUpdateStatus":         meta.NewUpdateStatus(meta.UpdateStatusConfig{}),
 		"NewUpdateView":           meta.NewUpdateView(meta.UpdateViewConfig{}),
+		"NewWriteDocument":        meta.NewWriteDocument(),
 		"New":                     meta.New(meta.RespondConfig{}),
 	}
 }

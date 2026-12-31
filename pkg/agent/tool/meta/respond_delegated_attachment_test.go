@@ -34,7 +34,7 @@ func childRender(name string, owner string, phase spiceboxv1alpha1.ArtifactRende
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: parentNS,
 			OwnerReferences: []metav1.OwnerReference{{
-				Kind: "AgentSession", Name: owner, UID: types.UID("u-" + owner),
+				APIVersion: spiceboxv1alpha1.SchemeBuilder.GroupVersion.String(), Kind: "AgentSession", Name: owner, UID: types.UID("u-" + owner),
 			}},
 		},
 		Status: spiceboxv1alpha1.ArtifactRenderStatus{

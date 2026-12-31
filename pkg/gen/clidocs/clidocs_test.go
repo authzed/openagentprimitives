@@ -75,3 +75,46 @@ func TestFamilyDescription(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratePrunesOrphanedPagesOnly(t *testing.T) {
+	root := &cobra.Command{Use: "oap", Short: "the CLI"}
+	root.AddCommand(&cobra.Command{Use: "agent", Short: "Manage agents"})
+
+	dir := t.TempDir()
+	for _, name := range []string{"oap-removed.mdx", "crd-x.mdx", "guide.mdx", "oap-notes.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644))
+	}
+	require.NoError(t, Generate(root, dir))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.ElementsMatch(t,
+		[]string{"cli-reference.mdx", "oap-agent.mdx", "crd-x.mdx", "guide.mdx", "oap-notes.txt"}, names,
+		"the orphaned family page is deleted; pages the generator does not own are kept")
+}
+
+func TestOwns(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"cli-reference.mdx", true},
+		{"oap-agent.mdx", true},
+		{"crd-agentclass.mdx", false},
+		{"getting-started.mdx", false},
+		{"oap-agent.md", false},
+	}
+	for _, tc := range cases {
+		label := tc.name + ": not owned"
+		if tc.want {
+			label = tc.name + ": owned"
+		}
+		t.Run(label, func(t *testing.T) {
+			assert.Equal(t, tc.want, Owns(tc.name))
+		})
+	}
+}

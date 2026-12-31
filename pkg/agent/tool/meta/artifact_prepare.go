@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/authzed/openagentprimitives/pkg/agent/renderinput"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/sandbox"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -29,8 +30,8 @@ const (
 	sourceToolOutput    = "tool_output"
 )
 
-// FileDownloader downloads a provider file by id so its bytes can be inlined
-// into an artifact. Satisfied structurally by the anthropic Files client
+// FileDownloader downloads a provider file by id so its bytes can become an
+// artifact. Satisfied structurally by the anthropic Files client
 // (anthropicbridge.SDKFilesClient); kept minimal so meta does not import the
 // SDK.
 type FileDownloader interface {
@@ -51,13 +52,15 @@ type ArtifactPrepareConfig struct {
 	PollInterval        time.Duration
 	// FileDownloader is the Tier-2 provider-native downloader used to pull
 	// bytes for source=container_file out of the provider's code-execution
-	// container. The bytes are inlined into Spec.Payload (subject to the same
-	// size cap as source=inline) — the runner has no artifactstore write
-	// access, so container files are always inlined, never store-referenced.
-	// nil unless native file handling is active; a container_file request
-	// with a nil FileDownloader fails closed (IsError), never silently falls
-	// back to inline.
+	// container, subject to the same size cap as source=inline. nil unless
+	// native file handling is active; a container_file request with a nil
+	// FileDownloader fails closed (IsError), never silently falls back to
+	// inline.
 	FileDownloader FileDownloader
+	// RenderInputs uploads an input too large to sit inside the CR; see
+	// renderinput.Create. The model never supplies a store reference: every
+	// source is read into bytes first, and the operator issues the ref.
+	RenderInputs renderinput.Uploader
 }
 
 // NewArtifactPrepare constructs the artifact_prepare meta tool.
@@ -180,7 +183,7 @@ func (t *artifactPrepareTool) Execute(ctx context.Context, raw json.RawMessage, 
 		maxBytes = v
 	}
 
-	inlinePayload := []byte(args.Payload)
+	inputBytes := []byte(args.Payload)
 	switch args.Source {
 	case sourceContainerFile:
 		if t.cfg.FileDownloader == nil {
@@ -196,9 +199,9 @@ func (t *artifactPrepareTool) Execute(ctx context.Context, raw json.RawMessage, 
 			return tool.Result{Content: fmt.Sprintf("artifact_prepare: reading container file: %v", err), IsError: true, Trusted: true}, nil
 		}
 		if int64(len(b)) > maxBytes {
-			return tool.Result{Content: fmt.Sprintf("artifact_prepare: container file exceeds the %d-byte inline limit; large-file (>256KiB) support is not yet implemented.", maxBytes), IsError: true, Trusted: true}, nil
+			return tool.Result{Content: fmt.Sprintf("artifact_prepare: container file exceeds the %d-byte limit for kind %q.", maxBytes, args.Kind), IsError: true, Trusted: true}, nil
 		}
-		inlinePayload = b
+		inputBytes = b
 	case sourceToolOutput:
 		artClient, ok := sess.ArtifactClient.(sandbox.ArtifactClient)
 		if !ok || artClient == nil {
@@ -217,9 +220,9 @@ func (t *artifactPrepareTool) Execute(ctx context.Context, raw json.RawMessage, 
 			return tool.Result{Content: fmt.Sprintf("artifact_prepare: reading tool output: %v", err), IsError: true, Trusted: true}, nil
 		}
 		if int64(len(b)) > maxBytes {
-			return tool.Result{Content: fmt.Sprintf("artifact_prepare: tool output exceeds the %d-byte inline limit.", maxBytes), IsError: true, Trusted: true}, nil
+			return tool.Result{Content: fmt.Sprintf("artifact_prepare: tool output exceeds the %d-byte limit for kind %q.", maxBytes, args.Kind), IsError: true, Trusted: true}, nil
 		}
-		inlinePayload = b
+		inputBytes = b
 	default: // "" or inline
 		if int64(len(args.Payload)) > maxBytes {
 			return tool.Result{Content: fmt.Sprintf("artifact_prepare: PayloadTooLarge — input %d bytes > max %d. Reduce content and retry.", len(args.Payload), maxBytes), IsError: true, Trusted: true}, nil
@@ -264,12 +267,13 @@ func (t *artifactPrepareTool) Execute(ctx context.Context, raw json.RawMessage, 
 	spec := spiceboxv1alpha1.ArtifactRenderSpec{
 		Kind: args.Kind, Filename: args.Filename, AltText: args.AltText,
 		TimeoutSeconds: int32(maxWait / time.Second),
-		Payload:        inlinePayload,
 	}
 	// One constructor for every render CR (artifacts.NewRender): the name is
 	// the model-facing `handle`, so the service mints it (see artifacts.RenderName).
 	cr := artifacts.NewRender(t.cfg.Artifacts.NewRenderName(sess.Name), sess.Namespace, sess.Name, sess.AgentSessionUID, headID, spec, artifactIntentAnnotations(args, parentRev))
-	if err := t.cfg.Client.Create(ctx, cr); err != nil {
+	// Waits out an operator restart: the operator serves both the upload route
+	// and the failurePolicy: Fail webhook this create must pass.
+	if err := renderinput.Create(ctx, t.cfg.Client, t.cfg.RenderInputs, sess.Name, cr, inputBytes); err != nil {
 		return tool.Result{Content: fmt.Sprintf("artifact_prepare: create CR: %v", err), IsError: true, Trusted: true}, nil
 	}
 

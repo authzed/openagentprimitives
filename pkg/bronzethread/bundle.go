@@ -342,6 +342,9 @@ func (b Bundle) Validate() error {
 	if len(b.UserTurns) == 0 && b.Trigger == nil {
 		return fmt.Errorf("a bundle needs either userTurns or a trigger; nothing would start the run")
 	}
+	if len(b.UserTurns) > 0 && b.UserTurns[0].DeleteSessionFirst {
+		return fmt.Errorf("userTurns[0]: deleteSessionFirst needs a session to delete, and none exists before the first turn")
+	}
 	if b.Trigger != nil {
 		if b.Trigger.Channel == "" {
 			return fmt.Errorf("trigger needs a channel")
@@ -576,6 +579,15 @@ type Trigger struct {
 	// StatusName is the name the provider files the status under — github's
 	// check-run name, which the kind takes from the Channel's app slug.
 	StatusName string `json:"statusName,omitempty"`
+
+	// PushedDuringReview is a commit the pull request's head moves to the
+	// moment the claim opens its status: a push that lands while the review of
+	// HeadSHA is still running. Optional.
+	//
+	// When set, the driver also asserts that nothing was published on this
+	// commit. Its own push starts its own review; a verdict from the round
+	// that reviewed HeadSHA landing here would mark code nobody read.
+	PushedDuringReview string `json:"pushedDuringReview,omitempty"`
 }
 
 // TriggerStatusAssertions are claims about the status the run left on the
@@ -640,6 +652,26 @@ type ChannelAssertions struct {
 	ThreadRootedByFirstPost bool `json:"threadRootedByFirstPost,omitempty"`
 }
 
+// PinnedMessageAssertions are claims about the status a triggered session's
+// pinned opening message shows when the run has ended.
+//
+// Read from two places, because two components own the answer: the runner's
+// projection (status.pinnedMessage on the AgentSession), and the content
+// channelsd derives from the whole session to edit the message with
+// (pinnededit.Desired), which is where an Idle session's projection can still
+// be overridden. The driver does not run channelsd's edit loop or a chat.update
+// against the fake Slack, so the rendered message text is NOT asserted here —
+// the channel kind's own tests cover how a Reason renders.
+type PinnedMessageAssertions struct {
+	// Badge is the badge both the projection and channelsd's derivation must
+	// carry (an OpeningBadge value: "could_not_finish", "clean", …).
+	Badge string `json:"badge,omitempty"`
+
+	// ReasonContains asserts each string appears in the projection's Reason —
+	// the agent's gated words for finishing without answering its trigger.
+	ReasonContains []string `json:"reasonContains,omitempty"`
+}
+
 // LLMStep is one modelled turn of the conversation.
 type LLMStep struct {
 	// AgentClass names the class whose SESSION this step answers, scoping the
@@ -696,6 +728,16 @@ type Expect struct {
 	// the model anyway. A refusal that still leaks the payload into context has
 	// denied nothing.
 	LastToolResultNotContains string `json:"lastToolResultNotContains,omitempty"`
+
+	// RequestNotContains asserts something appears NOWHERE in the request — not
+	// in the system prompt, and in no message: no text, no tool input, no tool
+	// result, however far back. Document blocks and tool definitions are not
+	// scanned, and tool input is matched as raw JSON, so a value with a
+	// character JSON escapes (a quote, <, >, &) may not be found there.
+	// LastToolResultNotContains says one result was clean; this says a value
+	// is not in the model's context at all, which is the claim to make when the
+	// question is whether another session's conversation leaked into this one.
+	RequestNotContains string `json:"requestNotContains,omitempty"`
 
 	// LastToolResultIsError is a pointer so a bundle can assert "must NOT be an
 	// error" (false) distinctly from not caring (unset).
@@ -810,6 +852,17 @@ type Assertions struct {
 	// pre-runner park never writes.
 	ApprovalPrompts *int `json:"approvalPrompts,omitempty"`
 
+	// ApprovalCardRequestedBy, when set, is what the "Requested by" row of
+	// EVERY published tool_approval card must read: the person whose message
+	// the agent was answering, as the approver sees them. "" claims the cards
+	// carry no such row at all. At least one tool_approval card must have been
+	// published, or the claim would hold vacuously.
+	//
+	// It reads the published card, not the runner's state, for the reason
+	// planGate.cardWhatContains does: the row is only worth anything if it
+	// reaches the approver.
+	ApprovalCardRequestedBy *string `json:"approvalCardRequestedBy,omitempty"`
+
 	// AgentReplyNotContains is the negative companion, checked against the SAME
 	// per-turn reply, in order: the reply to turn i must NOT contain
 	// AgentReplyNotContains[i]. The only way a bundle can claim a person did not
@@ -910,6 +963,11 @@ type Assertions struct {
 
 	// Channel asserts on the posts the bound output channel received.
 	Channel *ChannelAssertions `json:"channel,omitempty"`
+
+	// PinnedMessage asserts on the status a triggered session's pinned opening
+	// message shows once the run has ended. Only meaningful for a bundle with a
+	// Trigger and an output channel the session opened.
+	PinnedMessage *PinnedMessageAssertions `json:"pinnedMessage,omitempty"`
 
 	// ToolsCalled names tools the run must have DISPATCHED, read back off the
 	// replayed session's own transcript.

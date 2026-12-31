@@ -324,6 +324,55 @@ func TestChannelCreate_NonInteractiveFullySeededApplies(t *testing.T) {
 	require.NoError(t, secErr, "the credentials Secret must have been applied too")
 }
 
+// TestChannelCreate_NonInteractiveBentoOwner: a schedule has no person behind
+// it, so a scripted run must be able to name its owner. The run above is the
+// other half: one that never mentions an owner still completes.
+func TestChannelCreate_NonInteractiveBentoOwner(t *testing.T) {
+	cases := []struct {
+		name    string
+		owner   string
+		wantErr string
+	}{
+		{name: "a group: applied as spec.owner.ownerless.permission", owner: "group:data-leads#member"},
+		{name: "a group with no relation: refused and nothing applied", owner: "group:data-leads", wantErr: "owner:"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			b, dyn := newFakeBundle(t, &spiceboxv1alpha1.AgentClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "demo-agent", Namespace: "default"},
+			})
+			var out bytes.Buffer
+			err := runChannelCreate(ctx, aptest.RefusingReader{T: t}, &out, aptest.GlobalsFor(b), channelCreateOptions{
+				kind:           "bento",
+				apply:          true,
+				nonInteractive: true,
+				name:           "nightly-trigger",
+				answers: []string{
+					"agentclass=demo-agent",
+					"authzsubject=service:demo-bot",
+					"interval=@every 24h",
+					"mapping=root = \"nightly\"",
+					"owner=" + tc.owner,
+				},
+			})
+			got, getErr := dyn.Resource(channelGVR).Namespace("default").Get(ctx, "nightly-trigger", metav1.GetOptions{})
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Error(t, getErr, "a refused run must not have applied a Channel")
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, getErr)
+			owner, found, err := unstructured.NestedString(got.Object, "spec", "owner", "ownerless", "permission")
+			require.NoError(t, err)
+			require.True(t, found, "spec.owner.ownerless.permission must be set")
+			assert.Equal(t, tc.owner, owner)
+		})
+	}
+}
+
 // TestChannelCreate_AnswerFlagParsing: a malformed --answer is refused before
 // anything runs, rather than being silently ignored.
 func TestChannelCreate_AnswerFlagParsing(t *testing.T) {

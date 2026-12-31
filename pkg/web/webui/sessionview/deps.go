@@ -2,6 +2,7 @@ package sessionview
 
 import (
 	"context"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/nats-io/nats.go"
@@ -49,6 +50,12 @@ type Deps interface {
 	// silently showing none forever.
 	ActiveWidgets(ctx context.Context, ns, sess string) ([]WidgetRef, error)
 
+	// WaitingCause reads what the session is stopped on right now, as a
+	// channelevents.PauseCause* value, or "" when nothing needs a person. The
+	// live turn_activity event says the same thing but is never replayed, so a
+	// page opened after it fired would show no sign of an unanswered question.
+	WaitingCause(ctx context.Context, ns, sess string) (string, error)
+
 	// SignWidgetToken mints the content-capability token gating /mcpui-content
 	// + /mcpui-host for one widget artifact (Kind=widget). Distinct from
 	// artifactview.Deps.SignContentToken's Kind, so a token minted for one
@@ -78,6 +85,14 @@ type WidgetRef struct {
 	Tool string
 	// RendererKind is the channelassets renderer that persisted it.
 	RendererKind string
+	// Key is set on a widget its server updates in place; see v1alpha1.WidgetRef.
+	Key string
+	// LeadPage puts the widget above the conversation.
+	LeadPage bool
+	// RecordedAt is when the runner recorded a widget that has a Key; zero for
+	// one that does not. The live handler uses it to recognise an offer older
+	// than the widget already on the page.
+	RecordedAt time.Time
 }
 
 // WidgetCSPMeta mirrors a widget's `_meta.ui.csp` (mcp-ui / MCP Apps

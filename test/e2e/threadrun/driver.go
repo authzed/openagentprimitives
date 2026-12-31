@@ -43,6 +43,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/plangate"
 	bt "github.com/authzed/openagentprimitives/pkg/bronzethread"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	fakekind "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/fake"
 	"github.com/authzed/openagentprimitives/pkg/controllers/artifactrender"
@@ -433,6 +434,9 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// than a per-bundle hook, and for the no-op it is for every other bundle.
 	workshopSessionBound := false
 	for i, turn := range b.UserTurns {
+		if turn.DeleteSessionFirst {
+			deleteSessionBeforeTurn(t, h, i)
+		}
 		sendOpts := []e2e.SendOption{e2e.InThread("bt-" + b.Name), e2e.WithAttachments(bundleAttachments(t, dir, i, turn)...)}
 		if turn.User != "" {
 			sendOpts = append(sendOpts, e2e.AsUser(turn.User))
@@ -470,9 +474,11 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	// wantSessionPhaseFor is "" and this is a no-op.
 	checkSessionPhase(t, h, b)
 	checkApprovalPromptCount(t, h, b)
+	checkApprovalCardRequestedBy(t, h, b)
 	checkSystemPrompt(t, h, b)
 	checkTriggerStatus(t, h, b)
 	checkChannelPosts(t, h, b)
+	checkPinnedMessage(t, h, b)
 	checkArtifactsDelivered(t, h, b)
 	checkNoticesPublished(t, h, b)
 	checkNoticeCounts(t, h, b)
@@ -489,6 +495,21 @@ func Run(t *testing.T, dir string, b bt.Bundle) *e2e.Harness {
 	checkMetaRepliesApplied(t, metaCanner)
 
 	return h
+}
+
+// deleteSessionBeforeTurn carries out a turn's deleteSessionFirst: the
+// conversation's one session is deleted, and gone, before the turn is sent.
+//
+// It waits for the session to come to rest first. The previous turn's reply can
+// land before the runner has written Idle, and deleting a session mid-write
+// would make the scenario about that race rather than about what the delete
+// leaves behind — the session's transcript, which outlives it by design.
+func deleteSessionBeforeTurn(t *testing.T, h *e2e.Harness, turnIdx int) {
+	t.Helper()
+	ns, name := h.SessionRef()
+	h.WaitForSessionPhase(ns, name, spiceboxv1alpha1.AgentSessionPhaseIdle, 60*time.Second)
+	h.DeleteSession(ns, name, 60*time.Second)
+	t.Logf("bronzethread: before turn %d, deleted session %s/%s (its transcript stays in memory)", turnIdx, ns, name)
 }
 
 // checkMetaRepliesApplied proves every canned meta reply was actually installed.
@@ -1542,6 +1563,10 @@ func checkExpect(t *testing.T, idx int, e bt.Expect, req llm.Request) {
 			}
 		}
 	}
+	if e.RequestNotContains != "" {
+		assert.False(t, requestMentions(req, e.RequestNotContains),
+			"llm step %d: %q reached the model's context", idx, e.RequestNotContains)
+	}
 	if len(e.ToolResultCounts) > 0 {
 		assert.True(t, toolResultCountsMatch(req, e.ToolResultCounts),
 			"llm step %d: exact result counts: want=%v got=%v", idx,
@@ -1568,6 +1593,37 @@ func checkApprovalPromptCount(t *testing.T, h *e2e.Harness, b bt.Bundle) {
 	}
 	assert.Len(t, h.PublishedApprovalPrompts(), *b.Assert.ApprovalPrompts,
 		"published interaction approval prompts")
+}
+
+// checkApprovalCardRequestedBy asserts the "Requested by" row of every
+// published tool_approval card (Assertions.ApprovalCardRequestedBy). Runs
+// beside checkApprovalPromptCount, after the phase barrier has settled the
+// published set.
+func checkApprovalCardRequestedBy(t *testing.T, h *e2e.Harness, b bt.Bundle) {
+	t.Helper()
+	want := b.Assert.ApprovalCardRequestedBy
+	if want == nil {
+		return
+	}
+	var cards int
+	for _, p := range h.PublishedApprovalPrompts() {
+		if p.Payload.Category != categories.ToolApproval {
+			continue
+		}
+		cards++
+		var got []string
+		for _, f := range p.Payload.Fields {
+			if f.Label == "Requested by" {
+				got = append(got, f.Value)
+			}
+		}
+		if *want == "" {
+			assert.Empty(t, got, "card %s must name no requester", p.Payload.RequestRef)
+			continue
+		}
+		assert.Equal(t, []string{*want}, got, "card %s must name who asked, once", p.Payload.RequestRef)
+	}
+	assert.NotZero(t, cards, "no tool_approval card was published; the requester claim would hold vacuously")
 }
 
 // checkPlanGate evaluates the plan-gate assertions against the recorded log.
@@ -2189,7 +2245,7 @@ func runArtifactRenders(t *testing.T, h *e2e.Harness, store artifactstore.Store)
 	// The same reconciler internal/cmd/operator constructs, over the same store
 	// the runner's artifact tools read through. MaxOutputAbsolute left zero
 	// takes the controller's own 10 MiB default, as in production.
-	r := &artifactrender.Reconciler{Client: h.K8s, Store: store}
+	r := &artifactrender.Reconciler{Client: h.K8s, APIReader: h.K8s, Store: store}
 
 	go func() {
 		defer close(done)

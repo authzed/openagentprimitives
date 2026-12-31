@@ -19,11 +19,12 @@ import (
 // (Loop.PlanGateRecords). A plan-gated child with no root there fails EVERY
 // permissioned call with "requires an approved plan before any" and cannot
 // recover — it has no update_plan to declare one. So the caller writes this
-// BEFORE the child AgentSession CR exists: the runner starts only once the CR
-// appears, and writing to a memory scope is keyed by the id string, not gated on
-// a live object, so the root is guaranteed present by the time anything reads it.
-// A write racing the runner AFTER create loses — the child reads an empty log
-// and fails every permissioned call. The plangate-child-amends-its-own-ceiling
+// while the child's runner is still withheld: the child AgentSession is created
+// carrying the operator start hold (v1alpha1.AnnotationOperatorStartHold), this
+// is written, and only then is the hold released. Writing BEFORE the create is
+// not an option, because a memory scope is keyed by the session name alone and
+// a session other than the child can hold that name by then; writing after a
+// create with no hold loses the race with the runner. The plangate-child-amends-its-own-ceiling
 // bundle exercises a child running under, and then WIDENING (via an approved
 // plan_amendment), that inherited root, so it stands on the root being present
 // before the runner starts.
@@ -108,14 +109,14 @@ func WriteChildRoot(ctx context.Context, mem memory.Memory, parent, child string
 		}
 	}
 
-	// Tier-0 parity: if the parent AUTO-CLEARED the inherited phase (a read-only
-	// phase that would clear itself if the child had declared it), carry that
-	// clearance into the child's log too. Without it the child's own gate folds
-	// the inherited phase UNAPPROVED and raises a plan_phase the delegated child
-	// can neither answer nor self-clear, leaving its inherited read ceiling
-	// unusable. Scoped to tier 0 on purpose: a phase the parent needed a HUMAN to
-	// clear is NOT laundered into an automatic child clearance — that child
-	// re-asks, routed to the parent's approvers, exactly as before.
+	// Clearance parity: if the parent's inherited phase cleared without a person
+	// at the time — tier 0 (read-only, within budget), or a goal run's phase
+	// cleared by the goal's standing approval — carry that clearance into the
+	// child's log too. Without it the child's own gate folds the inherited phase
+	// UNAPPROVED and raises a plan_phase the delegated child can neither answer
+	// nor self-clear. Not for a phase a person approved in the session itself:
+	// that approval was given for the parent's work, so the child re-asks,
+	// routed to the parent's approvers, exactly as before.
 	if !haveClearance && parentAutoClearedPhase(records, st.ActivePhase) {
 		if clearance, ok := DeriveChildPhaseClearance(root); ok {
 			if err := plangateaudit.Record(ctx, mem, cscope, clearance); err != nil {
@@ -126,13 +127,28 @@ func WriteChildRoot(ctx context.Context, mem memory.Memory, parent, child string
 	return nil
 }
 
-// parentAutoClearedPhase reports whether the parent auto-approved this phase at
-// tier 0 — read straight off the parent's own EventPlanApproved record, which
-// FreezeAndRecordPhases stamped with the tier it priced the phase at. Tier "0"
-// is the all-readonly, within-budget disposition that clears without a human, and
-// it is exactly the disposition a delegated child should inherit as already
-// cleared. Any other tier (or a phase with no such record) means "a human was
-// involved, or would be" — the child does not auto-clear.
+// parentAutoClearedPhase reports whether the parent's phase cleared without a
+// person at the time, so a delegated child may inherit it as cleared. Two
+// records say so, both for the in-force plan and this phase:
+//
+//   - the parent's EventPlanApproved priced at tier "0", the all-readonly,
+//     within-budget disposition that clears itself; or
+//   - an EventPhaseApproved carrying the goal_group_standing authority: a goal
+//     run's phase covered by the plan the goal's managers approved for every
+//     run.
+//
+// Anything else (another tier, a person's approval, no record) means the child
+// does not auto-clear.
+//
+// A standing approval counts only while it is still in force. A forensic
+// hold's release writes EventApprovalsCleared so the released session does not
+// get its old ceiling back (Fold clears every approval on it), and a child must
+// not get it back either. So the records are walked in log order, as Fold
+// walks them, and a standing record counts only when no clear comes after it.
+// Fold's folded state is not asked directly: it keys approvals on the phase's
+// authority key as recomputed from the rebuilt plan, which the normalization
+// below can change, so it can answer "not approved" for a phase the log did
+// approve.
 //
 // The in-force plan's digest is read from the records themselves (the latest
 // EventPlanApproved), NOT recomputed from a rebuilt plan: PlanForDigest
@@ -151,13 +167,31 @@ func parentAutoClearedPhase(records []plangateaudit.Content, phase int) bool {
 	if inForce == "" {
 		return false
 	}
+	standing := false
 	for _, r := range records {
-		if r.Event != plangateaudit.EventPlanApproved || r.PlanDigest != inForce || r.PhaseIndex == nil {
+		if r.Event == plangateaudit.EventApprovalsCleared {
+			// Any clear, whatever plan it names: Fold applies one only to the
+			// plan it was written for, and treating every clear as reaching
+			// this phase can only make the child ask, never skip asking.
+			standing = false
 			continue
 		}
-		if int(*r.PhaseIndex) == phase {
-			return r.Tier == "0"
+		if r.PlanDigest != inForce || r.PhaseIndex == nil || int(*r.PhaseIndex) != phase {
+			continue
+		}
+		switch r.Event {
+		case plangateaudit.EventPlanApproved:
+			if r.Tier == "0" {
+				return true
+			}
+		case plangateaudit.EventPhaseApproved:
+			// A goal run's phase cleared by the goal's standing approval: the
+			// managers approved what each run does, and the child does part of
+			// that run's work inside the same phase.
+			if r.ApprovalAuthority != nil && r.ApprovalAuthority.Kind == plangateaudit.AuthorityGoalGroupStanding {
+				standing = true
+			}
 		}
 	}
-	return false
+	return standing
 }

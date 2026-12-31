@@ -13,6 +13,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
+	"github.com/authzed/openagentprimitives/pkg/memory/memtest"
 )
 
 func TestInMem_Capabilities(t *testing.T) {
@@ -493,4 +494,8 @@ func TestInMem_Eviction_SoftCapPerScope_FIFO(t *testing.T) {
 	require.Len(t, res.Entries, 3)
 	assert.Equal(t, "cap-2", res.Entries[0].ID)
 	assert.Equal(t, "cap-4", res.Entries[2].ID)
+}
+
+func TestInMem_Query_OmitContentKeys(t *testing.T) {
+	memtest.CheckContentProjection(t, inmem.NewBackend())
 }

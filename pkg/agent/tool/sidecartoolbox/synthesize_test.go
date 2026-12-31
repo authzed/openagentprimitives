@@ -32,7 +32,8 @@ func TestSynthesize_OneToolPerAllowlistedEntry(t *testing.T) {
 		{Name: "echo", InputSchema: []byte(`{"type":"object"}`)},
 		{Name: "ping", InputSchema: []byte(`{"type":"object"}`)},
 	}
-	tools, err := sidecartoolbox.Synthesize(rt, live, nil)
+	toolsRes, err := sidecartoolbox.Synthesize(rt, live, nil)
+	tools := toolsRes.LLMTools
 	if err != nil {
 		t.Fatalf("Synthesize: %v", err)
 	}
@@ -102,7 +103,8 @@ func TestSynthesize_LoopbackDispatchNotSSRFBlocked(t *testing.T) {
 		{Name: "ping", InputSchema: []byte(`{"type":"object"}`)},
 	}
 
-	tools, err := sidecartoolbox.Synthesize(rt, live, nil)
+	toolsRes, err := sidecartoolbox.Synthesize(rt, live, nil)
+	tools := toolsRes.LLMTools
 	if err != nil {
 		t.Fatalf("Synthesize: %v", err)
 	}

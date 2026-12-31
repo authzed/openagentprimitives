@@ -103,6 +103,9 @@ func (r *e2eSenderResolver) SenderFor(ctx context.Context, sess *spiceboxv1alpha
 	if err != nil {
 		return nil, err
 	}
+	if !k.RelayedByChannelsd() {
+		return nil, nil // client-hosted: production's resolver yields no sender either
+	}
 	sender := k.NewSender(deps)
 	r.mu.Lock()
 	r.cache[key] = sender
@@ -132,6 +135,9 @@ func (r *e2eSenderResolver) SubChannelSenderFor(ctx context.Context, sess *spice
 	k, deps, err := r.resolveDeps(ctx, sess)
 	if err != nil {
 		return nil, err
+	}
+	if !k.RelayedByChannelsd() {
+		return nil, nil // client-hosted: production's resolver yields no sender either
 	}
 	sender := k.SubChannelSender(name, deps)
 	r.mu.Lock()

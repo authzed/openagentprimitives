@@ -6,6 +6,7 @@ package meta_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -170,4 +171,78 @@ func TestSyncWorkspace_CreatesReconcileJob(t *testing.T) {
 		"empty reconcile image must fall back to the built-in default")
 	assert.Equal(t, "ap-snapshotter", job.Spec.Template.Spec.ServiceAccountName,
 		"empty reconcile SA must fall back to the built-in default")
+}
+
+// A session may be created with a name of up to 54 bytes, the most that
+// leaves room for "ws-apply-" inside the 63 a Job name may have. Only a real
+// API server refuses an over-long Job name (a fake client stores any name),
+// so this is where the limit is shown to be enough: at the longest name a new
+// session may have, both tools create their Job under the plain name. A
+// session named under the old 63-byte limit gets a clear failure and no Job.
+func TestWorkspaceTools_JobNamesAtTheSessionNameLimit(t *testing.T) {
+	longest := "demo-" + strings.Repeat("a", 48) + "z"
+	require.Len(t, longest, 54, "fixture must be the longest name a new session may have")
+	legacy := "demo-" + strings.Repeat("a", 57) + "z"
+	require.Len(t, legacy, 63, "fixture must be the longest name the old limit admitted")
+
+	newSync := func(session string) tool.Tool {
+		return meta.NewSyncWorkspace("git", "https://example.com/o/r.git", "main", "/workspace", session+"-workspace", "", "")
+	}
+	newApply := func(session string) tool.Tool {
+		return meta.NewApplyWorkspace("git", "https://example.com/o/r.git", "main", "/workspace", session+"-workspace", "demo-creds", "", "")
+	}
+	cases := []struct {
+		name    string
+		session string
+		tool    tool.Tool
+		jobName string // "" when the tool must refuse
+		limit   string // the limit the refusal must state
+	}{
+		{name: "sync_workspace at a 54-byte session name: Job created under the plain name",
+			session: longest, tool: newSync(longest), jobName: "ws-sync-" + longest},
+		{name: "apply_workspace at a 54-byte session name: Job created under the plain name",
+			session: longest, tool: newApply(longest), jobName: "ws-apply-" + longest},
+		{name: "sync_workspace at a 63-byte session name: refused naming the limit, no Job",
+			session: legacy, tool: newSync(legacy), limit: "at most 55"},
+		{name: "apply_workspace at a 63-byte session name: refused naming the limit, no Job",
+			session: legacy, tool: newApply(legacy), limit: "at most 54"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testenv.Shared(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			sess := &tool.SessionContext{
+				Namespace:       "default",
+				Name:            tc.session,
+				AgentSessionUID: types.UID("uid-long"),
+				K8sClient:       env.Client,
+			}
+			if tc.jobName == "" {
+				res, err := tc.tool.Execute(ctx, nil, sess)
+				require.NoError(t, err, "Execute must not return a Go error")
+				assert.True(t, res.IsError, "the tool must fail: %s", res.Content)
+				assert.Contains(t, res.Content, tc.limit, "the failure must state the limit")
+				var jobs batchv1.JobList
+				require.NoError(t, env.Client.List(ctx, &jobs, client.InNamespace("default")))
+				for _, j := range jobs.Items {
+					assert.NotContains(t, j.Name, strings.Repeat("a", 40), "no Job may be created for the over-long session: %q", j.Name)
+				}
+				return
+			}
+
+			key := client.ObjectKey{Namespace: "default", Name: tc.jobName}
+			fakeErrCh := waitAndSucceedJob(ctx, env.Client, key)
+
+			res, err := tc.tool.Execute(ctx, nil, sess)
+			require.NoError(t, err, "Execute must not return a Go error")
+			require.NoError(t, <-fakeErrCh, "faking reconcile Job success")
+			assert.False(t, res.IsError, "Execute result: %s", res.Content)
+
+			var job batchv1.Job
+			require.NoError(t, env.Client.Get(ctx, key, &job), "reconcile Job must exist under the plain name")
+			assert.Len(t, job.Name, len(tc.jobName))
+		})
+	}
 }

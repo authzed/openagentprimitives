@@ -138,7 +138,8 @@ operations:
 		},
 	}
 
-	tools, err := sidecartoolbox.Synthesize(rt, live, nil)
+	toolsRes, err := sidecartoolbox.Synthesize(rt, live, nil)
+	tools := toolsRes.LLMTools
 	require.NoError(t, err, "sidecartoolbox.Synthesize")
 
 	// Assertion 1: the advertised set is EXACTLY the config's operations,

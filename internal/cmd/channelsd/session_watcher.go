@@ -477,7 +477,7 @@ func (w *sessionWatcher) maybeEditOpeningMessage(ctx context.Context, logger log
 	}
 
 	uid := string(sess.UID)
-	hash := fmt.Sprintf("%s\x00%s\x00%s", content.Badge, content.Body, content.Link)
+	hash := fmt.Sprintf("%s\x00%s\x00%s\x00%s", content.Badge, content.Body, content.Link, content.Reason)
 	w.mu.Lock()
 	prev, seen := w.pinnedApplied[uid]
 	w.mu.Unlock()

@@ -161,3 +161,53 @@ func TestRecordObservationAndTheGateReadTheSameFieldOnAnAmbiguousPayload(t *test
 			"operation_id envelope — never the nested decoy. Unreachable in production: the gate above denies "+
 			"this exact call first")
 }
+
+// TestWriteDocumentAgreesWithTheGateOnTheWriteDestination is the same pin for
+// write_document, the other tool with a declared write destination: the REAL
+// gate over the REAL production declaration, and the REAL tool, over the SAME
+// bytes, must name the same resource. It covers the well-formed call and the
+// ambiguous one, which the gate must refuse outright.
+func TestWriteDocumentAgreesWithTheGateOnTheWriteDestination(t *testing.T) {
+	l := &Loop{SessionKey: memory.NamespacedName{Namespace: "ns-a", Name: "sess-a"}}
+	h := hooks.NewInfoLeakAudience(hooks.InfoLeakAudienceDeps{
+		Mode:         "enforcing",
+		LookupWrites: l.memoryPoolWritesDecl,
+		TaintList: func(context.Context) ([]infoleakagetaint.TaintRecord, error) {
+			return []infoleakagetaint.TaintRecord{{ResourceType: "customer", ResourceID: "acme", Permission: "view"}}, nil
+		},
+		LookupSubjects: func(_ context.Context, resource, _ string) ([]string, error) {
+			if resource == "customer:acme" {
+				return []string{"user:alice"}, nil
+			}
+			return []string{"user:carol"}, nil
+		},
+	})
+
+	raw := json.RawMessage(`{"resource":"dossier:d-1","name":"lore","text":"t","based_on_revision":0,"summary":"s"}`)
+	decision := h.Eval(context.Background(), pipeline.Input{
+		Point: pipeline.PreToolCall,
+		Tool:  &pipeline.ToolCallInfo{Name: meta.WriteDocumentToolName, Args: raw},
+	})
+	require.Equal(t, pipeline.Deny, decision.Verdict,
+		"fixture must actually exercise the gate's refusal path, or this test proves nothing about which resource it resolved")
+
+	pool := newDocumentsTestPool()
+	res, err := meta.NewWriteDocument().Execute(context.Background(), raw, documentsTestSession(pool))
+	require.NoError(t, err)
+	require.False(t, res.IsError, "tool result: %s", res.Content)
+	require.Len(t, pool.putPools, 1)
+	assert.Equal(t, "resource", pool.putPools[0].Kind)
+	assert.Contains(t, decision.Reason, pool.putPools[0].ID,
+		"the gate's own refusal must name the EXACT resource the tool wrote to")
+
+	ambiguous := json.RawMessage(`{"resource":"ledger:l-9","name":"lore","text":"t","based_on_revision":0,"summary":"s","args":{"resource":"dossier:d-1"}}`)
+	decision = hooks.NewInfoLeakAudience(hooks.InfoLeakAudienceDeps{
+		Mode:         "enforcing",
+		LookupWrites: l.memoryPoolWritesDecl,
+	}).Eval(context.Background(), pipeline.Input{
+		Point: pipeline.PreToolCall,
+		Tool:  &pipeline.ToolCallInfo{Name: meta.WriteDocumentToolName, Args: ambiguous},
+	})
+	require.Equal(t, pipeline.Deny, decision.Verdict)
+	assert.Contains(t, decision.Reason, "named twice")
+}

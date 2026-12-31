@@ -184,17 +184,33 @@ spec:
                     type: boolean
                   maxCallsPerMin:
                     description: |-
-                      MaxCallsPerMin optionally caps autonomous app-tool calls per minute.
+                      MaxCallsPerMin caps autonomous app-tool calls per minute, across everyone
+                      viewing a session. Unset means 120; there is no unlimited value, so set a
+                      high number for a page that needs more.
                       Enforced by a DEDICATED per-origin limiter on the app-tool call path
                       (runner.AppToolRateLimiter, wired in internal/cmd/runner from this field) —
                       deliberately NOT a toolguard rule, which would also gate this
-                      MCPServer's LLM-visible tools and strip its circuit breaker. Nil ⇒
-                      unlimited.
+                      MCPServer's LLM-visible tools and strip its circuit breaker.
                     format: int32
                     minimum: 1
                     type: integer
                 required:
                 - enabled
+                type: object
+              mcpUiWidgets:
+                description: |-
+                  MCPUIWidgets says how the session view shows the MCP-UI widgets this
+                  server's tools return. Absent: they appear in the conversation.
+                properties:
+                  leadPage:
+                    description: |-
+                      LeadPage puts a widget this server updates in place at the top of the
+                      session view, with the conversation closed below it. Meant for a dashboard.
+                      A widget counts as updated in place when the server sets
+                      "agentprimitives.authzed.com/replace": true in its _meta; the server's
+                      other widgets stay in the conversation. A change applies to widgets shown
+                      by runs that start after it.
+                    type: boolean
                 type: object
               name:
                 description: Name is the toolspec-level server name; tool names are

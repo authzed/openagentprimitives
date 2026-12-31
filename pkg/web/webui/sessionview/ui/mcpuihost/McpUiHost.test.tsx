@@ -223,3 +223,25 @@ describe("McpUiHost – routeUIAction: onUIAction's branch between the correlate
     logSpy.mockRestore();
   });
 });
+
+describe("McpUiHost – relays the widget's content height up to the trusted shell", () => {
+  const post = (data: unknown, source: Window | null) => window.dispatchEvent(new MessageEvent("message", { data, source }));
+
+  it("relays only a finite height, only from its own widget frame, and only to the trusted origin", () => {
+    const spy = vi.spyOn(window.parent, "postMessage").mockImplementation(() => {});
+    const { container } = render(<McpUiHost uri="ui://widget/w1" html="<p>hi</p>" trustedOrigin="https://shell.example" />);
+    const widget = container.querySelector("iframe")!.contentWindow;
+    const size = (height: unknown) => ({ type: "ui-size-change", payload: { height, extra: "dropped" } });
+    spy.mockClear();
+
+    post(size(900), window);
+    post(size("900"), widget);
+    post(size(NaN), widget);
+    expect(spy).not.toHaveBeenCalled();
+
+    post(size(900), widget);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith({ ap: "mcpui", cmd: "resize", height: 900 }, "https://shell.example");
+    spy.mockRestore();
+  });
+});

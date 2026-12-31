@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/authzed/openagentprimitives/pkg/agent/llm/models"
+	"github.com/authzed/openagentprimitives/pkg/platform/oap/oci"
+	"github.com/authzed/openagentprimitives/pkg/platform/oap/trustedkeys"
 )
 
 // modelProvider is what the desktop first-run flow needs to know about one
@@ -112,6 +114,53 @@ type Config struct {
 	// an explicit false is the user having unchecked "Notify on health issues"
 	// in the menubar. See HealthNotificationsEnabled.
 	HealthNotifications *bool `json:"healthNotifications,omitempty"`
+
+	// InstallSources is the allowlist of OCI ref prefixes an oap:// install
+	// link may name. nil — the default for an unset/pre-existing config.json —
+	// means DefaultInstallSources; a pointer to an empty list is the user
+	// having removed every entry, which disables install links. See
+	// EffectiveInstallSources.
+	InstallSources *[]InstallSource `json:"installSources,omitempty"`
+}
+
+// InstallSource is one allowlist entry. It is an object rather than a bare
+// string so a per-entry setting can be added later without a format change.
+type InstallSource struct {
+	// Prefix is an OCI ref prefix ("host[:port]/path/…/", trailing slash
+	// required); see oci.ValidatePrefix.
+	Prefix string `json:"prefix"`
+}
+
+// DefaultInstallSources is the allowlist used when none is configured: the
+// project's signed example agents.
+func DefaultInstallSources() []InstallSource {
+	return []InstallSource{{Prefix: trustedkeys.OAPAgentsPrefix}}
+}
+
+// EffectiveInstallSources resolves the nil-means-default convention: nil
+// yields DefaultInstallSources, anything else (including an empty list) is
+// returned as configured.
+func (c Config) EffectiveInstallSources() []InstallSource {
+	if c.InstallSources == nil {
+		return DefaultInstallSources()
+	}
+	return *c.InstallSources
+}
+
+// AllowedSource returns the longest-prefix entry of sources that ref falls
+// under. ok is false when none does (including for an empty list). A
+// malformed entry or unparseable ref is an error, never a match.
+func AllowedSource(sources []InstallSource, ref string) (src InstallSource, ok bool, err error) {
+	for _, s := range sources {
+		match, err := oci.RefHasPrefix(ref, s.Prefix)
+		if err != nil {
+			return InstallSource{}, false, fmt.Errorf("install source %q: %w", s.Prefix, err)
+		}
+		if match && (!ok || len(s.Prefix) > len(src.Prefix)) {
+			src, ok = s, true
+		}
+	}
+	return src, ok, nil
 }
 
 func (c Config) Validate() error {
@@ -139,7 +188,32 @@ func (c Config) Validate() error {
 			return fmt.Errorf("desktop config: unknown external channel kind %q", c.Channel.Kind)
 		}
 	}
-	// Ngrok is optional — no error when unset.
+	// Ngrok is optional — no error when unset. InstallSources is checked
+	// apart (ValidateInstallSources): a bad allowlist entry turns install
+	// links off, it does not make the rest of the config unusable.
+	return nil
+}
+
+// ValidateInstallSources reports the first malformed or duplicate entry of
+// a stored allowlist, by name. It is NOT part of Validate: a hand-edited
+// entry that is wrong must not send a working install back to first-run
+// setup. Instead every link is refused while the list is bad (linkinstall
+// validates the sources before matching any), and the settings save path
+// refuses to store a bad list. A bad list is never treated as unset, so it
+// can never fall back to DefaultInstallSources.
+func (c Config) ValidateInstallSources() error {
+	if c.InstallSources != nil {
+		seen := map[string]struct{}{}
+		for _, s := range *c.InstallSources {
+			if err := oci.ValidatePrefix(s.Prefix); err != nil {
+				return fmt.Errorf("desktop config: install source %q: %w", s.Prefix, err)
+			}
+			if _, dup := seen[s.Prefix]; dup {
+				return fmt.Errorf("desktop config: duplicate install source %q", s.Prefix)
+			}
+			seen[s.Prefix] = struct{}{}
+		}
+	}
 	return nil
 }
 

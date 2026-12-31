@@ -16,7 +16,7 @@
 //   - /admin/                           — admind, the platform admin console
 //   - /                                 — catch-all forward to the memory
 //     handler (pkg/memory/httpsrv), which serves /memory/, /artifact/,
-//     /artifact-bundle/ and /inbound-asset/
+//     /artifact-bundle/, /inbound-asset/ and /render-input/
 //
 // Authentication is bearer-token, per route, and never ambient: the /debug/*
 // routes take the global operator token (NewHandler) or, for artifacts, that

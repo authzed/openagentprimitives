@@ -57,6 +57,36 @@ func lastToolResultName(req llm.Request) string {
 	return ""
 }
 
+// requestMentions reports whether s appears in the request's system prompt
+// blocks, or in a text block, a tool call's input, or a tool result in any
+// message. It backs expect.requestNotContains: the system prompt is scanned
+// because memory and resume material is injected there.
+//
+// Not scanned: document blocks and the tool definitions. A tool call's input is
+// matched as its raw JSON, so a needle holding a character JSON escapes there
+// (`"`, `<`, `>`, `&`, a control character) may not be found in it. Pick needles
+// that avoid those.
+func requestMentions(req llm.Request, s string) bool {
+	for _, b := range req.System {
+		if strings.Contains(b.Text, s) {
+			return true
+		}
+	}
+	for _, m := range req.Messages {
+		for _, c := range m.Content {
+			switch {
+			case strings.Contains(c.Text, s):
+				return true
+			case c.ToolUse != nil && strings.Contains(string(c.ToolUse.Input), s):
+				return true
+			case c.ToolResult != nil && strings.Contains(c.ToolResult.Content, s):
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // lastToolResultBlock returns the most recent tool_result block, or nil when
 // the request carries none.
 func lastToolResultBlock(req llm.Request) *llm.ToolResultBlock {

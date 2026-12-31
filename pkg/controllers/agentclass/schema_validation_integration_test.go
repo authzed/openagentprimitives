@@ -10,14 +10,10 @@ package agentclass_test
 import (
 	"context"
 	"testing"
-	"time"
 
 	v1proto "github.com/authzed/authzed-go/proto/authzed/api/v1"
-	"github.com/authzed/grpcutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -48,18 +44,10 @@ definition github_repo {
 // using the given bearer token. Requires Docker to be running.
 func writeCustomSchema(t *testing.T, endpoint, token, schemaText string) {
 	t.Helper()
-	conn, err := grpc.NewClient(endpoint,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpcutil.WithInsecureBearerToken(token),
-	)
-	require.NoError(t, err, "dial spicedb for custom schema")
-	t.Cleanup(func() { _ = conn.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = v1proto.NewSchemaServiceClient(conn).WriteSchema(ctx, &v1proto.WriteSchemaRequest{
-		Schema: schemaText,
-	})
-	require.NoError(t, err, "write custom schema")
+	// Through the harness, not a deadline of our own: a tight one fails the
+	// test at setup when the shared SpiceDB container is CPU-starved, and
+	// WriteSchemaText's deadline is sized for that.
+	testspicedb.WriteSchemaText(t, endpoint, token, schemaText)
 }
 
 // newSchemaReaderClient creates a *spicedb.Client for the given endpoint/token

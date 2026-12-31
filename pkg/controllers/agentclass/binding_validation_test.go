@@ -14,11 +14,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelfeatures"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/bento" // a role=input kind no human starts
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentclass"
 	"github.com/authzed/openagentprimitives/pkg/controllers/testfixtures"
@@ -196,6 +198,8 @@ func TestAgentClass_InfoLeakageBindingValidation(t *testing.T) {
 		channelKind      string // "il-full", "il-singleuser", "il-unsup"
 		onUnsupported    string // "" → default ("blockBinding")
 		singleUserBypass *bool  // nil → default (true)
+		role             string // "" → unset
+		userlessSibling  bool   // also bind a role=input Channel no human starts
 		want             wantCond
 	}{
 		// -------------------------------------------------------------------
@@ -286,6 +290,27 @@ func TestAgentClass_InfoLeakageBindingValidation(t *testing.T) {
 			// singleUserBypass omitted → default true
 			want: wantCond{status: metav1.ConditionTrue},
 		},
+		{
+			// The single-user audience is the session's starter. A scheduled
+			// session has none, so the runtime gate denies every reply; the
+			// bypass does not help, because the audience fails to resolve first.
+			name:            "enforcing + SingleUser output + input no human starts → Ready=False/UserlessAudienceUnresolvable",
+			mode:            "enforcing",
+			channelKind:     "il-singleuser",
+			role:            spiceboxv1alpha1.ChannelRoleOutput,
+			userlessSibling: true,
+			want: wantCond{
+				status: metav1.ConditionFalse,
+				reason: spiceboxv1alpha1.ReasonUserlessAudienceUnresolvable,
+			},
+		},
+		{
+			name:        "enforcing + SingleUser output + no such input → Ready=True",
+			mode:        "enforcing",
+			channelKind: "il-singleuser",
+			role:        spiceboxv1alpha1.ChannelRoleOutput,
+			want:        wantCond{status: metav1.ConditionTrue},
+		},
 
 		// -------------------------------------------------------------------
 		// mode=enforcing + CapabilityFull
@@ -355,15 +380,29 @@ func TestAgentClass_InfoLeakageBindingValidation(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: chName, Namespace: "default"},
 				Spec: spiceboxv1alpha1.ChannelSpec{
 					Kind:           tc.channelKind,
+					Role:           tc.role,
 					AgentClass:     acName,
 					SessionScope:   "auto",
 					CredentialsRef: spiceboxv1alpha1.ChannelCredentialsRef{SecretName: "llm-creds"},
 				},
 			}
 
+			objs := []client.Object{sec, ac, ch}
+			if tc.userlessSibling {
+				ac.Spec.Authz.Session = &spiceboxv1alpha1.SessionAuthz{InteractPermission: "group:demo-team#member"}
+				objs = append(objs, &spiceboxv1alpha1.Channel{
+					ObjectMeta: metav1.ObjectMeta{Name: chName + "-in", Namespace: "default"},
+					Spec: spiceboxv1alpha1.ChannelSpec{
+						Kind: "bento", Role: spiceboxv1alpha1.ChannelRoleInput, AgentClass: acName,
+						AuthzSubject:   "service:demo-cron",
+						CredentialsRef: spiceboxv1alpha1.ChannelCredentialsRef{SecretName: "llm-creds"},
+					},
+				})
+			}
+
 			c := fakeclient.NewClientBuilder().
 				WithScheme(scheme).
-				WithObjects(sec, ac, ch).
+				WithObjects(objs...).
 				WithStatusSubresource(&spiceboxv1alpha1.AgentClass{}).
 				Build()
 			r := &agentclass.Reconciler{Client: c, APIReader: c}

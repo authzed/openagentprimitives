@@ -325,6 +325,7 @@ func (m *MCPTool) Execute(ctx context.Context, raw json.RawMessage, sess *agentt
 				if uiSpec == nil && !env.Result.IsError {
 					// Surface this widget: it's the first one and the call succeeded.
 					uiSpec = spec
+					uiSpec.LeadPage = m.leadPage
 					// Trusted bytes only: m.llmName is the spec-derived tool name,
 					// never server response data.
 					fmt.Fprintf(&content, "[interactive widget rendered by %s; shown to the user in the session view]", m.llmName)

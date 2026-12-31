@@ -67,6 +67,9 @@ const (
 type stubPools struct {
 	// writeGrants are "<type>:<id>" refs held under a write_memory slot.
 	writeGrants []string
+	// writeDocumentGrants are "<type>:<id>" refs held under a write_document
+	// slot: a document write pool, and not an observation one.
+	writeDocumentGrants []string
 	// readGrants are "<type>:<id>" refs held under an ordinary (read-only) slot.
 	readGrants []string
 	// err makes grant discovery fail, so a test can pin the fail-closed branch:
@@ -83,6 +86,10 @@ func (s *stubPools) ReadRelationships(_ context.Context, _ pools.RelFilter) ([]a
 	for _, ref := range s.writeGrants {
 		objType, objID, _ := strings.Cut(ref, ":")
 		rels = append(rels, authz.SlotGrantRelation(objType, objID, "write_memory", sess))
+	}
+	for _, ref := range s.writeDocumentGrants {
+		objType, objID, _ := strings.Cut(ref, ":")
+		rels = append(rels, authz.SlotGrantRelation(objType, objID, memory.PermissionWriteDocument, sess))
 	}
 	for _, ref := range s.readGrants {
 		objType, objID, _ := strings.Cut(ref, ":")

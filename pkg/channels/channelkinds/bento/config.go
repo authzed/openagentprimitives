@@ -2,7 +2,8 @@ package bento
 
 import (
 	"fmt"
-	"strings"
+
+	"sigs.k8s.io/yaml"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 )
@@ -23,25 +24,29 @@ func buildStreamYAML(ch *spiceboxv1alpha1.Channel) (string, error) {
 	}
 	gen := ch.Spec.Bento.Generate
 
-	// Use YAML single-quoted-scalar syntax so the bloblang script's
-	// embedded double quotes don't need to be escaped. Single-quoted
-	// YAML escapes only the single quote itself (by doubling).
-	mapping := strings.ReplaceAll(gen.Mapping, "'", "''")
-
-	var b strings.Builder
-	fmt.Fprintln(&b, "input:")
-	fmt.Fprintln(&b, "  generate:")
-	fmt.Fprintf(&b, "    mapping: '%s'\n", mapping)
-	fmt.Fprintf(&b, "    interval: %q\n", gen.Interval)
-	if gen.Count > 0 {
-		fmt.Fprintf(&b, "    count: %d\n", gen.Count)
-	} else {
-		fmt.Fprintln(&b, "    count: 0")
+	// Marshalled rather than written by hand: every value here is author
+	// text, and YAML folds a newline inside a hand-quoted scalar into a space,
+	// which ran the statements of a multi-line mapping together. sigs.k8s.io's
+	// emitter and not yaml.v3's, which drops a leading newline and misindents
+	// a leading tab.
+	doc, err := yaml.Marshal(map[string]any{
+		"input": map[string]any{
+			"generate": map[string]any{
+				"mapping":  gen.Mapping,
+				"interval": gen.Interval,
+				"count":    gen.Count,
+			},
+		},
+		"output": map[string]any{
+			"forward_to_pipeline": map[string]any{
+				"channel_name":      ch.Name,
+				"channel_namespace": ch.Namespace,
+				"authz_subject":     ch.Spec.AuthzSubject,
+			},
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("buildStreamYAML: marshal stream config for Channel %q: %w", ch.Name, err)
 	}
-	fmt.Fprintln(&b, "output:")
-	fmt.Fprintln(&b, "  forward_to_pipeline:")
-	fmt.Fprintf(&b, "    channel_name: %q\n", ch.Name)
-	fmt.Fprintf(&b, "    channel_namespace: %q\n", ch.Namespace)
-	fmt.Fprintf(&b, "    authz_subject: %q\n", ch.Spec.AuthzSubject)
-	return b.String(), nil
+	return string(doc), nil
 }

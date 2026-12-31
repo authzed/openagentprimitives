@@ -46,9 +46,11 @@ approve that plan in the new session. Open the session promptly: an unanswered
 approval can time out. You can instead explicitly authorize unattended private
 delivery when approving the schedule, as described below.
 
-In the browser, a new goal session shows an alert with a link to open it. The
-alert stays visible until you open the session or dismiss it, including after
-refreshing the page. It leaves your current conversation open.
+In the browser, a new goal session shows an alert with the goal's name, the
+agent's line about the run (or, until it writes one, the goal's outcome), and a
+link to open it. The alert stays visible until you open the session or dismiss
+it, including after refreshing the page. It leaves your current conversation
+open.
 
 Changing or pausing the goal invalidates its scheduled authorization. Resuming
 it requires a new scheduling request. Denied, cancelled, or expired requests do
@@ -127,10 +129,10 @@ The approval explicitly states that delivery is unattended. It still identifies
 the timing, recipient, limits, and end date. Approving an ordinary schedule does
 not turn on unattended delivery.
 
-Each run creates a fresh plan and checks that it fits your approval. The session
-explains that private delivery is authorized under your approved schedule, and
-**View exact instructions** lets you inspect the reviewed terms. This permission
-covers private reminders and reports; other actions need separate approval.
+Each run creates a fresh plan and checks that it fits your approval. The run's
+details say that it runs under your approved schedule, and the exact
+instructions behind them show the reviewed terms. This permission covers private
+reminders and reports; other actions need separate approval.
 
 You can pause or cancel the goal to stop future work. Changes to the goal or its
 schedule require renewed authorization. Delivery also stops if your access or
@@ -181,6 +183,44 @@ is deliberate. The manager who approved the plan approved posting about those
 resources into this group. The access ends when the run's access to the resource
 expires or is removed, and it never reaches anyone outside the group.
 
+### Delegating from a run
+
+A run can hand part of its work to another agent, as its agent can outside a
+goal. To do that, the standing plan names `tool:delegate` in the phase that
+delegates, so the manager approves the hand-off along with the rest of the run.
+
+- The other agent works inside the run's approved phase: when the standing
+  approval cleared the phase for the run, it is cleared for the other agent too,
+  and anything beyond it asks the goal's managers.
+- It must be gated as strictly as the goal's own agent: enforcing gates, fresh
+  plans, no auto-approval, and skills pinned to a commit. An agent that runs as
+  a person cannot be reached, because a run has no person behind it, and nor can
+  one whose session-owner policy (a fixed or starter-only owner ceiling) would
+  keep the goal's managers from owning it.
+- Its turns and tokens count against the run's limits: the limits the manager
+  approved, lowered to any tighter budget the agent's class or the cluster sets,
+  which are the limits the run is actually held to. From the moment it starts,
+  its whole allotment counts against the run, even if the run stops waiting for
+  it; when it finishes, what it actually used replaces the allotment. If it is
+  deleted before it finishes, its whole allotment stays charged, since what it
+  used can no longer be read.
+- It is given half of what the run has left after a reserve the run keeps so it
+  can still report (one turn, and a tenth of its remaining tokens and run time,
+  at least 2,000 tokens and one minute). Halves round up, so a run with one turn
+  to spare can still delegate. Because each agent takes half, a run can start a
+  second (a quarter) and a third while earlier ones are still working. Run time
+  is not halved: agents working side by side spend it together. A run with
+  nothing left after the reserve cannot delegate.
+- The run hands over one self-contained task and waits for the result
+  (single-turn mode); it cannot hold a conversation with the other agent or hand
+  it to a person. The other agent cannot delegate again.
+- The goal's managers own it, so any approval it asks for goes to them.
+
+A resource the standing plan grants to the run is not yet granted to the agent
+it delegates to. An agent that needs one asks the goal's managers on every run.
+Agents whose tools need no granted resource, such as web search and fetch, are
+not affected.
+
 ### Renewal
 
 Consent lasts at most 90 days. The agent offers renewal 72 hours before expiry.
@@ -207,12 +247,17 @@ that way.
 
 ## Reviewing a session
 
-A scheduled session opens with a short explanation, such as:
+A scheduled session opens with the goal's name and a line the agent writes about
+what it is doing, such as:
 
-> Session created to meet goal Stretch break: Remind me to stand up and stretch.
+> **Stretch break** Time for your stretch reminder.
 
-Use **View exact instructions** to inspect the complete instructions behind that
-summary. The browser and Slack both provide this control.
+**Show details** explains why the run started and under what terms: the goal,
+when the run was due and on what schedule, who approved it, what each approved
+phase may do, the run's limits, and the goal, run and session IDs. In Slack,
+**Exact instructions** in the details shows the complete instructions the run
+was given; in the browser, **View exact instructions** under the opening shows
+them.
 
 Newly recorded approval cards retain their review text and approval outcome when
 you refresh or reopen the conversation. Older cards may lack enough recorded

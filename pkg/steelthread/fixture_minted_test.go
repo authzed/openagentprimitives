@@ -15,7 +15,7 @@ import (
 // whose type MINTS — the shape a GitHub App agent has, and the one a fixture
 // cannot stand in for.
 func withMintedCredential(f *steelthread.FixtureInput) {
-	f.Identity.Spec.Credentials = []spiceboxv1alpha1.AgentCredential{{
+	f.Identities[0].Spec.Credentials = []spiceboxv1alpha1.AgentCredential{{
 		Name: "demoforge-app",
 		Type: "githubApp",
 		GitHubApp: &spiceboxv1alpha1.GitHubAppCredentialSource{
@@ -157,7 +157,7 @@ func TestReplayChannel_AnswersWithWhatTheRewriteWillEmit(t *testing.T) {
 func TestRewriteFixture_MintedCredentialsAreDeterministic(t *testing.T) {
 	in := liveFixture(t, func(f *steelthread.FixtureInput) {
 		withMintedCredential(f)
-		f.Identity.Spec.Credentials = append(f.Identity.Spec.Credentials,
+		f.Identities[0].Spec.Credentials = append(f.Identities[0].Spec.Credentials,
 			spiceboxv1alpha1.AgentCredential{
 				Name:      "aaa-other-app",
 				Type:      "githubApp",

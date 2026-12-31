@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -106,7 +107,7 @@ func TestCreateOrUpdateStandin_DifferentSourceSameBareName_RefusedNotUpdated(t *
 			SystemPrompt: spiceboxv1alpha1.PromptSource{Inline: "I am P's agent, a completely different one"},
 		},
 	}
-	standin := projectStandin(pSource, standinTestWSNS, "namespace-p", "shared-name", nil, nil)
+	standin := projectStandin(pSource, standinTestWSNS, "namespace-p", "shared-name", nil, nil, logr.Discard())
 
 	err := createOrUpdateStandin(context.Background(), c, standinTestWSKey(), standin, "namespace-p", "shared-name", logr.Discard())
 
@@ -156,7 +157,7 @@ func TestCreateOrUpdateStandin_SameSourceReprojected_UpdatesInPlace(t *testing.T
 			SystemPrompt: spiceboxv1alpha1.PromptSource{Inline: "an updated prompt"},
 		},
 	}
-	standin := projectStandin(qSource, standinTestWSNS, "namespace-q", "shared-name", nil, nil)
+	standin := projectStandin(qSource, standinTestWSNS, "namespace-q", "shared-name", nil, nil, logr.Discard())
 
 	err := createOrUpdateStandin(context.Background(), c, standinTestWSKey(), standin, "namespace-q", "shared-name", logr.Discard())
 	require.NoError(t, err, "re-projecting the exact source status already names must converge, not collide")
@@ -188,7 +189,7 @@ func TestCreateOrUpdateStandin_RecordedEntryObjectDeleted_ReprojectionSucceeds(t
 			SystemPrompt: spiceboxv1alpha1.PromptSource{Inline: "re-created after deletion"},
 		},
 	}
-	standin := projectStandin(qSource, standinTestWSNS, "namespace-q", "shared-name", nil, nil)
+	standin := projectStandin(qSource, standinTestWSNS, "namespace-q", "shared-name", nil, nil, logr.Discard())
 
 	err := createOrUpdateStandin(context.Background(), c, standinTestWSKey(), standin, "namespace-q", "shared-name", logr.Discard())
 	require.NoError(t, err, "re-projecting a source whose prior stand-in object was deleted must succeed, not 500 on NotFound")
@@ -232,7 +233,7 @@ func TestCreateOrUpdateStandin_ForgedAnnotationOnAuthoredClass_RefusedAsCollisio
 			SystemPrompt: spiceboxv1alpha1.PromptSource{Inline: "a genuinely different prompt"},
 		},
 	}
-	standin := projectStandin(source, standinTestWSNS, "namespace-p", "support-class", nil, nil)
+	standin := projectStandin(source, standinTestWSNS, "namespace-p", "support-class", nil, nil, logr.Discard())
 
 	err := createOrUpdateStandin(context.Background(), c, standinTestWSKey(), standin, "namespace-p", "support-class", logr.Discard())
 
@@ -272,7 +273,7 @@ func TestCreateOrUpdateStandin_AtPerKindCap_RefusedWithActionableMessage(t *test
 		ObjectMeta: metav1.ObjectMeta{Namespace: "namespace-p", Name: "a-new-name"},
 		Spec:       spiceboxv1alpha1.AgentClassSpec{DisplayName: "A New Agent"},
 	}
-	standin := projectStandin(source, standinTestWSNS, "namespace-p", "a-new-name", nil, nil)
+	standin := projectStandin(source, standinTestWSNS, "namespace-p", "a-new-name", nil, nil, logr.Discard())
 
 	err := createOrUpdateStandin(context.Background(), c, standinTestWSKey(), standin, "namespace-p", "a-new-name", logr.Discard())
 	require.Error(t, err, "a fresh projection must be refused once the workshop's AgentClass count is at the per-kind cap")
@@ -317,7 +318,7 @@ func TestCreateOrUpdateStandin_StatusRecordFailsEveryRetry_CompensatingDeleteRem
 		ObjectMeta: metav1.ObjectMeta{Namespace: "namespace-p", Name: "new-agent"},
 		Spec:       spiceboxv1alpha1.AgentClassSpec{DisplayName: "A New Agent"},
 	}
-	standin := projectStandin(source, standinTestWSNS, "namespace-p", "new-agent", nil, nil)
+	standin := projectStandin(source, standinTestWSNS, "namespace-p", "new-agent", nil, nil, logr.Discard())
 
 	err := createOrUpdateStandin(context.Background(), c, standinTestWSKey(), standin, "namespace-p", "new-agent", logr.Discard())
 	require.Error(t, err, "a status record that never succeeds must surface as a failure, not a silent success")
@@ -405,4 +406,48 @@ func TestUpdateStandinWithRetry_MergesAnnotationsRatherThanReplacing(t *testing.
 	assert.Equal(t, "keep-me", got.Annotations["kubectl.kubernetes.io/some-other-annotation"],
 		"an annotation this route did not itself stamp must survive a re-projection update")
 	assert.Equal(t, "namespace-q/shared-name", got.Annotations[AnnotationStandinSource])
+}
+
+// TestProjectStandin_DocsLink: the stand-in carries the source's docs link
+// only when it passes the read-side check. A stored value that fails it would
+// be refused by the stand-in's own admission and fail the whole projection, so
+// it is dropped — and logged, naming the source class — instead.
+func TestProjectStandin_DocsLink(t *testing.T) {
+	cases := []struct {
+		name     string
+		docs     string
+		wantDocs string
+		wantLog  bool
+	}{
+		{name: "valid link: carried over, nothing logged", docs: "https://docs.example.com/agents/support", wantDocs: "https://docs.example.com/agents/support"},
+		{name: "no link: stays empty, nothing logged", docs: ""},
+		{name: "query string: dropped and logged", docs: "https://docs.example.com/agents/support?token=s3cr3t", wantLog: true},
+		{name: "http scheme: dropped and logged", docs: "http://docs.example.com/agents/support", wantLog: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged []string
+			log := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+			source := &spiceboxv1alpha1.AgentClass{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "namespace-p", Name: "support-class"},
+				Spec: spiceboxv1alpha1.AgentClassSpec{
+					Docs:         tc.docs,
+					SystemPrompt: spiceboxv1alpha1.PromptSource{Inline: "a prompt"},
+				},
+			}
+
+			standin := projectStandin(source, standinTestWSNS, "namespace-p", "support-class", nil, nil, log)
+
+			assert.Equal(t, tc.wantDocs, standin.Spec.Docs)
+			assert.Equal(t, "a prompt", standin.Spec.SystemPrompt.Inline, "the rest of the projection is unaffected by a dropped link")
+			if !tc.wantLog {
+				assert.Empty(t, logged)
+				return
+			}
+			require.Len(t, logged, 1, "a dropped link is logged exactly once")
+			assert.Contains(t, logged[0], `"namespace"="namespace-p"`)
+			assert.Contains(t, logged[0], `"class"="support-class"`)
+			assert.NotContains(t, logged[0], "s3cr3t", "the log names the failure, not the stored value")
+		})
+	}
 }

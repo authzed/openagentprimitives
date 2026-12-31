@@ -232,6 +232,31 @@ function useContainerSize(ref: React.RefObject<HTMLElement>): { width: number; h
   return size;
 }
 
+// useWidgetHeightRelay passes the widget's own content height up to the trusted
+// shell, which clamps it and sizes this frame. The widget announces it with the
+// mcp-ui standard `ui-size-change` message. The source must be THIS host's inner
+// widget frame: its origin is opaque ("null"), so source identity is the only
+// usable check. Only the height travels, never the rest of the payload.
+function useWidgetHeightRelay(ref: React.RefObject<HTMLElement>, trustedOrigin: string): void {
+  React.useEffect(() => {
+    const onMsg = (e: MessageEvent) => {
+      const frame = ref.current?.querySelector("iframe");
+      if (!frame?.contentWindow || e.source !== frame.contentWindow) return;
+      const d = e.data as { type?: unknown; payload?: { height?: unknown } } | null | undefined;
+      if (d?.type !== "ui-size-change") return;
+      const height = d.payload?.height;
+      if (typeof height !== "number" || !Number.isFinite(height)) return;
+      try {
+        window.parent.postMessage({ ap: "mcpui", cmd: "resize", height }, trustedOrigin);
+      } catch (err) {
+        console.error("[mcpui-host] postMessage to the trusted shell failed", err);
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [ref, trustedOrigin]);
+}
+
 // McpUiHost renders the widget via @mcp-ui/client's UIResourceRenderer.
 //
 // SECURITY (do not change without re-reading this task's guardrail): resource
@@ -254,6 +279,7 @@ export function McpUiHost({ uri, html, title, trustedOrigin }: McpUiHostProps) {
   const containerRef = React.useRef<HTMLDivElement>(null);
   const theme = usePreferredTheme();
   const { width, height } = useContainerSize(containerRef);
+  useWidgetHeightRelay(containerRef, trustedOrigin);
 
   const resource = React.useMemo(() => ({ uri, mimeType: "text/html" as const, text: html }), [uri, html]);
   const onUIAction = React.useCallback((result: UIActionResult) => routeUIAction(result, trustedOrigin), [trustedOrigin]);
@@ -265,7 +291,9 @@ export function McpUiHost({ uri, html, title, trustedOrigin }: McpUiHostProps) {
         onUIAction={onUIAction}
         supportedContentTypes={["rawHtml"]}
         htmlProps={{
-          style: { width: "100%", height: "100%", border: "0" },
+          // display:block: an inline iframe leaves a text-baseline gap below
+          // itself, which gives this document a second scrollbar.
+          style: { width: "100%", height: "100%", border: "0", display: "block" },
           // Host-context: theme + current container size, delivered to the
           // widget via the library's own postMessage handshake
           // (UI_LIFECYCLE_IFRAME_RENDER_DATA) — never a direct DOM/window

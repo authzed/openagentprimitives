@@ -59,6 +59,15 @@ const (
 	// what they asked for and must start their own thread.
 	ArchivedSessionNotYours = "archived_session_not_yours"
 
+	// SessionNameHeld — a new conversation's session could not start because
+	// every name it may use, the fallback included, is held by a session that
+	// was not started for this conversation, so the message was not delivered
+	// into it. Degraded rather than critical: sending again usually gets
+	// through (the holder appeared mid-mint, or was another replica's session
+	// from before the mark existed), and otherwise an administrator can clear
+	// the name.
+	SessionNameHeld = "session_name_held"
+
 	// SessionOwnerRecordMissing — the session's ownership record has not been
 	// written yet, so the authorization check does not recognise its own
 	// starter. Degraded: usually a startup race that a retry clears.
@@ -89,8 +98,9 @@ const (
 	// SessionQueued — the session is held waiting for cluster capacity: its
 	// sandbox could not be scheduled because the cluster is full right now,
 	// and it will start by itself once room frees up (or give up at the time
-	// the notice names). Waiting, and non-terminal: the system is queueing as
-	// designed, and the reader's move is patience.
+	// the notice names). Housekeeping, and non-terminal: the system is
+	// queueing as designed, nobody is waiting on the reader, and there is
+	// nothing for them to do but let it run.
 	SessionQueued = "session_queued"
 
 	// AgentFailed — the session hit an unrecoverable fault and stopped.
@@ -171,6 +181,12 @@ const (
 	// and the same message sent again once an administrator has fixed the agent
 	// will work. That is also why the thread is not terminal.
 	AgentUnavailable = "agent_unavailable"
+
+	// GoalExecutionDecided — a manager approved or declined a goal's request to
+	// run, announced in the conversation that asked: who decided and, for an
+	// approval, when the first run is. The card records the click; this tells
+	// everyone else in the conversation what it unlocked.
+	GoalExecutionDecided = "goal_execution_decided"
 
 	// GoalApprovalExpiring — a group goal's approval runs out soon, and its
 	// managers have been asked to renew it. Routine: renewing is an ordinary
@@ -278,7 +294,9 @@ func registerNotices() {
 		// Waiting, not degraded: a parked start approval is the system
 		// working as configured, and the reader's move is patience.
 		{Name: StartAwaitingApproval, Tone: channelinteractions.ToneWaiting},
-		{Name: SessionQueued, Tone: channelinteractions.ToneWaiting},
+		// Housekeeping, not waiting: ToneWaiting means a PERSON is blocked on
+		// the reader, and a capacity queue is the cluster doing its job.
+		{Name: SessionQueued, Tone: channelinteractions.ToneHousekeeping},
 		{Name: ContinuationDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ForkDenied, Tone: channelinteractions.ToneDegraded},
 		{Name: ToolboxUnavailable, Tone: channelinteractions.ToneDegraded},
@@ -306,6 +324,9 @@ func registerNotices() {
 		// reader what they wanted, so this is degraded rather than critical
 		// and stays a circle.
 		{Name: ArchivedSessionNotYours, Tone: channelinteractions.ToneDegraded},
+		// Refused, with a real next step (send again; failing that, an
+		// administrator clears the name), so a circle rather than a square.
+		{Name: SessionNameHeld, Tone: channelinteractions.ToneDegraded},
 		// Same shape, one level down the delegation tree: the message was
 		// refused, the agent is fine, and addressing the agent that delegated
 		// the work gets the reader what they wanted.
@@ -325,6 +346,8 @@ func registerNotices() {
 		// Lifecycle churn. The thread carries on either way; the reader is
 		// being kept informed, not asked for anything.
 		{Name: GoalApprovalExpiring, Tone: channelinteractions.ToneRoutine},
+		// Resolved either way: the question the card asked is answered.
+		{Name: GoalExecutionDecided, Tone: channelinteractions.ToneResolved},
 		{Name: SessionContinuedInherited, Tone: channelinteractions.ToneHousekeeping},
 		{Name: ThreadTakeoverInherited, Tone: channelinteractions.ToneHousekeeping},
 		// …except this one, where history did NOT carry over. Degraded rather

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AdminApp } from "./AdminApp";
 import { ALL_ENTITY_KINDS } from "./lib/router";
 import type { ResourceDetail } from "./lib/api";
@@ -70,6 +70,77 @@ describe("AdminApp detail routing", () => {
     // first alone would pass against any page that happened to render text,
     // and the second alone would pass against a blank screen.
     expect(screen.queryByText(PLACEHOLDER)).toBeNull();
+  });
+
+  // The document URL carries "<type>:<id>" and a second path segment; assert
+  // the whole path reaches the real page and requests the right document.
+  it("document detail: /admin/document/<type>:<id>/<name> loads that document", async () => {
+    window.history.pushState({}, "", "/admin/document/dossier:acme/lore");
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          resource: "dossier:acme",
+          name: "lore",
+          revisions: [{
+            revision: 1, createdAt: "2026-06-30T12:00:00Z", summary: "s", signed: true, text: "hello lore",
+            author: { session: "default/s1", agentClass: "learner", subject: "service:bot" },
+          }],
+        }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<AdminApp apiBase="/admin/api" />);
+
+    await waitFor(() => expect(screen.getByText("hello lore")).toBeTruthy());
+    expect(fetchMock.mock.calls.some(([u]) => u === "/admin/api/documents/dossier%3Aacme/lore")).toBe(true);
+    expect(screen.queryByText(PLACEHOLDER)).toBeNull();
+  });
+
+  // A resource id may hold characters a path cannot ("dossier:a b#c"). Follow
+  // the link the list page builds, by click and by loading the URL directly,
+  // and assert the page requests exactly the original resource and name.
+  it("document links with escaped characters round-trip through click and direct load", async () => {
+    const resource = "dossier:a b#c%d";
+    const name = "lore";
+    const apiUrl = `/admin/api/documents/${encodeURIComponent(resource)}/${name}`;
+    const detail = {
+      resource, name,
+      revisions: [{
+        revision: 1, createdAt: "2026-06-30T12:00:00Z", summary: "s", signed: true, text: "escaped body",
+        author: { session: "default/s1", agentClass: "learner", subject: "service:bot" },
+      }],
+    };
+    const fetchMock = vi.fn(async (url: string) =>
+      new Response(
+        JSON.stringify(
+          url === "/admin/api/documents"
+            ? { documents: [{ resource, name, revision: 1, updatedAt: "2026-06-30T12:00:00Z", author: detail.revisions[0].author }], truncated: false }
+            : detail,
+        ),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Click path: list page -> link -> detail page.
+    window.history.pushState({}, "", "/admin/documents");
+    const { unmount } = render(<AdminApp apiBase="/admin/api" />);
+    const link = await screen.findByRole("link", { name: name });
+    fireEvent.click(link);
+    await waitFor(() => expect(screen.getByText("escaped body")).toBeTruthy());
+    const clickedPath = window.location.pathname;
+    expect(fetchMock.mock.calls.map(([u]) => u)).toContain(apiUrl);
+    expect(screen.getByText(resource + " / " + name)).toBeTruthy();
+
+    // Direct load of the very same URL.
+    unmount();
+    fetchMock.mockClear();
+    window.history.pushState({}, "", clickedPath);
+    render(<AdminApp apiBase="/admin/api" />);
+    await waitFor(() => expect(screen.getByText("escaped body")).toBeTruthy());
+    expect(fetchMock.mock.calls.map(([u]) => u).filter((u) => u.includes("/documents"))).toEqual([apiUrl]);
   });
 
   // The class guard, not just the instance. Every EntityKind is reachable from

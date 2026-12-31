@@ -100,6 +100,10 @@ type FakeGitHub struct {
 	// rather than from anything the agent carried, so a scenario states the
 	// commit here and nowhere else.
 	headSHA string
+	// pushedDuringReview, when set, becomes headSHA the moment the first check
+	// run is opened — a push landing on the pull request while the review it
+	// just claimed is still running. Consumed once.
+	pushedDuringReview string
 	// nextRunID mints check run ids. Real ones, because the kind patches a run
 	// by id: a fixture handing back 0 would let a broken id round trip pass.
 	nextRunID int64
@@ -249,6 +253,9 @@ func (g *FakeGitHub) handleCreateCheckRun(w http.ResponseWriter, r *http.Request
 	cr.ID = g.mintCheckRunID()
 	key := checkRunKey(owner, repo, cr.HeadSHA)
 	g.checkRuns[key] = upsertCheckRun(g.checkRuns[key], cr)
+	if g.pushedDuringReview != "" {
+		g.headSHA, g.pushedDuringReview = g.pushedDuringReview, ""
+	}
 	g.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -323,6 +330,15 @@ func (g *FakeGitHub) SetHeadSHA(sha string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.headSHA = sha
+}
+
+// SetPushedDuringReview moves the pull request's head to sha as soon as the
+// first check run is opened, standing in for a push that lands after the
+// review claimed its commit and before it concluded.
+func (g *FakeGitHub) SetPushedDuringReview(sha string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pushedDuringReview = sha
 }
 
 // SetCheckRunIDMinter makes this fixture hand back the ids a captured run saw

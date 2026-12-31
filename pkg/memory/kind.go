@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -133,6 +134,42 @@ func SessionMayRead(kind string) bool {
 		return d.SessionReadable()
 	}
 	return true
+}
+
+// SearchExcluder is an optional Kind interface. A Kind that returns true is
+// never indexed and never returned by Search. It exists for a Kind whose text
+// must not reach a search index (on Postgres, indexing sends content to an
+// embedding provider) and must not surface as a ranked hit; the Kind stays
+// readable by Get and Query.
+type SearchExcluder interface {
+	ExcludedFromSearch() bool
+}
+
+// ErrKindNotSearchable reports a search that names a Kind excluded from search.
+var ErrKindNotSearchable = errors.New("memory: kind is not searchable")
+
+// KindExcludedFromSearch reports whether the named registered Kind opted out of
+// search. An unregistered Kind reads as searchable: it has no Kind to have
+// opted out, and nothing indexes one the facade would refuse to Put.
+func KindExcludedFromSearch(kind string) bool {
+	k, ok := LookupKind(kind)
+	if !ok {
+		return false
+	}
+	e, ok := k.(SearchExcluder)
+	return ok && e.ExcludedFromSearch()
+}
+
+// SearchExcludedKinds lists every registered Kind that opted out of search,
+// sorted by name.
+func SearchExcludedKinds() []string {
+	var out []string
+	for _, k := range RegisteredKinds() {
+		if e, ok := k.(SearchExcluder); ok && e.ExcludedFromSearch() {
+			out = append(out, k.Name())
+		}
+	}
+	return out
 }
 
 // ScopeHooks reacts to signals dispatched into the (Scope, Kind) pair.

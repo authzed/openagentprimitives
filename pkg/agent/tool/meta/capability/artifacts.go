@@ -97,6 +97,7 @@ func (artifactsCapability) Offer(o OfferContext) ([]tool.Tool, *SkipReason) {
 			MaxInputBytes:       minInput,
 			MaxInputBytesByKind: perKind,
 			FileDownloader:      o.Env.FileDownloader,
+			RenderInputs:        o.Env.RenderInputs,
 		}),
 		meta.NewArtifactAwait(meta.ArtifactAwaitConfig{Client: o.Env.Client, Artifacts: o.Env.Artifacts}),
 		meta.NewArtifactHistory(meta.ArtifactHistoryConfig{Artifacts: o.Env.Artifacts}),
@@ -116,6 +117,7 @@ func (artifactsCapability) Offer(o OfferContext) ([]tool.Tool, *SkipReason) {
 			Client:            o.Env.Client,
 			RenderFetch:       o.Env.RenderFetch,
 			MarkupGen:         o.Env.MarkupGen,
+			RenderInputs:      o.Env.RenderInputs,
 		}),
 	}
 

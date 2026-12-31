@@ -1,0 +1,17 @@
+{
+  "name": "dashboard-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "preview": "node preview.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@google-cloud/bigquery": "^9.7.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "d3": "^7.9.2",
+    "d3-dsv": "^3.0.2"
+  }
+}

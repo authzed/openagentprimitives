@@ -2,6 +2,7 @@ package bento
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,10 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/kindtest"
 	"github.com/authzed/openagentprimitives/pkg/platform/oap"
+
+	// Registered so its group links (slack_channel#member) are owners this
+	// wizard accepts, as they are in the oap binary.
+	_ "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/slack"
 )
 
 func newFakeK8s(objs ...runtime.Object) *fake.ClientBuilder {
@@ -43,7 +48,8 @@ func kindWizard(t *testing.T) channelkinds.Wizard {
 
 // acceptedDefaults is the answer map a run in which the operator accepted
 // every offered default produces: each question's own Default, read back as
-// the string a client records.
+// the string a client records, and nothing for an optional question that has
+// none.
 //
 // It exists so a test of the MANIFESTS is driven by the real defaults rather
 // than by a transcription of them — a default that silently changed would
@@ -52,6 +58,9 @@ func acceptedDefaults(t *testing.T, qs []oap.Question) map[string]string {
 	t.Helper()
 	answers := make(map[string]string, len(qs))
 	for _, q := range qs {
+		if q.Default == nil && !q.IsRequired() {
+			continue
+		}
 		s, ok := q.Default.(string)
 		require.Truef(t, ok, "question %q offers no string default for a bare accept to take", q.Name)
 		answers[q.Name] = s
@@ -102,11 +111,15 @@ func TestWizard_BuildsBentoChannelCR(t *testing.T) {
 	// Notes must contain the three guidance points.
 	assert.GreaterOrEqual(t, len(out.Notes), 3, "expected at least 3 notes")
 	joined := strings.Join(out.Notes, "\n")
-	assert.Contains(t, joined, "sessionInteractPermission", "notes missing sessionInteractPermission guidance")
+	assert.Contains(t, joined, "spec.authz.session.interactPermission", "notes must name the AgentClass field by its real path")
 	assert.Contains(t, joined, "credentials Secret", "notes missing credentials Secret guidance")
-	assert.Contains(t, joined, "SlackOutputDefaults", "notes missing SlackOutputDefaults pairing guidance")
+	assert.Contains(t, joined, "spec.slack.outputDefaults", "notes missing the Slack pairing guidance")
+	assert.Contains(t, joined, "kind=browser", "Slack is not the only output a schedule can have")
 
-	// The five lines the run summary shows. Stated by Result because this kind
+	assert.Nil(t, ch.Spec.Owner, "a blank owner is left to the output Channel, not declared empty")
+	assert.Contains(t, joined, "spec.owner.ownerless.permission", "notes must say how to name an owner later")
+
+	// The lines the run summary shows. Stated by Result because this kind
 	// runs no code of its own while the questions are being answered — see
 	// channelkinds.WizardOutput.Summary.
 	assert.Equal(t, []channelkinds.SummaryNote{
@@ -115,6 +128,7 @@ func TestWizard_BuildsBentoChannelCR(t *testing.T) {
 		{Label: "Subject", Value: "service:crm-companies-bot"},
 		{Label: "Schedule", Value: defaultInterval},
 		{Label: "Mapping", Value: defaultMapping},
+		{Label: "Owner", Value: "members of this agent's output Channel"},
 	}, out.Summary)
 }
 
@@ -266,6 +280,124 @@ func TestWizardResult_RefusesAMalformedAuthzSubject(t *testing.T) {
 	}
 }
 
+// TestWizardResult_Owner covers the one optional answer. A malformed or
+// unownable value is refused here because nothing downstream does: the API
+// takes any string and the Channel controller only checks that it is set.
+func TestWizardResult_Owner(t *testing.T) {
+	cases := []struct {
+		name string
+		// owner is nil when the answer is absent from the map altogether, which
+		// is what every script written before this question existed sends.
+		owner   *string
+		want    *spiceboxv1alpha1.ChannelOwnerPolicy
+		wantErr string
+	}{
+		{name: "absent: no owner declared"},
+		{name: "blank: no owner declared", owner: new("  ")},
+		{
+			name:  "a group's members: written as the ownerless permission",
+			owner: new(" group:data-leads#member "),
+			want: &spiceboxv1alpha1.ChannelOwnerPolicy{
+				Ownerless: &spiceboxv1alpha1.ChannelOwnerlessSource{Permission: "group:data-leads#member"},
+			},
+		},
+		{
+			name:  "a channel kind's own group: accepted, as the schema accepts it",
+			owner: new("slack_channel:C0123#member"),
+			want: &spiceboxv1alpha1.ChannelOwnerPolicy{
+				Ownerless: &spiceboxv1alpha1.ChannelOwnerlessSource{Permission: "slack_channel:C0123#member"},
+			},
+		},
+		{name: "no type: refused", owner: new("data-leads"), wantErr: "invalid subject"},
+		{name: "wildcard: refused", owner: new("group:*#member"), wantErr: "invalid subject"},
+		{name: "a group without its members: refused", owner: new("group:data-leads"), wantErr: "group#member"},
+		{name: "a relation that cannot own a session: refused", owner: new("group:data-leads#admin"), wantErr: "group#member"},
+		{name: "a type that cannot own a session: refused", owner: new("team:data-leads#member"), wantErr: "group#member"},
+		{name: "one person: refused, pointing at the field for that", owner: new("user:someone"), wantErr: "spec.owner.explicit"},
+		{name: "the agent's own service subject: refused", owner: new("service:demo-bot"), wantErr: "group#member"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			answers := map[string]string{
+				keyAgentClass:   "crm-companies",
+				keyChannelName:  "crm-companies-trigger",
+				keyAuthzSubject: "service:crm-companies-bot",
+				keyInterval:     defaultInterval,
+				keyMapping:      defaultMapping,
+			}
+			if tc.owner != nil {
+				answers[keyOwner] = *tc.owner
+			}
+			out, err := kindWizard(t).Result(channelkinds.WizardInput{Namespace: "default"}, answers)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "bento wizard: "+keyOwner+":")
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, out.ChannelManifest.Spec.Owner)
+
+			notes := strings.Join(out.Notes, "\n")
+			if tc.want == nil {
+				assert.Contains(t, notes, "No owner was given")
+				return
+			}
+			assert.NotContains(t, notes, "No owner was given")
+			assert.Contains(t, out.Summary, channelkinds.SummaryNote{Label: "Owner", Value: tc.want.Ownerless.Permission})
+		})
+	}
+}
+
+// TestWizardInputs_OwnerQuestion: the question is put to anyone who can answer
+// it, says what the answer grants, and suggests nobody. An unattended run that
+// did not answer it must not be shown it, because the fail-closed driver
+// refuses every question it is shown, optional ones included.
+func TestWizardInputs_OwnerQuestion(t *testing.T) {
+	cases := []struct {
+		name           string
+		nonInteractive bool
+		seeded         map[string]string
+		wantAsked      bool
+	}{
+		{name: "interactive: asked", wantAsked: true},
+		{name: "unattended without the answer: left out", nonInteractive: true},
+		{
+			name:           "unattended with the answer: declared, so the flag is accepted",
+			nonInteractive: true,
+			seeded:         map[string]string{keyOwner: "group:data-leads#member"},
+			wantAsked:      true,
+		},
+		{
+			name:           "unattended with a deliberate blank: declared, so the flag is accepted",
+			nonInteractive: true,
+			seeded:         map[string]string{keyOwner: ""},
+			wantAsked:      true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qs, err := kindWizard(t).Inputs(context.Background(), channelkinds.WizardInput{
+				K8s:            newFakeK8s(newAgentClass("crm-companies", "default")).Build(),
+				Namespace:      "default",
+				NonInteractive: tc.nonInteractive,
+				Seeded:         tc.seeded,
+			})
+			require.NoError(t, err)
+			i := slices.IndexFunc(qs, func(q oap.Question) bool { return q.Name == keyOwner })
+			require.Equal(t, tc.wantAsked, i >= 0)
+			if !tc.wantAsked {
+				return
+			}
+			assert.Nil(t, qs[i].Default, "a suggested owner is one that can be accepted without being read")
+			for _, grant := range []string{"approve", "fork", "manage its scope"} {
+				assert.Contains(t, qs[i].Description, grant)
+			}
+			assert.Contains(t, qs[i].Description, "Leave it blank only if")
+		})
+	}
+}
+
 // pinnedBentoQuestions is what Inputs must return for a namespace holding
 // exactly one AgentClass, "crm-companies" — the same fixture
 // TestWizard_BuildsBentoChannelCR drives. It is its own function, not inlined,
@@ -277,6 +409,7 @@ func pinnedBentoQuestions() []kindtest.PromptShape {
 		{Name: keyAuthzSubject, Type: oap.QString, Prompt: "SpiceDB authzSubject", Required: true},
 		{Name: keyInterval, Type: oap.QString, Prompt: "Bento interval", Required: true},
 		{Name: keyMapping, Type: oap.QString, Prompt: "Bloblang mapping", Required: true},
+		{Name: keyOwner, Type: oap.QString, Prompt: "Owner group", Required: false},
 	}
 }
 

@@ -14,6 +14,8 @@ import { ArtifactsView } from "./audit/ArtifactsView";
 import { ArtifactPage } from "./audit/ArtifactPage";
 import { BudgetView } from "./audit/BudgetView";
 import { MemoryView } from "./audit/MemoryView";
+import { DocumentsView } from "./audit/DocumentsView";
+import { DocumentPage } from "./audit/DocumentPage";
 import { KnowledgeView } from "./audit/KnowledgeView";
 import { OverviewView } from "./overview/OverviewView";
 import { AgentsView } from "./config/AgentsView";
@@ -98,6 +100,8 @@ export function AdminApp({ apiBase, currentUser }: AdminAppProps) {
         return <ArtifactsView apiBase={apiBase} onDrill={drillToAudit} />;
       case "memory":
         return <MemoryView apiBase={apiBase} />;
+      case "documents":
+        return <DocumentsView apiBase={apiBase} />;
       case "knowledge":
         return <KnowledgeView apiBase={apiBase} />;
       case "agents":
@@ -175,6 +179,8 @@ function detailContent(route: Extract<Route, { type: "detail" }>, apiBase: strin
       return <UserPage apiBase={apiBase} id={id} tab={tab} />;
     case "artifact":
       return <ArtifactPage apiBase={apiBase} id={id} tab={tab} />;
+    case "document":
+      return <DocumentPage apiBase={apiBase} id={id} tab={tab} />;
     default:
       return <DetailPlaceholder route={route} />;
   }

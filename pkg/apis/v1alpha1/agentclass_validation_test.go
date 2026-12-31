@@ -14,6 +14,8 @@ package v1alpha1_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -86,4 +88,62 @@ func TestAgentClassIdentityModeCEL(t *testing.T) {
 		class := newIdentityModeClass("agent-mode-no-identity", v1alpha1.IdentityModeAgent)
 		assert.NoError(t, env.Client.Create(ctx, class))
 	})
+}
+
+// TestAgentClassDocsAdmission applies spec.docs links to a real API server.
+// Admission is the generated CRD's Pattern and MaxLength alone — there is no
+// webhook behind it — so this is the only place the rule a user actually meets
+// is exercised, rather than the Go copy of it. Each row is also run through
+// ValidateAgentClassDocs: the read-side check and admission must give the same
+// answer, or a link could be storable but never shown (or the reverse).
+func TestAgentClassDocsAdmission(t *testing.T) {
+	env := testenv.Start(t)
+	ctx := context.Background()
+
+	const base = "https://docs.example.com/"
+	cases := []struct {
+		name     string
+		docs     string
+		accepted bool
+	}{
+		{name: "https link with a path: accepted", docs: "https://docs.example.com/agents/demo", accepted: true},
+		{name: "https link with a port, path and fragment: accepted", docs: "https://docs.example.com:8443/agents/demo#usage", accepted: true},
+		{name: "bare https host: accepted", docs: "https://docs.example.com", accepted: true},
+		{name: "exactly 2048 characters: accepted", docs: base + strings.Repeat("a", v1alpha1.AgentClassDocsMaxLength-len(base)), accepted: true},
+
+		{name: "http scheme: rejected", docs: "http://docs.example.com/agents/demo"},
+		{name: "IPv4 host: rejected", docs: "https://10.0.0.1/agents/demo"},
+		{name: "IPv6 host: rejected", docs: "https://[::1]/agents/demo"},
+		{name: "bare single-label host: rejected", docs: "https://localhost/agents/demo"},
+		{name: "query string: rejected", docs: "https://docs.example.com/agents/demo?token=abc"},
+		{name: "empty query string: rejected", docs: "https://docs.example.com/agents/demo?"},
+		{name: "userinfo: rejected", docs: "https://user:pass@docs.example.com/agents/demo"},
+		{name: "over 2048 characters: rejected", docs: base + strings.Repeat("a", v1alpha1.AgentClassDocsMaxLength-len(base)+1)},
+		{name: "space in the path: rejected", docs: "https://docs.example.com/agents/a demo"},
+		{name: "trailing newline: rejected", docs: "https://docs.example.com/agents/demo\n"},
+		{name: "terminal escape in the path: rejected", docs: "https://docs.example.com/\x1b[2J"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			class := &v1alpha1.AgentClass{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("docs-admission-%d", i), Namespace: "default"},
+				Spec: v1alpha1.AgentClassSpec{
+					SystemPrompt: v1alpha1.PromptSource{Inline: "you are an agent"},
+					Docs:         tc.docs,
+				},
+			}
+			err := env.Client.Create(ctx, class)
+			goErr := v1alpha1.ValidateAgentClassDocs(tc.docs)
+
+			if tc.accepted {
+				assert.NoError(t, err, "the API server must accept this link")
+				assert.NoError(t, goErr, "the read-side check must agree with admission")
+				return
+			}
+			require.Error(t, err, "the API server must refuse this link")
+			assert.True(t, apierrors.IsInvalid(err), "expected an Invalid API error, got: %v", err)
+			assert.Contains(t, err.Error(), "spec.docs")
+			assert.Error(t, goErr, "the read-side check must agree with admission")
+		})
+	}
 }

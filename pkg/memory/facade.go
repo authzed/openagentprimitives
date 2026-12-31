@@ -403,6 +403,9 @@ func (m *Local) Put(ctx context.Context, e Entry) (Entry, error) {
 	// hash to that stripe, for the whole round trip.
 	releaseAppendOnly()
 	for _, sp := range m.search {
+		if KindExcludedFromSearch(e.Kind) {
+			break
+		}
 		if err := sp.Index(ctx, e.Scope, e.Kind, e.ID, e.Content); err != nil {
 			m.logger.Info("search index failed", "provider", sp.Name(), "entry", e.ID, "err", err.Error())
 		}
@@ -593,6 +596,9 @@ func (m *Local) Query(ctx context.Context, q Query) (QueryResult, error) {
 			"scope", q.Scope.ID, "kinds", q.Kinds, "err", err.Error())
 		return QueryResult{}, err
 	}
+	if err := validateContentProjection(q.OmitContentKeys); err != nil {
+		return QueryResult{}, err
+	}
 	if err := m.authorizeKindRead(ctx, q.Kinds, "query"); err != nil {
 		return QueryResult{}, err
 	}
@@ -624,6 +630,9 @@ func (m *Local) QueryAllScopes(ctx context.Context, q CrossScopeQuery) (QueryRes
 	if len(q.Kinds) == 0 {
 		return QueryResult{}, fmt.Errorf("memory: CrossScopeQuery requires at least one Kind")
 	}
+	if err := validateContentProjection(q.OmitContentKeys); err != nil {
+		return QueryResult{}, err
+	}
 	return m.backend.QueryAllScopes(ctx, q)
 }
 
@@ -643,6 +652,16 @@ func (m *Local) Search(ctx context.Context, req SearchRequest) (MergedSearchResu
 	if err := m.authorizeKindRead(ctx, req.Kinds, "search"); err != nil {
 		return MergedSearchResult{}, err
 	}
+	// Every search passes here, so this is where a Kind that opted out of search
+	// is kept out: naming one is refused outright, and otherwise the providers
+	// are told to skip every such Kind. Overwritten rather than merged, so a
+	// caller cannot narrow the exclusion.
+	for _, k := range req.Kinds {
+		if KindExcludedFromSearch(k) {
+			return MergedSearchResult{}, fmt.Errorf("%w: %q", ErrKindNotSearchable, k)
+		}
+	}
+	req.ExcludeKinds = SearchExcludedKinds()
 	// The Search door lives in the CompositeSearcher (per-scope), so log a
 	// capability denial here — the err text already names the denied perm+scope.
 	res, err := m.searcher.Search(ctx, req)
@@ -746,6 +765,9 @@ func (m *Local) Reindex(ctx context.Context, scope Scope) (int, error) {
 	}
 	count := 0
 	for _, e := range res.Entries {
+		if KindExcludedFromSearch(e.Kind) {
+			continue
+		}
 		ok := true
 		for _, sp := range m.search {
 			if err := sp.Index(ctx, e.Scope, e.Kind, e.ID, e.Content); err != nil {

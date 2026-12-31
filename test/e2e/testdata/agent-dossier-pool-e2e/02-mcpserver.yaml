@@ -2,7 +2,7 @@
 #
 # Its whole reason to exist is the spicedbSchema fragment below: `dossier` is
 # the RESOURCE TYPE whose memory pool the resource-pool read scenario reaches.
-# The fragment declares THREE permissions, and the separation is the point —
+# The fragment declares FIVE permissions, and the separation is the point —
 # they are different permissions, and they must stay that way:
 #
 #   view_memory  the pool's AUDIENCE. Whoever holds it on a dossier instance
@@ -26,13 +26,32 @@
 #                pools.ForSession puts in the WRITE half of a session's pools
 #                — every other slot_grant_* lands in Read alone.
 #
-# Two AgentClasses rather than one because spec.authz.slots admits at most one
+#   view_document the AUDIENCE of the dossier's documents, as view_memory is
+#                of its observations: whoever holds it may be shown a
+#                document's text. Built on its own relation, doc_audience, so
+#                it can differ from view_memory. Never slottable, for the
+#                same reason view_memory is not. Its presence is also what
+#                lets a class slot write_document on this type at all: the
+#                AgentClass controller refuses a write_document slot on a
+#                type that declares no view_document (SlotDeclarationInvalid),
+#                since the documents it wrote could never be shown to anyone.
+#
+#   write_document the SLOTTABLE permission that authorizes revising the
+#                dossier's documents. AgentClass dossier-doc-write-e2e slots
+#                it, so the composer owns its line as it owns `read`, and the
+#                composed `relation slot_grant_write_document` is the ONLY
+#                relation pools.ForSession puts in a session's WriteDocument
+#                pools. It is not write_memory, and neither confers the other:
+#                write_memory admits an observation and write_document a
+#                document revision, each for its own audience.
+#
+# Three AgentClasses rather than one because spec.authz.slots admits at most one
 # entry per resourceType (validateSlotDeclarations refuses a duplicate), while
 # slot COMPOSITION is global across every class in the cluster. So the only way
-# one resource type can carry both a read slot and a write_memory slot — which
-# is what lets one scenario hold a read grant and a write grant on instances of
-# the SAME type, with nothing but the relation name distinguishing them — is
-# two classes declaring one slot each.
+# one resource type can carry a read slot, a write_memory slot and a
+# write_document slot at once — which is what lets one scenario hold a read
+# grant and a write grant on instances of the SAME type, with nothing but the
+# relation name distinguishing them — is one class per slot.
 #
 # Pointing a slot at view_memory instead would be REFUSED outright by
 # pkg/authz/guardian/schema's isSlottableMemoryPermission (a memory audience
@@ -71,6 +90,13 @@ spec:
           # audience is demonstrably not just "the owners".
           - name: audience
             subjectType: user
+          # The DOCUMENT audience relation, separate from `audience` so a
+          # dossier's documents and its pool can be read by different people.
+          # The leakage scenario depends on that: it gives one dossier a wider
+          # view_document than view_memory and another the reverse, so a gate
+          # expanding the wrong permission gets the opposite verdict.
+          - name: doc_audience
+            subjectType: user
         permissions:
           - name: owner
             expr: owner_ref
@@ -92,6 +118,17 @@ spec:
           # that stopped running leaves a schema that is obviously uncomposed
           # instead of one missing the permission entirely.
           - name: write_memory
+            expr: owner_ref
+          # The AUDIENCE of the dossier's documents. NOT slottable, NOT
+          # composer-owned, like view_memory. Declared here, in the structured
+          # resources, because that is the only place the AgentClass
+          # controller looks for it before admitting a write_document slot.
+          - name: view_document
+            expr: doc_audience + owner_ref
+          # COMPOSER-OWNED, same as `read`: dossier-doc-write-e2e declares
+          # dossier/write_document, so this becomes
+          # `slot_grant_write_document + slot_grant_write_document->interact + owner`.
+          - name: write_document
             expr: owner_ref
   tools:
     - name: get_dossier

@@ -3,6 +3,7 @@ package webui
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -60,6 +61,45 @@ func TestBundleHandlerServesEachHostBundle(t *testing.T) {
 			rr := serveBundle(t, appKey, `"artifact-host-stalehash.js"`)
 			assert.Equal(t, http.StatusOK, rr.Code, "a stale ETag must re-download, not 304")
 			assert.NotEmpty(t, rr.Body.Bytes())
+		})
+	}
+}
+
+// moduleSpecifier matches the specifier of every import in a minified ES module:
+// `import … from"x"`, `export … from"x"`, the bare `import"x"`, and a dynamic
+// `import("x")`. Only module-shaped specifiers (relative or absolute paths) are
+// captured, which keeps string data that merely contains the word "from" out.
+var moduleSpecifier = regexp.MustCompile("(?:\\bfrom|\\bimport)\\s*\\(?\\s*[\"'`]((?:\\.{0,2}/)[^\"'`]+)[\"'`]")
+
+// A host bundle is the ONLY file its sandbox-origin route serves, so an import
+// of any sibling chunk 404s there. The script then never runs, nothing is
+// logged by the server, and the frame stays blank — which is how every MCP-UI
+// widget shipped blank while the 200-with-a-body test above was green.
+func TestHostBundlesImportNothing(t *testing.T) {
+	for _, appKey := range []string{"artifact-host", "mcpui-host"} {
+		t.Run(appKey+": self-contained, no import of a file the sandbox origin does not serve", func(t *testing.T) {
+			var got []string
+			for _, m := range moduleSpecifier.FindAllStringSubmatch(serveBundle(t, appKey, "").Body.String(), -1) {
+				got = append(got, m[1])
+			}
+			assert.Empty(t, got, `mark the app "selfContained" in its app.json so the build inlines these`)
+		})
+	}
+}
+
+// The check above is only as good as its pattern, so pin what it recognizes.
+func TestModuleSpecifierPattern(t *testing.T) {
+	for _, tc := range []struct{ name, js, want string }{
+		{"named import", `import{r as e}from"./vendor.abc.js";`, "./vendor.abc.js"},
+		{"bare import", `import"./side-effect.js";`, "./side-effect.js"},
+		{"re-export", `export*from"../x.js";`, "../x.js"},
+		{"absolute import", `import a from "/assets/x.js"`, "/assets/x.js"},
+		{"dynamic import", `const m=await import("./lazy.js")`, "./lazy.js"},
+	} {
+		t.Run(tc.name+" is recognized", func(t *testing.T) {
+			m := moduleSpecifier.FindStringSubmatch(tc.js)
+			require.NotNil(t, m)
+			assert.Equal(t, tc.want, m[1])
 		})
 	}
 }

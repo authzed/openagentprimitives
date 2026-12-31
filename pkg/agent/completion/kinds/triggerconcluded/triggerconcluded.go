@@ -26,6 +26,7 @@ import (
 
 	"github.com/authzed/openagentprimitives/pkg/agent/completion"
 	"github.com/authzed/openagentprimitives/pkg/agent/session/state/triggerstatus"
+	"github.com/authzed/openagentprimitives/pkg/agent/tool"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	chregistry "github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
@@ -35,6 +36,8 @@ import (
 const Key = "trigger-status-concluded"
 
 func init() { completion.Register(Requirement{}) }
+
+var _ completion.BypassObserver = Requirement{}
 
 // Requirement is the registered trigger-status-concluded kind.
 type Requirement struct{}
@@ -63,33 +66,11 @@ func (Requirement) Check(ctx context.Context, in completion.Input) (completion.F
 	if sess == nil {
 		return completion.Finding{}, errors.New("no session context")
 	}
-	c, ok := sess.K8sClient.(client.Client)
-	if !ok || c == nil {
-		// Fail-closed rather than "met": a session that cannot read its own
-		// input binding cannot establish that it had nothing to answer, and
-		// reporting satisfaction would make the requirement inert exactly where
-		// it is unverifiable.
-		return completion.Finding{}, errors.New(
-			"no Kubernetes client on this session, so its input channel binding cannot be read")
+	reporter, owed, err := triggerReporter(ctx, sess)
+	if err != nil {
+		return completion.Finding{}, err
 	}
-
-	var cr spiceboxv1alpha1.AgentSession
-	if err := c.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}, &cr); err != nil {
-		return completion.Finding{}, fmt.Errorf("read AgentSession %s/%s: %w", sess.Namespace, sess.Name, err)
-	}
-
-	b := cr.Spec.InputChannel
-	if b == nil {
-		// A kubectl-driven session: no channel event started it, so there is
-		// no trigger and nothing is owed. Met, not an error.
-		return completion.Finding{Met: true}, nil
-	}
-	// THE shared lookup. A kind whose trigger is just a message — every
-	// conversational kind — reports nothing here, and a class that declares this
-	// requirement anyway must not wedge on it: those sessions were never offered
-	// a way to answer.
-	reporter, ok := chregistry.TriggerStatusReporterFor(b.Kind)
-	if !ok {
+	if !owed {
 		return completion.Finding{Met: true}, nil
 	}
 
@@ -113,6 +94,85 @@ func (Requirement) Check(ctx context.Context, in completion.Input) (completion.F
 			"read there.",
 		reporter.TriggerSurfaceKind(), legalOutcomes()),
 	}, nil
+}
+
+// ObserveBypass records the decline on the session's trigger-status record,
+// where the pinned opening message reads it: the round's outcome is
+// "couldn't finish, because …", not "in progress" — and not "done", which is
+// what an Idle triggered session would otherwise show. shownReason is already
+// gated; it may be empty, and the decline still stands.
+//
+// A session carrying no trigger-status record has nowhere to keep it; that is
+// returned for the gate to log rather than dropped.
+//
+// The gate also calls this for a requirement whose Check ERRORED, so the
+// bypass is not proof that a trigger was owed an answer. A session with no
+// input binding, or one whose input kind has no status surface, owed nothing,
+// and recording a decline there would show "couldn't finish" for work that was
+// never unfinished — so the same lookup Check uses decides first. When that
+// lookup itself fails the decline is recorded anyway, failing toward showing a
+// problem rather than hiding one, and the returned error says so.
+func (Requirement) ObserveBypass(ctx context.Context, sess *tool.SessionContext, shownReason string) error {
+	if sess == nil {
+		return fmt.Errorf("%s: no session context to note the decline on", Key)
+	}
+	_, owed, lookupErr := triggerReporter(ctx, sess)
+	if lookupErr == nil && !owed {
+		return nil
+	}
+	ts, ok := triggerstatus.TryFrom(sess)
+	if !ok {
+		return fmt.Errorf("%s: session carries no trigger-status record to note the decline on", Key)
+	}
+	if err := ts.RecordDeclined(ctx, shownReason); err != nil {
+		return err
+	}
+	if lookupErr != nil {
+		return fmt.Errorf("%s: recorded the decline without confirming a trigger was owed an answer: %w",
+			Key, lookupErr)
+	}
+	return nil
+}
+
+// triggerReporter resolves whether this session's trigger has a status surface
+// to answer, from the session's INPUT binding through the one shared
+// channel-kind lookup. owed is false, with a nil error, for a session no
+// channel event started and for an input kind that reports no trigger status.
+// An error means the binding could not be read, so whether anything is owed is
+// unknown.
+func triggerReporter(ctx context.Context, sess *tool.SessionContext) (
+	reporter channelkinds.TriggerStatusReporter, owed bool, err error,
+) {
+	c, ok := sess.K8sClient.(client.Client)
+	if !ok || c == nil {
+		// Fail-closed rather than "met": a session that cannot read its own
+		// input binding cannot establish that it had nothing to answer, and
+		// reporting satisfaction would make the requirement inert exactly where
+		// it is unverifiable.
+		return nil, false, errors.New(
+			"no Kubernetes client on this session, so its input channel binding cannot be read")
+	}
+
+	var cr spiceboxv1alpha1.AgentSession
+	if err := c.Get(ctx, types.NamespacedName{Namespace: sess.Namespace, Name: sess.Name}, &cr); err != nil {
+		return nil, false, fmt.Errorf("read AgentSession %s/%s: %w", sess.Namespace, sess.Name, err)
+	}
+
+	b := cr.Spec.InputChannel
+	if b == nil {
+		// A kubectl-driven session: no channel event started it, so there is
+		// no trigger and nothing is owed.
+		return nil, false, nil
+	}
+	// THE shared lookup. A kind whose trigger is just a message — every
+	// conversational kind — reports nothing here, and a class that declares this
+	// requirement anyway must not wedge on it: those sessions were never offered
+	// a way to answer.
+	reporter, ok = chregistry.TriggerStatusReporterFor(b.Kind)
+	if !ok {
+		return nil, false, nil
+	}
+	return reporter, true, nil
 }
 
 // legalOutcomes renders the seam's own closed set for the refusal message.

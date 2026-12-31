@@ -429,3 +429,70 @@ func TestSigningMemory_PutFromEntryAppendedDispatchIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, res.Entries, "the refused Put must not have written anything")
 }
+
+// queryCounter counts the queries a SigningMemory's seed issues.
+type queryCounter struct {
+	memory.Memory
+	queries int
+}
+
+func (q *queryCounter) Query(ctx context.Context, query memory.Query) (memory.QueryResult, error) {
+	q.queries++
+	return q.Memory.Query(ctx, query)
+}
+
+// In process, an append-only conflict is answered before anything is stored,
+// so the head is put back where it was and the next append neither re-reads
+// the scope nor skips a position.
+func TestSigningMemory_AppendOnlyConflictRewindsWithoutReseeding(t *testing.T) {
+	registerKinds(t)
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	const publisher = "system:channelsd"
+	priv := testKey(19)
+	signer := provenance.NewSigner(priv, publisher)
+	scope := memory.Scope{Kind: "session", ID: "ns/sess"}
+
+	inner := &queryCounter{Memory: memory.NewLocal(inmem.NewBackend())}
+	signed := provenance.NewSigningMemory(inner, signer)
+
+	_, err := signed.Put(ctx, auditEntry("ta-a", `{"n":1}`))
+	require.NoError(t, err)
+	seeded := inner.queries
+	require.Positive(t, seeded, "fixture: the first append seeds")
+
+	_, err = signed.Put(ctx, auditEntry("ta-a", `{"n":"different"}`))
+	require.ErrorIs(t, err, memory.ErrAppendOnlyConflict)
+
+	_, err = signed.Put(ctx, auditEntry("ta-b", `{"n":2}`))
+	require.NoError(t, err)
+	assert.Equal(t, seeded, inner.queries, "a conflict stored nothing, so nothing is re-read")
+
+	res, err := inner.Memory.Query(ctx, memory.Query{Scope: scope, Kinds: []string{"test_audit"}})
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{1, 2}, seqsByID(res.Entries, "ta-a", "ta-b"))
+	verifier := provenance.NewVerifier(provenance.MapKeyLookup{{Publisher: publisher, KeyID: signer.KeyID()}: pub(priv)})
+	assert.Empty(t, verifier.VerifyChain(publisher, res.Entries, nil).Findings)
+}
+
+// Rewind steps the head back only while it is still the one the given Sign
+// left; once another Sign has moved it, rewinding would hand a position out
+// twice, so it refuses and changes nothing.
+func TestSigner_RewindIsACompareAndSwap(t *testing.T) {
+	signer := provenance.NewSigner(testKey(23), "system:channelsd")
+	e1, e2, e3 := auditEntry("ta-1", `{"n":1}`), auditEntry("ta-2", `{"n":2}`), auditEntry("ta-3", `{"n":3}`)
+	require.NoError(t, signer.Sign(&e1))
+	require.NoError(t, signer.Sign(&e2))
+
+	assert.False(t, signer.Rewind(e1), "e2 has been signed on top of e1")
+	assert.True(t, signer.Rewind(e2))
+	assert.False(t, signer.Rewind(e2), "already rewound")
+
+	require.NoError(t, signer.Sign(&e3))
+	assert.Equal(t, uint64(2), e3.Provenance.Seq, "e3 takes the position e2 gave back")
+	assert.Equal(t, provenance.EntryDigest(e1), e3.Provenance.PrevHash, "and links to e1")
+
+	other := provenance.NewSigner(testKey(29), "system:authzd")
+	assert.False(t, other.Rewind(e3), "another publisher's entry is not this signer's to rewind")
+	unsigned := auditEntry("ta-4", `{"n":4}`)
+	assert.False(t, signer.Rewind(unsigned))
+}

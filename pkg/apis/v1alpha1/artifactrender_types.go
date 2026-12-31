@@ -54,13 +54,15 @@ type ArtifactRenderSpec struct {
 	// +optional
 	AltText string `json:"altText,omitempty"`
 
-	// Payload is the raw input bytes. Exactly one of Payload (inline,
-	// ≤256 KiB) or PayloadRef (artifactstore) MUST be set.
+	// Payload is the raw input bytes, inline. Exactly one of Payload or
+	// PayloadRef MUST be set. Runners inline up to 256 KiB and upload anything
+	// larger; the API server refuses an object over about 1.5 MiB.
 	// +optional
 	Payload []byte `json:"payload,omitempty"`
 
 	// PayloadRef is an artifactstore.Ref the controller fetches the input bytes
-	// from, for payloads too large to inline. Deleted with the CR.
+	// from, for payloads too large to inline. It must name an input the operator
+	// stored for this render; any other ref is refused. Deleted with the CR.
 	// +optional
 	PayloadRef string `json:"payloadRef,omitempty"`
 
@@ -170,7 +172,9 @@ type ArtifactRenderStatus struct {
 	// +optional
 	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 
-	// Conditions carries Ready; see ArtifactRenderConditionReady.
+	// Conditions carries Ready and, for a render with spec.payloadRef,
+	// PayloadRefInScope; see ArtifactRenderConditionReady and
+	// ArtifactRenderConditionPayloadRefInScope.
 	// +patchStrategy=merge
 	// +patchMergeKey=type
 	// +optional
@@ -179,6 +183,18 @@ type ArtifactRenderStatus struct {
 
 const (
 	ArtifactRenderConditionReady = "Ready"
+	// ArtifactRenderConditionPayloadRefInScope is set only on a render with
+	// spec.payloadRef. True means the controller matched the sole AgentSession
+	// owner's UID against the live session and found the ref among that
+	// session's render inputs, for the condition's observedGeneration; finalize
+	// relies on it to delete the ref after the session itself is gone (by then
+	// metadata.generation is one higher, because the delete bumps it). False
+	// carries the refusal (Reason PayloadRefOutOfScope).
+	ArtifactRenderConditionPayloadRefInScope = "PayloadRefInScope"
+	// ArtifactRenderConditionReplaced is True on a widget render whose session
+	// shows a later widget in its place. Its transition time is when that
+	// happened, and the render is deleted some time after.
+	ArtifactRenderConditionReplaced = "Replaced"
 )
 
 func init() {

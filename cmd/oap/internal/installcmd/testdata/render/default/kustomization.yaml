@@ -42,6 +42,8 @@ patches:
         path: /webhooks/11/clientConfig/caBundle
       - op: remove
         path: /webhooks/12/clientConfig/caBundle
+      - op: remove
+        path: /webhooks/13/clientConfig/caBundle
   - target:
       kind: ValidatingWebhookConfiguration
       name: spicebox-goal-execution

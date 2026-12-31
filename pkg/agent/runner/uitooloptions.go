@@ -87,7 +87,7 @@ func couldEverBeReadonly(t tool.Tool) bool {
 // loop.
 func AttachUIView(rt *uiview.Runtime, l *Loop) {
 	rt.ToolOptions = func() uicomponents.Options {
-		return UIToolOptions(l.AppTools)
+		return UIToolOptions(l.appToolRegistry())
 	}
 	// rt.Publish closes over rt's OWN Namespace/Session (never l's — a Loop
 	// carries no session identity of its own) so uiview.Runtime.Write's

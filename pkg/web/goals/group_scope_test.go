@@ -346,9 +346,9 @@ func TestGroupQualifies(t *testing.T) {
 		{name: "membership not synced: refused with the kind's reason", goals: `{"groups":true}`, kind: "grouptest", syncErr: errors.New("directory sync is not Ready"), wantInMsg: "directory sync is not Ready"},
 		{name: "empty owner ceiling (default mode): qualifies", goals: `{"groups":true}`, kind: "grouptest", ceiling: &v1.OwnerCeiling{}},
 		{name: "fixed owner ceiling: refused, it would own the runs instead of the managers", goals: `{"groups":true}`, kind: "grouptest", ceiling: &v1.OwnerCeiling{Fixed: "group:admins#member"},
-			wantInMsg: "group goals need runs owned by the goal's managers; this agent's session-owner policy (fixed) would override them"},
+			wantInMsg: "group goals: goal access denied: runs must be owned by the goal's managers; this agent's session-owner policy (fixed) would override them"},
 		{name: "starterOnly owner ceiling: refused, runs have no starter to own them", goals: `{"groups":true}`, kind: "grouptest", ceiling: &v1.OwnerCeiling{StarterOnly: true},
-			wantInMsg: "group goals need runs owned by the goal's managers; this agent's session-owner policy (starterOnly) would override them"},
+			wantInMsg: "group goals: goal access denied: runs must be owned by the goal's managers; this agent's session-owner policy (starterOnly) would override them"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

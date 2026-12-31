@@ -65,6 +65,47 @@ func TestForSession_OnlyWriteMemoryMakesAWritePool(t *testing.T) {
 		"both resources are read pools — write does not exclude read, and a read-only slot still reads")
 }
 
+// write_memory and write_document are two different write permissions, and a
+// grant of one must never land in the other's pool: appending an observation
+// and revising a document are separate capabilities. Three resources, one per
+// grant, so "every write grant goes everywhere" cannot pass by coincidence.
+func TestForSession_SplitsTheTwoWritePermissions(t *testing.T) {
+	r := &fakeReader{rels: []authz.Relation{
+		grant("dossier", "d-1", "read", "default", "sess-1"),
+		grant("dossier", "d-2", "write_memory", "default", "sess-1"),
+		grant("dossier", "d-3", memory.PermissionWriteDocument, "default", "sess-1"),
+	}}
+
+	got, err := pools.ForSession(context.Background(), r, "default", "sess-1")
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"dossier:d-1", "dossier:d-2", "dossier:d-3"}, scopeIDs(got.Read),
+		"every slot grant, either write permission included, makes a read pool")
+	assert.Equal(t, []string{"dossier:d-2"}, scopeIDs(got.Write),
+		"only write_memory opens a memory write pool — a write_document grant must not")
+	assert.Equal(t, []string{"dossier:d-3"}, scopeIDs(got.WriteDocument),
+		"only write_document opens a document write pool — a write_memory grant must not")
+	assert.Equal(t, []string{"dossier:d-2", "dossier:d-3"}, scopeIDs(got.AnyWrite()),
+		"AnyWrite is the sorted union of both write directions")
+}
+
+// AnyWrite lists a resource held under BOTH write permissions once, in sorted
+// order: like the pools themselves, whatever consumes it must be a pure
+// function of the grant set.
+func TestPools_AnyWriteDeduplicatesAndSorts(t *testing.T) {
+	r := &fakeReader{rels: []authz.Relation{
+		grant("zulu", "z", memory.PermissionWriteDocument, "default", "sess-1"),
+		grant("alpha", "a", "write_memory", "default", "sess-1"),
+		grant("alpha", "a", memory.PermissionWriteDocument, "default", "sess-1"),
+		grant("mike", "m", "write_memory", "default", "sess-1"),
+	}}
+
+	got, err := pools.ForSession(context.Background(), r, "default", "sess-1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alpha:a", "mike:m", "zulu:z"}, scopeIDs(got.AnyWrite()))
+	assert.Empty(t, pools.Pools{}.AnyWrite(), "no write pools of either kind is no write pools")
+}
+
 // A read pool must appear ONCE however many slots the session holds on it.
 // Duplicates would mint duplicate approvals and duplicate pt-tags.
 func TestForSession_DeduplicatesAResourceHeldUnderSeveralSlots(t *testing.T) {

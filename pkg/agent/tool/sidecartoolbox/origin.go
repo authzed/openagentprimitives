@@ -30,7 +30,24 @@ func (o *originTool) PermissionVariants() []authz.PermissionVariant {
 	return o.inner.PermissionVariants()
 }
 func (o *originTool) Execute(ctx context.Context, raw json.RawMessage, sess *agenttool.SessionContext) (agenttool.Result, error) {
-	return o.inner.Execute(ctx, raw, sess)
+	res, err := o.inner.Execute(ctx, raw, sess)
+	// The inner tool stamps a widget with its own origin, "mcpserver/<prefix>",
+	// which is a different thing: it names an MCPServer, and one by that name may
+	// exist. The widget's app-tool calls are pinned to this value, so leaving it
+	// would refuse the toolbox's own tools and match that server's.
+	if res.UIResource != nil {
+		w := *res.UIResource
+		w.Origin = o.Origin()
+		res.UIResource = &w
+	}
+	return res, err
+}
+
+// ServerReadOnlyHint forwards the inner tool's declared read-only hint. Without
+// it every widget call to a read-only sidecar tool would wait for an approval.
+func (o *originTool) ServerReadOnlyHint() bool {
+	h, ok := o.inner.(interface{ ServerReadOnlyHint() bool })
+	return ok && h.ServerReadOnlyHint()
 }
 
 // Origin implements agenttool.OriginTool.

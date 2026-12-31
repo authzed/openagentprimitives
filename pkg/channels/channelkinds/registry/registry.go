@@ -239,6 +239,19 @@ func IsUserlessInput(ch *spiceboxv1alpha1.Channel) bool {
 	return !k.UserAttributable()
 }
 
+// NamesOwnerGroup reports whether the kind registered under kindName can name a
+// Channel's membership at all (channelkinds.OwnerGroupProvider). It separates
+// the two reasons OwnerGroupRefForChannel answers "": a Channel still missing a
+// field, and a kind that will never have an answer.
+func NamesOwnerGroup(kindName string) bool {
+	k, ok := Get(kindName)
+	if !ok {
+		return false
+	}
+	_, ok = k.(channelkinds.OwnerGroupProvider)
+	return ok
+}
+
 // OwnerGroupRefForChannel asks ch's kind for the subject-set that represents
 // the channel's membership (e.g. "slack_channel:C123#member"), for use as an
 // ownerless session's owner. Returns "" when the kind has no such concept or

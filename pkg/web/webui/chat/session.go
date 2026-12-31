@@ -19,6 +19,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/browser"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/outbound"
 	"github.com/authzed/openagentprimitives/pkg/channels/sessionnotice"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentstatus"
@@ -332,12 +333,13 @@ func wireExistingSession(
 	subject string,
 	onTerminal func(terminalNotice),
 ) (*sessionEntry, error) {
-	if sess.Spec.InputChannel == nil {
-		return nil, fmt.Errorf("session %q has no bound input channel", key.String())
+	binding := chatBinding(sess)
+	if binding == nil {
+		return nil, fmt.Errorf("session %q is not bound to a browser channel", key.String())
 	}
 	var ch spiceboxv1alpha1.Channel
-	if err := d.K8s().Get(context.Background(), client.ObjectKey{Namespace: key.Namespace, Name: sess.Spec.InputChannel.Name}, &ch); err != nil {
-		return nil, fmt.Errorf("load the bound Channel %q: %w", sess.Spec.InputChannel.Name, err)
+	if err := d.K8s().Get(context.Background(), client.ObjectKey{Namespace: key.Namespace, Name: binding.Name}, &ch); err != nil {
+		return nil, fmt.Errorf("load the bound Channel %q: %w", binding.Name, err)
 	}
 
 	// The ATTACHING subject, not the CR's starter: ext/principal seed
@@ -498,6 +500,12 @@ func deleteChatK8sObjects(ctx context.Context, d Deps, sess *spiceboxv1alpha1.Ag
 	if err := k8s.Delete(ctx, sess); err != nil && !apierrors.IsNotFound(err) {
 		d.Logger().Info("chat: delete AgentSession failed during teardown", "session", sess.Namespace+"/"+sess.Name, "err", err.Error())
 	}
+	// A role=output Channel is authored, not minted for this conversation: every
+	// other session of its class posts through it, so neither it nor its Secret
+	// is this conversation's to delete.
+	if ch.Spec.Role == spiceboxv1alpha1.ChannelRoleOutput {
+		return
+	}
 	if err := k8s.Delete(ctx, ch); err != nil && !apierrors.IsNotFound(err) {
 		d.Logger().Info("chat: delete Channel failed during teardown", "channel", ch.Namespace+"/"+ch.Name, "err", err.Error())
 	}
@@ -619,6 +627,11 @@ func watchSessionHealth(ctx context.Context, d Deps, ns, name, channelName strin
 	// wins even if the runner's real-time turn_activity(active:false) was missed
 	// or a late render tick re-armed it. Emitted once per Idle-entry.
 	lastPhase := ""
+	// openingBody is the agent's opening line last shown. A goal run's opening
+	// is re-sent when the agent rewrites it (update_opening_summary), so an open
+	// page shows the line under the goal's name as Slack's edited opening does.
+	// It starts unset, so the first poll sends the opening as it stands.
+	var openingBody *string
 	ref := browser.SessionRef{Namespace: ns, Name: name}
 	for {
 		select {
@@ -641,6 +654,11 @@ func watchSessionHealth(ctx context.Context, d Deps, ns, name, channelName strin
 					return
 				}
 				continue // transient; retry next tick
+			}
+			if opening := outputbind.OpeningPresentation(&s); opening != nil && (openingBody == nil || *openingBody != opening.Body) {
+				emit(browser.MsgSessionOpening{Session: ref, Opening: opening})
+				body := opening.Body
+				openingBody = &body
 			}
 			switch s.Status.Phase {
 			case spiceboxv1alpha1.AgentSessionPhaseFailed:

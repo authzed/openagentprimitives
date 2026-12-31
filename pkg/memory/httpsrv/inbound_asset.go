@@ -114,7 +114,7 @@ type inboundAssetResponse struct {
 // serveInboundAsset handles POST /inbound-asset/{ns}/{sess}.
 //
 // Auth: the same system-bearer check serveArtifact uses, declared writeAccess —
-// this is the ONE route in this server that writes, so only channelsd's token is
+// this route writes into ANY session's key space, so only channelsd's token is
 // accepted. webd's read-only browser-facing token is refused (403): it must
 // never append into an arbitrary session's key space or drive extractord. No
 // per-session memory token is accepted either.

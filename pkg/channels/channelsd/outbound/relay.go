@@ -28,6 +28,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/channels/channelinteractions/categories"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkey"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/registry"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelsd/watchdog"
 	"github.com/authzed/openagentprimitives/pkg/channels/notice"
@@ -1227,10 +1228,9 @@ func (r *Relay) surfaceBacklogOverflow(ctx context.Context, laneKey string) {
 // text's mere presence can no longer be that signal.
 func (r *Relay) openOutboundThread(ctx context.Context, logger logr.Logger, sess *spiceboxv1alpha1.AgentSession) {
 	opening := sess.Annotations[spiceboxv1alpha1.AnnotationSessionOpening]
-	var presentation *channelevents.SessionOpening
-	if sess.Spec.OpeningSummary != "" && sess.Spec.Prompt.Inline != "" {
-		opening = sess.Spec.OpeningSummary
-		presentation = &channelevents.SessionOpening{Summary: opening, Instructions: sess.Spec.Prompt.Inline}
+	presentation := outputbind.OpeningPresentation(sess)
+	if presentation != nil {
+		opening = presentation.Summary
 	}
 	if opening == "" {
 		return

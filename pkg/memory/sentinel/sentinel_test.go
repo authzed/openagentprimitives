@@ -158,17 +158,34 @@ func TestEverySentinel_IsWiredOrExplicitlyExempt(t *testing.T) {
 	}
 }
 
-// scanSentinels parses pkg/memory's non-test sources and returns every
+// sentinelDirs are the directories, relative to this package, whose
+// package-level sentinels must each be wired or exempt.
+//
+// pkg/memory holds nearly all of them. A Kind package joins the list when it
+// declares a sentinel a caller tests for across the wire: the error belongs
+// with the Kind it describes, and the guard has to follow it there or it
+// cannot see the row.
+var sentinelDirs = []string{
+	"..",
+	filepath.Join("..", "kinds", "documentrevision"),
+}
+
+// scanSentinels parses the non-test sources in sentinelDirs and returns every
 // package-level `Err… = errors.New("…")` as name → message.
 //
-// Only the package's own directory is scanned: sentinels a caller tests for
-// across the wire are declared there, and a subpackage's error is that
-// package's concern.
+// Only the listed directories are scanned, not every subpackage: a
+// subpackage's own errors are that package's concern until one is put on the
+// wire.
 func scanSentinels(t *testing.T) map[string]string {
 	t.Helper()
 
-	files, err := filepath.Glob(filepath.Join("..", "*.go"))
-	require.NoError(t, err, "glob pkg/memory sources")
+	var files []string
+	for _, dir := range sentinelDirs {
+		matched, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		require.NoError(t, err, "glob %s sources", dir)
+		require.NotEmpty(t, matched, "%s has no Go sources; drop it from sentinelDirs or fix the path", dir)
+		files = append(files, matched...)
+	}
 
 	out := map[string]string{}
 	fset := token.NewFileSet()

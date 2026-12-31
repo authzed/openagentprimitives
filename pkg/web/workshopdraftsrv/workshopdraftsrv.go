@@ -250,7 +250,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// so two exports of identical bytes never share a payloadRef the
 	// controller's finalizer would delete out from under the other.
 	artifactID := h.art.NewArtifactID()
-	inKey := path.Join(sessNS, sessName, "workshop-draft-render", artifactID+oap.DefaultExtension)
+	inKey := path.Join(sessNS, sessName, artifactstore.WorkshopRenderInputDir, artifactID+oap.DefaultExtension)
 	inRef, err := h.store.Put(ctx, inKey, bytes.NewReader(raw))
 	if err != nil {
 		http.Error(w, "store draft render input: "+err.Error(), http.StatusInternalServerError)

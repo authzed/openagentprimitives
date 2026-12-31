@@ -40,11 +40,11 @@ type Renderer interface {
 	Delivery() DeliveryMode
 
 	// MaxInputSize is the per-renderer cap on input bytes. The operator
-	// also enforces an absolute 10 MiB cap regardless.
+	// also enforces an absolute MaxArtifactBytes cap regardless.
 	MaxInputSize() int64
 
 	// MaxOutputSize is the per-renderer cap on rendered output bytes.
-	// Operator's absolute 10 MiB cap also applies.
+	// Operator's absolute MaxArtifactBytes cap also applies.
 	MaxOutputSize() int64
 
 	// OutputMIMEs lists the MIME types Render may produce (most kinds: one).

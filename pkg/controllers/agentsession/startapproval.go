@@ -2,10 +2,13 @@ package agentsession
 
 import (
 	"context"
+	"fmt"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
@@ -56,9 +59,12 @@ func (r *Reconciler) reconcileStartApproval(
 		// through the ordinary start flow.
 		if sess.Status.Phase == spiceboxv1alpha1.AgentSessionPhaseAwaitingStartApproval {
 			sess.Status.Phase = spiceboxv1alpha1.AgentSessionPhasePending
-			return ctrl.Result{}, true, r.applyStatus(ctx, sess)
+			if err := r.applyStatus(ctx, sess); err != nil {
+				return ctrl.Result{}, true, err
+			}
 		}
-		return ctrl.Result{}, true, nil
+		// The same gate withholds the runner for the operator's own start hold.
+		return r.reconcileOperatorStartHold(ctx, sess)
 	}
 
 	// Marked. Park on first sight: phase + the deadline anchor, in one write.
@@ -97,4 +103,62 @@ func (r *Reconciler) reconcileStartApproval(
 		return ctrl.Result{}, false, r.applyStatus(ctx, sess)
 	}
 	return ctrl.Result{RequeueAfter: remaining}, false, nil
+}
+
+// operatorStartHoldStallAfter is how long a session may carry the operator's
+// start hold before it is flagged CreatorStalled. The creator normally
+// releases it within one reconcile of creating the session (a few memory
+// writes and a tuple sweep), and a creator interrupted part way finishes on
+// its next reconcile, so a hold this old means the creator is not making
+// progress: something a person should be able to see, not wait on silently.
+const operatorStartHoldStallAfter = 5 * time.Minute
+
+// reconcileOperatorStartHold is the second half of the start gate: it
+// withholds the runner, owner resolution and every provisioning step while the
+// session carries the operator's start hold (AnnotationOperatorStartHold), on
+// the same (result, proceed, err) contract as the start-approval half above.
+// The phase stays Pending; nothing here ever releases the hold, which only the
+// creator does once its writes are in.
+//
+// A hold older than operatorStartHoldStallAfter sets CreatorStalled=True, so a
+// session that is not starting says why. Releasing the hold sets it back to
+// False on the next reconcile, which then proceeds. A session that never
+// carried the hold never has the condition and passes straight through, so
+// its start is exactly what it was before the hold existed.
+func (r *Reconciler) reconcileOperatorStartHold(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, bool, error) {
+	holder, held := spiceboxv1alpha1.OperatorStartHold(sess)
+	if !held {
+		if meta.IsStatusConditionTrue(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionCreatorStalled) {
+			conditions.Set(sess, &sess.Status.Conditions, metav1.Condition{
+				Type:    spiceboxv1alpha1.AgentSessionConditionCreatorStalled,
+				Status:  metav1.ConditionFalse,
+				Reason:  "HoldReleased",
+				Message: "the creator finished setting up this session and released it to start",
+			})
+			if err := r.applyStatus(ctx, sess); err != nil {
+				return ctrl.Result{}, false, err
+			}
+		}
+		return ctrl.Result{}, true, nil
+	}
+
+	age := time.Since(sess.CreationTimestamp.Time)
+	if age < operatorStartHoldStallAfter {
+		return ctrl.Result{RequeueAfter: operatorStartHoldStallAfter - age}, false, nil
+	}
+	if !meta.IsStatusConditionTrue(sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionCreatorStalled) {
+		log.FromContext(ctx).Info("agentsession: session is still held for its creator past the bound; flagging CreatorStalled",
+			"session", sess.Namespace+"/"+sess.Name, "holder", holder, "heldFor", age.Round(time.Second).String())
+		conditions.Set(sess, &sess.Status.Conditions, metav1.Condition{
+			Type:   spiceboxv1alpha1.AgentSessionConditionCreatorStalled,
+			Status: metav1.ConditionTrue,
+			Reason: "HoldNotReleased",
+			Message: fmt.Sprintf("this session was created by %s and has been held from starting for %s while its creator "+
+				"finishes setting it up; it starts as soon as the creator releases it", holder, age.Round(time.Second)),
+		})
+		if err := r.applyStatus(ctx, sess); err != nil {
+			return ctrl.Result{}, false, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: operatorStartHoldStallAfter}, false, nil
 }
