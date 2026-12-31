@@ -4,21 +4,27 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	core "github.com/authzed/openagentprimitives/pkg/agent/goals"
+	"github.com/authzed/openagentprimitives/pkg/agent/sessionschedule"
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
@@ -185,10 +191,15 @@ func (c countingCommitter) CheckGoalConsent(ctx context.Context, request memory.
 
 func (c *groupConsentFlow) click(t *testing.T, email string) (channelinteractions.Outcome, error) {
 	t.Helper()
+	return c.decide(t, email, "approve")
+}
+
+func (c *groupConsentFlow) decide(t *testing.T, email, action string) (channelinteractions.Outcome, error) {
+	t.Helper()
 	card := c.card
 	ctx := channelevents.WithComponentDecisionIngress(memory.WithCaller(memory.WithSystemApproval(context.Background(), "system:channelsd"), "system:channelsd"))
 	return c.handler(ctx, channelinteractions.Decision{Session: card.AgentSessionRef, Request: &card,
-		Payload: channelevents.InteractionDecisionPayload{Category: card.Category, RequestRef: card.RequestRef, ActionID: "approve", Decider: channelevents.ExternalIdentity{Kind: "email", Email: identity.Email(email)}}})
+		Payload: channelevents.InteractionDecisionPayload{Category: card.Category, RequestRef: card.RequestRef, ActionID: action, Decider: channelevents.ExternalIdentity{Kind: "email", Email: identity.Email(email)}}})
 }
 
 // executionTuples are the relations written on this goal's execution grant.
@@ -459,4 +470,139 @@ func TestGroupConsentDecisionEventForAnIneligibleGoalIsConsumed(t *testing.T) {
 	due, err := c.store.Due(operatorCtx(), g.Execution.Terms.DueAt.Add(time.Minute), 100)
 	require.NoError(t, err)
 	assert.Empty(t, due, "nothing scheduled")
+}
+
+func decidedNotice(t *testing.T, c *groupConsentFlow) (channelevents.Envelope, channelevents.InteractionRequestPayload) {
+	t.Helper()
+	require.Len(t, c.notices, 1, "one notice in the conversation that asked")
+	var n channelevents.InteractionRequestPayload
+	require.NoError(t, json.Unmarshal(c.notices[0].Payload, &n))
+	assert.Equal(t, categories.GoalExecutionDecided, n.Category)
+	require.NoError(t, n.Validate())
+	return c.notices[0], n
+}
+
+func field(n channelevents.InteractionRequestPayload, label string) (channelevents.InteractionField, bool) {
+	for _, f := range n.Fields {
+		if f.Label == label {
+			return f, true
+		}
+	}
+	return channelevents.InteractionField{}, false
+}
+
+// An approval is announced where it was asked for: who approved, and when the
+// first run is, so nobody has to open the card to learn what it unlocked.
+func TestGroupConsentApprovalIsAnnouncedInTheConversationThatAsked(t *testing.T) {
+	c := newGroupConsentFlow(t)
+	_, err := c.click(t, "alice@example.com")
+	require.NoError(t, err)
+	g := c.stored(t)
+	require.Empty(t, c.notices, "nothing is announced until the approval has been acted on")
+
+	require.NoError(t, c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"}))
+
+	env, n := decidedNotice(t, c)
+	assert.Equal(t, c.published.Session, env.Session, "posted in the conversation the card was in")
+	assert.Equal(t, "Approved: "+g.Title, n.Lead)
+	by, ok := field(n, "Approved by")
+	require.True(t, ok)
+	assert.Equal(t, "alice@example.com", by.Value)
+	require.Len(t, by.Mentions, 1, "the approver is carried as an identity a channel can mention")
+	assert.Equal(t, identity.Email("alice@example.com"), by.Mentions[0].Email)
+	next, ok := field(n, "First run")
+	require.True(t, ok)
+	assert.Equal(t, g.Execution.Terms.DueAt.UTC().Format("Mon 2 Jan 2006, 15:04 UTC"), next.Value)
+}
+
+// A decline is announced too, with what to do next; it schedules nothing.
+func TestGroupConsentDeclineIsAnnouncedInTheConversationThatAsked(t *testing.T) {
+	c := newGroupConsentFlow(t)
+	_, err := c.decide(t, "alice@example.com", "deny")
+	require.NoError(t, err)
+	g := c.stored(t)
+
+	require.NoError(t, c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"}))
+
+	_, n := decidedNotice(t, c)
+	assert.Equal(t, "Declined: "+g.Title, n.Lead)
+	by, ok := field(n, "Declined by")
+	require.True(t, ok)
+	assert.Equal(t, "alice@example.com", by.Value)
+	assert.NotEmpty(t, n.NextStep)
+	due, err := c.store.Due(operatorCtx(), g.Execution.Terms.DueAt.Add(time.Minute), 100)
+	require.NoError(t, err)
+	assert.Empty(t, due, "a declined goal is not scheduled")
+}
+
+// failingVerifier is the flow's real execution authority with VerifyDecision
+// replaced by a fixed error.
+type failingVerifier struct {
+	core.ExecutionAuthority
+	err error
+}
+
+func (f failingVerifier) VerifyDecision(context.Context, core.Goal, core.ExecutionDecision) error {
+	return f.err
+}
+
+// A decline whose verification fails is retried when the failure could pass
+// later (the approve path returns the same error), and consumed without a
+// notice when the decision can never verify.
+func TestGroupConsentDeclineVerificationFailure(t *testing.T) {
+	transient := errors.New("publisher key lookup unavailable")
+	cases := []struct {
+		name    string
+		err     error
+		wantErr error
+	}{
+		{name: "transient error: returned so the event is retried, nothing announced", err: transient, wantErr: transient},
+		{name: "denied: consumed, nothing announced", err: fmt.Errorf("witness mismatch: %w", core.ErrDenied)},
+		{name: "malformed witness: consumed, nothing announced", err: &json.SyntaxError{Offset: 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newGroupConsentFlow(t)
+			_, err := c.decide(t, "alice@example.com", "deny")
+			require.NoError(t, err)
+			g := c.stored(t)
+			c.publisher.Service.ExecutionAuth = failingVerifier{ExecutionAuthority: c.publisher.Service.ExecutionAuth, err: tc.err}
+
+			err = c.publisher.Notify(context.Background(), core.Event{Goal: g, Action: "execution_decision"})
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Empty(t, c.notices, "an unverified decline is not announced")
+		})
+	}
+}
+
+// An approval notice whose schedule cannot be described leaves the Schedule
+// field out and logs why, rather than dropping the error.
+func TestDecisionNoticeLogsAnUndescribableSchedule(t *testing.T) {
+	var published [][]byte
+	p := &ConsentPublisher{Publish: func(_ string, raw []byte) error { published = append(published, raw); return nil }}
+	var lines []string
+	ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
+	due := time.Date(2026, 12, 17, 20, 1, 0, 0, time.UTC)
+	g := core.Goal{ID: "goal-1", Title: "Weekly digest", Execution: &core.ExecutionConsent{
+		Session: "team/chat-1", Digest: "d1",
+		Decision: &core.ExecutionDecision{Approved: true, Owner: "user:" + base64.RawURLEncoding.EncodeToString([]byte("alice@example.com"))},
+		Terms:    core.ExecutionTerms{Schedule: &sessionschedule.Spec{Kind: "no-such-kind", MaxRuns: 3}},
+	}}
+
+	p.noticeDecision(ctx, g, &due)
+
+	require.Len(t, published, 1, "the notice is still posted")
+	var env channelevents.Envelope
+	require.NoError(t, json.Unmarshal(published[0], &env))
+	var n channelevents.InteractionRequestPayload
+	require.NoError(t, json.Unmarshal(env.Payload, &n))
+	_, ok := field(n, "Schedule")
+	assert.False(t, ok, "the Schedule field is left out")
+	joined := strings.Join(lines, "\n")
+	assert.Contains(t, joined, "schedule not describable")
+	assert.Contains(t, joined, `"goal"="goal-1"`)
 }

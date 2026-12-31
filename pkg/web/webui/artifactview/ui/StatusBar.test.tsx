@@ -12,6 +12,7 @@ describe("stateText", () => {
     expect(stateText(true, "awaiting_reply")).toBe("Awaiting your reply");
     expect(stateText(true, "failed")).toBe("Failed");
     expect(stateText(true, "complete")).toBe("Done");
+    expect(stateText(true, "ended")).toBe("Ended without finishing");
     expect(stateText(true, "weird")).toBe("Paused");
   });
 });
@@ -20,6 +21,12 @@ describe("StatusBar", () => {
   it("renders nothing when status is null", () => {
     const { container } = render(<StatusBar status={null} />);
     expect(container.textContent).toBe("");
+  });
+  it("shows an ended run in a neutral color, not the paused warning", () => {
+    render(<StatusBar status={{ phase: "Running", paused: true, pauseCause: "ended", plan: [] }} />);
+    const label = screen.getByText("Ended without finishing");
+    expect(label.className).toContain("text-muted-foreground");
+    expect(label.className).not.toContain("text-warning");
   });
   it("renders the state label and current step", () => {
     render(<StatusBar status={{ phase: "Running", paused: false, pauseCause: "",

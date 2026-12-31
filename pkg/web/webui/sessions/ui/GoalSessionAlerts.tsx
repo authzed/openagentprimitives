@@ -69,7 +69,9 @@ export function GoalSessionAlerts({ sessions, selected, subject, notify }: {
               <X className="h-4 w-4" aria-hidden="true" />
             </Button>
           </div>
-          <p className="my-2 whitespace-pre-wrap break-words text-sm">{session.openingSummary || `${session.title} started a session for your goal.`}</p>
+          <p className="mt-2 whitespace-pre-wrap break-words text-sm font-medium">{session.openingSummary || `${session.title} started a session for your goal.`}</p>
+          {session.openingLine ? <p className="mt-1 whitespace-pre-wrap break-words text-sm" data-testid="goal-session-alert-line">{session.openingLine}</p> : null}
+          <div className="mb-2" />
           <a className="text-sm font-medium text-primary underline" href={sessionHref(session.ns, session.name)}>
             {session.awaitingHuman ? "Open session to review approval" : "Open session"}
           </a>

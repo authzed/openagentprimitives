@@ -29,6 +29,9 @@ export interface SessionRow {
   uid?: string;
   goalCreated?: boolean;
   openingSummary?: string;
+  // openingLine is the agent's opening line, else what the run is meant to
+  // achieve. Absent when neither exists.
+  openingLine?: string;
 }
 
 // ListNotices is every way the list is incomplete. Zero values mean complete.

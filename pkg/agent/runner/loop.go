@@ -255,7 +255,7 @@ func (l *Loop) Run(ctx context.Context) error {
 				if l.ChannelAttached {
 					l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
 					l.emitLifecycleEvent(ctx, lifecyclecore.AgentWorkComplete{Kubectl: false})
-					l.fireSessionEnd(ctx, "idle")
+					l.fireIdleSessionEnd(ctx, false)
 					return l.idleWithWakeRecheck(ctx, spiceboxv1alpha1.ReasonAgentSessionAgentWorkComplete)
 				}
 				l.emitLifecycleSignal(ctx, lifecycle.SigSessionCompleted, map[string]string{"outcome": "succeeded"})
@@ -573,7 +573,7 @@ func (l *Loop) Run(ctx context.Context) error {
 			if settled {
 				l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
 				l.emitLifecycleEvent(ctx, exitEvent)
-				l.fireSessionEnd(ctx, "idle")
+				l.fireIdleSessionEnd(ctx, shape == resumeCompletedRound)
 				return l.idleWithWakeRecheck(ctx, reason)
 			}
 		}
@@ -984,7 +984,7 @@ func (l *Loop) Run(ctx context.Context) error {
 				l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
 				// Channel-attached recovery yield to Idle (pod exits, respawn on wake).
 				l.emitLifecycleEvent(ctx, lifecyclecore.IdleYield{})
-				l.fireSessionEnd(ctx, "idle")
+				l.fireIdleSessionEnd(ctx, false)
 				return l.idleWithWakeRecheck(ctx, spiceboxv1alpha1.ReasonAgentSessionAgentWorkComplete)
 			}
 			// kubectl-driven, or a delegated child: keep the loud failure — that
@@ -1178,7 +1178,7 @@ func (l *Loop) Run(ctx context.Context) error {
 					if r.Terminal && r.IdleExit {
 						l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
 						l.emitLifecycleEvent(ctx, idleYieldEventFor(r.ShareDenied))
-						l.fireSessionEnd(ctx, "idle")
+						l.fireIdleSessionEnd(ctx, false)
 						return l.idleWithWakeRecheck(ctx, spiceboxv1alpha1.ReasonAgentSessionAwaitingUserMsg)
 					}
 				}
@@ -1232,7 +1232,7 @@ func (l *Loop) Run(ctx context.Context) error {
 				// channel as the final assistant message.
 				l.emitLifecycleSignal(ctx, lifecycle.SigSessionIdle, map[string]string{"reason": "idle"})
 				l.emitLifecycleEvent(ctx, lifecyclecore.AgentWorkComplete{Kubectl: false})
-				l.fireSessionEnd(ctx, "idle")
+				l.fireIdleSessionEnd(ctx, true)
 				return l.idleWithWakeRecheck(ctx, spiceboxv1alpha1.ReasonAgentSessionAgentWorkComplete)
 			}
 			l.emitLifecycleSignal(ctx, lifecycle.SigSessionCompleted, map[string]string{"outcome": "succeeded"})

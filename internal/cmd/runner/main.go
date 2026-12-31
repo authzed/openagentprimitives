@@ -2341,6 +2341,7 @@ func run(cfg *config) error {
 		}(),
 		PlanGateBindsStanding: groupGoalRun,
 		GroupGoalRun:          groupGoalRun,
+		GoalRun:               sess.Spec.GoalExecution != nil,
 		// A group run reports blocked itself when an approval it raised
 		// expires undecided; nil for every other session.
 		GroupRunReport: func() func(context.Context, goalmodel.RunProposal) error {

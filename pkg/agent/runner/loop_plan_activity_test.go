@@ -184,11 +184,33 @@ func TestPausedTurnActivity_AskVersusIdleExit(t *testing.T) {
 
 	t.Run("the idle exit is not an ask: paused, cause idle", func(t *testing.T) {
 		var calls []turnActivityCall
-		newLoop(&calls).fireSessionEnd(ctx, "idle")
+		newLoop(&calls).fireIdleSessionEnd(ctx, false)
 		require.Len(t, calls, 1, "the idle exit publishes exactly one turn_activity")
 		assert.False(t, calls[0].active)
 		assert.Equal(t, channelevents.PauseCauseIdle, calls[0].cause)
 	})
+
+	// A goal run takes no further message, so its idle exit is the end of the
+	// session: a surface must not invite a reply nobody will receive, and only
+	// a run whose work concluded may read as finished.
+	for _, tc := range []struct {
+		name         string
+		workComplete bool
+		want         string
+	}{
+		{name: "a goal run's idle exit after its work concluded is complete", workComplete: true, want: channelevents.PauseCauseComplete},
+		{name: "a goal run's idle exit without its work concluded is ended, not complete", want: channelevents.PauseCauseEnded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []turnActivityCall
+			l := newLoop(&calls)
+			l.GoalRun = true
+			l.fireIdleSessionEnd(ctx, tc.workComplete)
+			require.Len(t, calls, 1)
+			assert.False(t, calls[0].active)
+			assert.Equal(t, tc.want, calls[0].cause)
+		})
+	}
 }
 
 func TestEmitActivity_PlanlessPublishesTurnActivityOnly(t *testing.T) {
