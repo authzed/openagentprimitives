@@ -7,7 +7,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
-	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds/outputbind"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/turn"
 	"github.com/authzed/openagentprimitives/pkg/web/webui/livemirror"
 )
@@ -45,7 +45,7 @@ func readTranscript(ctx context.Context, d Deps, ns, name string) ([]timelineEnt
 			"session", ns+"/"+name, "err", err.Error())
 		return h.Timeline, nil
 	}
-	if sess.Spec.OpeningSummary != "" && sess.Spec.Prompt.Inline != "" {
+	if presentation := outputbind.OpeningPresentation(&sess); presentation != nil {
 		// The operator's execution instructions remain in the durable audit
 		// transcript. Replace only their opening bubble in the conversation;
 		// subsequent human messages, even identical ones, remain visible.
@@ -58,9 +58,7 @@ func readTranscript(ctx context.Context, d Deps, ns, name string) ([]timelineEnt
 				}
 			}
 		}
-		return append([]timelineEntry{{Kind: "opening", Opening: &channelevents.SessionOpening{
-			Summary: sess.Spec.OpeningSummary, Instructions: sess.Spec.Prompt.Inline,
-		}, CreatedAt: sess.CreationTimestamp.Time}}, items...), nil
+		return append([]timelineEntry{{Kind: "opening", Opening: presentation, CreatedAt: sess.CreationTimestamp.Time}}, items...), nil
 	}
 	if h.HasOpeningTurn {
 		return h.Timeline, nil

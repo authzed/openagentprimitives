@@ -169,6 +169,38 @@ describe("ChatView — the session it addresses", () => {
     act(() => capturedOnFrame!({ ...frame, payload: { session: S, text: "Stand up and stretch!", delivery: { id: "reply-2" } } }));
     expect(screen.getAllByText("Stand up and stretch!")).toHaveLength(2);
   });
+  it("shows a goal run's agent line and collapsed details under its name, and updates the line in place", async () => {
+    const details = {
+      purpose: "Post a digest of last week's changes.",
+      sections: [
+        { heading: "Goal", items: [{ label: "Outcome", text: "Post a digest <img src=x>" }] },
+        { heading: "Why it ran", items: [{ label: "Approval", text: "Approved once by you for every run" }] },
+      ],
+      references: [{ label: "Run", text: "occ-1" }],
+    };
+    stubFetch({ timeline: [
+      { kind: "opening", opening: { summary: "Weekly digest", instructions: "exact", body: "Gathering last week's changes.", details }, createdAt: "2026-10-03T05:57:00Z" },
+    ] });
+    const { container } = render(view());
+    const card = await screen.findByTestId("opening-card");
+    expect(screen.getByTestId("opening-body").textContent).toBe("Gathering last week's changes.");
+    const shown = screen.getByTestId("opening-details") as HTMLDetailsElement;
+    expect(shown.open).toBe(false);
+    fireEvent.click(screen.getByText("Show details"));
+    expect(shown.open).toBe(true);
+    expect(shown.textContent).toContain("Post a digest <img src=x>");
+    expect(shown.textContent).toContain("Approved once by you for every run");
+    expect(shown.textContent).toContain("occ-1");
+    expect(container.querySelector("img")).toBeNull();
+    act(() => capturedOnFrame!({
+      type: "session_opening",
+      session: S,
+      payload: { session: S, opening: { summary: "Weekly digest", instructions: "exact", body: "Posted the digest.", details } },
+    }));
+    expect(screen.getAllByTestId("opening-card")).toHaveLength(1);
+    expect(screen.getByTestId("opening-body").textContent).toBe("Posted the digest.");
+    expect(card.textContent).not.toContain("Gathering last week's changes.");
+  });
   it("renders an async opening summary with inspectable exact instructions beside ordinary replies", async () => {
     stubFetch({ timeline: [
       { kind: "opening", opening: { summary: "Session created to meet goal Stretch: Stand up and stretch.", instructions: "  Only respond_to_user may perform actions.\n<script>literal</script>" }, createdAt: "2026-10-03T05:57:00Z" },

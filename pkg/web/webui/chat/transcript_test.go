@@ -67,7 +67,8 @@ func TestReadTranscript_AsyncOpeningIsInspectable(t *testing.T) {
 			defer srv.Close()
 			sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: newChatSessionNamespace, CreationTimestamp: metav1.NewTime(at)}, Spec: spiceboxv1alpha1.AgentSessionSpec{
 				Prompt: spiceboxv1alpha1.PromptSource{Inline: prompt}, OpeningSummary: "Session created for an asynchronous task",
-			}}
+				OpeningDetails: &spiceboxv1alpha1.SessionOpeningDetails{Sections: []spiceboxv1alpha1.SessionOpeningDetailSection{{Heading: "Goal", Items: []spiceboxv1alpha1.SessionOpeningDetailItem{{Label: "Outcome", Text: "Stretch"}}}}},
+			}, Status: spiceboxv1alpha1.AgentSessionStatus{PinnedMessage: &spiceboxv1alpha1.PinnedMessageStatus{Body: "Reminding you to stretch."}}}
 			d := &fakeDeps{operatorURL: srv.URL, memoryToken: "webd-token", k8s: newFakeK8sClient(t, sess)}
 			got, err := readTranscript(context.Background(), d, newChatSessionNamespace, name)
 			require.NoError(t, err)
@@ -75,6 +76,9 @@ func TestReadTranscript_AsyncOpeningIsInspectable(t *testing.T) {
 			require.Equal(t, "opening", got[0].Kind)
 			require.Equal(t, sess.Spec.OpeningSummary, got[0].Opening.Summary)
 			require.Equal(t, prompt, got[0].Opening.Instructions)
+			assert.Equal(t, "Reminding you to stretch.", got[0].Opening.Body, "the agent's line rides with the opening")
+			require.NotNil(t, got[0].Opening.Details, "the run's details ride with the opening")
+			assert.Equal(t, "Stretch", got[0].Opening.Details.Sections[0].Items[0].Text)
 			require.Empty(t, got[0].Text)
 			if durable {
 				require.Len(t, got, 3)

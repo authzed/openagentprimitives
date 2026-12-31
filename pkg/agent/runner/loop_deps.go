@@ -871,6 +871,11 @@ type Loop struct {
 	// hold execute through the run tuple the dispatcher writes for it.
 	GroupGoalRun bool
 
+	// GoalRun marks a session running any goal's occurrence, private or group.
+	// Such a session takes no further message, so its idle exit is its end and
+	// is reported as complete rather than idle (no surface offers a reply).
+	GoalRun bool
+
 	// GroupRunReport records this group run's result with the goal server
 	// (report_execution_result). The runner uses it itself, only when an
 	// approval the run raised expires undecided: the run reports blocked and

@@ -215,6 +215,8 @@ func TestProductionDiscoveryConsentAndAcceptance(t *testing.T) {
 	g := page.Goals[0]
 	require.NoError(t, f.s.VerifyDecision(ctx, g, *g.Execution.Decision))
 	require.NoError(t, f.s.Consent.Notify(ctx, domain.Event{Action: "execution_decision", Goal: g}))
+	require.Len(t, cards, 3, "the approval is announced where it was asked for")
+	assert.Equal(t, categories.GoalExecutionDecided, cards[2].Category)
 	require.NoError(t, router.Tick(context.Background(), time.Now()))
 	n, err = dispatcher.Drain(ctx, time.Now(), 100)
 	require.NoError(t, err)
@@ -230,7 +232,7 @@ func TestProductionDiscoveryConsentAndAcceptance(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs.Runs, 1)
 	require.NoError(t, discovery.Tick(ctx))
-	require.Len(t, cards, 2, "notices do not repeat each reconcile")
+	require.Len(t, cards, 3, "notices do not repeat each reconcile")
 	require.NoError(t, store.StopDiscoveryPolicy(ctx, p.Template.Domain, p.ID))
 	require.NoError(t, execution.CheckSubscription(ctx, runs.Runs[0].Event.Subscription), "stopping suggestions does not revoke a separately accepted goal")
 	q, err = store.DiscoveryProposal(ctx, q.Goal.Domain, q.ID)

@@ -332,6 +332,9 @@ func (d *Dispatcher) activate(ctx context.Context, o domain.Occurrence) error {
 		}
 		approvalInstructions = "Create a fresh plan before acting. This goal's managers approved a standing plan: a plan that stays within it, phase by phase in the same order, is approved without asking anyone; anything wider asks the managers in this conversation. Both respond_to_user and report_goal_result require perm:execute:agent_goal_execution in the delivery phase. Do not attach reminders or request a new schedule in this plan. Approved standing plan: " + string(plan)
 	}
+	// update_plan refuses a phase without one; saying so up front saves every
+	// run a refused call.
+	approvalInstructions += " Give every phase of that plan a one-line why; it is what an approver reads."
 	// What the run starts out knowing is tainted from the outset, so the
 	// information-leakage gate checks every post against who reads the
 	// conversation: an event's dependencies, and a group goal's own sources
@@ -387,10 +390,11 @@ func (d *Dispatcher) activate(ctx context.Context, o domain.Occurrence) error {
 	if g.Domain.GroupOwned() {
 		prompt = fmt.Sprintf("This is one bounded execution of group goal %q, run as the agent for the members of this conversation; everything you post here is read by the whole group. This session handles only occurrence %s, due %s: deliver at most one message to the group. Other scheduled occurrences run in separate sessions; do not deliver them here. Required outcome: %q. Required evidence: %s. Only the following approved operations may perform actions: %s. %s Report a concise result with evidence. Before agent_work_complete, call report_goal_result with a stable requestID, status reported_success, blocked, failed or unknown, a summary, and evidence references. This records your account, not verified delivery. Do not claim the durable goal is completed; session success alone is insufficient.", g.Title, o.ID, o.DueAt.UTC().Format(time.RFC3339), g.Outcome, evidence, strings.Join(g.Execution.Terms.AllowedOperations, ", "), approvalInstructions)
 	}
-	sess = v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: o.Domain.Namespace, Name: o.SessionName, Labels: map[string]string{v1.LabelChannelKind: output.Kind}, Annotations: annotations}, Spec: v1.AgentSessionSpec{Class: g.Domain.Class, GoalExecution: ref(o), InputChannel: output.DeepCopy(), OutputChannel: &output,
+	sess = v1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: o.Domain.Namespace, Name: o.SessionName, Labels: runLabels(output), Annotations: annotations}, Spec: v1.AgentSessionSpec{Class: g.Domain.Class, GoalExecution: ref(o), InputChannel: output.DeepCopy(), OutputChannel: &output,
 		OpeningSummary: openingSummary(g),
+		OpeningDetails: openingDetails(log.FromContext(ctx), g, o, o.Domain.Namespace+"/"+o.SessionName),
 		Budget:         &v1.BudgetConfig{MaxDuration: duration, SessionExpiration: duration, MaxTurns: int32(b.Turns), MaxTokens: b.Tokens},
-		Prompt:         v1.PromptSource{Inline: prompt + reportInstructions(g) + eventContext}}}
+		Prompt:         v1.PromptSource{Inline: prompt + openingInstruction + reportInstructions(g) + eventContext}}}
 	latest, err := d.Store.Occurrence(ctx, o.ID)
 	if err != nil {
 		return err
@@ -469,23 +473,18 @@ func (d *Dispatcher) renewIfDue(ctx context.Context, g domain.Goal, o domain.Occ
 	}
 }
 
-func openingSummary(g domain.Goal) string {
-	summary := fmt.Sprintf("Session created to meet goal %s: %s", strings.Join(strings.Fields(g.Title), " "), strings.Join(strings.Fields(g.Outcome), " "))
-	if g.Execution != nil && g.Execution.Terms.ActionApproval == "standing_plan" {
-		summary += " Delivery to this group is authorized under its managers' approved standing plan."
+// runLabels are a run's channel labels. The kind is what the chat surface
+// recognizes a dispatched conversation by; the Channel's name is what
+// channelsd's session sweeps select on, and without it nothing edits the run's
+// opening as it progresses, clears its status when it ends, or posts its
+// failure. No channel key is stamped: inbound routing correlates on name and
+// key together, and a reply in a run's thread is not routed to the run.
+func runLabels(output v1.ChannelBinding) map[string]string {
+	labels := map[string]string{v1.LabelChannelKind: output.Kind}
+	if output.Name != "" {
+		labels[v1.LabelChannelName] = output.Name
 	}
-	if g.Execution != nil && g.Execution.Terms.ActionApproval == "standing_private" {
-		if g.Execution.Terms.Event != nil {
-			summary += " Private delivery is authorized under your approved watch."
-		} else {
-			summary += " Private delivery is authorized under your approved schedule."
-		}
-	}
-	text := []rune(summary)
-	if len(text) > 2000 {
-		return string(text[:1999]) + "…"
-	}
-	return string(text)
+	return labels
 }
 
 func (d *Dispatcher) stop(ctx context.Context, o domain.Occurrence, sess *v1.AgentSession, exists bool) error {
