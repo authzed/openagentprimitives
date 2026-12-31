@@ -637,7 +637,7 @@ func (w *slackWizard) agentResolve(ctx context.Context, in channelkinds.WizardIn
 	// for the manifest gets the manifest. See Inputs for why two stray tokens
 	// do not override it the way they override the provisioning route.
 	if route == routeManual {
-		return nil, manualRouteRefusal(in.WorkingDir, in.Namespace, in.Role, a)
+		return nil, manualRouteRefusal(in.WorkingDir, in.Namespace, in.Role, in.ChannelHistory, a)
 	}
 
 	// P5-R21: refused in FRONT of the provisioning step below, which creates
@@ -737,7 +737,13 @@ func (w *slackWizard) agentResolve(ctx context.Context, in channelkinds.WizardIn
 // destination is a PLACEHOLDER when the run never collected one — a
 // flag-settled manual route declares no questions past the capabilities, so
 // there is no answer to carry — matching the two token placeholders beside it.
-func dataComeBack(agentClass, capabilities string, capabilitiesAnswered bool, channelName, namespace, role, destination string) string {
+//
+// channelHistory is carried for the same reason as role: it reaches the
+// Channel as a flag, not an answer, and a second run without
+// `--channel-history` creates a Channel that silently cannot read the
+// channel's earlier discussion. It is the same flag channelplan.FinishCommand
+// writes for a channel an install could not wire.
+func dataComeBack(agentClass, capabilities string, capabilitiesAnswered bool, channelName, namespace, role, destination string, channelHistory bool) string {
 	var b strings.Builder
 	b.WriteString("run this command again to finish, with the two tokens\n")
 	b.WriteString("the app gives you:\n\n")
@@ -759,6 +765,9 @@ func dataComeBack(agentClass, capabilities string, capabilitiesAnswered bool, ch
 	b.WriteString("    --answer app-token=<xapp-…>")
 	if role != "" {
 		b.WriteString(" \\\n    --role " + role)
+	}
+	if channelHistory {
+		b.WriteString(" \\\n    --channel-history")
 	}
 	if channelName != "" {
 		b.WriteString(" \\\n    --name " + channelName)
@@ -798,7 +807,7 @@ func dataComeBack(agentClass, capabilities string, capabilitiesAnswered bool, ch
 // manifest itself is in this message either way. A write that is ATTEMPTED and
 // fails is a different case and says so, because SaveManifest fails soft and
 // MessageLines reports it.
-func manualRouteRefusal(dir, namespace, role string, a wizardAnswers) error {
+func manualRouteRefusal(dir, namespace, role string, channelHistory bool, a wizardAnswers) error {
 	agentClass := strings.TrimSpace(a.get(keyAgentClass))
 	capabilities, capabilitiesAnswered := selectedCapabilityAnswer(a)
 	manifest := appManifestFor(agentClass+botDisplayNameSuffix, selectedFeaturesFrom(a.all(keyCapabilities)))
@@ -810,7 +819,7 @@ func manualRouteRefusal(dir, namespace, role string, a wizardAnswers) error {
 
 	comeBack := dataComeBack(agentClass, capabilities, capabilitiesAnswered,
 		strings.TrimSpace(a.get(wizardkeys.KeyChannelName)), strings.TrimSpace(namespace),
-		strings.TrimSpace(role), strings.TrimSpace(a.get(keyDestinationChannelID)))
+		strings.TrimSpace(role), strings.TrimSpace(a.get(keyDestinationChannelID)), channelHistory)
 	return errors.New(appSetupSteps(manifest, comeBack, savedLines, ""))
 }
 

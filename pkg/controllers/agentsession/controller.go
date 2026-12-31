@@ -51,6 +51,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/auditkey"
 	"github.com/authzed/openagentprimitives/pkg/memory/provenance"
 	"github.com/authzed/openagentprimitives/pkg/memory/tokens"
+	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credkind"
 	credkindregistry "github.com/authzed/openagentprimitives/pkg/platform/identity/credkind/registry"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/credresolve"
@@ -893,6 +894,10 @@ type Reconciler struct {
 	// apimage.WorkshopSidecarImages refs the builder can use verbatim. Empty on
 	// a local/desktop install (no trusted registry): the env var is then
 	// omitted entirely, never sent as "".
+	//
+	// It also resolves a SidecarToolbox's portably named first-party image
+	// (ap-websearchd:dev) to the ref this install serves it under — see
+	// apimage.ResolveSidecarImage and the per-session snapshot below.
 	TrustedImageRegistry string
 
 	// MonitoringPublish publishes framework MonitoringEvents onto the fixed
@@ -2630,9 +2635,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			if tb.Status.Pin != nil {
 				pinBaselineDigest = tb.Status.Pin.Digest
 			}
-			tbSpec.Source.Image = ResolveSidecarImageRef(tbSpec.Source.Image, pinBaselineDigest, r.UsesLocalDevImages)
+			//
+			// Before that, a first-party image a bundle names portably
+			// (ap-websearchd:dev) is resolved under this install's registry
+			// (apimage.ResolveSidecarImage), the ref the admission probe pulled
+			// and pinned; the digest then lands on the registry ref rather than
+			// on a bare name no registry serves.
+			tbSpec.Source.Image = ResolveSidecarImageRef(
+				apimage.ResolveSidecarImage(tbSpec.Source.Image, r.TrustedImageRegistry), pinBaselineDigest, r.UsesLocalDevImages)
 			if tbSpec.Source.Inline != nil {
-				tbSpec.Source.Inline.BaseImage = ResolveSidecarImageRef(tbSpec.Source.Inline.BaseImage, pinBaselineDigest, r.UsesLocalDevImages)
+				tbSpec.Source.Inline.BaseImage = ResolveSidecarImageRef(
+					apimage.ResolveSidecarImage(tbSpec.Source.Inline.BaseImage, r.TrustedImageRegistry), pinBaselineDigest, r.UsesLocalDevImages)
 			}
 
 			// Build the ObservedPin while the ORIGINAL declared image ref is still

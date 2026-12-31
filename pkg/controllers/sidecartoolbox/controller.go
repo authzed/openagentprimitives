@@ -24,6 +24,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/revocation"
 	"github.com/authzed/openagentprimitives/pkg/controllers/conditions"
 	apreconcile "github.com/authzed/openagentprimitives/pkg/controllers/internal/reconcile"
+	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/identity/provider"
 	toolspeccel "github.com/authzed/openagentprimitives/pkg/tools/cel"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
@@ -73,6 +74,21 @@ type Reconciler struct {
 	// field is wired so that when such a read is added the guard is in place
 	// without a separate main.go plumbing change. Tests may leave this nil.
 	ConfigMapReader *adoptguard.ConfigMapReader
+	// TrustedImageRegistry is the registry this operator was installed under
+	// (the AgentSession reconciler's field of the same name, same value). The
+	// admission probe resolves a portably named first-party image under it
+	// (apimage.ResolveSidecarImage), as a session does. Empty on a
+	// local/desktop install: images are then probed exactly as declared.
+	TrustedImageRegistry string
+	// PlatformImageDigests is the digest `oap install` pinned each first-party
+	// image at, keyed by catalog image name (apimage.PlatformDigests over the
+	// operator's --platform-sidecar-image values). A portably named first-party
+	// sidecar image's pin baseline moves to a new digest only when it equals
+	// this one: that is a platform upgrade. Any other new digest under the tag
+	// is drift. Empty (nil) when the install pinned none — local, desktop,
+	// --no-digest-pin, or an install older than the flag — and then every
+	// change is drift.
+	PlatformImageDigests map[string]string
 	// SkipProbe disables the live probe-Pod step. Set to true in unit tests
 	// that use a fake client (which cannot simulate Pod scheduling).
 	// Production leaves this false.
@@ -325,7 +341,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return apreconcile.Continue()
 		}
 
-		ref := declaredImageRef(&cr)
+		// The baseline is keyed on the ref the probe actually pulled, not the
+		// declared name: a first-party image a bundle names portably
+		// (ap-websearchd:dev) is pulled from this install's registry, so a
+		// reinstall under a different registry is a declared-ref change and
+		// re-baselines, rather than reading the new registry's digest as drift
+		// and launching <new registry>@<old digest>, which that registry may
+		// not hold. Local and desktop have no registry, so nothing changes
+		// there. The same ref feeds computeImagePin and the refreeze path.
+		declared := declaredImageRef(&cr)
+		ref := apimage.ResolveSidecarImage(declared, r.TrustedImageRegistry)
+		// A first-party image a bundle names portably is shipped with the
+		// platform, so its baseline may move to the digest the installed
+		// platform pinned it at (see computeImagePin) — and only to that one.
+		// Anything outside apimage's catalog, or named any other way, gets no
+		// platform digest and is pinned strictly.
+		firstParty, isFirstParty := apimage.PortableFirstPartyImage(declared)
+		platformDigest := ""
+		if isFirstParty {
+			platformDigest = r.PlatformImageDigests[firstParty.Name]
+		}
 		if ref == "" {
 			// No image ref declared (neither source.image nor inline.baseImage) —
 			// nothing to pin.
@@ -420,7 +455,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// The stale refreeze message will be appended below.
 		}
 
-		newRec, drifted, summary, err := computeImagePin(ref, probedDigest, cr.Status.Pin)
+		newRec, drifted, summary, err := computeImagePin(ref, probedDigest, cr.Status.Pin, platformDigest)
 		if err != nil {
 			// ParseRef failure — surface as PinVerifyFailed (not dropped).
 			conditions.SetFalse(&cr, &cr.Status.Conditions,
@@ -431,6 +466,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 
 		if drifted {
+			if isFirstParty {
+				// Not the platform's digest: a push under the tag outside an
+				// upgrade, or an install that pinned none. Say which, since the
+				// operator's next question is why the platform didn't take it.
+				log.FromContext(ctx).Info("sidecartoolbox: first-party image digest moved to one the installed platform did not pin; treating it as drift",
+					"toolbox", cr.Name, "namespace", cr.Namespace, "image", ref,
+					"digest", probedDigest, "platformDigest", platformDigest,
+					"platformDigestKnown", platformDigest != "")
+			}
 			// If there's a stale refreeze annotation (value != probedDigest), append a note.
 			if refreezeVal, hasRefreeze := cr.Annotations[spiceboxv1alpha1.AnnotationPinRefreeze]; hasRefreeze && refreezeVal != "" {
 				summary += fmt.Sprintf("; refreeze to %s not honored: live identity is %s", refreezeVal, probedDigest)
@@ -452,6 +496,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 
 		if newRec != nil {
+			if prev := cr.Status.Pin; platformDigest != "" && prev != nil && prev.Digest != "" && prev.Digest != newRec.Digest && newRec.Digest == platformDigest {
+				log.FromContext(ctx).Info("sidecartoolbox: first-party image upgraded with the platform; pin baseline moves to the platform's digest",
+					"toolbox", cr.Name, "namespace", cr.Namespace, "image", ref,
+					"previousDigest", prev.Digest, "digest", newRec.Digest)
+			}
 			cr.Status.Pin = newRec
 		}
 		conditions.SetTrue(&cr, &cr.Status.Conditions,

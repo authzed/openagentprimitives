@@ -1,8 +1,10 @@
 package agentcmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1580,6 +1582,39 @@ func TestResolveDeclaredChannels_CreatesNoEndpointWhenWebdsExternalURLAlreadyHas
 				"webd's external URL has an owner already; a tunnel would take it over")
 			assert.False(t, tunnelCredentialExists(t, w),
 				"and no credential is written for a tunnel that is not opened")
+		})
+	}
+}
+
+// The declared channelHistory reaches the wizard input every step of the run
+// is handed, so the Channel this install builds reads history.
+func TestWizardInput_CarriesTheDeclaredChannelHistory(t *testing.T) {
+	w, _ := wiringForTest(t)
+	p := planFor("slack", "demo-agent-slack")
+	assert.False(t, w.wizardInput(p).ChannelHistory, "not declared: not asked for")
+	p.Required.ChannelHistory = true
+	assert.True(t, w.wizardInput(p).ChannelHistory)
+}
+
+// The install is the operator's consent to a declared whole-channel history
+// read, so the terminal says so before setting the channel up, and the command
+// it prints for wiring the channel by hand turns history on too.
+func TestChannelWiring_ADeclaredChannelHistoryIsAnnouncedAndInTheFinishCommand(t *testing.T) {
+	for _, history := range []bool{true, false} {
+		t.Run(fmt.Sprintf("channelHistory=%v", history), func(t *testing.T) {
+			w, _ := wiringForTest(t)
+			var out bytes.Buffer
+			w.out = &out
+			p := planFor("slack", "demo-agent-slack")
+			p.Required.ChannelHistory = history
+			w.announce(p)
+			if history {
+				assert.Contains(t, out.String(), "whole channel's history")
+				assert.Contains(t, w.finishCommand(p), "--channel-history")
+			} else {
+				assert.NotContains(t, out.String(), "history")
+				assert.NotContains(t, w.finishCommand(p), "--channel-history")
+			}
 		})
 	}
 }

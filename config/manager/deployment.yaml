@@ -33,6 +33,13 @@ spec:
           args:
             - --runner-image=agentprimitives-runner:dev
             - --sandbox-image=spicebox-sandbox:dev
+            # One per first-party image a SidecarToolbox runs. Each is rewritten
+            # by `oap install` to the digest it pinned; a toolbox naming the
+            # image this way follows that digest, and only that one. An image
+            # missing here has every platform upgrade reported as drift.
+            - --platform-sidecar-image=ap-websearchd:dev
+            - --platform-sidecar-image=ap-workshop:dev
+            - --platform-sidecar-image=ap-api-adapter:dev
             - --leader-elect=true
             - --metrics-bind-address=127.0.0.1:8080
             - --health-probe-bind-address=:8081

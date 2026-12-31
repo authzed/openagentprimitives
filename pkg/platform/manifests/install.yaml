@@ -31515,6 +31515,9 @@ spec:
       - args:
         - --runner-image=agentprimitives-runner:dev
         - --sandbox-image=spicebox-sandbox:dev
+        - --platform-sidecar-image=ap-websearchd:dev
+        - --platform-sidecar-image=ap-workshop:dev
+        - --platform-sidecar-image=ap-api-adapter:dev
         - --leader-elect=true
         - --metrics-bind-address=127.0.0.1:8080
         - --health-probe-bind-address=:8081

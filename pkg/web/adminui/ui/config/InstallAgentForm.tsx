@@ -635,6 +635,9 @@ export function InstallAgentForm({ apiBase, onInstalled }: InstallAgentFormProps
                 <p className="text-sm font-medium text-foreground">{channel.name}</p>
                 <p className="text-xs text-muted-foreground">{channel.kind} · {channel.role}</p>
                 {channel.purpose && <p className="text-xs text-foreground">{channel.purpose}</p>}
+                {channel.channelHistoryNotice && (
+                  <p className="text-xs text-muted-foreground">{channel.channelHistoryNotice}</p>
+                )}
                 {channel.reason && <p className="text-xs text-destructive">{channel.reason}</p>}
                 {channel.remedy && <p className="text-xs text-muted-foreground">{channel.remedy}</p>}
                 {(channel.questions ?? []).map((q) => (

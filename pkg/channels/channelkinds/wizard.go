@@ -458,6 +458,11 @@ type WizardInput struct {
 	// the role describes the CHANNEL, and manifests are supposed to depend on
 	// what the Channel is.
 	Role string
+	// ChannelHistory is the caller's decision that the Channel reads whole-
+	// channel history (a bundle's requires.channels[].channelHistory). Like
+	// Role it is stamped onto the kind's Channel by wizardrun.Finish, after
+	// Result, so no kind has to implement it.
+	ChannelHistory bool
 	// Monitoring, when true, causes the wizard to produce a monitoring-role
 	// Channel (Role=monitoring, no AgentClass, requires the kind's monitoring
 	// destination) instead of an agent channel.

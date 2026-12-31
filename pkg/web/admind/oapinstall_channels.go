@@ -94,6 +94,12 @@ type oapInstallChannel struct {
 	// shown beside the fields so the operator knows which of the agent's
 	// channels they are answering for.
 	Purpose string `json:"purpose,omitempty"`
+	// ChannelHistoryNotice says the Channel will read whole-channel history,
+	// when the declaration turns that on (channelplan.ChannelHistoryNotice);
+	// empty otherwise. Also empty on an alreadyWired row: nothing is written
+	// to the existing Channel, so the declaration says nothing about what it
+	// actually reads.
+	ChannelHistoryNotice string `json:"channelHistoryNotice,omitempty"`
 
 	// Status is one of the channelForm* values above.
 	Status string `json:"status"`
@@ -455,27 +461,15 @@ func declaredChannelRow(ctx context.Context, p channelplan.ChannelPlan, namespac
 		Kind:    p.Required.Kind,
 		Role:    p.Required.Role,
 		Purpose: strings.TrimSpace(p.Required.Purpose),
+		// Shown on every row this install would create or tell the operator
+		// to create: installing the bundle is the operator's consent to the
+		// history read. Cleared below for an already-wired row.
+		ChannelHistoryNotice: channelplan.ChannelHistoryNotice(p.Required),
 	}
-	// The command that wires this channel by hand, with the namespace spelled
-	// out: a copy-pasted command that silently used a different default would
-	// create the Channel where nothing is looking for it.
-	//
-	// AND WITH THE DECLARED ROLE, for the same reason and a sharper one. No
-	// kind's wizard asks for a role, so a paste that cannot express it leaves
-	// the Channel on ChannelSpec.Role's `both` default — which is deliberately
-	// not an output-binding candidate — and the agent's other Channel then
-	// goes Valid=False with nothing to deliver to. The row RENDERS the declared
-	// role beside this command; a remedy that could not reproduce it would be
-	// telling the operator to create something other than what is on screen.
-	// Omitted when the declaration names none, matching what this form would
-	// itself have created.
-	finish := func() string {
-		cmd := fmt.Sprintf("oap channel create --kind %s --name %s --namespace %s", p.Required.Kind, name, namespace)
-		if role := strings.TrimSpace(p.Required.Role); role != "" {
-			cmd += " --role " + role
-		}
-		return cmd
-	}
+	// The command that wires this channel by hand: channelplan.FinishCommand,
+	// which spells out the namespace, the declared role and channel history,
+	// so the paste reproduces what this form would itself have created.
+	finish := func() string { return channelplan.FinishCommand(p.Required, namespace) }
 
 	switch {
 	case p.Conflict != nil:
@@ -485,6 +479,10 @@ func declaredChannelRow(ctx context.Context, p channelplan.ChannelPlan, namespac
 		return row
 	case p.AlreadyWired:
 		row.Status = channelFormAlreadyWired
+		// The existing Channel is left as it is and the planner compares only
+		// kind and agentClass, so whether it reads channel history is not
+		// something this row knows. The CLI prints no notice here either.
+		row.ChannelHistoryNotice = ""
 		return row
 	case !p.WiringKnown:
 		row.Status = channelFormUnknown

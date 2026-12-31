@@ -1,0 +1,20 @@
+# The pod the web search toolbox runs in. fetch reads arbitrary https pages,
+# so egress is open on 443/80. The host list is recorded for a DNS-aware
+# network policy controller; OAP itself enforces only the ports.
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: SpiceboxClass
+metadata:
+  name: researcher-websearch-sandbox
+spec:
+  image: spicebox-sandbox:dev
+  tools:
+    - name: noop
+      command: ["/bin/sh", "-c", "true"]
+      expectedDuration: short
+  resources: {cpu: "250m", memory: "256Mi", ephemeralStorage: "64Mi"}
+  network:
+    mode: allowlist
+    allowedHosts:
+      - api.search.brave.com
+      - api.github.com
+      - github.com

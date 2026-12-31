@@ -80,10 +80,11 @@ var (
 	//
 	// Install-time digest pinning (Catalog, below) resolves and verifies
 	// APIAdapter's digest same as every other first-party image, but plants it
-	// nowhere — no manifest under config/ names this image — so a running
-	// adapter's spec.source.image stays whatever tag the builder wrote, and
-	// its immutability is instead the SidecarToolbox pin baseline's job
-	// (pkg/controllers/sidecartoolbox's status.pin TOFU/drift check).
+	// only in the operator's --platform-sidecar-image arg, never in a workload
+	// image, so a running adapter's spec.source.image stays whatever tag the
+	// builder wrote. Its immutability is the SidecarToolbox pin baseline's job
+	// (pkg/controllers/sidecartoolbox's status.pin TOFU/drift check), and that
+	// arg is what lets the baseline follow a platform upgrade.
 	APIAdapter = Image{Target: "apiadapter", Name: "ap-api-adapter", Dockerfile: "Dockerfile.services", Context: ".", Stage: "apiadapter",
 		WorkshopPurpose: "turn a service's REST API into tools by writing a configuration — the adapter tier"}
 	// Websearchd is the client-dispatched search+fetch sidecar
@@ -94,7 +95,8 @@ var (
 	// model provider's own inline search, which bypasses all of them by
 	// construction. Opt-in like Workshop, APIAdapter and Detector — pulled
 	// only for a session whose SidecarToolbox names it, never a standing
-	// Deployment.
+	// Deployment. A bundle names it as ap-websearchd:dev, and the operator
+	// launches that under the install's registry (ResolveSidecarImage).
 	Websearchd = Image{Target: "websearchd", Name: "ap-websearchd", Dockerfile: "Dockerfile.services", Context: ".", Stage: "websearchd"}
 )
 
@@ -115,7 +117,9 @@ var All = []Image{Operator, Sandbox, Runner, Channelsd, Webd, Authzd, Extractord
 // truth for that set: the workshop admission webhook's allowlist enforces it
 // and the workshop sidecar's `inventory` tool reports it, so what a builder is
 // told it may use and what admission will accept cannot drift apart. Adding a
-// third is a one-line change here.
+// third takes a line here and a --platform-sidecar-image arg in
+// config/manager/deployment.yaml, without which its pin cannot follow a
+// platform upgrade (pkg/platform/manifests's substitute_test.go checks it).
 var WorkshopSidecarImages = []Image{Workshop, APIAdapter}
 
 // AlwaysOnImages returns the first-party images every running install needs
@@ -214,8 +218,14 @@ const GoBuilderPrebuildMin = 2
 // (dev=true, `mage desktop:devapp`) additionally bakes every Toolchains overlay:
 // their `:dev` tags exist on no registry, so a codebot session that mounts one
 // would otherwise ErrImagePull on an offline desktop.
+//
+// Every desktop build also bakes the web search sidecar. It is opt-in on a
+// cluster, but a desktop has no registry to pull it from on demand
+// (ResolveSidecarImage resolves nothing there), so an agent that searches the
+// web could not start its sidecar on any desktop that did not bake it. It is
+// one small Go binary.
 func DesktopBakeImages(dev bool) []Image {
-	out := AlwaysOnImages()
+	out := append(AlwaysOnImages(), Websearchd)
 	if dev {
 		out = append(out, Toolchains...)
 	}
@@ -229,6 +239,94 @@ func Catalog() []Image {
 	out := make([]Image, 0, len(All)+len(Toolchains))
 	out = append(out, All...)
 	return append(out, Toolchains...)
+}
+
+// ResolveSidecarImage returns the ref a SidecarToolbox's declared image
+// launches as on this install. A first-party image named the way a bundle can
+// portably name it — the bare catalog name, or that name at Version or at the
+// local-development tag ("ap-websearchd", "ap-websearchd:dev") — resolves
+// under the registry the install was made with (Image.RegistryRef): the same
+// composition `oap install` gives every first-party image it plants, and the
+// workshop inventory hands a builder. Every other ref (a registry-qualified
+// one, a digest, another tag, any third-party image) is returned unchanged,
+// and so is everything when registry is empty: a local or desktop install runs
+// the node's own :dev images and has no registry to resolve under.
+//
+// Pure, so the same declaration on the same install always launches the same
+// ref; the SidecarToolbox pin baseline then pins it by digest.
+func ResolveSidecarImage(declared, registry string) string {
+	if registry == "" {
+		return declared
+	}
+	if im, ok := PortableFirstPartyImage(declared); ok {
+		return im.RegistryRef(registry)
+	}
+	return declared
+}
+
+// PortableFirstPartyImage returns the first-party catalog image a
+// SidecarToolbox's declared image names the portable way — the bare catalog
+// name, or that name at Version or at the local-development tag. That is
+// exactly the set ResolveSidecarImage resolves under a registry, and it is
+// answered the same on any install, including one with no registry at all.
+// Every other ref (a registry-qualified one, a digest, another tag, any
+// third-party image) is not.
+//
+// Such an image is shipped with the platform, so the SidecarToolbox
+// reconciler lets its pin baseline move to the digest the installed platform
+// pinned it at (PlatformDigests), and to no other.
+func PortableFirstPartyImage(declared string) (Image, bool) {
+	if declared == "" {
+		return Image{}, false
+	}
+	for _, im := range Catalog() {
+		if declared == im.Name || declared == im.LocalRef() || declared == im.Name+":dev" {
+			return im, true
+		}
+	}
+	return Image{}, false
+}
+
+// PlatformDigests recovers, from the image refs `oap install` planted, the
+// digest the install pinned each first-party image at, keyed by catalog
+// image name. A planted ref is Image.DigestRef's composition,
+// <registry>/<name>:<Version>@<digest>; the install writes it by rewriting the
+// bare <name>:<Version> literal in the manifest, so the value is a pure
+// function of the install's inputs.
+//
+// Only refs under registry (the one this operator was installed with) with a
+// sha256 digest count. Every other ref is returned in skipped, unparsed: a
+// bare <name>:<Version> (a local or desktop install, which has no registry),
+// a registry ref with no digest (--no-digest-pin), one under another
+// registry, or one naming no catalog image. The caller decides how to report
+// them; for each, no platform digest is known.
+func PlatformDigests(registry string, refs []string) (digests map[string]string, skipped []string) {
+	digests = map[string]string{}
+	for _, ref := range refs {
+		name, digest, ok := platformDigest(registry, ref)
+		if !ok {
+			skipped = append(skipped, ref)
+			continue
+		}
+		digests[name] = digest
+	}
+	return digests, skipped
+}
+
+func platformDigest(registry, ref string) (name, digest string, ok bool) {
+	if registry == "" {
+		return "", "", false
+	}
+	base, digest, found := strings.Cut(ref, "@")
+	if !found || !strings.HasPrefix(digest, "sha256:") || len(digest) == len("sha256:") {
+		return "", "", false
+	}
+	for _, im := range Catalog() {
+		if base == im.RegistryRef(registry) {
+			return im.Name, digest, true
+		}
+	}
+	return "", "", false
 }
 
 // SnapshotImage is the operator's workspace snapshot/restore helper image

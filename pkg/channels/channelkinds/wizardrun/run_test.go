@@ -631,3 +631,29 @@ func TestClientApplier_StampsTheProvenanceAnnotationAndIsIdempotent(t *testing.T
 func TestInstalledByAnnotationMatchesTheClusterInstaller(t *testing.T) {
 	assert.Equal(t, cloud.InstalledByAnnotation, InstalledByAnnotation)
 }
+
+// A bundle that declares its channel reads history gets a Channel that does,
+// from the install itself, with no follow-up patch; one that does not declare
+// it leaves the kind's own answer alone.
+func TestFinish_DeclaredChannelHistoryIsStampedOntoTheChannel(t *testing.T) {
+	cases := []struct {
+		name    string
+		history bool
+		want    *spiceboxv1alpha1.ChannelHistorySpec
+	}{
+		{"declared: the Channel reads history", true, &spiceboxv1alpha1.ChannelHistorySpec{Enabled: true}},
+		{"not declared: left alone", false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := Finish(context.Background(), Params{
+				Wizard:  &rolelessWizard{},
+				In:      channelkinds.WizardInput{Namespace: "demo-ns", ChannelHistory: tc.history},
+				Answers: map[string]string{},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, out.ChannelManifest)
+			assert.Equal(t, tc.want, out.ChannelManifest.Spec.ChannelHistory)
+		})
+	}
+}

@@ -29,6 +29,7 @@ Flags:
 ```text
 --answer stringArray  Pre-answer a wizard question as key=value (repeatable); commas separate a multi-select's values. Avoid passing credentials this way — flags land in shell history and in the process table
 --apply               Apply the generated manifests after the wizard. --apply=false withholds only the Kubernetes objects; anything the wizard creates outside the cluster (a Slack app, when you ask oap to create one) is still created (default "true")
+--channel-history     Let the agent read the whole channel's history, not only the conversations it is part of (kinds that support it, such as slack)
 --kind string         Kind to create (e.g., slack, fake)
 --monitoring          Create a monitoring channel — one that posts framework events and binds to no agent
 --name string         Name for the Channel resource (default: derived from your answers)

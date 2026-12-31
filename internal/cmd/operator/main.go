@@ -746,6 +746,7 @@ type config struct {
 	gatewayAddr            string
 	runnerImage            string
 	sandboxImage           string
+	platformSidecarImages  []string
 	imagePullSecret        string
 	channelsdTokenFile     string
 	webdTokenFile          string
@@ -874,6 +875,8 @@ func newCommand() *cobra.Command {
 	fs.StringVar(&cfg.gatewayAddr, "gateway-bind-address", ":8443", "Address for the streaming gRPC gateway. Empty to disable.")
 	fs.StringVar(&cfg.runnerImage, "runner-image", apimage.Runner.LocalRef(), "Container image for the agent runner pod.")
 	fs.StringVar(&cfg.sandboxImage, "sandbox-image", apimage.Sandbox.LocalRef(), "Default container image for sandbox/bundle pods of a SpiceboxClass that does not pin spec.image.")
+	fs.StringArrayVar(&cfg.platformSidecarImages, "platform-sidecar-image", nil,
+		"A first-party sidecar image as `oap install` planted it (repeatable). config/manager/deployment.yaml names each one bare (ap-websearchd:dev) and the install rewrites it to <registry>/<name>:<version>@<digest>; that digest is the only one a portably named toolbox image's pin baseline may move to without an `oap pin update`.")
 	fs.StringVar(&cfg.imagePullSecret, "image-pull-secret", "", "Optional imagePullSecret name added to operator-synthesized runner + sidecar pods (private registries).")
 	fs.StringVar(&cfg.natsURL, "nats-url", "nats://spicebox-nats.agentprimitives-system.svc:4222", "NATS connection URL passed to runner pods.")
 	fs.DurationVar(&cfg.defaultChannelArchiveAfter, "default-channel-archive-after", 4*time.Hour,
@@ -1523,11 +1526,47 @@ func run(cfg *config) {
 	}
 	log.Info("registered controller", "name", "ClusterSkill")
 
+	// trustedImageRegistry: derived from cfg.sandboxImage rather than passed
+	// as its own flag, because cfg.sandboxImage already IS the answer —
+	// `--sandbox-image` defaults to apimage.Sandbox.LocalRef() (the bare
+	// "spicebox-sandbox:dev" config/manager/deployment.yaml ships), and `oap
+	// install --image-registry <reg>` rewrites that exact literal in the
+	// rendered manifest (pkg/platform/manifests.Substitute does a byte-level
+	// replace of every "<name>:<version>" occurrence, args included) to
+	// apimage.Sandbox.RegistryRef(reg) or ...DigestRef(reg, digest) — the
+	// same composition a workshop sidecar's OR a probed user image's
+	// first-party image would need to match. Reversing that composition
+	// names the registry this operator was actually installed with, with no
+	// new flag and no guess. Computed once here and reused by the SidecarToolbox
+	// reconciler's admission probe, the AgentSession reconciler (both as
+	// Reconciler.TrustedImageRegistry), the WorkshopProbe
+	// controller's PodProber, and the Workshop admission webhook (further
+	// down) so none of the three ever drift onto different answers for the
+	// identical question.
+	trustedImageRegistry := trustedImageRegistryFrom(apimage.Sandbox, cfg.sandboxImage)
+
+	// platformImageDigests: the digest `oap install` pinned each first-party
+	// sidecar image at, recovered from --platform-sidecar-image the same way
+	// trustedImageRegistry is recovered from --sandbox-image (the install's
+	// byte-level rewrite of the bare literal). It is what makes a platform
+	// upgrade, and only an upgrade, move a first-party toolbox pin. A value with
+	// no digest under this registry — local, desktop, --no-digest-pin — leaves
+	// that image with none, and its pin is then held to ordinary drift.
+	platformImageDigests, unpinnedSidecarImages := apimage.PlatformDigests(trustedImageRegistry, cfg.platformSidecarImages)
+	for _, ref := range unpinnedSidecarImages {
+		log.Info("no platform digest for first-party sidecar image; a new digest under its tag is treated as drift",
+			"image", ref, "registry", trustedImageRegistry)
+	}
+
 	if err := (&sidecartoolbox.Reconciler{
 		Client:          mgr.GetClient(),
 		APIReader:       mgr.GetAPIReader(), // uncached probe-Pod reads; the cache lags on loaded clusters
 		ConfigMapReader: configMapReader,
 		RevokePublisher: revokePub,
+		// Resolves a portably named first-party sidecar image for the
+		// admission probe, as the AgentSession reconciler does for a session.
+		TrustedImageRegistry: trustedImageRegistry,
+		PlatformImageDigests: platformImageDigests,
 		// Admission-probe ingress stamping keys off the SAME opt-in as the
 		// per-session policies: both halves of one posture (the probe policy
 		// admits the operator to probe pods that a namespace default-deny
@@ -2589,24 +2628,6 @@ func run(cfg *config) {
 	if cfg.debugAddr != "" {
 		operatorURL = fmt.Sprintf("http://spicebox-operator.%s.svc%s", operatorNamespace(cfg.podNamespace), cfg.debugAddr)
 	}
-
-	// trustedImageRegistry: derived from cfg.sandboxImage rather than passed
-	// as its own flag, because cfg.sandboxImage already IS the answer —
-	// `--sandbox-image` defaults to apimage.Sandbox.LocalRef() (the bare
-	// "spicebox-sandbox:dev" config/manager/deployment.yaml ships), and `oap
-	// install --image-registry <reg>` rewrites that exact literal in the
-	// rendered manifest (pkg/platform/manifests.Substitute does a byte-level
-	// replace of every "<name>:<version>" occurrence, args included) to
-	// apimage.Sandbox.RegistryRef(reg) or ...DigestRef(reg, digest) — the
-	// same composition a workshop sidecar's OR a probed user image's
-	// first-party image would need to match. Reversing that composition
-	// names the registry this operator was actually installed with, with no
-	// new flag and no guess. Computed once here and reused by the AgentSession
-	// reconciler (below, as Reconciler.TrustedImageRegistry), the WorkshopProbe
-	// controller's PodProber, and the Workshop admission webhook (further
-	// down) so none of the three ever drift onto different answers for the
-	// identical question.
-	trustedImageRegistry := trustedImageRegistryFrom(apimage.Sandbox, cfg.sandboxImage)
 
 	podFactory := &agentsessionctrl.PodRunnerFactory{
 		Client:          mgr.GetClient(),

@@ -709,6 +709,131 @@ func TestPinCheck_DigestChange_SetsDrifted(t *testing.T) {
 	assert.Contains(t, cond.Message, "pin the source image by digest", "accept-hint must appear in message")
 }
 
+// TestPinCheck_RegistryChange_Rebaselines: a first-party image a bundle names
+// portably is pulled from the install's registry, so the baseline is keyed on
+// that registry ref. A reinstall under a different registry, with images
+// rebuilt there, is a new identity rather than drift: the old digest may not
+// exist in the new registry at all, so keeping it would make every session
+// launch an image it cannot pull.
+func TestPinCheck_RegistryChange_Rebaselines(t *testing.T) {
+	scheme := newScheme(t)
+	cls, cr := validCRForPin("websearch", "ap-websearchd:dev")
+	prior := metav1.NewTime(metav1.Now().Add(-10 * 60 * 1e9))
+	cr.Status.Pin = &spiceboxv1alpha1.PinRecord{
+		Kind:       "image",
+		Strength:   "named",
+		Digest:     pinDigest1,
+		Version:    "dev",
+		ObservedAt: &prior,
+		Details:    map[string]string{"declaredRef": "old.example/ap/ap-websearchd:dev"},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cls, cr).WithStatusSubresource(cr).Build()
+	r := &sidecartoolbox.Reconciler{
+		Client:               c,
+		TrustedImageRegistry: "new.example/ap",
+		ProbeFunc:            makeProbeFunc(pinDigest2),
+	}
+
+	reconcileNN(t, r, "default", "websearch")
+
+	got := getCR(t, c, "default", "websearch")
+	require.NotNil(t, got.Status.Pin)
+	assert.Equal(t, pinDigest2, got.Status.Pin.Digest, "the new registry's digest is the new baseline")
+	assert.Equal(t, "new.example/ap/ap-websearchd:dev", got.Status.Pin.Details["declaredRef"],
+		"the baseline is keyed on the registry ref the probe pulled")
+	cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.PinDriftCondition)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, spiceboxv1alpha1.ReasonPinMatch, cond.Reason)
+}
+
+// TestPinCheck_PlatformUpgrade: a portably named first-party sidecar image's
+// pin baseline moves only to the digest the installed platform pinned it at
+// (Reconciler.PlatformImageDigests). Any other new digest under the tag — a
+// push to the registry with no upgrade — stays PinDrifted, which is what
+// pinning mode block refuses a session on; so does every move when the install
+// pinned no digest, and every move of an image that is not named portably.
+func TestPinCheck_PlatformUpgrade(t *testing.T) {
+	const (
+		reg        = "myreg.example/ap"
+		pinDigest3 = "sha256:cccc0000111122223333444455556666aaaabbbbccccdddd0000111122223333"
+	)
+	platform := map[string]string{"ap-websearchd": pinDigest2}
+	cases := []struct {
+		name, image, priorRef string
+		platformDigests       map[string]string
+		probed                string
+		wantFollow            bool
+	}{
+		{
+			name:  "first-party portable name, moved to the platform's digest: baseline follows, PinMatch",
+			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: platform, probed: pinDigest2, wantFollow: true,
+		},
+		{
+			name:  "first-party portable name, moved to a digest the platform did not pin: drift, baseline kept",
+			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: platform, probed: pinDigest3,
+		},
+		{
+			name:  "first-party portable name, no platform digest known: drift, baseline kept",
+			image: "ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: nil, probed: pinDigest2,
+		},
+		{
+			name:  "third-party image: drift, baseline kept",
+			image: "ghcr.io/example/echo-mcp:v1", priorRef: "ghcr.io/example/echo-mcp:v1",
+			platformDigests: platform, probed: pinDigest2,
+		},
+		{
+			name:  "first-party name with an explicit registry: pinned strictly, drift",
+			image: reg + "/ap-websearchd:dev", priorRef: reg + "/ap-websearchd:dev",
+			platformDigests: platform, probed: pinDigest2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			cls, cr := validCRForPin("box", tc.image)
+			prior := metav1.NewTime(metav1.Now().Add(-10 * 60 * 1e9))
+			cr.Status.Pin = &spiceboxv1alpha1.PinRecord{
+				Kind: "image", Strength: "named", Digest: pinDigest1, Version: "dev", ObservedAt: &prior,
+				Details: map[string]string{"declaredRef": tc.priorRef},
+			}
+			// Start drifted: an upgrade must clear it, a push must not.
+			cr.Status.Conditions = []metav1.Condition{{
+				Type: spiceboxv1alpha1.PinDriftCondition, Status: metav1.ConditionFalse,
+				Reason: spiceboxv1alpha1.ReasonPinDrifted, Message: "drifted", LastTransitionTime: prior,
+			}}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cls, cr).WithStatusSubresource(cr).Build()
+			r := &sidecartoolbox.Reconciler{
+				Client:               c,
+				TrustedImageRegistry: reg,
+				PlatformImageDigests: tc.platformDigests,
+				ProbeFunc:            makeProbeFunc(tc.probed),
+			}
+
+			reconcileNN(t, r, "default", "box")
+
+			got := getCR(t, c, "default", "box")
+			require.NotNil(t, got.Status.Pin)
+			cond := meta.FindStatusCondition(got.Status.Conditions, spiceboxv1alpha1.PinDriftCondition)
+			require.NotNil(t, cond)
+			if tc.wantFollow {
+				assert.Equal(t, tc.probed, got.Status.Pin.Digest, "the platform's digest is the new baseline")
+				assert.NotContains(t, got.Status.Pin.Details, "observedDriftDigest")
+				assert.Equal(t, metav1.ConditionTrue, cond.Status)
+				assert.Equal(t, spiceboxv1alpha1.ReasonPinMatch, cond.Reason)
+			} else {
+				assert.Equal(t, pinDigest1, got.Status.Pin.Digest, "baseline must not change on drift")
+				assert.Equal(t, tc.probed, got.Status.Pin.Details["observedDriftDigest"])
+				assert.Equal(t, metav1.ConditionFalse, cond.Status)
+				assert.Equal(t, spiceboxv1alpha1.ReasonPinDrifted, cond.Reason)
+			}
+		})
+	}
+}
+
 func TestPinCheck_FrozenDeclaredRefMismatch_SetsDrifted(t *testing.T) {
 	// Frozen declared ref: probe returns different digest → PinDrift=False/PinDrifted.
 	scheme := newScheme(t)

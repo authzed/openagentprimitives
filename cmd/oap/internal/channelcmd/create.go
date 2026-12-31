@@ -91,6 +91,13 @@ type channelCreateOptions struct {
 	// Two ways to say one thing is two things that can disagree.
 	role string
 
+	// channelHistory turns on whole-channel history reads on the created
+	// Channel. Like role it is no kind's question: it is carried on the
+	// WizardInput and stamped by wizardrun.Finish, the same place `oap agent
+	// install` stamps a bundle's requires.channels[].channelHistory, so the
+	// command an install prints for a channel it could not wire reproduces it.
+	channelHistory bool
+
 	// nonInteractive fails the run at the first question with no seeded answer
 	// rather than prompting for it.
 	nonInteractive bool
@@ -139,6 +146,8 @@ func newChannelCreateCmd(g *apcmd.Globals) *cobra.Command {
 	f.StringVar(&opts.role, "role", "",
 		"Role for the Channel: "+strings.Join(spiceboxv1alpha1.AgentChannelRoles(), ", ")+
 			" (default: whatever this kind's setup produces). Use --monitoring for a monitoring channel")
+	f.BoolVar(&opts.channelHistory, "channel-history", false,
+		"Let the agent read the whole channel's history, not only the conversations it is part of (kinds that support it, such as slack)")
 	f.BoolVar(&opts.nonInteractive, "non-interactive", false,
 		"Never prompt: answer every question with --answer/--name, or fail")
 	// StringArray, not StringSlice: StringSlice splits its own value on commas,
@@ -193,6 +202,22 @@ func checkRoleFlag(opts channelCreateOptions) error {
 	return shared
 }
 
+// checkChannelHistoryFlag refuses --channel-history for a monitoring channel
+// (which no agent reads from) or for a kind that cannot read channel history,
+// the same question lint asks of a bundle's declaration.
+func checkChannelHistoryFlag(k channelkinds.Kind, opts channelCreateOptions) error {
+	if !opts.channelHistory {
+		return nil
+	}
+	if opts.monitoring {
+		return fmt.Errorf("--monitoring and --channel-history cannot be combined: a monitoring channel posts framework events and no agent reads from it")
+	}
+	if _, ok := k.(channelkinds.ChannelHistoryReader); !ok {
+		return fmt.Errorf("kind %q cannot read channel history; drop --channel-history", k.Name())
+	}
+	return nil
+}
+
 // runChannelCreate is the whole presentation lifecycle for one wizard run.
 func runChannelCreate(ctx context.Context, in io.Reader, out io.Writer, g *apcmd.Globals, opts channelCreateOptions) error {
 	if err := checkRoleFlag(opts); err != nil {
@@ -213,6 +238,12 @@ func runChannelCreate(ctx context.Context, in io.Reader, out io.Writer, g *apcmd
 	k, ok := registry.Get(kindName)
 	if !ok {
 		return fmt.Errorf("unknown kind %q (registered: %v)", kindName, KindNames())
+	}
+	// Refused before the kind's flow runs, for the reason checkRoleFlag is
+	// early: the Channel controller would reject the Channel after a real app
+	// may already have been created for it.
+	if err := checkChannelHistoryFlag(k, opts); err != nil {
+		return err
 	}
 
 	// Flags are read into State before anything runs: a screen whose answer is
@@ -289,6 +320,8 @@ func runChannelCreate(ctx context.Context, in io.Reader, out io.Writer, g *apcmd
 		// client gets by leaving the field alone — see
 		// WizardInput.OperatorShell.
 		OperatorShell: true,
+		// Stamped onto the Channel by wizardrun.Finish.
+		ChannelHistory: opts.channelHistory,
 	}
 	if opts.monitoring {
 		// Asked of the kind, not of a list of names here. A kind that cannot

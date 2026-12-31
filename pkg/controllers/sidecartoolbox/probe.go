@@ -23,6 +23,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/authz/pinning"
 	imagepin "github.com/authzed/openagentprimitives/pkg/authz/pinning/kinds/image"
 	"github.com/authzed/openagentprimitives/pkg/controllers/agentsession/netpolrule"
+	"github.com/authzed/openagentprimitives/pkg/platform/apimage"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/tools/mcp/probe"
 	"github.com/authzed/openagentprimitives/pkg/x/boundedname"
@@ -271,7 +272,20 @@ func digestFromProbePod(pod *corev1.Pod) string {
 
 // computeImagePin derives the new PinRecord (and whether drift was detected)
 // from the declared image ref, the kubelet-resolved digest, and the prior
-// status.pin baseline. It is a pure function — no API calls, no side effects —
+// status.pin baseline.
+//
+// platformDigest is the digest the installed platform pinned this image at,
+// set only for a first-party image a bundle names portably
+// (apimage.PortableFirstPartyImage) on an install that pinned one. Such an
+// image is shipped with the platform under the same tag, so a new digest under
+// the same ref that EQUALS platformDigest is a platform upgrade, not drift: the
+// baseline moves to it, the way a tag bump moves it. Any other new digest —
+// someone pushing under the tag outside an upgrade — is ordinary drift, which
+// pinning mode block refuses. Empty means no platform digest is known (a
+// third-party image, local/desktop, --no-digest-pin, an older install): strict
+// trust-on-first-use pinning, as for every other image.
+//
+// It is a pure function — no API calls, no side effects —
 // designed to be table-tested independently of the reconciler loop.
 //
 // Return values:
@@ -282,7 +296,7 @@ func digestFromProbePod(pod *corev1.Pod) string {
 //     accept-hint message; empty when healthy.
 //   - err: non-nil when image.ParseRef fails for the declared ref (surfaces as
 //     PinVerifyFailed in the controller).
-func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.PinRecord) (
+func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.PinRecord, platformDigest string) (
 	rec *spiceboxv1alpha1.PinRecord, drifted bool, summary string, err error,
 ) {
 	ik := &imagepin.Kind{}
@@ -343,6 +357,13 @@ func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.
 		((prevDeclaredRef != "" && prevDeclaredRef != declaredRef) ||
 			(prevDeclaredRef == "" && prevVersion != "" && prevVersion != tag))
 
+	// A first-party image moving to the digest the installed platform pinned
+	// it at is a platform upgrade: treated as the new identity, exactly like a
+	// declared-ref change. Moving anywhere else stays drift.
+	platformUpgraded := platformDigest != "" && prev != nil && prev.Digest != "" &&
+		resolvedDigest != prev.Digest && resolvedDigest == platformDigest
+	declaredRefChanged = declaredRefChanged || platformUpgraded
+
 	if !declaredRefChanged && prev != nil && prev.Digest != "" && resolvedDigest != prev.Digest {
 		// Same declared ref but digest changed — drift detected.
 		msg := fmt.Sprintf(
@@ -353,7 +374,7 @@ func computeImagePin(declaredRef, resolvedDigest string, prev *spiceboxv1alpha1.
 	}
 
 	// First observation (no prior record), or digest unchanged, or declared ref
-	// changed (tag bump) — restamp the baseline with the new digest and
+	// changed (tag bump, or a first-party platform upgrade) — restamp the baseline with the new digest and
 	// ObservedAt. A tag bump is a deliberate operator action, not drift.
 	now := metav1.Now()
 	rec = &spiceboxv1alpha1.PinRecord{
@@ -421,10 +442,14 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 	}
 	var volumes []corev1.Volume
 	switch {
+	// A first-party image a bundle names portably (ap-websearchd:dev) is
+	// resolved under this install's registry exactly as a session will launch
+	// it (apimage.ResolveSidecarImage; the AgentSession reconciler makes the
+	// same call), so the probe pulls, and pins, the image the session runs.
 	case cr.Spec.Source.Image != "":
-		c.Image = cr.Spec.Source.Image
+		c.Image = apimage.ResolveSidecarImage(cr.Spec.Source.Image, r.TrustedImageRegistry)
 	case cr.Spec.Source.Inline != nil:
-		c.Image = cr.Spec.Source.Inline.BaseImage
+		c.Image = apimage.ResolveSidecarImage(cr.Spec.Source.Inline.BaseImage, r.TrustedImageRegistry)
 		c.Command = cr.Spec.Source.Inline.Entrypoint
 		c.VolumeMounts = []corev1.VolumeMount{{Name: "src", MountPath: "/app", ReadOnly: true}}
 		volumes = append(volumes, corev1.Volume{
@@ -439,6 +464,17 @@ func (r *Reconciler) buildProbePod(cr *spiceboxv1alpha1.SidecarToolbox, name str
 				},
 			},
 		})
+	}
+	// A first-party image's pin baseline moves to the platform's digest on an
+	// upgrade (see computeImagePin), and an upgrade keeps the tag, so a node
+	// that already holds the old :dev would keep reporting the old digest and
+	// the baseline would never move. Pull it every time so the probe sees what
+	// the registry serves now; a digest that is not the platform's is then
+	// reported as drift rather than adopted. Only under a registry: a local or
+	// desktop install loads its images onto the node and has nothing to pull
+	// from.
+	if _, firstParty := apimage.PortableFirstPartyImage(declaredImageRef(cr)); r.TrustedImageRegistry != "" && firstParty {
+		c.ImagePullPolicy = corev1.PullAlways
 	}
 	ttl := probeTimeoutSeconds(cr)
 	pod := &corev1.Pod{

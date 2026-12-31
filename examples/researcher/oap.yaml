@@ -1,0 +1,28 @@
+# examples/researcher/oap.yaml
+#
+# The .oap manifest for researcher: an agent that searches the web and reads
+# pages, and reports what it found with links. It runs as itself, carries the
+# delegable label so a front-door agent (examples/frontdesk) can hand it work,
+# and is gated strictly enough that a scheduled goal run may delegate to it.
+#
+#   oap agent lint    examples/researcher
+#   oap agent install examples/researcher --namespace default
+oapFormatVersion: "1"
+agent:
+  version: "0.1.0"
+  logo: assets/logo.svg
+compat:
+  minApVersion: "0.9.0"
+  crdApiVersion: agentprimitives.authzed.com/v1alpha1
+questions:
+  - name: searchApiKey
+    type: secret
+    prompt: "Brave Search API key"
+    description: >-
+      The web search toolbox queries the Brave Search API. Create a key at
+      https://brave.com/search/api/ (the free tier is enough to try this
+      agent). The key is only ever handed to the search toolbox's own pod,
+      never to the agent's model or runner.
+    secret:
+      createSecret: { name: researcher-search-key, key: apiKey }
+      orExisting: true

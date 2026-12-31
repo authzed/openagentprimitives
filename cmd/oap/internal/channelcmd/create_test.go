@@ -1049,6 +1049,56 @@ func TestChannelCreate_ARoleThisCommandCannotHonourIsRefusedBeforeTheWizard(t *t
 	}
 }
 
+// --- --channel-history -------------------------------------------------------
+
+// TestChannelCreate_ChannelHistoryFlag: the printed remedy for a channel an
+// install could not wire carries --channel-history when the bundle declared
+// it, so the flag must reach the Channel the same way the install's own stamp
+// does, leave every other run alone, and be refused before the kind's flow
+// runs wherever the Channel controller would reject it.
+func TestChannelCreate_ChannelHistoryFlag(t *testing.T) {
+	cases := []struct {
+		name        string
+		opts        channelCreateOptions
+		wantErr     string
+		wantHistory bool
+	}{{
+		name:        "flag on a kind that reads history: the Channel has history enabled",
+		opts:        channelCreateOptions{kind: "fake", channelHistory: true},
+		wantHistory: true,
+	}, {
+		name: "no flag: the kind's own answer is left alone",
+		opts: channelCreateOptions{kind: "fake"},
+	}, {
+		name:    "flag on a kind that cannot read history: refused before the wizard",
+		opts:    channelCreateOptions{kind: "bento", channelHistory: true},
+		wantErr: `kind "bento" cannot read channel history`,
+	}, {
+		name:    "flag with --monitoring: refused before the wizard",
+		opts:    channelCreateOptions{kind: "fake", monitoring: true, channelHistory: true},
+		wantErr: "--monitoring and --channel-history cannot be combined",
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := runChannelCreate(context.Background(), strings.NewReader(""), &out,
+				&apcmd.Globals{Namespace: "default"}, tc.opts)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Empty(t, out.String(), "the refusal must precede the kind's flow")
+				return
+			}
+			require.NoError(t, err)
+			if tc.wantHistory {
+				assert.Contains(t, out.String(), "channelHistory:")
+			} else {
+				assert.NotContains(t, out.String(), "channelHistory:")
+			}
+		})
+	}
+}
+
 // TestChannelCreate_TheTwoRoleRefusalsAgreeOnEveryInput pins the pair.
 //
 // `--role` is refused in two places by design: here, before anything runs and

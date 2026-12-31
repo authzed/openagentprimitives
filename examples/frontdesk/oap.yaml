@@ -1,0 +1,30 @@
+# examples/frontdesk/oap.yaml
+#
+# The .oap manifest for frontdesk: one Slack bot people mention for anything.
+# It reads the channel's history for context, hands work to the specialist
+# agents it reaches by label (examples/researcher carries that label), and
+# sets up recurring work for the channel as group goals, for example "every
+# Tuesday morning, post a report on last week's changes in a repository".
+#
+# It runs as itself (identityMode: agent), which group goals require, so it
+# cannot hand work to an agent that acts as a person, such as codebot. Install
+# codebot as its own Slack bot and mention it directly for code changes.
+#
+#   oap agent lint    examples/frontdesk
+#   oap agent install examples/frontdesk --namespace default
+oapFormatVersion: "1"
+agent:
+  version: "0.1.0"
+  logo: assets/logo.svg
+compat:
+  minApVersion: "0.9.0"
+  crdApiVersion: agentprimitives.authzed.com/v1alpha1
+requires:
+  channels:
+    - kind: slack
+      role: both
+      name: frontdesk-slack
+      purpose: "The Slack app people mention. frontdesk answers in the thread and posts its scheduled reports into the channel they were set up in."
+      # Lets frontdesk read the channel's earlier messages when a question
+      # refers to them. The install turns it on for the Channel it creates.
+      channelHistory: true

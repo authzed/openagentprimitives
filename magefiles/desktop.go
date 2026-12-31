@@ -156,7 +156,8 @@ const (
 // running install needs regardless of opt-in features — so this bake can never
 // silently omit one (it once omitted Sandbox, which left every agent chat hung
 // with its sandbox pod stuck in ErrImagePull). The prompt-injection detector is
-// excluded (opt-in). Toolchain overlays are baked only for local development
+// excluded (opt-in); the web search sidecar is baked into every build, since a
+// desktop has no registry to pull it from when an agent names it. Toolchain overlays are baked only for local development
 // because their `:dev` tags exist on no registry; the regular app pulls them
 // from a registry, so a plain `mage desktop:app` leaves them out.
 
