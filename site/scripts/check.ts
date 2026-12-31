@@ -7,12 +7,18 @@
 //   3. Every .refs.yaml is well-formed: each ref has id + claim + exactly one
 //      anchor (symbol | file+lines | production), and the code anchor exists in
 //      the repo.
+//   4. Every /docs link and #anchor resolves.
+//   5. No guide writes its lede as <p className="doc-lede">.
+//   6. Every <Diagram name="…"> names a diagram in DIAGRAM_META.
+//   7. Every guide has a meta description.
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { anchorIds, checkLinks } from "../lib/links";
 import { checkLedeTags } from "../lib/lede";
+import { checkDiagramRefs } from "../lib/diagrams";
+import { DIAGRAM_META } from "../components/diagrams/meta";
 
 const siteDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const repoRoot = path.dirname(siteDir);
@@ -164,7 +170,14 @@ for (const p of checkLedeTags(
 ))
   err(`${p.file}: uses <p className="doc-lede">; use <div> instead`);
 
-// 6: every guide has a meta description. It is the page's search snippet,
+// 6: every <Diagram name="…"> names a diagram in DIAGRAM_META. An unknown
+// name renders nothing, so a typo would be a silent gap in the page.
+const knownDiagrams = new Set(Object.keys(DIAGRAM_META));
+for (const [slug, src] of guideSources)
+  for (const problem of checkDiagramRefs(src, knownDiagrams))
+    err(`content/docs/${slug}.mdx: ${problem}`);
+
+// 7: every guide has a meta description. It is the page's search snippet,
 // its share-card text, and its line in /llms.txt; without one the page falls
 // back to the site-wide description and reads as a duplicate of every other.
 for (const [slug, src] of guideSources) {

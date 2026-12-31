@@ -2,6 +2,7 @@ import type { MDXComponents } from "mdx/types";
 import Link from "next/link";
 import { Clip, Screenshot, ScreenshotSeries } from "@/components/media";
 import { Callout } from "@/components/Callout";
+import { Diagram } from "@/components/diagrams/Diagram";
 import { Coverage } from "@/components/Coverage";
 import { InstallInDesktop } from "@/components/InstallInDesktop";
 import { linkKind } from "@/lib/links";
@@ -14,6 +15,7 @@ const components: MDXComponents = {
   ScreenshotSeries,
   Callout,
   Coverage,
+  Diagram,
   InstallInDesktop,
   a: ({ href = "", ...props }) => {
     switch (linkKind(href)) {

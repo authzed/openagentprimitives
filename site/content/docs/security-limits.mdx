@@ -1,0 +1,204 @@
+export const meta = {
+  title: 'Limits & shared responsibility',
+  section: 'Security',
+  group: '',
+  order: 370,
+  description:
+    'What OAP enforces on its own, what the cluster operator has to enforce around it, and the gaps that remain open today.',
+}
+
+# Limits & shared responsibility
+
+<div className="doc-lede">
+  OAP decides what an agent may do: tool calls that reach a resource are authorized and gated inside the
+  platform, and the session transcript, tool calls included, is kept as an append-only signed log. OAP runs
+  on a Kubernetes cluster it does not own, though, and some protections only exist if that cluster provides
+  them. This page lists what the cluster operator is responsible for, and the gaps OAP has not closed yet.
+  Each item described here says why it is that way and what to do about it.
+</div>
+
+## Where the line sits
+
+OAP enforces the controls that need to know about agents: authorization of each action, plan and approval
+gates, credential brokering, content inspection, and the signed audit log. It also writes Kubernetes objects
+that the cluster then has to honor, chiefly per-session NetworkPolicies. A NetworkPolicy is a request. Whether
+anything enforces it depends on the cluster. Where OAP depends on the cluster like this, the cluster
+operator owns that part.
+
+<h2 id="operator">What the cluster operator owns</h2>
+
+### A CNI that enforces NetworkPolicy
+
+The operator stamps a NetworkPolicy for each session's runner, sandbox and separate-pod sidecar
+(`--session-network-policies`, on by default), and the install bundle adds a default-deny for the platform
+namespace. Calico, Cilium, Antrea and the AWS VPC CNI policy add-on enforce these. Flannel without an add-on
+and kindnet accept the objects and enforce nothing. **Check that your CNI enforces NetworkPolicy before you
+count on any egress control described in these docs.**
+
+### Hostname-level egress
+
+A sandbox or sidecar running in `allowlist` network mode gets DNS plus TCP 443 and 80 to any address. Stock
+NetworkPolicy cannot express hostnames, so the merged host list is written to the session's status as
+`effectiveAllowedHosts` and is not enforced by OAP. The runner pod's own policy is similar: TCP 443 and 6443
+to any address, so it can reach the model provider, remote MCP servers and the API server. To restrict egress
+to named hosts, run a DNS-aware policy controller (Cilium or Calico) and have it consume
+`effectiveAllowedHosts`.
+
+### Pods in session namespaces that OAP did not create
+
+Sessions run in their Channel's namespace, not the platform namespace, and the per-session policies select
+only the pods OAP labels. NetworkPolicy only restricts pods that some policy selects. Any other pod in that
+namespace, including a Job an agent managed to create, has no restriction in either direction.
+`--session-namespace-default-deny` adds a namespace-wide default-deny. It is off by default because in a
+shared namespace it would also cut off workloads that have nothing to do with agents. **If sessions run in a
+namespace dedicated to them, turn it on.**
+
+### Secrets and etcd encryption
+
+Credentials live in Kubernetes Secrets: identity credentials, the per-session Secrets that hold the audit
+signing key and each sidecar's upstream credential, and the NATS bus's signing seed and TLS key. Two OAP
+components hold cluster-wide Secret access: the operator, through a ClusterRole, and channelsd, which may
+`get` any Secret by name to read a Channel's credentials. The operator confines its own reads in code to
+Secrets it has adopted plus a fixed list of its own infrastructure Secrets, and by default
+(`--secret-guard-mode=panic`) refuses, by panicking, any other read. RBAC does not enforce that limit. OAP
+does not encrypt Secrets at rest. Turn on etcd encryption at rest, or use your cloud's KMS integration.
+Restrict `get` on Secrets in the platform and session namespaces. If you use an external secret manager,
+connect it through External Secrets Operator or the Secrets Store CSI driver; OAP reads plain Secrets and does
+not need to change. The operator's cluster-wide grant is also listed under [ASI08](/docs/owasp-top10#asi08).
+
+### The NATS bus
+
+The control plane runs over NATS with TLS and per-component JWT credentials limited to specific subjects. The
+bus is deliberately not pluggable: OAP treats it as fixed infrastructure, like the API server. `oap install`
+generates the bus's CA and identity once and leaves existing ones alone when you run it again. Nothing
+rotates them, and there is no rotation command. The server certificate is valid for ten years. Treat the
+`spicebox-nats-identity` and `spicebox-nats-tls` Secrets as root credentials for the control plane, and keep
+`get` on them to the operator and to cluster administrators.
+
+### `local` and `desktop` are single-machine kinds
+
+The `local` and `desktop` cluster kinds install sqlite memory and an in-memory SpiceDB datastore, so
+relationships and approvals are lost when SpiceDB restarts. Both are opt-in only. Neither can be
+auto-detected, and `local` refuses to install onto a managed cloud cluster. `--allow-non-local-cluster`
+relaxes only the check that the kubeconfig points at a local cluster, which exists for a dev cluster reached
+over VPN. **Do not use either kind for anything shared or long-lived.** Use the `default` kind or your
+cloud's kind instead; they run SpiceDB and memory on Postgres.
+
+<h2 id="gaps">Known gaps</h2>
+
+These are open in the current code. None of them is hidden by a setting. Each has a workaround or an
+explicit risk you can choose to accept.
+
+<h3 id="sidecar-credentials">Sidecar credentials are frozen at pod creation</h3>
+
+The operator resolves a SidecarToolbox's upstream credential once and writes it into a per-session Secret
+that the sidecar loads as environment variables. OAuth refresh does not apply, and revoking the credential
+takes effect only when the pod is recreated. Give sidecars short sessions or credentials that you can revoke
+at the upstream.
+
+<h3 id="sidecar-network">In-pod sidecars share the runner's network policy</h3>
+
+A sidecar running in the agent pod uses the runner's network namespace, so its `none` or `allowlist`
+network mode is not enforced separately. It gets the runner's 443 and 6443 egress. Set
+`isolation: isolated` on the SidecarToolbox to run it in its own pod with its own policy.
+
+### MCP servers on ports other than 443 and 6443 are blocked
+
+Runner egress allows only the control plane and external 443 and 6443. An MCP server on another port,
+including an in-cluster `http://*.svc:<port>` URL, times out at session start on a CNI that enforces policy.
+Per-MCPServer egress rules are not built yet. NetworkPolicies add together, so you can write a standing
+egress policy that selects runner pods (`agentprimitives.authzed.com/agentsession` Exists,
+`agentprimitives.authzed.com/sidecartoolbox` DoesNotExist, since separate-pod sidecars carry the same
+session label) and allows that one port. If the MCP server sits behind a default-deny, it also needs an
+ingress rule admitting the runners. That is narrower than turning `--session-network-policies` off.
+
+<h3 id="shared-sandbox">Tool calls in one session share a sandbox</h3>
+
+Every sandbox call in a session runs in the same container, as the same UID, with a shared process
+namespace. A credential injected into one call sits in that process's environment, and another call in the
+session can read it from `/proc/<pid>/environ` while the first one runs. A call that can run code can also
+leave a process behind that keeps watching. Each toolspec still receives only the credentials it names, but
+inside one session that boundary does not hold. Closing it needs a separate UID or container per
+credentialed call, which the sandbox backends do not provide yet. Until then, do not give one session both a
+tool that runs arbitrary code and a credential that code should not see. See also
+[ASI05](/docs/owasp-top10#asi05).
+
+<h3 id="content-guards">Content guards are off until a settings tier lists one</h3>
+
+No inspector runs on tool arguments or results until a settings tier lists it under `contentInspectors`.
+Once listed, the prompt-injection classifier passes a call when its detector is down or times out, and
+records that it did not scan. Set its `onError: block` to refuse those calls instead, at the cost of failing
+them while the detector is unavailable. List the inspectors you rely on at the cluster tier: lower tiers can
+add inspectors but cannot remove or weaken one set above them.
+
+<h3 id="memory-scope">Memory is scoped per session, not per entry</h3>
+
+The memory store checks that a token may reach a session, then answers with everything in it. Search and
+query also carry a per-entry SpiceDB filter, but it runs only for a request made on behalf of a user, and no
+token OAP issues carries one: session tokens are registered with no user, and component tokens act as the
+system. So anything holding a session's memory token reads all of that session's memory, including anyone
+who can read its `-memory-token` Secret. Restrict `get` on Secrets in session namespaces, and do not count on
+per-entry permissions to keep one entry from an agent that can read its session.
+
+<h3 id="leakage">The information-leakage gate is off unless a class turns it on</h3>
+
+With no `authz.informationLeakage` block on the AgentClass, no reply is checked against who will read it.
+With the block set, replies are measured, but a tool call that sends data to another system is measured only
+if the class also grants `fine_grained_info_leakage`. A class can relax the gate further:
+`onUnsupportedChannel: logOnly` or `bypass` passes replies on a channel kind that cannot name its audience,
+and `singleUserBypass`, on unless turned off, skips single-user channels. A live view offered with
+`artifact_offer_view` is never checked; the artifact's own view permission decides who may open it. Set the
+block, in `enforcing` mode, on any class whose sessions read data that not everyone in the channel may see.
+See [Data & output](/docs/security-data-output).
+
+<h3 id="secret-output">Only declared secret outputs become handles</h3>
+
+A toolspec can declare that a tool's stdout or a file it writes is a secret, and the model then gets a handle
+instead of the value. Nothing scans other output for credentials, so a token a tool prints without declaring
+it reaches the model and the transcript. A declared value is still stored as the tool call's captured output
+in the artifact store: the handle keeps it out of the model's context only. Declare
+`secretOutput` on every tool that produces a credential, and restrict who can read the artifact store.
+
+<h3 id="audit">The audit log has blind spots</h3>
+
+A running or held session has no chain heads yet, so a tail cut from it reads as clean. Whoever holds
+channelsd's or authzd's memory token can register a new key for that component and sign as it. A failed
+write of an authorization decision is logged, and the call still runs. `oap audit verify` needs access to
+the cluster, and refuses to run once the AgentSession is deleted, because the session's key and chain heads
+live on it. Run it when a session ends, and keep a copy of the session's status outside the cluster. See
+[Audit & response](/docs/security-audit-response).
+
+### No goal-lock or plan-divergence detection
+
+Authorization and the plan gate limit what the agent can do, but nothing checks that the agent is still
+pursuing the task it was given. An approved plan bounds authority. It does not bound intent. See
+[ASI01](/docs/owasp-top10#asi01) and [ASI09](/docs/owasp-top10#asi09).
+
+### Listed under each threat
+
+The OWASP coverage page names the rest, each under its threat:
+
+- Egress control is L3/L4 only, and the data-volume budget is per call rather than cumulative:
+  [ASI02](/docs/owasp-top10#asi02).
+- Revocation is delivered at most once: [ASI03](/docs/owasp-top10#asi03).
+- Tool and MCP descriptors are pinned by hash but not signed, and there is no SBOM:
+  [ASI04](/docs/owasp-top10#asi04).
+- Memory writes are not validated for content, and the agent's own turns feed the knowledge graph:
+  [ASI06](/docs/owasp-top10#asi06).
+- Delegation stops at the cluster boundary: [ASI07](/docs/owasp-top10#asi07).
+- Circuit breakers are per tool and origin, not across the whole session: [ASI08](/docs/owasp-top10#asi08).
+- The audit log shows tampering but cannot prevent it, and there is no self-replication guard:
+  [ASI10](/docs/owasp-top10#asi10).
+
+<Callout kind="note" title="The full threat map">
+  For each threat in the [OWASP Agentic Top 10](/docs/owasp-top10), that page lists what OAP does and what is
+  still missing. This page groups the same gaps by who has to act on them.
+</Callout>
+
+## Go deeper
+
+- [Content guards & egress](/docs/content-guards-egress) — what is inspected, and the egress model.
+- [Sandboxed execution](/docs/sandboxed-execution) — the pods tools run in.
+- [SidecarToolbox](/docs/crd-sidecartoolbox) — run modes, isolation and upstream credentials.
+- [Revocation](/docs/revocation) — how revoking a credential or tool reaches a running session.
+- [Install on a cluster](/docs/install-cluster) — choosing a cluster kind.
