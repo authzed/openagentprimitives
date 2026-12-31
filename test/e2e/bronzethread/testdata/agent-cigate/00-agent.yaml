@@ -1,0 +1,87 @@
+# Fixture agent for the workflow-triggered bundle.
+#
+# ONE Channel, and that is the point. The input is kind=github with a
+# workflow_run trigger: nobody types on it, and it starts no session when a
+# pull request opens. A signed workflow_run delivery is persisted by the
+# webhook route, admitted once every workflow the Channel lists has finished for
+# the pull request's revision, and only then spawns the session.
+#
+# There is deliberately NO output Channel. An input that publishes its report
+# on the trigger's own surface (the check run) does not need a conversational
+# one, and a fixture that carried a slack Channel anyway would pass whether or
+# not that was true.
+#
+# No tool bundles: bronzethread executes no sandbox, and everything under test
+# here runs through meta tools.
+apiVersion: v1
+kind: Secret
+metadata: {name: cigate-placeholder, namespace: default}
+type: Opaque
+stringData: {api-key: "unused-by-the-test-provider"}
+---
+# The github App credentials. app-id and installation-id are the fixture's own
+# (the delivery's installation id has to match the latter, or admission
+# refuses it); private-key and webhook-secret are PLACEHOLDERS the harness
+# patches over (see Harness.WireGitHubCredentials).
+apiVersion: v1
+kind: Secret
+metadata: {name: cigate-gh-creds, namespace: default}
+type: Opaque
+stringData:
+  app-id: "1"
+  installation-id: "1"
+  private-key: "patched-by-the-harness"
+  webhook-secret: "patched-by-the-harness"
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: AgentClass
+metadata: {name: demo-cigate, namespace: default}
+spec:
+  displayName: DemoCIGate
+  description: "E2E fixture agent. Do not deploy to a real cluster."
+  model:
+    provider: test                 # production operator REFUSES this
+    name: scripted                 # cosmetic; ignored at runtime
+    apiKey: {name: cigate-placeholder, key: api-key}
+  systemPrompt:
+    inline: |
+      You are a fixture agent for the agentprimitives e2e harness.
+      DO NOT deploy to a real cluster — your model provider is `test`.
+      You report on a pull request once its CI workflows have finished, by
+      publishing a report on the pull request's own check run.
+  # The report is an artifact; without this grant artifact_prepare is not
+  # offered and there is nothing to publish.
+  capabilities:
+    artifacts: {}
+  authz:
+    session:
+      # The input has no AP user behind it, so the class has to say who may
+      # interact with the sessions it spawns.
+      interactPermission: "group:demo-cigate-operators#member"
+  completionRequirements:
+    - trigger-status-concluded
+  budget: {maxTurns: 50, maxTokens: 200000, maxDuration: "1h"}
+---
+apiVersion: agentprimitives.authzed.com/v1alpha1
+kind: Channel
+metadata: {name: demo-cigate-gh, namespace: default}
+spec:
+  kind: github
+  role: input
+  agentClass: demo-cigate
+  sessionScope: thread
+  authzSubject: "service:demo-cigate"
+  owner:
+    ownerless:
+      permission: "group:demo-cigate-operators#member"
+  credentialsRef:
+    secretName: cigate-gh-creds
+  github:
+    appSlug: demo-cigate
+    repositories: ["demo-org/demo-repo"]
+    trigger:
+      event: workflow_run
+      actions: ["completed"]
+      readiness: all_completed
+      workflows:
+        demo-org/demo-repo: [".github/workflows/test.yml"]

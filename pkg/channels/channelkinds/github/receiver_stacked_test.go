@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
+	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelkinds"
 )
 
@@ -209,4 +210,41 @@ func TestDescribeDelivery_Retarget(t *testing.T) {
 	_, facts := describeDelivery(formatChannelKey(ev.Repository.FullName, ev.Number), "pull_request", body)
 	assert.Contains(t, facts, "retargeted onto main")
 	assert.NotContains(t, facts, "edited")
+}
+
+// A Channel whose trigger is a workflow starts work from that workflow and
+// from nothing else. Its pull_request deliveries are verified and ignored:
+// they start no review, and a stacked one leaves no "review deferred" notice
+// promising a review this Channel will never run.
+func TestWorkflowTriggerChannel_IgnoresPullRequestDeliveries(t *testing.T) {
+	ch := testChannel(t)
+	ch.Spec.GitHub.Events = nil
+	ch.Spec.GitHub.SkipStacked = ptr.To(true)
+	ch.Spec.GitHub.Trigger = &spiceboxv1alpha1.GitHubTriggerConfig{
+		Event: "workflow_run", Actions: []string{"completed"}, Readiness: "all_completed",
+		Workflows: map[string][]string{"demo-org/platform": {".github/workflows/test.yml"}},
+	}
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "opened onto the default branch", body: stackedBody(t, "opened", "main", "main", "")},
+		{name: "opened onto another branch (stacked)", body: stackedBody(t, "opened", "feature-base", "main", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := channelkinds.WebhookRequest{Headers: prHeaders("pull_request"), Body: tc.body}
+			got, err := receiver{}.Translate(context.Background(), ch, req)
+			require.NoError(t, err)
+			assert.Nil(t, got, "a workflow-triggered Channel must not start a session from a pull_request delivery")
+			assert.Equal(t, ignore, decide(ch.Spec.GitHub, decodePREvent(t, tc.body)),
+				"and must not defer it either: ReportDeferral asks this same function")
+		})
+	}
+}
+
+func decodePREvent(t *testing.T, body []byte) prEvent {
+	t.Helper()
+	var ev prEvent
+	require.NoError(t, json.Unmarshal(body, &ev))
+	return ev
 }

@@ -415,6 +415,35 @@ func TestBindTriggerSlots_ExpressionWinsOverProvider(t *testing.T) {
 	assert.Equal(t, "expr-wins-id", az.grantedSlots[0].ResourceID.String())
 }
 
+// A session started by an admitted workflow delivery evaluates a triggerInstance
+// expression against the admitted pull-request context, not against the raw
+// workflow_run body the delivery carried: the expression is written for the
+// event the session is about.
+func TestBindTriggerSlots_ExpressionReadsAdmittedContextNotRawDelivery(t *testing.T) {
+	class := classWithSlots(spiceboxv1alpha1.AuthzSlot{
+		ResourceType: "github_pull_request", Permission: "write_memory",
+		FillFrom: []string{"trigger"}, TriggerInstance: `payload.pull_request.node_id`,
+	})
+	reqs := TriggerSlotRequestsFor(context.Background(), class)
+	require.Len(t, reqs, 1)
+	require.NotNil(t, reqs[0].Expr)
+
+	az := &fakeAuthz{}
+	p := &Pipeline{Authz: az}
+	ev := channelkinds.InboundEvent{
+		Channel:             newGitHubChannel("gh-in", "service:demo"),
+		DeliveryEvent:       "workflow_run",
+		RawDelivery:         []byte(`{"action":"completed","repository":{"full_name":"acme/widgets"},"workflow_run":{"id":1}}`),
+		TriggerContextEvent: "pull_request",
+		TriggerContext: []byte(`{"action":"workflow_completed","number":7,"repository":{"full_name":"acme/widgets"},` +
+			`"pull_request":{"node_id":"PR_admitted"}}`),
+	}
+	p.BindTriggerSlots(context.Background(), triggerTestSession(), ev, reqs, time.Now())
+
+	require.Len(t, az.grantedSlots, 1)
+	assert.Equal(t, "PR_admitted", az.grantedSlots[0].ResourceID.String())
+}
+
 // TestBindTriggerSlots_KindInstance_MatchesOnlyItsOwnResourceType (fix-round
 // M2) pins the resourceType-match filter on the provider path: a kind
 // offering instances of TWO different types in one delivery must bind each

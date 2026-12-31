@@ -1076,6 +1076,7 @@ func (w channelWiring) needsNobody(ctx context.Context, kind channelkinds.Kind, 
 // offline. The role is set by whoever runs the flow.
 func (w channelWiring) wizardInput(p channelplan.ChannelPlan) channelkinds.WizardInput {
 	return channelkinds.WizardInput{
+		Config:    p.Required.Config,
 		Namespace: w.kube.Namespace,
 		// The SAME map the driver consults to decide which questions to drop,
 		// so a kind that shapes its question set around what is already
@@ -1252,6 +1253,9 @@ func (w channelWiring) finishCommand(p channelplan.ChannelPlan) string {
 		p.Required.Kind, strings.TrimSpace(p.Required.Name), w.kube.Namespace)
 	if role := strings.TrimSpace(p.Required.Role); role != "" {
 		cmd += " --role " + role
+	}
+	if len(p.Required.Config) > 0 {
+		cmd += " --handler-config '" + strings.ReplaceAll(string(p.Required.Config), "'", "'\"'\"'") + "'"
 	}
 	return cmd
 }

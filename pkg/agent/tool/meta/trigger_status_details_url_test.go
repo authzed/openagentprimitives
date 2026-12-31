@@ -73,6 +73,8 @@ func TestConcludeTriggerStatus_DefaultsDetailsURLToTheDeliveredArtifact(t *testi
 	require.Len(t, k.concluded, 1)
 	assert.Equal(t, want, k.concluded[0].DetailsURL,
 		"with no link supplied, the surface gets the durable link to what this session delivered")
+	assert.True(t, k.concluded[0].DetailsURLOptional,
+		"a link nobody named is marked optional, so a surface that cannot publish one may leave it off rather than refuse to close")
 }
 
 // TestConcludeTriggerStatus_AgentSuppliedDetailsURLWins keeps the field
@@ -89,6 +91,7 @@ func TestConcludeTriggerStatus_AgentSuppliedDetailsURLWins(t *testing.T) {
 
 	require.Len(t, k.concluded, 1)
 	assert.Equal(t, "https://elsewhere.example/run/9", k.concluded[0].DetailsURL)
+	assert.False(t, k.concluded[0].DetailsURLOptional, "a link the agent named is never dropped silently")
 }
 
 // TestConcludeTriggerStatus_NoLinkableResult_ConcludesWithNoDetailsURL: every

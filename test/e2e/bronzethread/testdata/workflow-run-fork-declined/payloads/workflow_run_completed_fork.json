@@ -1,0 +1,27 @@
+{
+  "action": "completed",
+  "installation": {
+    "id": 1
+  },
+  "repository": {
+    "full_name": "demo-org/demo-repo"
+  },
+  "workflow_run": {
+    "id": 7002,
+    "run_attempt": 1,
+    "head_sha": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+    "path": ".github/workflows/test.yml",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "pull_requests": [],
+    "head_repository": {
+      "full_name": "demo-outsider/demo-repo",
+      "fork": true,
+      "owner": {
+        "login": "demo-outsider"
+      }
+    },
+    "head_branch": "fix-typo"
+  }
+}
