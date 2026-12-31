@@ -154,3 +154,20 @@ func TestGoalGroupExecutionConsentRegistered(t *testing.T) {
 	assert.Empty(t, c.Park, "the requesting session is not parked on it")
 	require.NoError(t, c.Validate())
 }
+
+func TestBudgetExtensionRegistered(t *testing.T) {
+	c, ok := channelinteractions.Get(BudgetExtension)
+	require.True(t, ok, "importing this package registers budget_extension")
+
+	assert.Equal(t, "budget_extension", c.Name)
+	assert.Equal(t, channelinteractions.ToneWaiting, c.Tone)
+	assert.Equal(t, v1alpha1.AgentSessionPhaseAwaitingBudgetExtension, c.Park)
+	assert.Equal(t, v1alpha1.AgentSessionConditionBudgetExtensionPending, c.PendingCondition)
+	assert.True(t, v1alpha1.IsApprovalCondition(c.PendingCondition),
+		"the pending condition must be channelsd-owned or agentstatus.WriteOwned drops it")
+	assert.Equal(t, channelinteractions.DecideApprovers, c.Deciders)
+	assert.True(t, c.ChannelDecisionOnly, "a CLI-asserted identity cannot prove who extended the budget")
+	assert.Equal(t, channelinteractions.ResumeNone, c.Resume, "the runner exits after raising the prompt, so there is nothing to wake")
+	assert.Equal(t, channelinteractions.ResurfaceCached, c.Resurface)
+	require.NoError(t, c.Validate(), "the registered row must be well-formed")
+}

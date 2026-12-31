@@ -87,10 +87,11 @@ var nameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 // parkablePhases are the AgentSession phases an interaction may park a
 // session in. A category with Park == "" does not park (link/notice cards).
 var parkablePhases = map[string]bool{
-	v1alpha1.AgentSessionPhaseAwaitingDecision:       true,
-	v1alpha1.AgentSessionPhaseAwaitingCredentials:    true,
-	v1alpha1.AgentSessionPhaseAwaitingIdentityChoice: true,
-	v1alpha1.AgentSessionPhaseAwaitingRetry:          true,
+	v1alpha1.AgentSessionPhaseAwaitingDecision:        true,
+	v1alpha1.AgentSessionPhaseAwaitingCredentials:     true,
+	v1alpha1.AgentSessionPhaseAwaitingIdentityChoice:  true,
+	v1alpha1.AgentSessionPhaseAwaitingRetry:           true,
+	v1alpha1.AgentSessionPhaseAwaitingBudgetExtension: true,
 }
 
 // SurfaceType is a per-category delivery-surface hint. A fixed property of the

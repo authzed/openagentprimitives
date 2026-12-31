@@ -12,6 +12,7 @@ package agentsession
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -23,10 +24,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	lifecyclecore "github.com/authzed/openagentprimitives/pkg/agent/session/lifecycle"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
+	lifecyclekind "github.com/authzed/openagentprimitives/pkg/memory/kinds/lifecycle"
 	"github.com/authzed/openagentprimitives/pkg/memory/tokens"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 )
@@ -138,6 +143,60 @@ func TestReconcileSleepReapsIdleSession(t *testing.T) {
 	assert.Equal(t, spiceboxv1alpha1.AgentSessionPhaseIdle, got.Status.Phase, "stays Idle (wakeable)")
 	assert.NotNil(t, got.Status.SleptAt, "SleptAt stamped")
 	assert.True(t, f.bundlesGone(t), "bundle SpiceboxSessions + runner pod reaped")
+}
+
+// SleptAt stops any further reap, so an Idle session whose reap failed must be
+// left without it. Once slept, a wake must fold after the Sleep of the same
+// turn, as the Sleep must after the runner's own events, or the log would keep
+// calling an awake session slept.
+func TestReconcileSleep_IdleFailedReapIsRetriedThenWakes(t *testing.T) {
+	ctx := memory.WithSystemApproval(context.Background(), "test")
+	f := newSleepFixture(t, -time.Hour, 10*time.Minute) // past due
+	f.r.LifecycleMemory = memory.NewLocal(inmem.NewBackend())
+	for i, ev := range []lifecyclecore.Event{lifecyclecore.RunnerClaimed{}, lifecyclecore.IdleYield{}} {
+		require.NoError(t, lifecyclekind.Append(ctx, f.r.LifecycleMemory, lifecycleScope(f.sess), ev,
+			f.now.Add(time.Duration(i-10)*time.Second), lifecyclekind.OrderKey{
+				Seq:        channelevents.PackSeq(3, channelevents.SeqBlockEnd),
+				Region:     string(lifecyclecore.RegionRunner),
+				SessionUID: string(f.sess.UID),
+			}), "seed the runner's %T", ev)
+	}
+	folded := func() lifecyclecore.State {
+		t.Helper()
+		state, err := f.r.foldLifecycle(ctx, f.sess)
+		require.NoError(t, err)
+		return state
+	}
+	require.Equal(t, spiceboxv1alpha1.AgentSessionPhaseIdle, derivePhase(folded()))
+
+	refuse := true
+	f.r.Client = interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*spiceboxv1alpha1.SpiceboxSession); ok && refuse {
+				return errors.New("apiserver unavailable")
+			}
+			return cl.Delete(ctx, obj, opts...)
+		},
+	})
+	_, _, err := f.r.reconcileSleep(ctx, f.getSession(t), f.class)
+	require.Error(t, err)
+	assert.Nil(t, f.getSession(t).Status.SleptAt, "SleptAt not stamped")
+	assert.False(t, folded().Slept, "no Sleep recorded")
+
+	refuse = false
+	slept, _, err := f.r.reconcileSleep(ctx, f.getSession(t), f.class)
+	require.NoError(t, err)
+	assert.True(t, slept, "the next pass reaps again")
+	assert.NotNil(t, f.getSession(t).Status.SleptAt)
+	assert.True(t, f.bundlesGone(t))
+	assert.True(t, folded().Slept)
+
+	f.r.Now = func() time.Time { return f.now.Add(time.Minute) }
+	woken := f.getSession(t)
+	require.NoError(t, f.r.applyEvent(ctx, woken, lifecyclecore.WakeRequested{}))
+	assert.Equal(t, spiceboxv1alpha1.AgentSessionPhasePending, woken.Status.Phase)
+	assert.False(t, folded().Slept)
+	assert.Equal(t, spiceboxv1alpha1.AgentSessionPhasePending, derivePhase(folded()))
 }
 
 func TestReconcileSleepWithinGraceRequeues(t *testing.T) {

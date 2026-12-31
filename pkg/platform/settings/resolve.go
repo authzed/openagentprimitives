@@ -19,6 +19,12 @@ func Resolve(in Inputs) (EffectiveSettings, []Violation) {
 	var vs []Violation
 
 	budget, budgetVs := resolveBudget(in, out.Provenance)
+	// A delegated child is never extended on its own: it follows its root's
+	// cap, which already carries whatever the root was granted.
+	if in.RootBudget == nil {
+		budget.MaxDuration.Duration, out.BudgetExtensionOffer = extendMaxDuration(
+			budget.MaxDuration.Duration, in.GrantedDuration, time.Duration(maxDurationLimit(in).value))
+	}
 	out.Budget = budget
 	vs = append(vs, budgetVs...)
 
@@ -149,8 +155,7 @@ func resolveBudget(in Inputs, prov map[string]string) (v1.BudgetConfig, []Violat
 		defDim(in.Cluster, func(d *v1.SettingsDefaults) int64 { return budgetDur(d.Budget) }),
 		ceilDim(in.ClassBudget, func(b *v1.BudgetConfig) int64 { return int64(b.MaxDuration.Duration) }),
 		ceilDim(in.RootBudget, func(b *v1.BudgetConfig) int64 { return int64(b.MaxDuration.Duration) }),
-		ceilLimit(in.Namespace, func(c *v1.SettingsBudgetCeiling) int64 { return int64(c.MaxDuration.Duration) }),
-		ceilLimit(in.Cluster, func(c *v1.SettingsBudgetCeiling) int64 { return int64(c.MaxDuration.Duration) }),
+		maxDurationLimit(in),
 	)
 
 	sessionExp := resolveDim(
@@ -280,6 +285,40 @@ func ceilLimit(s *v1.SettingsSpec, get func(*v1.SettingsBudgetCeiling) int64) ce
 	return ceiling{value: v, set: true}
 }
 
+// maxDurationLimit is the tightest maxDuration limit across the namespace and
+// cluster tiers, unset when neither has one.
+func maxDurationLimit(in Inputs) ceiling {
+	get := func(c *v1.SettingsBudgetCeiling) int64 { return int64(c.MaxDuration.Duration) }
+	return tightest(ceilLimit(in.Namespace, get), ceilLimit(in.Cluster, get))
+}
+
+// tightest returns the smallest set ceiling, unset when none is set.
+func tightest(ceilings ...ceiling) ceiling {
+	var out ceiling
+	for _, c := range ceilings {
+		if c.set && (!out.set || c.value < out.value) {
+			out = c
+		}
+	}
+	return out
+}
+
+// extendMaxDuration applies the owners' grants to base, the resolved
+// maxDuration, and works out what may be asked for next: another base-sized
+// slice. limit (zero = none) bounds both the result and the offer. A zero base
+// is an uncapped session, which has nothing to extend.
+func extendMaxDuration(base, granted, limit time.Duration) (effective, offer time.Duration) {
+	if base <= 0 {
+		return 0, 0
+	}
+	effective, offer = base+granted, base
+	if limit > 0 {
+		effective = min(effective, limit)
+		offer = max(min(offer, limit-effective), 0)
+	}
+	return effective, offer
+}
+
 // resolveDim takes the requested picks (session, class) then the default picks
 // (namespace, cluster) — first set wins — then applies the tightest ceiling.
 // Two distinct outcomes come out of that last step:
@@ -312,12 +351,7 @@ func resolveDim(session, class, nsDef, clDef requested, ceilings ...ceiling) dim
 		req.tier = "cluster"
 	}
 
-	limit := int64(0)
-	for _, c := range ceilings {
-		if c.set && (limit == 0 || c.value < limit) {
-			limit = c.value
-		}
-	}
+	limit := tightest(ceilings...).value
 
 	res := dimResult{value: req.value, explicit: req.explicit, provenanceTier: req.tier}
 	if limit > 0 && (req.value == 0 || limit < req.value) {

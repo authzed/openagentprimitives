@@ -31,6 +31,10 @@ func TestIsPendingApprovalCondition(t *testing.T) {
 	assert.True(t, IsPendingApprovalCondition(AgentSessionConditionPermissionRequestPending))
 	assert.True(t, IsPendingApprovalCondition(AgentSessionConditionToolApprovalPending))
 	assert.True(t, IsPendingApprovalCondition(AgentSessionConditionInfoLeakageApprovalPending))
+	assert.True(t, IsPendingApprovalCondition(AgentSessionConditionBudgetExtensionPending))
+	assert.True(t, IsApprovalCondition(AgentSessionConditionBudgetExtensionPending))
+	// The runner writes this one, like AwaitingRetry.
+	assert.False(t, IsApprovalCondition(AgentSessionConditionAwaitingBudgetExtension))
 	// Bookkeeping conditions: channelsd-owned but NOT pending approval.
 	assert.False(t, IsPendingApprovalCondition(AgentSessionConditionInteractPolicyApplied))
 	assert.False(t, IsPendingApprovalCondition(AgentSessionConditionCredentialRequestPublished))

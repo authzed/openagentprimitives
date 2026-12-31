@@ -367,6 +367,24 @@ var pinnedStatusFields = []pinnedStatusField{
 			"a human refill from an agent spend; the party being rate-limited must not hold the pen",
 	},
 	{
+		name: "budgetExtensions",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.BudgetExtensions },
+		why: "each granted entry adds run-time on top of budget.maxDuration. channelsd records them after checking the " +
+			"approver; a runner that could write one would grant itself the extension it is supposed to ask an owner for",
+	},
+	{
+		name: "budgetExtensionOffer",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.BudgetExtensionOffer },
+		why: "it is the extension size the operator puts in front of the owners. A runner that could write it would choose " +
+			"how much run-time an approval gives it",
+	},
+	{
+		name: "budgetExtensionParkStartedAt",
+		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.BudgetExtensionParkStartedAt },
+		why: "it bounds how long the operator waits for a runner that announced a budget extension request to finish parking. A " +
+			"runner that could move it would stay alive past its time budget, in a phase the maxDuration backstop does not cover",
+	},
+	{
 		name: "pendingRestart",
 		get:  func(s *spiceboxv1alpha1.AgentSessionStatus) any { return s.PendingRestart },
 		why: "the restart/takeover marker is authored by channelsd, which is the authorization choke point for a thread takeover " +
@@ -510,6 +528,9 @@ var runnerWritableStatusFields = map[string]string{
 		"the operator's backstop compares against the cap the runner actually holds. Same trust as runDuration: " +
 		"lowering it ends the forging session sooner, raising or clearing it only evades the backstop a hostile " +
 		"runner could already evade by freezing runDuration",
+	"budgetExtensionAsks": "the runner counts its own requests for more run-time. The count only names the request " +
+		"(BudgetExtensionRequestRef); it grants nothing, since run-time is added only by the pinned budgetExtensions. " +
+		"Rewriting it can only make the forging session's own request ref collide with or skip past an earlier one",
 	"progress": "the per-turn/per-tool caption the runner publishes for the status surface",
 	"result":   "the agent's own summary + artifact refs, written by WriteSucceeded",
 	"pinnedMessage": "the runner's projection of the triggered session's opening-message status (badge/body/link/reason), " +

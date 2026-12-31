@@ -64,6 +64,10 @@ const schedulingWaitingText = "⏳ " + sessionnotice.SchedulingLead
 type sessionWatcher struct {
 	cli                 client.Client
 	recoverInteractions func(context.Context, *spiceboxv1alpha1.AgentSession) error
+	// retireInteractions resolves prompts an ended session left unanswered. It
+	// keeps no marker here: the session's pendingInteractions entry says whether
+	// there is anything left to do.
+	retireInteractions func(context.Context, *spiceboxv1alpha1.AgentSession) error
 	// senders is the outbound.SenderResolver interface (not the concrete
 	// *senderResolver) so tests can inject a lightweight capturing fake
 	// without standing up a real Channel CR + registered channelkinds.Kind.
@@ -183,6 +187,12 @@ func (w *sessionWatcher) reconcile(ctx context.Context, logger logr.Logger) {
 		if w.recoverInteractions != nil {
 			if err := w.recoverInteractions(ctx, sess); err != nil {
 				logger.Info("interaction resolution recovery pending", "session", sess.Namespace+"/"+sess.Name, "error", err)
+			}
+		}
+		if w.retireInteractions != nil {
+			if err := w.retireInteractions(ctx, sess); err != nil {
+				logger.Info("retiring unanswered interactions failed; retrying next tick",
+					"session", sess.Namespace+"/"+sess.Name, "err", err.Error())
 			}
 		}
 		if sess.Spec.InputChannel == nil {

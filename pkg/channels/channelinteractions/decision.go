@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 )
 
@@ -88,6 +89,7 @@ func ResetBindings() {
 	defer bindMu.Unlock()
 	handlers = map[string]DecisionHandler{}
 	validators = map[string]DecisionValidator{}
+	unanswered = map[string]UnansweredOutcome{}
 }
 
 // DecisionValidator preflights an included consent without recording a decision
@@ -112,4 +114,42 @@ func ValidatorFor(category string) (DecisionValidator, bool) {
 	defer bindMu.RUnlock()
 	validator, ok := validators[category]
 	return validator, ok
+}
+
+// UnansweredOutcome says what a pending prompt resolves to when its session has
+// ended (Succeeded or Failed) and nobody is left to act on an answer. ok is
+// false to leave the prompt alone, because an answer to requestRef is already
+// recorded on sess.
+//
+// Binding one opts the category in to having leftover prompts retired. It is
+// for a category whose producer exits after asking and so never reports a
+// timeout of its own.
+type UnansweredOutcome func(sess *v1alpha1.AgentSession, requestRef string) (text string, ok bool)
+
+var unanswered = map[string]UnansweredOutcome{}
+
+// BindUnanswered attaches the unanswered outcome for a registered category.
+// Unknown category, nil function, and double-bind are programmer errors caught
+// at process start.
+func BindUnanswered(category string, u UnansweredOutcome) {
+	if _, ok := Get(category); !ok {
+		panic(fmt.Sprintf("channelinteractions: BindUnanswered of unregistered category %q", category))
+	}
+	if u == nil {
+		panic(fmt.Sprintf("channelinteractions: BindUnanswered of nil outcome for %q", category))
+	}
+	bindMu.Lock()
+	defer bindMu.Unlock()
+	if _, dup := unanswered[category]; dup {
+		panic(fmt.Sprintf("channelinteractions: duplicate BindUnanswered for %q", category))
+	}
+	unanswered[category] = u
+}
+
+// UnansweredFor returns the bound unanswered outcome for a category, if any.
+func UnansweredFor(category string) (UnansweredOutcome, bool) {
+	bindMu.RLock()
+	defer bindMu.RUnlock()
+	u, ok := unanswered[category]
+	return u, ok
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	v1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz/pinning"
@@ -296,20 +297,28 @@ func ResolveForClassWithTiers(ctx context.Context, r client.Reader, class *v1.Ag
 // ResolveForSession resolves the full chain including the session budget, for an
 // about-to-run session (ForSession=true makes a missing model fatal).
 func ResolveForSession(ctx context.Context, r client.Reader, class *v1.AgentClass, session *v1.AgentSession) (v1.EffectiveSettings, []settings.Violation, error) {
+	eff, _, vs, err := ResolveForSessionWithOffer(ctx, r, class, session)
+	return eff, vs, err
+}
+
+// ResolveForSessionWithOffer is ResolveForSession for the caller that also
+// needs the run-time the session's owners may be asked to add once its
+// maxDuration is used up (zero = nothing to offer).
+func ResolveForSessionWithOffer(ctx context.Context, r client.Reader, class *v1.AgentClass, session *v1.AgentSession) (v1.EffectiveSettings, time.Duration, []settings.Violation, error) {
 	cluster, ns, err := FetchTiers(ctx, r, class.Namespace)
 	if err != nil {
-		return v1.EffectiveSettings{}, nil, err
+		return v1.EffectiveSettings{}, 0, nil, err
 	}
 	toolkits, mcp, classPins, err := ClassRefs(ctx, r, class)
 	if err != nil {
-		return v1.EffectiveSettings{}, nil, err
+		return v1.EffectiveSettings{}, 0, nil, err
 	}
 	// A delegated child spends the ROOT's pool, not its own — see rootBudgetOf
 	// for why the walk climbs past the immediate parent. Nil for a root
 	// session (no parent), which leaves settings.Resolve's fold unaffected.
 	rootBudget, err := rootBudgetOf(ctx, r, session)
 	if err != nil {
-		return v1.EffectiveSettings{}, nil, fmt.Errorf("resolve root session budget: %w", err)
+		return v1.EffectiveSettings{}, 0, nil, fmt.Errorf("resolve root session budget: %w", err)
 	}
 	in := settings.Inputs{
 		Cluster: cluster, Namespace: ns,
@@ -319,15 +328,18 @@ func ResolveForSession(ctx context.Context, r client.Reader, class *v1.AgentClas
 		ClassPins:     classPins,
 		SessionBudget: session.Spec.Budget,
 		RootBudget:    rootBudget,
-		ForSession:    true,
+		// Grants are recorded on the session's status, so folding them here
+		// gives every session-resolving caller the same raised cap.
+		GrantedDuration: v1.GrantedBudgetExtension(session),
+		ForSession:      true,
 	}
 	bundleSandbox, err := buildBundleSandboxInputs(ctx, r, class.Spec.ToolBundles)
 	if err != nil {
-		return v1.EffectiveSettings{}, nil, err
+		return v1.EffectiveSettings{}, 0, nil, err
 	}
 	in.BundleSandbox = bundleSandbox
 	eff, vs := settings.Resolve(in)
-	return eff.ToStatus(), vs, nil
+	return eff.ToStatus(), eff.BudgetExtensionOffer, vs, nil
 }
 
 // HasFatal reports whether any violation is fatal.

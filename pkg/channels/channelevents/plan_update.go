@@ -70,7 +70,10 @@ const (
 	// identityMode=ask|dynamic gate. Keeps channelsd's silence watchdog extended
 	// through the human wait.
 	PauseCauseIdentityChoice = "awaiting_identity_choice"
-	PauseCauseFailed         = "failed"
+	// PauseCauseBudget marks a session parked in AwaitingBudgetExtension: it has
+	// used its budget.maxDuration and its owners were asked for more.
+	PauseCauseBudget = "awaiting_budget_extension"
+	PauseCauseFailed = "failed"
 	// PauseCauseIdle marks the turn loop's idle exit — the agent finished what
 	// it was asked and the session is parked, still open for the next message.
 	// Distinct from PauseCauseReply, which means the agent is WAITING for a

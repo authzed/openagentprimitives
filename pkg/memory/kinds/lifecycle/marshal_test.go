@@ -277,6 +277,46 @@ var eventRoundTripCases = []struct {
 		},
 	},
 	{
+		name:  "BudgetExtensionAsked round-trips with its ask number",
+		event: lc.BudgetExtensionAsked{Ask: 1},
+		check: func(t *testing.T, got lc.Event) {
+			t.Helper()
+			ev, ok := got.(lc.BudgetExtensionAsked)
+			require.True(t, ok)
+			assert.Equal(t, int32(1), ev.Ask)
+		},
+	},
+	{
+		name:  "BudgetExtensionGranted round-trips with its ask number",
+		event: lc.BudgetExtensionGranted{Ask: 2},
+		check: func(t *testing.T, got lc.Event) {
+			t.Helper()
+			ev, ok := got.(lc.BudgetExtensionGranted)
+			require.True(t, ok)
+			assert.Equal(t, int32(2), ev.Ask)
+		},
+	},
+	{
+		name:  "BudgetExtensionDeclined round-trips with its ask number",
+		event: lc.BudgetExtensionDeclined{Ask: 3},
+		check: func(t *testing.T, got lc.Event) {
+			t.Helper()
+			ev, ok := got.(lc.BudgetExtensionDeclined)
+			require.True(t, ok)
+			assert.Equal(t, int32(3), ev.Ask)
+		},
+	},
+	{
+		name:  "BudgetExtensionTimedOut round-trips with its ask number",
+		event: lc.BudgetExtensionTimedOut{Ask: 4},
+		check: func(t *testing.T, got lc.Event) {
+			t.Helper()
+			ev, ok := got.(lc.BudgetExtensionTimedOut)
+			require.True(t, ok)
+			assert.Equal(t, int32(4), ev.Ask)
+		},
+	},
+	{
 		name:  "WakeRequested round-trips",
 		event: lc.WakeRequested{},
 		check: func(t *testing.T, got lc.Event) {

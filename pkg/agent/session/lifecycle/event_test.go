@@ -16,6 +16,7 @@ func TestEventsSealed(t *testing.T) {
 		DecisionAsked{RequestID: "r1", Kind: DecisionToolCall},
 		DecisionResolved{RequestID: "r1", Approved: true},
 		ProviderError{}, RetryRequested{}, RetryTTLExpired{}, WakeRequested{},
+		BudgetExtensionAsked{}, BudgetExtensionGranted{}, BudgetExtensionDeclined{}, BudgetExtensionTimedOut{},
 		ArchiveSweep{}, Sleep{}, AwaitYieldEntered{}, AwaitResumed{}, IdleYield{}, ShareDeniedYield{},
 		Revoked{}, ScopeMutated{}, RestartRequested{}, Expired{}, RunDurationExceeded{}, GoalRunConcluded{}, GoalRunFailed{},
 		Held{Reason: "manual review"}, Released{ApprovedBy: "canonical-user"},

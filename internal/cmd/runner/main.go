@@ -2248,6 +2248,12 @@ func run(cfg *config) error {
 		return fmt.Errorf("resolve whether this session is a delegated child: %w", err)
 	}
 
+	extensionOffer, err := runner.BudgetExtensionOfferFor(&sess, chanAttached, statusPatcher.IsLocal(), chregistry.DeliversToHuman)
+	if err != nil {
+		slog.Info("time budget extension unavailable; the session will fail at maxDuration",
+			"session", ns+"/"+name, "err", err.Error())
+	}
+
 	loop := &runner.Loop{
 		Provider: provider,
 		Memory:   turnAppender,
@@ -2297,6 +2303,7 @@ func run(cfg *config) error {
 		SessionKey:               memKey,
 		ChannelAttached:          chanAttached,
 		DelegatedChild:           delegatedChild,
+		BudgetExtensionOffer:     extensionOffer,
 		AgentName:                sess.Spec.Class,
 		Notify:                   buildLoopNotify(chanAttached, natsRT, &sess, envSigner),
 		OnToolDispatch:           buildLoopToolDispatch(chanAttached, natsRT, &sess, envSigner),

@@ -607,7 +607,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		l.emitActivity(ctx, false, "")
 
 		if reason := l.Budget.Check(l.withDelegated(ctx, turnCount, inputTokens, outputTokens)); reason != "" {
-			return l.fail(ctx, budgetFailReason(reason), reason)
+			return l.failBudget(ctx, reason)
 		}
 
 		// Mid-session tool re-synthesis: consult the refresher for tools that
@@ -776,7 +776,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		sendCancel(nil)
 		if err != nil {
 			if context.Cause(sendCtx) == errMaxDurationExceeded {
-				return l.fail(ctx, budgetFailReason(BudgetReasonDuration), BudgetReasonDuration)
+				return l.failBudget(ctx, BudgetReasonDuration)
 			}
 			if context.Cause(sendCtx) == errSessionExpired {
 				slog.Default().Info("turn: LLM call cut off at the session's sessionExpiration",
@@ -1313,7 +1313,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		// Post-dispatch budget check: catches budget exhaustion after tool
 		// results have been appended and before the next LLM call.
 		if reason := l.Budget.Check(l.withDelegated(ctx, turnCount, inputTokens, outputTokens)); reason != "" {
-			return l.fail(ctx, budgetFailReason(reason), reason)
+			return l.failBudget(ctx, reason)
 		}
 	}
 }

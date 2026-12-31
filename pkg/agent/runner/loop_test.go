@@ -24,6 +24,7 @@ import (
 	"github.com/authzed/openagentprimitives/pkg/agent/tool/operations"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	"github.com/authzed/openagentprimitives/pkg/authz"
+	"github.com/authzed/openagentprimitives/pkg/channels/channelevents"
 	"github.com/authzed/openagentprimitives/pkg/memory"
 	"github.com/authzed/openagentprimitives/pkg/memory/inmem"
 	"github.com/authzed/openagentprimitives/pkg/memory/kinds/toolcatalog"
@@ -1716,6 +1717,48 @@ func TestLoop_MaxDurationCutsOffInFlightWork(t *testing.T) {
 		assert.Equal(t, spiceboxv1alpha1.AgentSessionPhaseFailed, got.Status.Phase)
 		assert.Equal(t, spiceboxv1alpha1.ReasonAgentSessionBudget, got.Status.FailureReason)
 	})
+
+	// With an extension on offer the same cut-offs park the session instead, at
+	// each of the three places the loop finds the time budget spent.
+	for name, newLoop := range map[string]func(*testing.T) *runner.Loop{
+		"LLM call hung past the cap, extension on offer: AwaitingBudgetExtension": func(t *testing.T) *runner.Loop {
+			l, _, _ := newLoopFixtureWithProvider(t, &interruptibleProvider{sending: make(chan struct{})})
+			l.Budget = durationBudget()
+			return l
+		},
+		"tool call hung past the cap, extension on offer: AwaitingBudgetExtension": func(t *testing.T) *runner.Loop {
+			l, _, _, _ := newLoopFixture(t, []llmfake.Step{callStep("tu_1", "slow_read", `{}`)})
+			l.Tools = append(meta.Load(), &blockingCancellableTool{name: "slow_read", started: make(chan struct{})})
+			l.Budget = durationBudget()
+			return l
+		},
+		"resumed already past the cap, extension on offer: AwaitingBudgetExtension": func(t *testing.T) *runner.Loop {
+			l, _, _, _ := newLoopFixture(t, nil)
+			l.Budget = runner.NewBudget(spiceboxv1alpha1.BudgetConfig{
+				MaxDuration: metav1.Duration{Duration: time.Hour},
+			}, runner.NewRunClock(2*time.Hour, time.Now), time.Now())
+			return l
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLoop(t)
+			l.ChannelAttached = true
+			l.BudgetExtensionOffer = time.Hour
+			l.SpiceDBLookupSubjects = func(context.Context, string, string) ([]string, error) {
+				return []string{"user:owner@corp.example"}, nil
+			}
+			var asks int
+			l.InteractionRequestPublish = func(context.Context, string, string, channelevents.Envelope) error {
+				asks++
+				return nil
+			}
+
+			got := runToEnd(t, l)
+			assert.Equal(t, spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension, got.Status.Phase)
+			assert.EqualValues(t, 1, got.Status.BudgetExtensionAsks)
+			assert.Equal(t, 1, asks)
+		})
+	}
 
 	// A stateful tool is not cut mid-mutation at the cap: it gets a drain
 	// window, and only one still running when the window closes is cancelled.

@@ -27,6 +27,17 @@ describe("ApprovalsView", () => {
     expect(screen.getByText(/decisions happen in the originating channel thread/)).toBeTruthy();
   });
 
+  it("labels a time budget extension request", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify([
+        { kind: "budget_extension", tool: "Extend by 30m", namespace: "default", name: "sess-c", requestedAt: "2026-06-30T12:00:00Z" },
+      ]), { status: 200 })));
+
+    render(<ApprovalsView apiBase="/admin/api" />);
+
+    await waitFor(() => expect(screen.getByText("Time budget")).toBeTruthy());
+  });
+
   it("shows an empty state when nothing is pending", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200 })));
     render(<ApprovalsView apiBase="/admin/api" />);

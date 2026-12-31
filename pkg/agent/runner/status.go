@@ -443,6 +443,37 @@ func (s *StatusPatcher) WriteAwaitingRetry(ctx context.Context, reason, message 
 	})
 }
 
+// WriteAwaitingBudgetExtension parks a session that has used its maxDuration
+// and asked its owners for more. ask is the number of the request just
+// published; it is stored as is rather than incremented here, so a repeated
+// write cannot leave status naming a request nobody was sent.
+//
+// Local mode never parks (failBudget fails instead); a call is captured as a
+// LocalFailure, like WriteAwaitingRetry's.
+func (s *StatusPatcher) WriteAwaitingBudgetExtension(ctx context.Context, ask int32, message string) error {
+	if s.local {
+		if s.localFailure == nil {
+			s.localFailure = &LocalFailure{Reason: spiceboxv1alpha1.ReasonAgentSessionBudget, Message: message}
+		}
+		return nil
+	}
+	return s.mutate(ctx, func(sess *spiceboxv1alpha1.AgentSession) {
+		if isTerminal(sess.Status.Phase) {
+			return
+		}
+		sess.Status.Phase = spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension
+		sess.Status.BudgetExtensionAsks = ask
+		meta.RemoveStatusCondition(&sess.Status.Conditions, spiceboxv1alpha1.AgentSessionConditionIdle)
+		meta.SetStatusCondition(&sess.Status.Conditions, metav1.Condition{
+			Type:               spiceboxv1alpha1.AgentSessionConditionAwaitingBudgetExtension,
+			Status:             metav1.ConditionTrue,
+			Reason:             spiceboxv1alpha1.ReasonAgentSessionBudget,
+			Message:            message,
+			ObservedGeneration: sess.Generation,
+		})
+	})
+}
+
 // WriteIdle patches the AgentSession to phase=Idle. Used by the channel-
 // attached loop in two cases:
 //   - a parking tool (await_user_message, or a delegated child's ask_parent)
@@ -1003,7 +1034,8 @@ func (s *StatusPatcher) DelegatedUsage(ctx context.Context) (spiceboxv1alpha1.Ag
 	return sess.Status.DelegatedCommitted(), nil
 }
 
-// Get returns the current AgentSession (used in tests).
+// Get returns the current AgentSession. In local mode there is none, and into
+// is left as it was.
 func (s *StatusPatcher) Get(ctx context.Context, into *spiceboxv1alpha1.AgentSession) error {
 	if s.local {
 		return nil

@@ -127,6 +127,7 @@ func buildFakeClient(t *testing.T, objs ...client.Object) client.Client {
 		WithStatusSubresource(
 			&spiceboxv1alpha1.AgentSession{},
 			&spiceboxv1alpha1.SessionUserIdentity{},
+			&spiceboxv1alpha1.SessionHold{},
 		).
 		// Reconcile paths that server-side-apply a NetworkPolicy (the
 		// content-guard detector's deny-all-egress policy) fail against the

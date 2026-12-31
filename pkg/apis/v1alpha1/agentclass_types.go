@@ -1279,7 +1279,8 @@ type ChannelsConfig struct {
 	// are re-created lazily, re-mounting the shared workspace PVC. Must be well
 	// under ArchiveAfter. Defaults to the operator's --default-session-sleep-after
 	// flag (operator default: 10m). Set to 0 to keep pods warm for the whole Idle
-	// window (never sleep).
+	// window (never sleep). A session waiting on a time budget extension gives up
+	// its pods after the same grace and gets them back when it is granted.
 	// +optional
 	SleepAfter metav1.Duration `json:"sleepAfter,omitempty"`
 

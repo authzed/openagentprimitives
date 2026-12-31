@@ -32,6 +32,9 @@ var approvalOwnedStatusFields = map[string]bool{
 	"pendingInteractions":         true,
 	"appliedInteractPermission":   true,
 	"appliedInteractPermissionAt": true,
+	// budgetExtensions are the owners' answers to a maxDuration extension
+	// request; channelsd records them after checking the approver.
+	"budgetExtensions": true,
 	// startFailure is a channelsd-owned lifecycle signal (set on authz-write failure
 	// at session creation); the operator reads it and drives the Failed state.
 	"startFailure": true,
@@ -117,9 +120,19 @@ var operatorOwnedStatusFields = map[string]bool{
 	"outstandingAllotments": true,
 	"runDuration":           true,
 	// enforcedMaxDuration is written by the runner's StatusPatcher in the same
-	// patch as runDuration and read by the operator's maxDuration backstop.
+	// patch as runDuration and read by the operator's maxDuration backstop. The
+	// operator clears it when a time budget extension is granted, because the
+	// runner that reported it is gone.
 	"enforcedMaxDuration": true,
-	"result":              true,
+	// budgetExtensionAsks is written by the runner when it parks for more
+	// run-time, like runDuration.
+	"budgetExtensionAsks": true,
+	// budgetExtensionOffer is written only by the operator.
+	"budgetExtensionOffer": true,
+	// budgetExtensionParkStartedAt is the operator's own clock on a runner that
+	// is part way through parking.
+	"budgetExtensionParkStartedAt": true,
+	"result":                       true,
 	// pinnedMessage is the runner's projection of the opening-message status;
 	// channelsd only READS it to edit the message, so a runner merge-patch of it
 	// never conflicts with a channelsd-owned field. Same side as progress/result.
@@ -205,6 +218,7 @@ var ApprovalConditionTypes = map[string]bool{
 	AgentSessionConditionContentInspectionApprovalPending: true,
 	AgentSessionConditionPreconditionWaiverPending:        true,
 	AgentSessionConditionPreferenceConfirmPending:         true,
+	AgentSessionConditionBudgetExtensionPending:           true,
 	AgentSessionConditionCredentialRequestPublished:       true,
 	AgentSessionConditionInteractPolicyApplied:            true,
 }
@@ -227,6 +241,7 @@ var pendingApprovalConditionTypes = map[string]bool{
 	AgentSessionConditionContentInspectionApprovalPending: true,
 	AgentSessionConditionPreconditionWaiverPending:        true,
 	AgentSessionConditionPreferenceConfirmPending:         true,
+	AgentSessionConditionBudgetExtensionPending:           true,
 }
 
 // IsPendingApprovalCondition reports whether t, when True, means the session is

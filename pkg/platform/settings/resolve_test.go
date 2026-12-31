@@ -833,3 +833,61 @@ func TestResolve_ForbiddenSandboxKindIsFatal(t *testing.T) {
 	assert.True(t, vs[0].Fatal)
 	assert.Contains(t, vs[0].Message, "off-cluster")
 }
+
+func TestResolve_BudgetExtension(t *testing.T) {
+	// ceilingTier is a settings tier whose only constraint is a maxDuration
+	// ceiling; zero means the tier does not exist.
+	ceilingTier := func(d time.Duration) *v1.SettingsSpec {
+		if d == 0 {
+			return nil
+		}
+		return &v1.SettingsSpec{Limits: &v1.SettingsLimits{Budget: &v1.SettingsBudgetCeiling{
+			MaxDuration: metav1.Duration{Duration: d},
+		}}}
+	}
+	const h = time.Hour
+
+	cases := []struct {
+		name          string
+		base          time.Duration
+		nsCeil        time.Duration
+		clusterCeil   time.Duration
+		granted       time.Duration
+		root          time.Duration // the root's cap; non-zero makes this a delegated child
+		wantEffective time.Duration
+		wantOffer     time.Duration
+	}{
+		{name: "no grants: offer equals base", base: 2 * h, wantEffective: 2 * h, wantOffer: 2 * h},
+		{name: "two grants add to the cap", base: 2 * h, granted: 4 * h, wantEffective: 6 * h, wantOffer: 2 * h},
+		{name: "ceiling clips the offer", base: 2 * h, clusterCeil: 5 * h, granted: 2 * h, wantEffective: 4 * h, wantOffer: h},
+		{name: "at the ceiling: no offer", base: 2 * h, clusterCeil: 4 * h, granted: 2 * h, wantEffective: 4 * h},
+		{name: "no cap: nothing offered"},
+		{name: "class lowered to 1h after a 2h grant: grant keeps its amount", base: h, granted: 2 * h, wantEffective: 3 * h, wantOffer: h},
+		{name: "grants past the ceiling: effective stops at it, no offer", base: 2 * h, clusterCeil: 3 * h, granted: 4 * h, wantEffective: 3 * h},
+		{name: "namespace ceiling tighter than cluster: namespace bounds grants", base: 2 * h, nsCeil: 3 * h, clusterCeil: 10 * h, granted: 4 * h, wantEffective: 3 * h},
+		{name: "cluster ceiling tighter than namespace: cluster bounds grants", base: 2 * h, nsCeil: 10 * h, clusterCeil: 3 * h, granted: 4 * h, wantEffective: 3 * h},
+		{name: "cap comes only from a ceiling: no offer", clusterCeil: 2 * h, wantEffective: 2 * h},
+		{name: "child of an extended root: follows the root's cap, no offer of its own", base: 2 * h, root: 6 * h, wantEffective: 2 * h},
+		{name: "child requesting no maxDuration: inherits the extended root cap, no offer", root: 6 * h, wantEffective: 6 * h},
+		{name: "child with a grant recorded: grant ignored, no offer", base: 2 * h, root: 2 * h, granted: 2 * h, wantEffective: 2 * h},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := Inputs{
+				Namespace:       ceilingTier(tc.nsCeil),
+				Cluster:         ceilingTier(tc.clusterCeil),
+				GrantedDuration: tc.granted,
+			}
+			if tc.base > 0 {
+				in.ClassBudget = &v1.BudgetConfig{MaxDuration: metav1.Duration{Duration: tc.base}}
+			}
+			if tc.root > 0 {
+				in.RootBudget = &v1.BudgetConfig{MaxDuration: metav1.Duration{Duration: tc.root}}
+			}
+			got, vs := Resolve(in)
+			assert.Equal(t, tc.wantEffective, got.Budget.MaxDuration.Duration, "effective maxDuration")
+			assert.Equal(t, tc.wantOffer, got.BudgetExtensionOffer, "offer")
+			assert.Empty(t, vs, "a grant is not an over-ask")
+		})
+	}
+}

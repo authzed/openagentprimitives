@@ -502,7 +502,8 @@ func startupWait(sess *spiceboxv1alpha1.AgentSession) (notice string, ok bool) {
 //     (invisible to the requester → announce)
 //   - any other PendingInteractions entry / PendingRequesters → WaitVisible
 //     (prompt is in-thread or a DM the requester's surface shows)
-//   - Idle / AwaitingApproval / AwaitingRetry / AwaitingCredentials / terminal
+//   - Idle / AwaitingApproval / AwaitingRetry / AwaitingCredentials /
+//     AwaitingBudgetExtension / terminal
 //     → WaitVisible (the channel already shows it, or there's nothing to watch)
 //   - otherwise (Running / Pending) → WaitActive
 func waitFromStatus(sess *spiceboxv1alpha1.AgentSession) watchdog.Wait {
@@ -551,6 +552,7 @@ func waitFromStatus(sess *spiceboxv1alpha1.AgentSession) watchdog.Wait {
 		spiceboxv1alpha1.AgentSessionPhaseAwaitingDecision,
 		spiceboxv1alpha1.AgentSessionPhaseAwaitingRetry,
 		spiceboxv1alpha1.AgentSessionPhaseAwaitingCredentials,
+		spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension,
 		spiceboxv1alpha1.AgentSessionPhaseSucceeded,
 		spiceboxv1alpha1.AgentSessionPhaseFailed:
 		return watchdog.WaitVisible

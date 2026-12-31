@@ -20,6 +20,12 @@ list of `Effect`s come out; the caller performs the effects.
   or `time` package; time-dependent transitions arrive as events from a caller
   that owns a clock. `imports_test.go` enforces this — keep it that way, because
   it is what makes the machine exhaustively testable.
+- **Only a grant wakes a budget-parked session.** In `AwaitingBudgetExtension`,
+  `WakeRequested` is logged and ignored, and inbound messages are queued;
+  `BudgetExtensionDeclined` / `BudgetExtensionTimedOut` fail it
+  `BudgetExceeded`. All four budget events carry the ask number, and an answer
+  to an older ask than the newest folded one is only logged: within a turn the
+  log orders every ask ahead of every answer.
 - **Timeouts fail closed** for decision kinds where `FailsClosedOnTimeout`
   reports true. A decision that expires unanswered is not an approval.
 

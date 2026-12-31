@@ -16,6 +16,8 @@ export function stateText(paused: boolean, cause: string): string {
     case "awaiting_reply":
     case "idle":
       return "Awaiting your reply";
+    case "awaiting_budget_extension":
+      return "Waiting for a time budget extension";
     case "awaiting_retry":
       return "Retrying…";
     case "failed":

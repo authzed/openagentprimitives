@@ -6,6 +6,7 @@ package admind
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -101,10 +102,11 @@ type SessionState struct {
 
 // Approval is one pending approval folded from a session's generic
 // PendingInteractions list, surfaced in the cluster-wide read-only Approvals
-// queue. Kind ∈ {"tool_call", "leakage", "content_inspection"} (the admind
-// label for the interaction Category). Tool carries the publisher's one-line
-// interaction Summary; Requester is unset for every family (the generic
-// interaction list carries no requester) — both are omitted when absent.
+// queue. Kind ∈ {"tool_call", "leakage", "content_inspection",
+// "budget_extension"} (the admind label for the interaction Category). Tool
+// carries the publisher's one-line interaction Summary; Requester is unset for
+// every family (the generic interaction list carries no requester) — both are
+// omitted when absent.
 type Approval struct {
 	Kind        string    `json:"kind"`                 // which approval family is waiting
 	Tool        string    `json:"tool,omitempty"`       // the publisher's one-line summary of what is being asked
@@ -283,6 +285,14 @@ func phaseActivity(s *spiceboxv1alpha1.AgentSession) (active bool, cause string)
 			return false, channelevents.PauseCauseLeakageApproval
 		}
 	}
+	// The budget park has its own cause, both before its prompt is recorded as
+	// pending and while it is (a hold can move the phase meanwhile).
+	if s.Status.Phase == spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension ||
+		slices.ContainsFunc(s.Status.PendingInteractions, func(e spiceboxv1alpha1.PendingInteraction) bool {
+			return e.Category == categories.BudgetExtension
+		}) {
+		return false, channelevents.PauseCauseBudget
+	}
 	if len(s.Status.PendingInteractions) > 0 || len(s.Status.PendingRequesters) > 0 {
 		return false, channelevents.PauseCauseApproval
 	}
@@ -405,15 +415,16 @@ func (a *Aggregator) UpsertSession(s *spiceboxv1alpha1.AgentSession) {
 	}
 	// Fold the session's pending approvals off the single generic
 	// PendingInteractions list — since Slice C2 every approval family
-	// (tool_approval, info_leakage, content_inspection) parks there; the typed
-	// pendingToolGrants/pendingLeakageApprovals lists were deleted. Map each
-	// entry's Category onto its admind-facing Kind label and its aggregate
-	// counter. There is no discrete tool column post-migration (Approval.Tool
-	// shows the publisher's one-line interaction Summary) and the generic list
-	// carries no requester (Approval.Requester stays empty). CRD status is
-	// authoritative; the entry's approvals are replaced wholesale each upsert and
-	// the counters are zeroed first so a re-upsert with an empty list clears
-	// them. Stored on the entry so DeleteSession drops them with the session.
+	// (tool_approval, info_leakage, content_inspection, budget_extension) parks
+	// there; the typed pendingToolGrants/pendingLeakageApprovals lists were
+	// deleted. Map each entry's Category onto its admind-facing Kind label and
+	// its aggregate counter. There is no discrete tool column post-migration
+	// (Approval.Tool shows the publisher's one-line interaction Summary) and
+	// the generic list carries no requester (Approval.Requester stays empty).
+	// CRD status is authoritative; the entry's approvals are replaced wholesale
+	// each upsert and the counters are zeroed first so a re-upsert with an
+	// empty list clears them. Stored on the entry so DeleteSession drops them
+	// with the session.
 	st.PendingToolGrants = 0
 	st.PendingLeakageApprovals = 0
 	st.PendingContentInspectionApprovals = 0
@@ -430,6 +441,9 @@ func (a *Aggregator) UpsertSession(s *spiceboxv1alpha1.AgentSession) {
 		case string(categories.ContentInspection):
 			kind = "content_inspection"
 			st.PendingContentInspectionApprovals++
+		case string(categories.BudgetExtension):
+			// Queued with the other decisions; it has no per-session counter.
+			kind = "budget_extension"
 		default:
 			// Non-approval categories (identity_choice, credential_link, …) are
 			// not approvals the admin console surfaces here.

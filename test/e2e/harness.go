@@ -1806,6 +1806,9 @@ func (h *Harness) startChannelsdPlumbing(t *testing.T, mgrCtx context.Context) {
 	// returns Suppressed). Both are DecideParticipant categories re-checked
 	// server-side by HandleInteractionDecision before the handler runs.
 	pipeline.BindProviderRetryHandler(pl)
+	// budget_extension, mirroring production: the handler only records the
+	// answer on session status.
+	pipeline.BindBudgetExtensionHandler(pl)
 	pipeline.BindQueuedInterruptHandler(pl)
 	// content_inspection decision handler (Slice C1). Mirror production
 	// internal/cmd/channelsd/main.go: the interaction_decision pipe validates standing

@@ -156,6 +156,11 @@ func TestAggregator_SeedsActivityFromCRDPhaseUntilAnOverlayArrives(t *testing.T)
 			{RequestID: "lk1", Category: categories.InfoLeakage, Summary: "share export"},
 		}
 	}
+	budgetPending := func(s *spiceboxv1alpha1.AgentSession) {
+		s.Status.PendingInteractions = []spiceboxv1alpha1.PendingInteraction{
+			{RequestID: "bx1", Category: categories.BudgetExtension, Summary: "extend by 30m"},
+		}
+	}
 	toolPending := func(s *spiceboxv1alpha1.AgentSession) {
 		s.Status.PendingInteractions = []spiceboxv1alpha1.PendingInteraction{
 			{RequestID: "tg1", Category: categories.ToolApproval, Summary: "code_gh"},
@@ -173,6 +178,8 @@ func TestAggregator_SeedsActivityFromCRDPhaseUntilAnOverlayArrives(t *testing.T)
 		{name: "Pending (runner still coming up): seeded active", phase: spiceboxv1alpha1.AgentSessionPhasePending, wantActive: true},
 		{name: "Idle (awaiting the next user message): not active, awaiting_reply", phase: spiceboxv1alpha1.AgentSessionPhaseIdle, wantCause: channelevents.PauseCauseReply},
 		{name: "AwaitingRetry: not active, awaiting_retry", phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingRetry, wantCause: channelevents.PauseCauseRetry},
+		{name: "AwaitingBudgetExtension before the prompt is pending: not active, awaiting_budget_extension", phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension, wantCause: channelevents.PauseCauseBudget},
+		{name: "AwaitingBudgetExtension with its prompt pending: not active, awaiting_budget_extension", phase: spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension, mutate: budgetPending, wantCause: channelevents.PauseCauseBudget},
 		{name: "Succeeded: not active, complete", phase: spiceboxv1alpha1.AgentSessionPhaseSucceeded, wantCause: channelevents.PauseCauseComplete},
 		{name: "Failed: not active, failed", phase: spiceboxv1alpha1.AgentSessionPhaseFailed, wantCause: channelevents.PauseCauseFailed},
 		{name: "Running with a pending tool approval: not active, awaiting_approval", phase: spiceboxv1alpha1.AgentSessionPhaseRunning, mutate: toolPending, wantCause: channelevents.PauseCauseApproval},
@@ -493,6 +500,7 @@ func TestAggregator_Approvals_FoldsAllKindsAndDropsOnDelete(t *testing.T) {
 		{RequestID: "tg1", Category: categories.ToolApproval, Summary: "code_gh", RequestedAt: metav1.Time{Time: t0.Add(2 * time.Minute)}},
 		{RequestID: "lk1", Category: categories.InfoLeakage, Summary: "share crm export", RequestedAt: metav1.Time{Time: t0.Add(1 * time.Minute)}},
 		{RequestID: "ci1", Category: categories.ContentInspection, Summary: "fetch_url flagged", RequestedAt: metav1.Time{Time: t0}},
+		{RequestID: "bx1", Category: categories.BudgetExtension, Summary: "extend by 30m", RequestedAt: metav1.Time{Time: t0.Add(3 * time.Minute)}},
 	}
 	ag.UpsertSession(s)
 
@@ -503,9 +511,11 @@ func TestAggregator_Approvals_FoldsAllKindsAndDropsOnDelete(t *testing.T) {
 	assert.Equal(t, 1, st.PendingLeakageApprovals)
 	assert.Equal(t, 1, st.PendingContentInspectionApprovals)
 
-	// Approvals() flattens all three kinds, oldest-requested first.
+	// Approvals() flattens every kind, oldest-requested first.
 	apps := ag.Approvals()
-	require.Len(t, apps, 3)
+	require.Len(t, apps, 4)
+	assert.Equal(t, "budget_extension", apps[3].Kind)
+	assert.Equal(t, "extend by 30m", apps[3].Tool)
 	assert.Equal(t, "content_inspection", apps[0].Kind, "oldest RequestedAt first")
 	// Tool shows the publisher's interaction Summary for every family;
 	// Requester is unset (the generic list carries none).
@@ -530,7 +540,7 @@ func TestAggregator_Approvals_FoldsAllKindsAndDropsOnDelete(t *testing.T) {
 
 	// Re-add, then delete the session: approvals drop with it.
 	ag.UpsertSession(s)
-	require.Len(t, ag.Approvals(), 3)
+	require.Len(t, ag.Approvals(), 4)
 	ag.DeleteSession("default", "s1")
 	assert.Empty(t, ag.Approvals(), "DeleteSession drops the session's approvals")
 }

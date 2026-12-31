@@ -136,6 +136,11 @@ func transitionLive(s State, e Event) (State, []Effect) {
 		s.AwaitingUserInput = false
 		return s, project(e)
 	case WakeRequested:
+		// A session parked on a time-budget ask is woken only by the grant: a new
+		// message or webhook must not put it back to work over its budget.
+		if s.Phase == PhaseAwaitingBudgetExtension {
+			return s, []Effect{AppendLog{Event: e}}
+		}
 		// Idle → Pending: operator respawns the runner. Clear Slept so the lazy
 		// provisioning gate re-creates the reaped pods on this turn.
 		s.Phase = PhasePending
@@ -196,6 +201,19 @@ func transitionDecision(s State, e Event) (State, []Effect) {
 	default:
 		return transitionTerminal(s, e)
 	}
+}
+
+// endBudgetAsk fails a parked session whose newest time-budget ask was refused
+// or went unanswered. An answer to an older ask, or one arriving when the
+// session is not parked, is only logged.
+func endBudgetAsk(s State, ask int32, e Event) (State, []Effect) {
+	if s.Phase != PhaseAwaitingBudgetExtension || ask < s.BudgetExtensionAsk {
+		return s, []Effect{AppendLog{Event: e}}
+	}
+	// Same reason as any other budget stop; the in-flight plan items were left
+	// open while the session might still continue, so close them now.
+	next, effs := fail(s, "BudgetExceeded", e)
+	return next, append(effs, MarkPlanStopped{})
 }
 
 // maxRetry caps retry attempts: ProviderError on the fifth attempt → Failed instead
@@ -266,6 +284,30 @@ func transitionTerminal(s State, e Event) (State, []Effect) {
 		// Retry TTL: the AwaitingRetry window elapsed without a RetryRequested.
 		return fail(s, "RetryTimeout", e)
 
+	case BudgetExtensionAsked:
+		s.BudgetExtensionAsk = max(s.BudgetExtensionAsk, ev.Ask)
+		s.AwaitingUserInput = false
+		s.Phase = PhaseAwaitingBudgetExtension
+		s.Region = RegionOperatorPost
+		return s, project(e)
+
+	case BudgetExtensionGranted:
+		// Only from the parked phase, and only for the newest ask: a grant
+		// recorded out of order must not move a session that is not waiting for it.
+		if s.Phase != PhaseAwaitingBudgetExtension || ev.Ask < s.BudgetExtensionAsk {
+			return s, []Effect{AppendLog{Event: e}}
+		}
+		s.Phase = PhasePending
+		s.Region = RegionOperatorPre
+		s.Slept = false
+		return s, project(e)
+
+	case BudgetExtensionDeclined:
+		return endBudgetAsk(s, ev.Ask, e)
+
+	case BudgetExtensionTimedOut:
+		return endBudgetAsk(s, ev.Ask, e)
+
 	case ArchiveSweep:
 		// Idle sessions that have been quiet long enough are archived. Only Idle
 		// advances to Succeeded — any other phase (e.g., Running) means the sweep
@@ -282,10 +324,11 @@ func transitionTerminal(s State, e Event) (State, []Effect) {
 		return s, project(e)
 
 	case Sleep:
-		// Idle sessions quiet past the sleep grace shed all pods but stay Idle
-		// (wakeable, same thread). Only Idle sleeps; any other phase means the
-		// sweep arrived stale and we leave the phase alone.
-		if s.Phase == PhaseIdle {
+		// Sessions parked past the sleep grace shed all pods but stay in their
+		// phase: Idle (wakeable, same thread) or waiting on a time-budget ask,
+		// where a grant clears Slept as a wake does. Any other phase means the
+		// sweep arrived stale. The phase is left alone either way.
+		if s.Phase == PhaseIdle || s.Phase == PhaseAwaitingBudgetExtension {
 			s.Slept = true
 		}
 		return s, project(e)

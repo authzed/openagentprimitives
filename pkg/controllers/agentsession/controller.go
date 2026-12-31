@@ -1564,6 +1564,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
+	// A time budget park that is over without a grant fails here for the same
+	// reason. A session that stays parked can return at a class gate or the
+	// settings gate below, so those carry its next check. The image-pin and
+	// AgentIdentity gates retry within a minute on their own. A grant needs the
+	// class, whose watch brings the session back.
+	parkFailed, parkRecheck, parkErr := r.failEndedBudgetExtension(ctx, &sess)
+	if parkErr != nil {
+		return ctrl.Result{}, parkErr
+	}
+	if parkFailed {
+		return ctrl.Result{}, nil
+	}
+
 	// 1. Resolve AgentClass + gate on Valid=True.
 	var ac spiceboxv1alpha1.AgentClass
 	acKey := types.NamespacedName{Namespace: sess.Namespace, Name: sess.Spec.Class}
@@ -1571,7 +1584,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if errors.IsNotFound(err) {
 			r.setFalseCondition(&sess, spiceboxv1alpha1.AgentSessionConditionClassResolved,
 				spiceboxv1alpha1.ReasonAgentClassMissing, "AgentClass "+sess.Spec.Class+" not found")
-			return ctrl.Result{}, r.applyStatus(ctx, &sess)
+			return ctrl.Result{RequeueAfter: parkRecheck}, r.applyStatus(ctx, &sess)
 		}
 		return ctrl.Result{}, err
 	}
@@ -1584,7 +1597,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if !classIsValid(&ac) {
 		r.setFalseCondition(&sess, spiceboxv1alpha1.AgentSessionConditionClassResolved,
 			spiceboxv1alpha1.ReasonAgentClassNotValid, "AgentClass "+ac.Name+" is not Valid=True yet")
-		return ctrl.Result{}, r.applyStatus(ctx, &sess)
+		return ctrl.Result{RequeueAfter: parkRecheck}, r.applyStatus(ctx, &sess)
 	}
 	r.setTrueCondition(&sess, spiceboxv1alpha1.AgentSessionConditionClassResolved,
 		spiceboxv1alpha1.ReasonAllReferencesResolve, "")
@@ -1635,11 +1648,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// call below can consume it.
 	llmAPIKey := ""
 	{
-		eff, vs, err := settingswiring.ResolveForSession(ctx, r.Client, &ac, &sess)
+		eff, extensionOffer, vs, err := settingswiring.ResolveForSessionWithOffer(ctx, r.Client, &ac, &sess)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("resolve settings: %w", err)
 		}
 		sess.Status.EffectiveSettings = &eff
+		sess.Status.BudgetExtensionOffer = publishedBudgetExtensionOffer(&sess, extensionOffer)
 		if sess.Spec.GoalExecution != nil {
 			if err := r.GoalValidator.ConstrainGoalSettings(ctx, &sess, &eff); err != nil {
 				return ctrl.Result{}, err
@@ -1670,7 +1684,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			if sess.Status.Phase == "" {
 				sess.Status.Phase = spiceboxv1alpha1.AgentSessionPhasePending
 			}
-			return ctrl.Result{}, r.applyStatus(ctx, &sess)
+			return ctrl.Result{RequeueAfter: parkRecheck}, r.applyStatus(ctx, &sess)
 		}
 		// Image-pin block gate: evaluated before the persist so the condition
 		// settles to False in a single write (no True→False churn on every
@@ -2432,6 +2446,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if res, proceed, err := r.reconcileHold(ctx, &sess); err != nil || !proceed {
 		return res, err
 	}
+	// No hold is active, so one that interrupted a time budget park is over.
+	resumeBudgetExtensionPark(&sess)
+
+	// A session parked on its time budget: act on the owners' answer, or on there
+	// being none. Like the idle sweep below, and for the same reason, it returns
+	// before the sidecar, detector and runner steps. It persists sess itself, so
+	// it is not written again here.
+	if done, result, err := r.reconcileBudgetExtension(ctx, &sess, &ac); err != nil {
+		return ctrl.Result{}, err
+	} else if done {
+		return result, nil
+	}
 
 	// 4c. Idle-sleep and archive sweep: an Idle channel-attached session past
 	// sleepAfter has its pods reaped but stays Idle and wakeable; past
@@ -2531,8 +2557,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// SpiceDB error.
 	//
 	// sweepRevokedGrants at the TOP of the reconcile covers the parked phases
-	// that return before this line at all — a Valid=False class, or an Idle
-	// channel-attached session leaving through the sleep/archive park. Keep both:
+	// that return before this line at all — a Valid=False class, a session
+	// waiting on a time budget extension, or an Idle channel-attached session
+	// leaving through the sleep/archive park. Keep both:
 	// the sweep cannot mint, and this call site is unreachable from a parked
 	// session but is the authoritative one on the boot path, where the grant set
 	// must exist before any credential is handed out.
@@ -3275,38 +3302,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		conditions.SetFalse(&sess, &sess.Status.Conditions,
 			spiceboxv1alpha1.AgentSessionConditionAwaitingRetry,
 			spiceboxv1alpha1.ReasonAgentSessionWakeRequested, "")
-		now := metav1.Now()
-		sess.Status.LastWakeAt = &now
-		if err := r.applyStatus(ctx, &sess); err != nil {
-			return ctrl.Result{}, err
-		}
-		// Clear the TTL annotation on successful retry wake so the next
-		// ProviderError starts a fresh 30-minute window.
-		r.clearRetrySinceAnnotation(ctx, &sess)
-		// Tear down the prior runner — a Completed pod or stale goroutine —
-		// before spawning the wake's replacement. The pod-create path below uses
-		// the fixed name `<sess>-runner`, so without this Start returns
-		// AlreadyExists for the Completed pod and the session sits in Pending
-		// forever.
-		if err := r.RunnerFactory.Stop(ctx, &sess); err != nil {
-			return ctrl.Result{}, fmt.Errorf("stop prior runner for wake: %w", err)
-		}
-		// Re-read so the requeued reconcile (below) observes the persisted
-		// Pending phase rather than the stale in-memory Idle copy.
-		if cont, err := apreconcile.LoadInto(ctx, r.Client, req.NamespacedName, &sess); !cont {
-			return ctrl.Result{}, err
-		}
-		// Stop here rather than falling through to the runner start. The sleep
-		// reaper deleted a slept session's bundle SpiceboxSessions while
-		// status.BundleSessions still names them, and bundle provisioning runs
-		// only when sandboxProvisioningDesired(phase), so it was gated off this
-		// pass while phase was still Idle. Starting the runner now would spawn it
-		// against bundles that do not exist: it Gets each name at startup and
-		// crash-loops. Returning lets the now-Pending phase reach bundle
-		// provisioning on the NEXT reconcile, and wait for Ready, before the
-		// runner ever starts. It cannot loop — shouldWake requires
-		// Idle/AwaitingRetry, and WakeRequested just folded phase to Pending.
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		// It cannot loop: shouldWake requires Idle/AwaitingRetry, and WakeRequested
+		// just folded phase to Pending.
+		return r.respawnParkedRunner(ctx, &sess)
 	}
 
 	// 5a'. AwaitingRetry TTL and lifecycle reconcile, reached only when shouldWake
@@ -4520,12 +4518,49 @@ func terminalReapAction(phase string, finishedAt *metav1.Time, created metav1.Ti
 // must NOT create or respawn the runner pod. Idle and AwaitingRetry
 // are included because channel-attached sessions park there between
 // turns; the wake-annotation path (shouldWake) transitions them out
-// before this check runs.
+// before this check runs. AwaitingBudgetExtension is left only through
+// reconcileBudgetExtension: a runner started before that would be over
+// its budget and ask again.
 func isTerminalForPodLifecycle(p string) bool {
 	return p == spiceboxv1alpha1.AgentSessionPhaseSucceeded ||
 		p == spiceboxv1alpha1.AgentSessionPhaseFailed ||
 		p == spiceboxv1alpha1.AgentSessionPhaseIdle ||
-		p == spiceboxv1alpha1.AgentSessionPhaseAwaitingRetry
+		p == spiceboxv1alpha1.AgentSessionPhaseAwaitingRetry ||
+		p == spiceboxv1alpha1.AgentSessionPhaseAwaitingBudgetExtension
+}
+
+// respawnParkedRunner persists a parked session the caller has just returned to
+// Pending and clears the way for its next runner, which a later pass starts.
+func (r *Reconciler) respawnParkedRunner(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, error) {
+	now := metav1.Now()
+	sess.Status.LastWakeAt = &now
+	if err := r.applyStatus(ctx, sess); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Clear the retry TTL annotation, so the next ProviderError starts a fresh
+	// 30-minute window.
+	r.clearRetrySinceAnnotation(ctx, sess)
+	// Tear down the prior runner — a Completed pod or stale goroutine — before
+	// spawning its replacement. The pod-create path uses the fixed name
+	// `<sess>-runner`, so without this Start returns AlreadyExists for the
+	// Completed pod and the session sits in Pending forever.
+	if err := r.RunnerFactory.Stop(ctx, sess); err != nil {
+		return ctrl.Result{}, fmt.Errorf("stop prior runner for wake: %w", err)
+	}
+	// Re-read so the requeued reconcile observes the persisted Pending phase
+	// rather than the stale in-memory copy.
+	if cont, err := apreconcile.LoadInto(ctx, r.Client, client.ObjectKeyFromObject(sess), sess); !cont {
+		return ctrl.Result{}, err
+	}
+	// Stop here rather than falling through to the runner start. The sleep reaper
+	// deleted a slept session's bundle SpiceboxSessions while
+	// status.BundleSessions still names them, and bundle provisioning runs only
+	// when sandboxProvisioningDesired(phase), so it was gated off this pass while
+	// the session was still parked. Starting the runner now would spawn it
+	// against bundles that do not exist: it Gets each name at startup and
+	// crash-loops. Returning lets the now-Pending phase reach bundle provisioning
+	// on the NEXT reconcile, and wait for Ready, before the runner ever starts.
+	return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 }
 
 // collectCredentialSecretNames returns the deduplicated, sorted set of Secret
