@@ -5262,6 +5262,71 @@ spec:
                 - name
                 - natsSubjectPrefix
                 type: object
+              openingDetails:
+                description: |-
+                  OpeningDetails is the platform's structured account of why a session
+                  with an OpeningSummary started and under what terms: what a channel
+                  shows behind its opening's details control, ahead of the exact inline
+                  instructions. Written once by whatever creates the session; render every
+                  value as plain text.
+                properties:
+                  purpose:
+                    description: |-
+                      Purpose is one line saying what the session is meant to achieve (a
+                      goal's outcome), for a surface with room for a single line, such as an
+                      alert that the session started.
+                    maxLength: 1000
+                    type: string
+                  references:
+                    description: References are identifiers (a goal ID, a run ID),
+                      shown last and small.
+                    items:
+                      description: SessionOpeningDetailItem is one labeled line. Label
+                        may be empty.
+                      properties:
+                        label:
+                          maxLength: 80
+                          type: string
+                        text:
+                          maxLength: 1000
+                          type: string
+                      required:
+                      - text
+                      type: object
+                    maxItems: 8
+                    type: array
+                  sections:
+                    description: Sections are shown in order.
+                    items:
+                      description: SessionOpeningDetailSection is one headed group
+                        of lines.
+                      properties:
+                        heading:
+                          maxLength: 80
+                          type: string
+                        items:
+                          items:
+                            description: SessionOpeningDetailItem is one labeled line.
+                              Label may be empty.
+                            properties:
+                              label:
+                                maxLength: 80
+                                type: string
+                              text:
+                                maxLength: 1000
+                                type: string
+                            required:
+                            - text
+                            type: object
+                          maxItems: 12
+                          type: array
+                      required:
+                      - heading
+                      - items
+                      type: object
+                    maxItems: 8
+                    type: array
+                type: object
               openingSummary:
                 description: |-
                   OpeningSummary optionally replaces the initial instruction bubble with a
@@ -31980,6 +32045,39 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
+  name: agentsession-channelsd-mint.agentprimitives.authzed.com
+spec:
+  failurePolicy: Fail
+  matchConditions:
+  - expression: '[''agentprimitives.authzed.com/channelsd-minted-for''].exists(k,
+      request.operation == ''CREATE'' ? (has(object.metadata.annotations) && k in
+      object.metadata.annotations) : ((has(object.metadata.annotations) && k in object.metadata.annotations)
+      != (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations)
+      || (has(object.metadata.annotations) && k in object.metadata.annotations &&
+      object.metadata.annotations[k] != oldObject.metadata.annotations[k])))'
+    name: touches-channelsd-mint-mark
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - agentprimitives.authzed.com
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - agentsessions
+  validations:
+  - expression: request.userInfo.username in [ 'system:serviceaccount:agentprimitives-system:spicebox-channelsd',
+      'system:serviceaccount:agentprimitives-system:spicebox-operator']
+    messageExpression: '''only channelsd and the agentprimitives operator may set,
+      change or remove the agentprimitives.authzed.com/channelsd-minted-for annotation;
+      '' + request.userInfo.username + '' may not.'''
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
   name: agentsession-finalizer.agentprimitives.authzed.com
 spec:
   failurePolicy: Fail
@@ -32039,6 +32137,15 @@ spec:
       the agentprimitives.authzed.com/operator-start-hold and agentprimitives.authzed.com/operator-created-by
       annotations; '' + request.userInfo.username + '' may not.'''
     reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentsession-channelsd-mint.agentprimitives.authzed.com
+spec:
+  policyName: agentsession-channelsd-mint.agentprimitives.authzed.com
+  validationActions:
+  - Deny
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

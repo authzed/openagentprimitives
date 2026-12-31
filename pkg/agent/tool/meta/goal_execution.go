@@ -18,9 +18,12 @@ func BoundedGoalTools(tools []tool.Tool, digest string, authorize func(context.C
 }
 
 // BoundedGoalToolsForTerms exposes replies only when allowed by the exact
-// execution terms. Local plan controls and result reporting remain available;
-// the operator validates any observation against the report policy. A private
-// run is narrowed to exactly those tools; a group run (terms.Group set) keeps
+// execution terms. Local plan controls, the opening line and result reporting
+// remain available; the operator validates any observation against the report
+// policy, and update_opening_summary keeps its own leakage check. Every goal
+// run's prompt asks for an opening line, so a run that could not write one
+// would spend its first call on a refusal. A private run is narrowed to
+// exactly those tools; a group run (terms.Group set) keeps
 // every other tool of the class's catalog, bounded by the plan gate.
 func BoundedGoalToolsForTerms(tools []tool.Tool, digest string, terms goals.ExecutionTerms, authorize func(context.Context) error, resultCaller ...GoalsCaller) []tool.Tool {
 	permittedReply := false
@@ -38,7 +41,7 @@ func BoundedGoalToolsForTerms(tools []tool.Tool, digest string, terms goals.Exec
 				continue
 			}
 			bounded = append(bounded, &goalReport{Tool: candidate, digest: digest, authorize: authorize})
-		case "update_plan", "select_phase", "complete_phase", "agent_work_complete":
+		case "update_plan", "select_phase", "complete_phase", "agent_work_complete", "update_opening_summary":
 			bounded = append(bounded, candidate)
 		default:
 			// A group run keeps the class's catalog: the plan gate and the

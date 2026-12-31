@@ -24,6 +24,10 @@ export function stateText(paused: boolean, cause: string): string {
       return "Failed";
     case "complete":
       return "Done";
+    // A goal run that stopped without finishing: it takes no further message,
+    // so it is neither paused nor waiting on anyone.
+    case "ended":
+      return "Ended without finishing";
     default:
       return "Paused";
   }
@@ -55,10 +59,13 @@ export function StatusBar({ status }: { status: StatusSnapshot | null }) {
   const cur = currentStep(plan);
   const failed = cause === "failed";
   const done = cause === "complete";
+  const ended = cause === "ended";
   // Working = active and not paused: teal dot that pulses + teal label. A done
-  // (succeeded) session is teal but static. Paused is amber, failed is red.
-  const dotColor = failed ? "bg-destructive" : done ? "bg-success" : paused ? "bg-warning" : "bg-success";
-  const labelColor = failed ? "text-destructive" : done ? "text-success" : paused ? "text-warning" : "text-success";
+  // (succeeded) session is teal but static. Paused is amber, failed is red. An
+  // ended goal run is neutral: it cannot continue, so the warning color (which
+  // reads as "waiting on something") would be wrong.
+  const dotColor = failed ? "bg-destructive" : done ? "bg-success" : ended ? "bg-muted-foreground" : paused ? "bg-warning" : "bg-success";
+  const labelColor = failed ? "text-destructive" : done ? "text-success" : ended ? "text-muted-foreground" : paused ? "text-warning" : "text-success";
   const working = !paused;
 
   return (
