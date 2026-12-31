@@ -333,7 +333,13 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 		}
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	// A stop ends the wait as well as the deadline does, including a stop
+	// that arrived before this approval registered (see stopAware). It
+	// resolves through the same path as a lapsed deadline, which declines the
+	// call and clears the prompt from the channel.
+	stopCtx, releaseStop := h.l.interrupts.stopAware(ctx)
+	defer releaseStop()
+	waitCtx, cancel := context.WithTimeout(stopCtx, timeout)
 	defer cancel()
 
 	req := approval.Request{
@@ -363,6 +369,10 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 	// deny, which returns awaitErr==nil with Approved=false); other await errors
 	// are publish/transport failures that the executor turns into a Halt.
 	timedOut = pipeline.IsTimeout(awaitErr)
+	// Stop both declines a pending approval directly and ends this wait, and
+	// either can win. Whichever did, the prompt must leave the channel, which
+	// only the timeout branch below arranges.
+	stopped := errors.Is(context.Cause(stopCtx), errStoppedByUser)
 	h.l.emitLifecycleEvent(ctx, lifecyclecore.DecisionResolved{
 		RequestID: reqID,
 		Approved:  awaitErr == nil && d.Approved,
@@ -377,6 +387,9 @@ func (h *runnerHost) AwaitDecision(ctx context.Context, reqID string, timeout ti
 			Approved: awaitErr == nil && d.Approved,
 			TimedOut: timedOut,
 		})
+	}
+	if stopped && !timedOut {
+		h.publishTimeoutApplied(ctx, reqID, pa.kind)
 	}
 	if timedOut {
 		// The signed log emit above returns the operator-derived phase to

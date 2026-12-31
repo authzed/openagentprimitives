@@ -276,6 +276,62 @@ func subscribeInterruptRequest(ctx context.Context, rt *natsRuntime, loop *runne
 	_ = sub.Drain()
 }
 
+// stopRequestSubject returns the session-scoped NATS subject channelsd
+// publishes a KindStopRequest on when a person sends a stop phrase.
+func stopRequestSubject(ns, name string) string {
+	return channelevents.SubjectIn(channelevents.SubjectPrefix(ns, name), channelevents.KindStopRequest)
+}
+
+// decodeStopRequest is the pure core of subscribeStopRequest. ok=false means
+// the message was malformed.
+func decodeStopRequest(data []byte) (runner.StopRequest, bool) {
+	var env channelevents.Envelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return runner.StopRequest{}, false
+	}
+	var pl channelevents.StopRequestPayload
+	if err := json.Unmarshal(env.Payload, &pl); err != nil {
+		return runner.StopRequest{}, false
+	}
+	return runner.StopRequest{
+		RequestID:        pl.RequestID,
+		RequesterMention: pl.RequesterMention,
+	}, true
+}
+
+// subscribeStopRequest hands each KindStopRequest to loop.Stop. The loop
+// answers through its Stopped hook once the round has actually ended, so
+// nothing is published here.
+//
+// Returns when ctx is cancelled. A subscribe failure is logged and not fatal:
+// such a runner cannot be stopped from the channel, and is not otherwise
+// degraded.
+func subscribeStopRequest(ctx context.Context, rt *natsRuntime, loop *runner.Loop, ns, name string) {
+	if rt == nil || rt.conn == nil || loop == nil {
+		return
+	}
+	sub, err := rt.conn.Subscribe(stopRequestSubject(ns, name), func(m *nats.Msg) {
+		req, ok := decodeStopRequest(m.Data)
+		if !ok {
+			slog.Info("stop_request: unmarshal payload failed", "session", ns+"/"+name)
+			return
+		}
+		// Bounded for the same reason as the interrupt handler: best-effort
+		// per-tool teardown runs on this subscription goroutine.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		loop.Stop(stopCtx, req)
+	})
+	if err != nil {
+		slog.Info("stop_request subscribe failed", "session", ns+"/"+name, "err", err.Error())
+		return
+	}
+	<-ctx.Done()
+	if err := sub.Drain(); err != nil {
+		slog.Info("stop_request unsubscribe failed", "session", ns+"/"+name, "err", err.Error())
+	}
+}
+
 // appToolCallSubject returns the session-scoped NATS subject for inbound
 // KindAppToolCall requests (browser widget → webd → runner). Unlike the
 // interrupt subject, the runner answers these with msg.Respond rather than
