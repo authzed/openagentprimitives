@@ -6,6 +6,7 @@
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=toolcalls/finalizers,verbs=update
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=spiceboxsessions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=spiceboxsessions/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=sessionholds,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions,verbs=get
 // +kubebuilder:rbac:groups=agentprimitives.authzed.com,resources=agentsessions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
@@ -17,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	jose "github.com/go-jose/go-jose/v4"
 	"sort"
 	"strings"
 	"time"
@@ -62,6 +64,10 @@ type TokenChecker interface {
 
 // Reconciler reconciles ToolCall objects.
 type Reconciler struct {
+	// ExecutionAuthority is an explicit opt-in installation authority reference.
+	ExecutionAuthority client.ObjectKey
+	ExecutionSigner    jose.Signer
+
 	Client client.Client
 	Scheme *apiruntime.Scheme
 
@@ -152,6 +158,10 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
+	if handled, res, err := r.reconcileInvocationState(ctx, &tc); handled || err != nil {
+		return res, err
+	}
+
 	if !tc.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(&tc, spiceboxv1alpha1.FinalizerToolCall) {
 			return ctrl.Result{}, nil
@@ -211,6 +221,12 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		r.setFailed(&tc, failReason, humanMessage(failReason))
 		return ctrl.Result{}, r.Client.Status().Update(ctx, &tc)
 	}
+	if invocationClass(resolved.session) {
+		if err := invocationAdmission(&tc, resolved.session); err != nil {
+			r.setFailed(&tc, "InvocationAdmissionDenied", err.Error())
+			return ctrl.Result{}, r.Client.Status().Update(ctx, &tc)
+		}
+	}
 	r.setValidated(&tc)
 
 	// Validate spec.env: reject secret-like keys and warn on high-entropy values.
@@ -227,9 +243,16 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			Reason:  spiceboxv1alpha1.ToolCallConditionEnvHighEntropy,
 			Message: fmt.Sprintf("env values for %v look high-entropy; use an AgentIdentity binding for secrets", highEntropy),
 		})
-		// Don't fail; this is a warning. Persist the condition before continuing.
-		if err := r.Client.Status().Update(ctx, &tc); err != nil {
-			return ctrl.Result{}, err
+		// Don't fail; this is a warning. Persist changes before continuing,
+		// without turning a pending invocation into a self-update loop.
+		var persistErr error
+		if invocationClass(resolved.session) {
+			persistErr = r.persistInvocationStatus(ctx, &tc)
+		} else {
+			persistErr = r.Client.Status().Update(ctx, &tc)
+		}
+		if persistErr != nil {
+			return ctrl.Result{}, persistErr
 		}
 	}
 
@@ -365,6 +388,28 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return res, cerr
 	}
 
+	if tc.Status.Execution != nil && tc.Status.Execution.DispatchState == dispatchDispatched && r.Registry != nil && r.Registry.Has(tc.Namespace, tc.Name) {
+		return ctrl.Result{RequeueAfter: invocationPollInterval}, nil
+	}
+	binding, bindErr := r.resolveExecutionBinding(ctx, &tc, resolved)
+	if bindErr != nil {
+		if goerrors.Is(bindErr, sandboxkinds.ErrPreconditionPending) {
+			return ctrl.Result{RequeueAfter: invocationPollInterval}, nil
+		}
+		r.setFailed(&tc, spiceboxv1alpha1.ReasonSandboxUnresolved, bindErr.Error())
+		return ctrl.Result{}, r.Client.Status().Update(ctx, &tc)
+	}
+
+	// Until the streaming path takes ownership, every exit retires the binding.
+	ownsBinding := true
+	defer func() {
+		if ownsBinding {
+			binding.stop()
+		}
+	}()
+	operationCtx, finishOperation := binding.operationContext(ctx)
+	defer finishOperation()
+
 	if tc.Spec.Mode == spiceboxv1alpha1.ToolCallModeStream ||
 		tc.Spec.Mode == spiceboxv1alpha1.ToolCallModeInteractive {
 		// Persist Validated=True before entering the streaming path, so the caller
@@ -376,12 +421,13 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				return ctrl.Result{}, err
 			}
 		}
-		return r.reconcileStreaming(ctx, &tc, resolved, agentEnv)
+		ownsBinding = false
+		return r.reconcileStreamingBound(ctx, &tc, resolved, agentEnv, binding)
 	}
 
 	// If a previous reconcile had already marked Running=True (operator restart mid-exec),
 	// we can't reattach to that stream. Mark Failed so the ToolCall finalizes.
-	if hasTrueCondition(&tc, spiceboxv1alpha1.ToolCallConditionRunning) {
+	if tc.Status.Execution == nil && hasTrueCondition(&tc, spiceboxv1alpha1.ToolCallConditionRunning) {
 		r.setFailed(&tc, spiceboxv1alpha1.ReasonOperatorRestart, "operator restarted mid-execution")
 		now := metav1.Now()
 		tc.Status.FinishedAt = &now
@@ -399,20 +445,10 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Resolve the exec transport bound to this session's own sandbox. Never a
 	// fallback to a default backend: a session with no handle yet, or one
 	// whose kind has no runtime, fails the tool call outright.
-	executor, err := r.executorFor(resolved.session)
-	if err != nil {
-		r.setFailed(&tc, spiceboxv1alpha1.ReasonSandboxUnresolved, err.Error())
-		finished := metav1.Now()
-		tc.Status.FinishedAt = &finished
-		conditions.Set(&tc, &tc.Status.Conditions, metav1.Condition{
-			Type: spiceboxv1alpha1.ToolCallConditionRunning, Status: metav1.ConditionFalse,
-			Reason: spiceboxv1alpha1.ReasonExecClosed,
-		})
-		return ctrl.Result{}, r.Client.Status().Update(ctx, &tc)
-	}
+	executor := binding.executor
 
 	// Hydrate input artifacts. If hydration fails, finalize as Failed.
-	if err := r.hydrateInputs(ctx, resolved.session, string(tc.UID), executor, tc.Spec.InputArtifacts); err != nil {
+	if err := r.hydrateBoundInputs(operationCtx, binding, string(tc.UID), tc.Spec.InputArtifacts); err != nil {
 		r.setFailed(&tc, spiceboxv1alpha1.ReasonHydrateFailed, err.Error())
 		finished := metav1.Now()
 		tc.Status.FinishedAt = &finished
@@ -428,7 +464,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	execCtx, cancel := context.WithTimeout(operationCtx, timeout)
 	defer cancel()
 
 	callID := string(tc.UID)
@@ -442,6 +478,10 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if tc.Spec.Stdin != "" {
 		execReq.Stdin = strings.NewReader(tc.Spec.Stdin)
+	}
+
+	if err := r.markInvocationDispatched(operationCtx, &tc); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	result, execErr := executor.Exec(execCtx, execReq)
@@ -471,12 +511,15 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Harvest output artifacts (best-effort: if harvest fails, ToolCall still completes
 	// with exec's exit code but outputArtifacts is empty and an error is logged).
-	if outputs, herr := r.harvestOutputs(ctx, resolved.session, &tc); herr != nil {
+	if outputs, herr := r.harvestBoundOutputs(operationCtx, binding, resolved.session, &tc); herr != nil {
 		logger.Error(herr, "harvest outputs")
 	} else {
 		tc.Status.OutputArtifacts = outputs
 	}
 
+	if tc.Status.Execution != nil {
+		tc.Status.Execution.DispatchState = dispatchCompleted
+	}
 	exitCode := result.ExitCode
 	tc.Status.ExitCode = &exitCode
 	finished := metav1.Now()
@@ -505,6 +548,11 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if err := r.bumpSessionActivity(ctx, resolved.session); err != nil {
 		logger.Error(err, "bump session activity")
+	}
+
+	if tc.Status.Execution != nil {
+		_, res, err := r.reconcileInvocationState(ctx, &tc)
+		return res, err
 	}
 
 	logger.V(1).Info("toolcall complete", "exitCode", exitCode)
@@ -698,6 +746,10 @@ type resolvedCall struct {
 	// denied call. execEnv reads its EnvDefaults; nothing else may assume it is
 	// populated.
 	toolkit *toolkit.Toolkit
+	// acceptedPolicy is the exact authored spec snapshot checked by the validator,
+	// carried into invocation hashing without a second, potentially racing Get.
+	acceptedPolicy     *spiceboxv1alpha1.SpiceboxToolspecSpec
+	acceptedPolicyName string
 }
 
 // validate returns a resolvedCall or a terminal error with a condition reason.
@@ -769,7 +821,7 @@ func (r *Reconciler) validate(ctx context.Context, tc *spiceboxv1alpha1.ToolCall
 	// registered runtime stays SandboxUnresolved in executorFor: that is a
 	// backend not linked into this binary, which no amount of waiting fixes,
 	// and it is correctly fail-closed there.
-	if sess.Status.Sandbox == nil {
+	if sess.Status.Sandbox == nil && !invocationClass(&sess) {
 		return nil, spiceboxv1alpha1.ReasonSessionNotActive, nil
 	}
 
@@ -810,6 +862,9 @@ func (r *Reconciler) setRunning(tc *spiceboxv1alpha1.ToolCall) {
 }
 
 func (r *Reconciler) setSucceeded(tc *spiceboxv1alpha1.ToolCall) {
+	if tc.Status.Execution != nil && (tc.Status.Execution.CleanupCompletedAt == nil || tc.Status.Execution.TerminatedAt == nil) {
+		return
+	}
 	conditions.SetTrue(tc, &tc.Status.Conditions,
 		spiceboxv1alpha1.ToolCallConditionSucceeded, spiceboxv1alpha1.ReasonProcessExited)
 }

@@ -3,6 +3,7 @@ package sessionhold
 import (
 	"context"
 	"fmt"
+	"github.com/google/uuid"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -183,12 +184,17 @@ func (r *Reconciler) releaseCascade(ctx context.Context, originating *spiceboxv1
 		}
 		prior := child.DeepCopy()
 		child.Status.Phase = spiceboxv1alpha1.SessionHoldPhaseReleased
+		child.Status.ReleaseNonce = uuid.NewString()
+		child.Status.ReleasedAt = nil
+		child.Status.ReleaseWitnessUID = ""
 		child.Status.Determination = "released: cascaded from " + originating.Name
 		child.Status.ReleasedBy = approvedBy
-		if err := r.Client.Status().Patch(ctx, child, client.MergeFrom(prior)); err != nil {
+		if err := r.Client.Status().Patch(ctx, child, client.MergeFromWithOptions(prior, client.MergeFromWithOptimisticLock{})); err != nil {
 			return fmt.Errorf("sessionhold: releaseCascade: patch release for cascaded hold %s/%s: %w",
 				child.Namespace, child.Name, err)
 		}
+		// Witness creation belongs to the operator's Released reconciliation,
+		// not the decision caller. Complete every child's disposition here.
 		logger.Info("sessionhold: released a cascaded hold",
 			"originating", originating.Namespace+"/"+originating.Name, "hold", child.Namespace+"/"+child.Name,
 			"session", child.Spec.SessionRef.Namespace+"/"+child.Spec.SessionRef.Name)

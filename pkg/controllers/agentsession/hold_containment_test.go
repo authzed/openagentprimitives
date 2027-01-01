@@ -173,3 +173,110 @@ func TestContainmentTextIsAPureFunctionOfItsInputs(t *testing.T) {
 	assert.NotContains(t, heldContainment(hold), "some earlier text",
 		"the message must not append onto what the field already held")
 }
+
+// Count actual SessionHold status requests, not merely the final text. Two
+// different intermediate messages can end at the same text and still keep the
+// unfiltered hold watch feeding immediate reconciliations back to this owner.
+type holdReconcileWriteClient struct {
+	client.Client
+	writes             int
+	containmentChanges []string
+}
+
+func (c *holdReconcileWriteClient) Status() client.SubResourceWriter {
+	return holdReconcileWriteCounter{SubResourceWriter: c.Client.Status(), owner: c}
+}
+
+type holdReconcileWriteCounter struct {
+	client.SubResourceWriter
+	owner *holdReconcileWriteClient
+}
+
+func (w holdReconcileWriteCounter) record(ctx context.Context, obj client.Object) error {
+	hold, ok := obj.(*spiceboxv1alpha1.SessionHold)
+	if !ok {
+		return nil
+	}
+	w.owner.writes++
+	var before spiceboxv1alpha1.SessionHold
+	if err := w.owner.Client.Get(ctx, client.ObjectKeyFromObject(hold), &before); err != nil {
+		return err
+	}
+	if before.Status.Containment != hold.Status.Containment {
+		w.owner.containmentChanges = append(w.owner.containmentChanges, hold.Status.Containment)
+	}
+	return nil
+}
+func (w holdReconcileWriteCounter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if err := w.record(ctx, obj); err != nil {
+		return err
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+func (w holdReconcileWriteCounter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if err := w.record(ctx, obj); err != nil {
+		return err
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+func TestPendingInvocationContainmentReconcileWritesOneStableMessage(t *testing.T) {
+	for _, phase := range []string{"termination pending", "cleanup uncertain"} {
+		for _, snapshot := range []string{"complete", "in progress", "failed"} {
+			t.Run(phase+"/snapshot "+snapshot, func(t *testing.T) {
+				ctx := context.Background()
+				sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "demo", UID: "owner"}}
+				hold := &spiceboxv1alpha1.SessionHold{ObjectMeta: metav1.ObjectMeta{Name: "hold", Namespace: "demo"}, Spec: spiceboxv1alpha1.SessionHoldSpec{SessionRef: spiceboxv1alpha1.NamespacedRef{Name: sess.Name, Namespace: sess.Namespace}, Reason: "preserve this hold"}}
+				execution := &spiceboxv1alpha1.InvocationExecutionStatus{OwnerUID: sess.UID}
+				if phase == "cleanup uncertain" {
+					stamp := metav1.Now()
+					execution.TerminatedAt = &stamp
+					execution.CleanupState = "uncertain"
+				}
+				call := &spiceboxv1alpha1.ToolCall{ObjectMeta: metav1.ObjectMeta{Name: "call", Namespace: sess.Namespace, UID: "call-uid"}, Status: spiceboxv1alpha1.ToolCallStatus{Execution: execution}}
+				base, r := newParkTestReconciler(t, sess, hold, call)
+				counter := &holdReconcileWriteClient{Client: base}
+				r.Client = counter
+				snapshots := &fakeHoldSnapshotter{}
+				if snapshot == "in progress" {
+					snapshots.pending = true
+				}
+				if snapshot == "failed" {
+					snapshots.snapshotErr = errors.New("synthetic snapshot failure")
+				}
+				r.Snapshotter = snapshots
+				res, proceed, err := r.reconcileHold(ctx, sess)
+				require.NoError(t, err)
+				assert.Positive(t, res.RequeueAfter)
+				require.False(t, proceed)
+				require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(hold), hold))
+				stable := hold.Status.Containment
+				assert.Len(t, counter.containmentChanges, 1, "the first pass must publish one complete message, not competing intermediate messages")
+				if phase == "termination pending" {
+					assert.Contains(t, stable, "waiting for host-confirmed invocation termination")
+				} else {
+					assert.Contains(t, stable, "cleanup uncertain")
+					assert.Contains(t, stable, "admissions remain closed")
+				}
+				if snapshot == "failed" {
+					assert.Contains(t, stable, "snapshot FAILED")
+					assert.Contains(t, stable, "synthetic snapshot failure")
+				} else {
+					assert.Contains(t, stable, "preserve this hold")
+				}
+				counter.writes = 0
+				counter.containmentChanges = nil
+				for i := 0; i < 3; i++ {
+					res, proceed, err = r.reconcileHold(ctx, sess)
+					require.NoError(t, err)
+					assert.Positive(t, res.RequeueAfter)
+					require.False(t, proceed)
+					require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(hold), hold))
+					assert.Equal(t, stable, hold.Status.Containment, "unchanged observations must retain the same final narrative")
+				}
+				assert.Zero(t, counter.writes, "unchanged pending state must not feed the SessionHold status watch")
+				assert.Empty(t, counter.containmentChanges)
+			})
+		}
+	}
+}

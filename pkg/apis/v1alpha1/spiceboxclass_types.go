@@ -37,7 +37,30 @@ type SpiceboxClassList struct {
 	Items           []SpiceboxClass `json:"items"`
 }
 
+// SandboxLifetime selects the owner and lifetime of sandbox execution.
+// +kubebuilder:validation:Enum=Session;Invocation
+type SandboxLifetime string
+
+const (
+	SandboxLifetimeSession    SandboxLifetime = "Session"
+	SandboxLifetimeInvocation SandboxLifetime = "Invocation"
+)
+
+// EffectiveExecutionLifetime preserves Session behavior for existing classes.
+func (s SpiceboxClassSpec) EffectiveExecutionLifetime() SandboxLifetime {
+	if s.ExecutionLifetime == "" {
+		return SandboxLifetimeSession
+	}
+	return s.ExecutionLifetime
+}
+
 type SpiceboxClassSpec struct {
+	// ExecutionLifetime selects session reuse or a fresh sandbox per attempt.
+	// It is independent of backend configuration and tier overrides.
+	// +kubebuilder:default=Session
+	// +optional
+	ExecutionLifetime SandboxLifetime `json:"executionLifetime,omitempty"`
+
 	// Image is the OCI image used for sandbox pods of this class. Optional: when
 	// empty, the operator's configured default sandbox image is used
 	// (--sandbox-image, which `oap install` registry-qualifies for the cluster, the

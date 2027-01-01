@@ -3,6 +3,8 @@ package toolcall
 import (
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
 	tcwebhook "github.com/authzed/openagentprimitives/pkg/controllers/webhooks/toolcall"
 )
@@ -41,6 +43,18 @@ func validateSessionBinding(tc *spiceboxv1alpha1.ToolCall, bundle *spiceboxv1alp
 	if parent != owner {
 		return fmt.Errorf("ToolCall %s/%s is owned by AgentSession %s but names bundle %s, which belongs to AgentSession %s: a session may only run tools in its own sandbox",
 			tc.Namespace, tc.Name, owner, bundle.Name, parent)
+	}
+	return nil
+}
+
+// validateSessionOwnerUID complements the bundle's parent name label with live
+// identity. Bundles carrying an AgentSession owner cannot cross a recreation of
+// that parent, even when the new session reuses the same name.
+func validateSessionOwnerUID(bundle *spiceboxv1alpha1.SpiceboxSession, name string, uid types.UID) error {
+	for _, ref := range bundle.OwnerReferences {
+		if ref.Kind == "AgentSession" && ref.APIVersion == spiceboxv1alpha1.SchemeBuilder.GroupVersion.String() && (ref.Name != name || ref.UID != uid) {
+			return fmt.Errorf("bundle AgentSession owner UID does not match the live ToolCall owner")
+		}
 	}
 	return nil
 }

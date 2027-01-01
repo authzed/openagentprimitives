@@ -1827,8 +1827,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			r.setTrueCondition(&sess, spiceboxv1alpha1.AgentSessionConditionBundlesReady, "NoBundles", "")
 		} else {
 			// Provision the shared workspace PVC once per AgentSession. An empty
-			// claim name means no StorageClass is configured, so bundle sessions
-			// fall back to Mode: isolated — a pod-local /work emptyDir.
+			// claim name means no StorageClass is configured. Session-lifetime
+			// bundles share it; Invocation bundles always remain isolated.
 			claimName, err := r.ensureWorkspacePVC(ctx, &sess)
 			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("ensure workspace PVC: %w", err)
@@ -1859,7 +1859,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			for _, b := range ac.Spec.ToolBundles {
 				identity := ac.Spec.BundleAgentIdentity(&sess, b)
 
-				if err := r.ensureSandboxNetworkPolicy(ctx, &sess, b); err != nil {
+				// Workspace sharing follows the referenced class's lifetime, never
+				// the backend override or the availability of the runner's PVC.
+				var cls spiceboxv1alpha1.SpiceboxClass
+				if err := r.Client.Get(ctx, types.NamespacedName{Name: b.Class}, &cls); err != nil {
+					return ctrl.Result{}, fmt.Errorf("get SpiceboxClass %q for bundle %q: %w", b.Class, b.Name, err)
+				}
+				bundleClaimName := claimName
+				switch cls.Spec.EffectiveExecutionLifetime() {
+				case spiceboxv1alpha1.SandboxLifetimeSession:
+				case spiceboxv1alpha1.SandboxLifetimeInvocation:
+					bundleClaimName = ""
+				default:
+					return ctrl.Result{}, fmt.Errorf("SpiceboxClass %q for bundle %q has unsupported executionLifetime %q", b.Class, b.Name, cls.Spec.ExecutionLifetime)
+				}
+
+				if err := r.ensureSandboxNetworkPolicy(ctx, &sess, b, cls.Spec.Network.Mode); err != nil {
 					return ctrl.Result{}, err
 				}
 				// The tier-resolved sandbox backend for this bundle, or nil when no
@@ -1871,7 +1886,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 						resolvedSandbox = &backend
 					}
 				}
-				desired := BuildBundleSession(&sess, b, identity, claimName, sess.Status.ResolvedSkillBundles, resolvedSandbox, ac.Spec.Config)
+				desired := BuildBundleSession(&sess, b, identity, bundleClaimName, sess.Status.ResolvedSkillBundles, resolvedSandbox, ac.Spec.Config)
 				// Server-side apply (idempotent re-create).
 				if err := r.Client.Patch(ctx, desired,
 					client.Apply, client.ForceOwnership, client.FieldOwner("agentsession-bundle"),

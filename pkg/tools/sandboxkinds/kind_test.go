@@ -17,9 +17,10 @@ import (
 // class-validation question means that split has eroded.
 func TestClassValidationFeatures_IsTheClosedSet(t *testing.T) {
 	got := sandboxkinds.ClassValidationFeatures()
-	require.Len(t, got, 5, "ClassValidationFeatures must list every Feature constant")
+	require.Len(t, got, 6, "ClassValidationFeatures must list every Feature constant")
 
 	assert.ElementsMatch(t, []sandboxkinds.Feature{
+		sandboxkinds.FeatureInvocationLifetime,
 		sandboxkinds.FeatureSharedWorkspace,
 		sandboxkinds.FeatureConfigMapMounts,
 		sandboxkinds.FeatureToolchainOverlay,

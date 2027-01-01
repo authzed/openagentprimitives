@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/google/uuid"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"testing"
 	"time"
 
@@ -102,7 +104,21 @@ func (f *failingMemory) Put(ctx context.Context, e memorypkg.Entry) (memorypkg.E
 func newFixture(t *testing.T, mem memorypkg.Memory, objs ...client.Object) (client.Client, *sessionhold.Reconciler, *[]recordedEnvelope) {
 	t.Helper()
 	scheme := testfixtures.NewScheme(t)
+	for _, obj := range objs {
+		if obj.GetUID() == "" {
+			obj.SetUID(types.UID(uuid.NewString()))
+		}
+	}
 	c := fake.NewClientBuilder().
+		WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetUID() == "" {
+				obj.SetUID(types.UID(uuid.NewString()))
+			}
+			if obj.GetCreationTimestamp().Time.IsZero() {
+				obj.SetCreationTimestamp(metav1.Now())
+			}
+			return c.Create(ctx, obj, opts...)
+		}}).
 		WithScheme(scheme).
 		WithObjects(objs...).
 		WithStatusSubresource(&spiceboxv1alpha1.SessionHold{}).

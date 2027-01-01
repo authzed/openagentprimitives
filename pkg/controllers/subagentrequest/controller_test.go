@@ -38,7 +38,7 @@ func newReconciler(t *testing.T, objs ...client.Object) (*Reconciler, client.Cli
 		WithObjects(objs...).
 		WithStatusSubresource(&v1.SubagentRequest{}, &v1.AgentSession{}).
 		Build()
-	return &Reconciler{Client: c, Scheme: sch, Authz: &fakeAuthz{}, MaxDelegationDepth: 3}, c
+	return &Reconciler{Client: c, APIReader: c, Scheme: sch, Authz: &fakeAuthz{}, MaxDelegationDepth: 3}, c
 }
 
 func reconcileOnce(t *testing.T, r *Reconciler, name string) reconcile.Result {

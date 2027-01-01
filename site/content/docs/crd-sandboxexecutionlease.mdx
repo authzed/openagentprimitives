@@ -1,0 +1,44 @@
+export const meta = {
+  title: 'SandboxExecutionLease',
+  section: 'Reference',
+  group: 'CRD reference',
+  order: 3190,
+  description: 'SandboxExecutionLease is the durable, bounded per-attempt sequence/revoke latch.',
+}
+
+# SandboxExecutionLease
+
+**Group** `agentprimitives.authzed.com` · **Scope** Namespaced
+
+SandboxExecutionLease is the durable, bounded per-attempt sequence/revoke latch.
+A fresh installation enablement or credential cannot reset this record.
+
+## Spec
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `spec.absoluteExpiry` \* | `string (date-time)` |  |
+| `spec.authorityName` \* | `string` |  |
+| `spec.scope` \* | `object` | ExecutionScope identifies an immutable execution attempt; it contains no secrets. |
+| `spec.scope.attemptID` \* | `string` |  |
+| `spec.scope.installationID` \* | `string` |  |
+| `spec.scope.ownerUID` \* | `string` |  |
+| `spec.scope.policyDigest` \* | `string` |  |
+| `spec.scope.toolCallUID` \* | `string` |  |
+
+<small>\* required</small>
+
+## Status
+
+Status is controller-owned (observed state).
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `status.authorityGeneration` | `integer (int64)` |  |
+| `status.installationUID` | `string` |  |
+| `status.reason` | `string` |  |
+| `status.revoked` | `boolean` |  |
+| `status.sequence` | `integer (int64)` |  |
+
+<small>\* required</small>
+

@@ -139,6 +139,19 @@ spec:
               phase:
                 description: Phase is Active or Released.
                 type: string
+              releaseNonce:
+                description: |-
+                  ReleaseNonce is unpredictable and persisted with the authorized release
+                  disposition before creating its API-server timestamp witness.
+                type: string
+              releaseWitnessUID:
+                type: string
+              releasedAt:
+                description: |-
+                  ReleasedAt is the API-server-authored witness creation timestamp. Retained with the
+                  hold so calls queued while held cannot obtain their first execution grant.
+                format: date-time
+                type: string
               releasedBy:
                 description: |-
                   ReleasedBy is the canonical subject of the human who approved the release

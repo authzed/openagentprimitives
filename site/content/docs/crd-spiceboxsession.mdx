@@ -2,7 +2,7 @@ export const meta = {
   title: 'SpiceboxSession',
   section: 'Reference',
   group: 'CRD reference',
-  order: 3250,
+  order: 3270,
   description: 'SpiceboxSession is one live sandbox instantiated from a SpiceboxClass: the long-lived pod that this session\'s ToolCalls execute inside, plus its workspace…',
 }
 
@@ -75,6 +75,7 @@ Status is controller-owned (observed state).
 | `status.resolvedAgent` | `string` | ResolvedAgent is a snapshot of spec.agent at session bind time. Frozen for the session lifetime so a mid-flight Session edit doesn't change identity for an in-flight session. |
 | `status.resolvedClass` | `object` | ResolvedClass is a snapshot of the SpiceboxClass spec at bind time. Tool catalogs are frozen for the session lifetime, even if the class changes. |
 | `status.resolvedClass.envDefaults` | `map[string]string` | EnvDefaults is merged into every bundle pod's spicebox container as unconditional environment variables. Used to point process-level env at PrivateVolumes mount paths (e.g. GIT_DIR=/var/ap-git/.git so git's metadata + url-rewrite credentials never land on the shared workspace). Keys that exactly match an auth-injected env var (those declared sensitive in any builtin toolkit's env.allowed) are rejected at class validation. |
+| `status.resolvedClass.executionLifetime` | `string` | ExecutionLifetime selects session reuse or a fresh sandbox per attempt. It is independent of backend configuration and tier overrides. _(enum: Session \| Invocation; default: Session)_ |
 | `status.resolvedClass.image` | `string` | Image is the OCI image used for sandbox pods of this class. Optional: when empty, the operator's configured default sandbox image is used (--sandbox-image, which `oap install` registry-qualifies for the cluster, the same way it does the runner image). Set it only to pin a custom sandbox image — most classes (and every identity-setup bundle) should leave it unset so the image is portable across local and cloud clusters. |
 | `status.resolvedClass.mounts` | `[]object` | Mounts are extra read-only volumes composed into every sandbox pod. |
 | `status.resolvedClass.mounts[].digest` | `string` | Digest is the expected content identity ("sha256:..."), verified before the content is used. Empty skips verification. |

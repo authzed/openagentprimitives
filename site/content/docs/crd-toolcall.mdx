@@ -2,7 +2,7 @@ export const meta = {
   title: 'ToolCall',
   section: 'Reference',
   group: 'CRD reference',
-  order: 3300,
+  order: 3320,
   description: 'ToolCall is one execution of one sandbox tool inside a SpiceboxSession: the tool name, its args, non-secret env, stdin, and credential references -- never…',
 }
 
@@ -78,6 +78,26 @@ Status is controller-owned (observed state).
 | `status.conditions[].reason` \* | `string` | reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of specific condition types may define expected values and meanings for this field, and whether the values are considered a guaranteed API. The value should be a CamelCase string. This field may not be empty. |
 | `status.conditions[].status` \* | `string` | status of the condition, one of True, False, Unknown. _(enum: True \| False \| Unknown)_ |
 | `status.conditions[].type` \* | `string` | type of condition in CamelCase or in foo.example.com/CamelCase. |
+| `status.execution` | `object` | Execution records the durable invocation attempt, independently of process outcome. |
+| `status.execution.absoluteDeadline` \* | `string (date-time)` |  |
+| `status.execution.attemptID` \* | `string` |  |
+| `status.execution.authorityGeneration` | `integer (int64)` | AuthorityGeneration freezes the installation epoch before any host operation. |
+| `status.execution.cleanupCompletedAt` | `string (date-time)` |  |
+| `status.execution.cleanupState` | `string` | CleanupState describes destruction independently of ToolCall's process exit code. |
+| `status.execution.dispatchState` | `string` |  |
+| `status.execution.executionAuthorityUID` | `string` | UID is a type that holds unique ID values, including UUIDs. Because we don't ONLY use UUIDs, this is an alias to string. Being a type captures intent and helps make sure that UIDs and names do not get conflated. |
+| `status.execution.installationID` | `string` | Installation identity is frozen with the attempt; reconfiguration cannot rebind it. |
+| `status.execution.ownerUID` \* | `string` | UID is a type that holds unique ID values, including UUIDs. Because we don't ONLY use UUIDs, this is an alias to string. Being a type captures intent and helps make sure that UIDs and names do not get conflated. |
+| `status.execution.policyDigest` \* | `string` |  |
+| `status.execution.revocationState` | `string` |  |
+| `status.execution.revokedAt` | `string (date-time)` |  |
+| `status.execution.sandbox` | `object` | SandboxHandle is the CRD-serializable form of sandboxkinds.Handle: an opaque reference only the owning kind interprets. |
+| `status.execution.sandbox.kind` \* | `string` | Kind is the sandbox kind that owns Ref. |
+| `status.execution.sandbox.prewarmed` | `boolean` | Prewarmed reports whether this sandbox was adopted from a pool of already-running capacity rather than created on demand. LOAD-BEARING, not decoration. A pre-warming backend may resolve Ref differently for an adopted sandbox than for a cold one, and every verb (status, teardown, exec) resolves from the stored handle alone. It is persisted here, rather than recomputed, precisely so it survives an operator restart: recomputing it would ask a question whose inputs no longer exist once the sandbox is running. |
+| `status.execution.sandbox.ref` \* | `string` | Ref is the backend's own identifier for this sandbox. The pod backend uses "&lt;namespace&gt;/&lt;podName&gt;"; another backend may use a bare ID. |
+| `status.execution.sandboxKind` \* | `string` | SandboxKind is frozen before provisioning so cleanup can recover a logical attempt handle even when the bundle and the handle status write are lost. |
+| `status.execution.stopRequestedAt` | `string (date-time)` |  |
+| `status.execution.terminatedAt` | `string (date-time)` |  |
 | `status.exitCode` | `integer (int32)` | ExitCode is the process exit status; nil when it never ran or is running. |
 | `status.finishedAt` | `string (date-time)` | FinishedAt is when the tool process exited or was killed. |
 | `status.observedGeneration` | `integer (int64)` | ObservedGeneration is the spec generation this status reflects. |

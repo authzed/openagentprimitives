@@ -70,7 +70,7 @@ func TestReconcileBundleTimeout_MidSessionUnreadyIsNotBlamedOnProvisioning(t *te
 	pod := runningNotReadyPod("s1-code-pod", nowT.Add(-35*time.Minute))
 	ac, sess, bundle := midSessionUnreadyFixture(nowT, pod)
 
-	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod)
+	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod, sessionLifetimeBundleClass())
 	runReconciles(t, r, "s1", 5)
 
 	got := getSession(t, c, "s1")
@@ -120,7 +120,7 @@ func TestReconcileBundleTimeout_MidSessionUnreadyNamesContainerTermination(t *te
 		})
 	ac, sess, bundle := midSessionUnreadyFixture(nowT, pod)
 
-	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod)
+	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod, sessionLifetimeBundleClass())
 	runReconciles(t, r, "s1", 5)
 
 	got := getSession(t, c, "s1")
@@ -157,7 +157,7 @@ func TestReconcileBundleTimeout_BootCrashLoopNamesContainerTermination(t *testin
 		}},
 	})
 
-	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod)
+	r, c := fakeReconciler(t, clock, ac, sess, bundle, pod, sessionLifetimeBundleClass())
 	runReconciles(t, r, "s1", 5)
 
 	got := getSession(t, c, "s1")

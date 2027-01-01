@@ -61,6 +61,18 @@ func (r *Reconciler) harvestOutputs(
 	sess *spiceboxv1alpha1.SpiceboxSession,
 	tc *spiceboxv1alpha1.ToolCall,
 ) ([]spiceboxv1alpha1.OutputArtifact, error) {
+
+	if len(tc.Spec.CaptureOutputs) == 0 {
+		return nil, nil
+	}
+	binding, err := r.sessionExecutionBinding(sess)
+	if err != nil {
+		return nil, err
+	}
+	return r.harvestBoundOutputs(ctx, binding, sess, tc)
+}
+
+func (r *Reconciler) harvestBoundOutputs(ctx context.Context, binding executionBinding, sess *spiceboxv1alpha1.SpiceboxSession, tc *spiceboxv1alpha1.ToolCall) ([]spiceboxv1alpha1.OutputArtifact, error) {
 	if len(tc.Spec.CaptureOutputs) == 0 {
 		return nil, nil
 	}
@@ -78,15 +90,11 @@ func (r *Reconciler) harvestOutputs(
 	ctx, cancel := context.WithTimeout(ctx, fileTransferTimeout)
 	defer cancel()
 
-	if ft, h, ok := r.fileTransfererFor(sess); ok {
-		return r.harvestOutputsNative(ctx, ft, h, sess, tc, paths)
+	if binding.transferer != nil {
+		return r.harvestOutputsNative(ctx, binding.transferer, binding.handle, sess, tc, paths)
 	}
 
-	executor, err := r.executorFor(sess)
-	if err != nil {
-		return nil, err
-	}
-	streamer, ok := executor.(exec.StreamingExecutor)
+	streamer, ok := binding.executor.(exec.StreamingExecutor)
 	if !ok {
 		return nil, fmt.Errorf("executor does not support streaming (output harvest requires it)")
 	}

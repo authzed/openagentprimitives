@@ -64,6 +64,15 @@ spec:
                   sensitive in any builtin toolkit's env.allowed) are rejected at class
                   validation.
                 type: object
+              executionLifetime:
+                default: Session
+                description: |-
+                  ExecutionLifetime selects session reuse or a fresh sandbox per attempt.
+                  It is independent of backend configuration and tier overrides.
+                enum:
+                - Session
+                - Invocation
+                type: string
               image:
                 description: |-
                   Image is the OCI image used for sandbox pods of this class. Optional: when

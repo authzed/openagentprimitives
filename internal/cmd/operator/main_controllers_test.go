@@ -58,6 +58,7 @@ func TestOperatorRegistersExpectedControllers(t *testing.T) {
 		"AgentIdentity":              true,
 		"AgentIdentityRefresh":       true,
 		"ToolCall":                   true,
+		"SandboxExecutionAuthority":  true,
 		"ArtifactRender":             true,
 		"AgentClass":                 true,
 		"Channel":                    true,

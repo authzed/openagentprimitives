@@ -371,6 +371,15 @@ func TestReconcileBundleFailureRetriesOnceThenTerminal(t *testing.T) {
 	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.AgentIdentity{
 		ObjectMeta: metav1.ObjectMeta{Name: "id-retry", Namespace: "default"},
 	}), "create AgentIdentity")
+	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.SpiceboxClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "toolbelt"},
+		Spec: spiceboxv1alpha1.SpiceboxClassSpec{
+			Image:     "spicebox-sandbox:dev",
+			Resources: spiceboxv1alpha1.SpiceboxResources{CPU: resource.MustParse("100m"), Memory: resource.MustParse("64Mi"), EphemeralStorage: resource.MustParse("16Mi")},
+			Tools:     []spiceboxv1alpha1.SpiceboxTool{{Name: "echo", Command: []string{"/bin/echo"}}},
+		},
+	}), "create referenced SpiceboxClass")
+
 	ac := validClass("ac-retry")
 	ac.Spec.AgentIdentity = "id-retry"
 	ac.Spec.ToolBundles = []spiceboxv1alpha1.ToolBundle{
@@ -440,6 +449,15 @@ func TestReconcileBundleFailureRecoversAfterRetry(t *testing.T) {
 	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.AgentIdentity{
 		ObjectMeta: metav1.ObjectMeta{Name: "id-recover", Namespace: "default"},
 	}), "create AgentIdentity")
+	require.NoError(t, env.Client.Create(ctx, &spiceboxv1alpha1.SpiceboxClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "toolbelt"},
+		Spec: spiceboxv1alpha1.SpiceboxClassSpec{
+			Image:     "spicebox-sandbox:dev",
+			Resources: spiceboxv1alpha1.SpiceboxResources{CPU: resource.MustParse("100m"), Memory: resource.MustParse("64Mi"), EphemeralStorage: resource.MustParse("16Mi")},
+			Tools:     []spiceboxv1alpha1.SpiceboxTool{{Name: "echo", Command: []string{"/bin/echo"}}},
+		},
+	}), "create referenced SpiceboxClass")
+
 	ac := validClass("ac-recover")
 	ac.Spec.AgentIdentity = "id-recover"
 	ac.Spec.ToolBundles = []spiceboxv1alpha1.ToolBundle{

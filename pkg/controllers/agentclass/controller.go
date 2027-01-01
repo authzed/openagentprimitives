@@ -2056,6 +2056,11 @@ func validateBundles(
 				fmt.Sprintf("toolBundles[%s].class: %v", b.Name, err)
 		}
 
+		invocation := cls.Spec.EffectiveExecutionLifetime() == spiceboxv1alpha1.SandboxLifetimeInvocation
+		if invocation && (b.AgentIdentity != "" || defaultIdentity != "" || len(b.CredentialRemap) > 0) {
+			return nil, spiceboxv1alpha1.ReasonSpecInvalid, fmt.Sprintf("toolBundles[%s]: invocation lifetime forbids AgentIdentity and credential remapping; put fetch identities on session bundles", b.Name)
+		}
+
 		// Each toolspec exists.
 		toolkitToToolspec := map[string]string{} // class-tool-name → toolspec name (collision detection)
 		for _, tsName := range b.Toolspecs {
@@ -2082,6 +2087,12 @@ func validateBundles(
 					fmt.Sprintf("toolBundles[%s].toolspecs: SpiceboxToolspec %q is Valid=%s reason=%s — %s",
 						b.Name, tsName, vc.Status, vc.Reason, vc.Message)
 			}
+			if invocation {
+				if err := validateInvocationToolkit(ctx, reader, &ts); err != nil {
+					return nil, spiceboxv1alpha1.ReasonSpecInvalid, fmt.Sprintf("toolBundles[%s]: %v", b.Name, err)
+				}
+			}
+
 			// Collision check: which class tool does this toolspec target?
 			classToolName := ""
 			for _, ct := range cls.Spec.Tools {
@@ -2120,7 +2131,7 @@ func validateBundles(
 			identity = defaultIdentity
 		}
 		var ai spiceboxv1alpha1.AgentIdentity
-		if !passthrough {
+		if !passthrough && !invocation {
 			if identity == "" {
 				return nil, spiceboxv1alpha1.ReasonAgentIdentityMissing,
 					fmt.Sprintf("toolBundles[%s]: no AgentIdentity (set spec.agentIdentity or per-bundle agentIdentity)", b.Name)
@@ -2158,7 +2169,7 @@ func validateBundles(
 		// links credentials via identityd's portal. The operator's
 		// passthrough gate (parkAwaitingCredentials) does the equivalent
 		// check at session start.
-		if !passthrough {
+		if !passthrough && !invocation {
 			for _, tsName := range b.Toolspecs {
 				reqs := toolspecCredentialRequirements(ctx, reader, tsName)
 				for _, req := range reqs {

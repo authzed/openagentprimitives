@@ -129,6 +129,8 @@ rules:
   - mcpservers/status
   - publicendpoints/status
   - relationshipsources/status
+  - sandboxexecutionauthorities/status
+  - sandboxexecutionleases/status
   - sessionholds/status
   - sessionuseridentities/status
   - sidecartoolboxes/status
@@ -195,6 +197,7 @@ rules:
   - clusteridentityproviders
   - clusterskillsources
   - relationshipsources
+  - sandboxexecutionauthorities
   - skillsources
   - spiceboxtoolchains
   verbs:
@@ -225,6 +228,14 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - agentprimitives.authzed.com
+  resources:
+  - sandboxexecutionleases
+  verbs:
+  - create
+  - get
+  - list
 - apiGroups:
   - agentprimitives.authzed.com
   resources:

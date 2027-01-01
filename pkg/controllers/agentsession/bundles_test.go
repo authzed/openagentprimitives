@@ -1,6 +1,7 @@
 package agentsession_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -170,4 +171,17 @@ func TestBuildBundleSession_NoSandboxLeavesFieldUnset(t *testing.T) {
 
 	got := agentsession.BuildBundleSession(sess, bundle, "demo-identity", "", nil, nil, nil)
 	assert.Nil(t, got.Spec.Sandbox)
+}
+
+func TestBuildBundleSessionWithoutIdentityOmitsAgentReference(t *testing.T) {
+	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "mixed", Namespace: "default", UID: "owner"}}
+	experiment := agentsession.BuildBundleSession(sess, spiceboxv1alpha1.ToolBundle{Name: "experiment", Class: "invocation"}, "", "", nil, nil, nil)
+	raw, err := json.Marshal(experiment.Spec)
+	require.NoError(t, err)
+	var spec map[string]any
+	require.NoError(t, json.Unmarshal(raw, &spec))
+	assert.NotContains(t, spec, "agent", "absence must survive the actual API serialization")
+	fetch := agentsession.BuildBundleSession(sess, spiceboxv1alpha1.ToolBundle{Name: "fetch", Class: "pod", AgentIdentity: "fetch-id"}, "fetch-id", "", nil, nil, nil)
+	assert.Equal(t, "fetch-id", fetch.Spec.Agent)
+	assert.Empty(t, experiment.Spec.Agent)
 }

@@ -125,6 +125,7 @@ import (
 	monitoringctrl "github.com/authzed/openagentprimitives/pkg/controllers/monitoring"
 	publicendpointctrl "github.com/authzed/openagentprimitives/pkg/controllers/publicendpoint"
 	relationshipsourcectrl "github.com/authzed/openagentprimitives/pkg/controllers/relationshipsource"
+	executionauthority "github.com/authzed/openagentprimitives/pkg/controllers/sandboxexecutionauthority"
 	"github.com/authzed/openagentprimitives/pkg/controllers/sessionhold"
 	settingsctrl "github.com/authzed/openagentprimitives/pkg/controllers/settings"
 	"github.com/authzed/openagentprimitives/pkg/controllers/sidecartoolbox"
@@ -2455,20 +2456,34 @@ func run(cfg *config) {
 		log.Info("revocation subscriber disabled: no NATS bus; broker cache will not be invalidated mid-process")
 	}
 
+	executionKey, executionSigner, err := executionAuthorityConfig(signalCtx, mgr.GetAPIReader())
+	if err != nil {
+		log.Error(err, "invalid execution authority configuration")
+		os.Exit(1)
+	}
+	if executionSigner != nil {
+		if err := (&executionauthority.Reconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Installation: executionKey}).SetupWithManager(mgr); err != nil {
+			log.Error(err, "unable to register execution authority controller")
+			os.Exit(1)
+		}
+		log.Info("registered controller", "name", "SandboxExecutionAuthority")
+	}
 	if err := (&toolcall.Reconciler{
-		Client:           mgr.GetClient(),
-		Scheme:           mgr.GetScheme(),
-		Broker:           toolCallBroker,
-		Runtimes:         sandboxRuntimes,
-		Store:            store,
-		Registry:         registry,
-		GatewayEndpoint:  gatewayEndpoint,
-		ToolkitRegistry:  toolkitRegistry,
-		APIReader:        mgr.GetAPIReader(),
-		Snapshotter:      snapshotter,
-		RecordSnapshotFn: recordSnapshot,
-		Now:              time.Now,
-		TokenChecker:     spiceDBClient, // *spicedb.Client implements toolcall.TokenChecker (CheckUseToken); SpiceDB is a hard startup requirement (see above), never nil here
+		ExecutionAuthority: executionKey,
+		ExecutionSigner:    executionSigner,
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		Broker:             toolCallBroker,
+		Runtimes:           sandboxRuntimes,
+		Store:              store,
+		Registry:           registry,
+		GatewayEndpoint:    gatewayEndpoint,
+		ToolkitRegistry:    toolkitRegistry,
+		APIReader:          mgr.GetAPIReader(),
+		Snapshotter:        snapshotter,
+		RecordSnapshotFn:   recordSnapshot,
+		Now:                time.Now,
+		TokenChecker:       spiceDBClient, // *spicedb.Client implements toolcall.TokenChecker (CheckUseToken); SpiceDB is a hard startup requirement (see above), never nil here
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to register ToolCall controller")
 		os.Exit(1)
@@ -2879,6 +2894,7 @@ func run(cfg *config) {
 	// one shared NATS connection, already reused this same way for the
 	// sandbox runtimes' degradation events above.
 	if err := (&sessionhold.Reconciler{
+		APIReader:   mgr.GetAPIReader(),
 		Client:      mgr.GetClient(),
 		Memory:      opSigned,
 		NATSPublish: monitoringPublish,

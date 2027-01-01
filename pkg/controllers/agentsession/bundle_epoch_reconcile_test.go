@@ -81,6 +81,12 @@ func fakeReconciler(t *testing.T, clock func() time.Time, objs ...client.Object)
 	return r, c
 }
 
+// sessionLifetimeBundleClass supplies the real, cluster-scoped class referenced
+// by the bundle reconciliation fixtures. An omitted lifetime preserves Session.
+func sessionLifetimeBundleClass() *spiceboxv1alpha1.SpiceboxClass {
+	return &spiceboxv1alpha1.SpiceboxClass{ObjectMeta: metav1.ObjectMeta{Name: "toolbelt"}}
+}
+
 // classWithBundle returns a Valid AgentClass (identityMode=agent) with one tool
 // bundle, so the reconcile provisions a bundle SpiceboxSession.
 func classWithBundle(name string, bundles ...spiceboxv1alpha1.ToolBundle) *spiceboxv1alpha1.AgentClass {
@@ -178,7 +184,7 @@ func TestReconcileBundleDeadlineEpoch(t *testing.T) {
 			ac := classWithBundle("ac1", spiceboxv1alpha1.ToolBundle{Name: "code", Class: "toolbelt"})
 			sess := sessionCreatedAt("s1", "ac1", sessCreated)
 			bundle := notReadyBundle("s1", "code", tc.bundleCreated)
-			r, c := fakeReconciler(t, clock, ac, sess, bundle)
+			r, c := fakeReconciler(t, clock, ac, sess, bundle, sessionLifetimeBundleClass())
 
 			runReconciles(t, r, "s1", 5)
 

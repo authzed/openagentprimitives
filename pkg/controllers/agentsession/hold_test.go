@@ -916,3 +916,40 @@ func TestReconcile_activeHoldOnRunningSessionParksAndReaps(t *testing.T) {
 	err = c.Get(ctx, client.ObjectKey{Namespace: "default", Name: RunnerPodName(sess)}, &gotRunner)
 	assert.True(t, apierrors.IsNotFound(err), "the runner pod must still be reaped, got err=%v", err)
 }
+
+func TestInvocationContainmentPendingBeforeSnapshotCompletes(t *testing.T) {
+	ctx := context.Background()
+	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "demo", UID: "parent-uid"}}
+	hold := &spiceboxv1alpha1.SessionHold{ObjectMeta: metav1.ObjectMeta{Name: "hold", Namespace: "demo"}, Spec: spiceboxv1alpha1.SessionHoldSpec{SessionRef: spiceboxv1alpha1.NamespacedRef{Name: "parent", Namespace: "demo"}}}
+	tc := &spiceboxv1alpha1.ToolCall{ObjectMeta: metav1.ObjectMeta{Name: "call", Namespace: "demo", UID: "call-uid"}, Status: spiceboxv1alpha1.ToolCallStatus{Execution: &spiceboxv1alpha1.InvocationExecutionStatus{OwnerUID: sess.UID}}}
+	c, r := newParkTestReconciler(t, sess, hold, tc)
+	r.Snapshotter = &fakeHoldSnapshotter{pending: true}
+	_, proceed, err := r.reconcileHold(ctx, sess)
+	require.NoError(t, err)
+	require.False(t, proceed)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(hold), hold))
+	require.Contains(t, hold.Status.Containment, "waiting for host-confirmed invocation termination")
+}
+
+func TestInvocationContainmentShowsCleanupUncertaintyAndConverges(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	sess := &spiceboxv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "demo", UID: "parent-uid"}}
+	hold := &spiceboxv1alpha1.SessionHold{ObjectMeta: metav1.ObjectMeta{Name: "hold", Namespace: "demo"}, Spec: spiceboxv1alpha1.SessionHoldSpec{SessionRef: spiceboxv1alpha1.NamespacedRef{Name: "parent", Namespace: "demo"}}}
+	tc := &spiceboxv1alpha1.ToolCall{ObjectMeta: metav1.ObjectMeta{Name: "call", Namespace: "demo", UID: "call-uid"}, Status: spiceboxv1alpha1.ToolCallStatus{Execution: &spiceboxv1alpha1.InvocationExecutionStatus{OwnerUID: sess.UID, TerminatedAt: &now, CleanupState: "uncertain"}}}
+	c, r := newParkTestReconciler(t, sess, hold, tc)
+	_, _, err := r.reconcileHold(ctx, sess)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(hold), hold))
+	assert.Contains(t, hold.Status.Containment, "cleanup uncertain")
+	assert.Contains(t, hold.Status.Containment, "admissions remain closed")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(tc), tc))
+	tc.Status.Execution.CleanupState = "complete"
+	tc.Status.Execution.CleanupCompletedAt = &now
+	require.NoError(t, c.Update(ctx, tc))
+	_, _, err = r.reconcileHold(ctx, sess)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(hold), hold))
+	assert.NotContains(t, hold.Status.Containment, "cleanup uncertain")
+	assert.NotContains(t, hold.Status.Containment, "waiting for host-confirmed")
+}

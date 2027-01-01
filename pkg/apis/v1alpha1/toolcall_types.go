@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // LabelToolUseID is the ToolCall metadata label carrying the LLM-emitted
@@ -184,6 +185,10 @@ type InputArtifact struct {
 }
 
 type ToolCallStatus struct {
+	// Execution records the durable invocation attempt, independently of process outcome.
+	// +optional
+	Execution *InvocationExecutionStatus `json:"execution,omitempty"`
+
 	// ObservedGeneration is the spec generation this status reflects.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -317,4 +322,41 @@ type PreDispatchSnapshot struct {
 
 func init() {
 	SchemeBuilder.Register(&ToolCall{}, &ToolCallList{})
+}
+
+// InvocationExecutionStatus survives controller handoffs and lost handle writes.
+// AttemptID, OwnerUID, PolicyDigest and AbsoluteDeadline are frozen before provisioning.
+// DispatchState must be persisted before dispatch; an ambiguous command is never replayed.
+// Revocation acknowledgement does not establish termination or cleanup success.
+type InvocationExecutionStatus struct {
+	// AuthorityGeneration freezes the installation epoch before any host operation.
+	AuthorityGeneration int64 `json:"authorityGeneration,omitempty"`
+	// Installation identity is frozen with the attempt; reconfiguration cannot rebind it.
+	InstallationID        string    `json:"installationID,omitempty"`
+	ExecutionAuthorityUID types.UID `json:"executionAuthorityUID,omitempty"`
+
+	// SandboxKind is frozen before provisioning so cleanup can recover a logical
+	// attempt handle even when the bundle and the handle status write are lost.
+	SandboxKind      string      `json:"sandboxKind"`
+	AttemptID        string      `json:"attemptID"`
+	OwnerUID         types.UID   `json:"ownerUID"`
+	PolicyDigest     string      `json:"policyDigest"`
+	AbsoluteDeadline metav1.Time `json:"absoluteDeadline"`
+	// +optional
+	Sandbox *SandboxHandle `json:"sandbox,omitempty"`
+	// +optional
+	DispatchState string `json:"dispatchState,omitempty"`
+	// +optional
+	RevocationState string `json:"revocationState,omitempty"`
+	// CleanupState describes destruction independently of ToolCall's process exit code.
+	// +optional
+	CleanupState string `json:"cleanupState,omitempty"`
+	// +optional
+	StopRequestedAt *metav1.Time `json:"stopRequestedAt,omitempty"`
+	// +optional
+	RevokedAt *metav1.Time `json:"revokedAt,omitempty"`
+	// +optional
+	TerminatedAt *metav1.Time `json:"terminatedAt,omitempty"`
+	// +optional
+	CleanupCompletedAt *metav1.Time `json:"cleanupCompletedAt,omitempty"`
 }

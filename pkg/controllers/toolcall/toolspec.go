@@ -123,6 +123,8 @@ func (r *Reconciler) validateToolspec(
 			// EnvDefaults to know which spec.env entries are toolkit defaults
 			// (and so demotable) rather than deliberate per-call values.
 			resolved.toolkit = c.toolkit
+			resolved.acceptedPolicy = c.policy
+			resolved.acceptedPolicyName = c.specName
 			return c.specName, nil, nil
 		}
 		f := spiceboxv1alpha1.ToolspecFailure{
@@ -146,6 +148,7 @@ type candidate struct {
 	specName string
 	spec     *spec.Spec
 	toolkit  *toolkit.Toolkit
+	policy   *spiceboxv1alpha1.SpiceboxToolspecSpec
 }
 
 // invalidToolspec captures one Valid=False candidate so the caller can
@@ -226,7 +229,7 @@ func (r *Reconciler) gatherCandidates(
 			res.invalid = append(res.invalid, invalidToolspec{name: name, reason: "ToolkitResolveFailed", message: terr.Error()})
 			continue
 		}
-		cands = append(cands, candidate{specName: name, spec: sp, toolkit: tk})
+		cands = append(cands, candidate{specName: name, spec: sp, toolkit: tk, policy: ts.Spec.DeepCopy()})
 	}
 	return cands, res, nil
 }

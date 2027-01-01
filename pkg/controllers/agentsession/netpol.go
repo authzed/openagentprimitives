@@ -12,9 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
@@ -266,25 +264,12 @@ func (r *Reconciler) ensureRunnerNetworkPolicy(ctx context.Context, sess *spiceb
 }
 
 // ensureSandboxNetworkPolicy stamps (SSA) one bundle sandbox pod's
-// NetworkPolicy. The mode comes from the bundle's SpiceboxClass
-// network; a missing class falls back to none (fail-closed — the
-// bundle apply path surfaces the missing class separately).
-func (r *Reconciler) ensureSandboxNetworkPolicy(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, bundle spiceboxv1alpha1.ToolBundle) error {
+// NetworkPolicy using the referenced SpiceboxClass's resolved network mode.
+// Empty mode yields full isolation; class lookup failures stop reconciliation
+// before this helper is called.
+func (r *Reconciler) ensureSandboxNetworkPolicy(ctx context.Context, sess *spiceboxv1alpha1.AgentSession, bundle spiceboxv1alpha1.ToolBundle, mode spiceboxv1alpha1.NetworkMode) error {
 	if !r.Netpol.Enabled {
 		return nil
-	}
-	mode := spiceboxv1alpha1.NetworkModeNone
-	var cls spiceboxv1alpha1.SpiceboxClass
-	err := r.Client.Get(ctx, types.NamespacedName{Name: bundle.Class}, &cls)
-	switch {
-	case err == nil:
-		if cls.Spec.Network.Mode != "" {
-			mode = cls.Spec.Network.Mode
-		}
-	case apierrors.IsNotFound(err):
-		// fall through with mode none
-	default:
-		return fmt.Errorf("get SpiceboxClass %q for sandbox NetworkPolicy: %w", bundle.Class, err)
 	}
 	np := BuildSandboxNetworkPolicy(sess, BundleSessionName(sess, bundle), mode)
 	if err := r.Client.Patch(ctx, np,

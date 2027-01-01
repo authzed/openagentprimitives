@@ -34,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -189,6 +190,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if cont, err := apreconcile.LoadInto(ctx, r.Client, req.NamespacedName, &sess); !cont {
 		return ctrl.Result{}, err
 	}
+
+	originalStatus := sess.Status.DeepCopy()
 
 	if !sess.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(&sess, spiceboxv1alpha1.FinalizerSpiceboxSession) {
@@ -408,6 +411,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	rt, ok := r.Runtimes.For(kind)
 	if !ok {
 		r.setClassInvalid(&sess, fmt.Errorf("sandbox kind %q has no registered runtime", kind))
+		return ctrl.Result{}, persistStatus()
+	}
+
+	if sess.Status.ResolvedClass.EffectiveExecutionLifetime() == spiceboxv1alpha1.SandboxLifetimeInvocation {
+		if err := sandboxkinds.ValidateInvocationRuntime(rt); err != nil {
+			r.setClassInvalid(&sess, err)
+			return ctrl.Result{}, persistStatus()
+		}
+		if err := sandboxkinds.ValidateInvocationConfiguration(sandboxkinds.EnsureRequest{Session: &sess, Class: *sess.Status.ResolvedClass, Config: sess.Status.ResolvedClass.Sandbox.Config}); err != nil {
+			r.setClassInvalid(&sess, err)
+			return ctrl.Result{}, persistStatus()
+		}
+		conditions.SetTrue(&sess, &sess.Status.Conditions, spiceboxv1alpha1.SpiceboxSessionConditionReady, "InvocationConfigurationReady")
+		conditions.SetFalse(&sess, &sess.Status.Conditions, spiceboxv1alpha1.SpiceboxSessionConditionProgressing, "InvocationConfigurationReady", "")
+		sess.Status.ObservedGeneration = sess.Generation
+		if equality.Semantic.DeepEqual(*originalStatus, sess.Status) {
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, persistStatus()
 	}
 

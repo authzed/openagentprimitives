@@ -1,0 +1,89 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: sandboxexecutionauthorities.agentprimitives.authzed.com
+spec:
+  group: agentprimitives.authzed.com
+  names:
+    kind: SandboxExecutionAuthority
+    listKind: SandboxExecutionAuthorityList
+    plural: sandboxexecutionauthorities
+    singular: sandboxexecutionauthority
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SandboxExecutionAuthority is opt-in installation execution authority. Any spec
+          generation change fences existing attempts, including disable/enable cycles
+          which occur entirely between controller observations. Deletion denies grants.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              enabled:
+                type: boolean
+              installationID:
+                type: string
+              signingSecretName:
+                description: SigningSecretName pins the trusted issuer credential
+                  into the durable epoch.
+                type: string
+              transportSecretName:
+                description: TransportSecretName names a trusted bridge credential
+                  Secret in this namespace.
+                type: string
+            required:
+            - enabled
+            - installationID
+            - signingSecretName
+            - transportSecretName
+            type: object
+          status:
+            properties:
+              authorityGeneration:
+                format: int64
+                type: integer
+              credentialDigest:
+                type: string
+              credentialUID:
+                type: string
+              credentialVersion:
+                type: string
+              enabled:
+                type: boolean
+              observedGeneration:
+                format: int64
+                type: integer
+              signingCredentialUID:
+                type: string
+              signingCredentialVersion:
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

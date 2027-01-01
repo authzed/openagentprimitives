@@ -57,6 +57,13 @@ type Kind interface {
 	NewRuntime(deps Deps) (Runtime, error)
 }
 
+// ResourceAccountingKind is optional static metadata for install-time node
+// capacity fitting. Kinds without it keep the conservative cluster accounting
+// default. This describes resource ownership, not backend admission or support.
+type ResourceAccountingKind interface {
+	UsesClusterResources() bool
+}
+
 // Runtime holds a backend's clients and performs its lifecycle operations.
 // Constructed once per kind at startup, not per reconcile.
 type Runtime interface {
@@ -136,7 +143,10 @@ func (h Handle) ToStatus() *v1alpha1.SandboxHandle {
 // Status is a backend's state in AP's vocabulary. Kinds map their own
 // conditions onto this; consumers never see backend-native state.
 type Status struct {
-	Phase Phase
+	// Invocation holds provider-confirmed host observations for invocation handles.
+	// nil means the runtime has no invocation observation, never proof of cleanup.
+	Invocation *InvocationObservation
+	Phase      Phase
 	// Reason is a condition reason, surfaced on the SpiceboxSession.
 	Reason string
 	// Message is human-readable and surfaced to the user.
@@ -185,6 +195,9 @@ const (
 type Feature string
 
 const (
+	// FeatureInvocationLifetime requires fresh attempts with hard expiry, native file transfer
+	// and durable revocation. Runtime verbs are checked through optional interfaces.
+	FeatureInvocationLifetime Feature = "invocation-lifetime"
 	// FeatureSharedWorkspace: one workspace shared across a session's bundles.
 	FeatureSharedWorkspace Feature = "shared-workspace"
 	// FeatureConfigMapMounts: SpiceboxClass.spec.mounts.
@@ -206,6 +219,7 @@ const (
 // question belongs as an optional interface instead.
 func ClassValidationFeatures() []Feature {
 	return []Feature{
+		FeatureInvocationLifetime,
 		FeatureSharedWorkspace,
 		FeatureConfigMapMounts,
 		FeatureToolchainOverlay,
@@ -218,6 +232,10 @@ func ClassValidationFeatures() []Feature {
 // nil-safe; a kind that does not need one ignores it. Dependencies flow IN to
 // the kind — the same direction as channelkinds.Deps.
 type Deps struct {
+	// RuntimeFactories supplies trusted startup adapters for external backends.
+	// Kind packages select their own factory; generic consumers never switch on kind.
+	RuntimeFactories map[string]func(Deps) (Runtime, error)
+
 	// Client is the controller-runtime client, for kinds whose backend is a
 	// Kubernetes object. nil for backends outside the cluster.
 	Client client.Client
@@ -315,6 +333,20 @@ type Suspender interface {
 type FileTransferer interface {
 	PutFile(ctx context.Context, h Handle, path string, data []byte) error
 	GetFile(ctx context.Context, h Handle, path string) ([]byte, error)
+}
+
+// FileTransferLimits optionally bounds the []byte working set of a native
+// FileTransferer. Native hydration consults this BEFORE reading an artifact.
+// MaxBufferedFileBytes must be positive and smaller than math.MaxInt64 (one
+// sentinel byte is read to detect oversize). Invalid advertised limits deny
+// hydration; absence preserves the backend's existing behavior. A bounded
+// backend must also enforce the limit in PutFile/GetFile themselves.
+//
+// Adapters for bounded native backends must forward their transport limit.
+// Larger inputs require separate bounded staging chunks; this does not change
+// aggregate quotas or file counts.
+type FileTransferLimits interface {
+	MaxBufferedFileBytes(Handle) int64
 }
 
 // Prewarmer is an optional interface a Runtime may implement when its backend

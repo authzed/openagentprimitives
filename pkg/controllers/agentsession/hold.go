@@ -33,6 +33,7 @@ import (
 
 	lifecyclecore "github.com/authzed/openagentprimitives/pkg/agent/session/lifecycle"
 	spiceboxv1alpha1 "github.com/authzed/openagentprimitives/pkg/apis/v1alpha1"
+	executionauthority "github.com/authzed/openagentprimitives/pkg/controllers/sandboxexecutionauthority"
 	"github.com/authzed/openagentprimitives/pkg/platform/podspec"
 	"github.com/authzed/openagentprimitives/pkg/platform/workspace"
 )
@@ -56,6 +57,7 @@ import (
 // toolOriginRevokeKind (pkg/controllers/mcpserver, pkg/controllers/settings)
 // already use for their own Invalidators.
 const sessionHoldRevokeKind = "session-hold"
+const pendingInvocationContainment = "stop requested; waiting for host-confirmed invocation termination"
 
 // mapSessionHoldToSession re-enqueues the AgentSession a SessionHold names. A
 // pure name projection: spec.sessionRef is 1:1, so no List is needed.
@@ -152,6 +154,19 @@ func (r *Reconciler) releasedHoldFor(ctx context.Context, sess *spiceboxv1alpha1
 // is active, forcing the park); proceed=true means "keep going" (nothing is
 // holding this session, or the hold that was has been released).
 func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.AgentSession) (ctrl.Result, bool, error) {
+	// Fence invocation attempts before snapshot work; released holds remain evidence.
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var evidence spiceboxv1alpha1.SessionHoldList
+	if err := reader.List(ctx, &evidence, client.InNamespace(sess.Namespace)); err != nil {
+		return ctrl.Result{}, false, err
+	}
+	pending, err := executionauthority.FenceSession(ctx, r.Client, reader, sess, evidence.Items)
+	if err != nil {
+		return ctrl.Result{}, false, err
+	}
 	hold, err := r.activeHoldFor(ctx, sess)
 	if err != nil {
 		// Never fail open: a List error must not be read as "nothing is holding
@@ -170,6 +185,12 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 		return ctrl.Result{}, true, nil
 	}
 
+	invocationMessage, err := invocationCleanupContainment(ctx, reader, sess, pending)
+	if err != nil {
+		return ctrl.Result{}, false, err
+	}
+	pending = invocationMessage != ""
+	containment := heldContainment(hold)
 	logger := log.FromContext(ctx)
 
 	// Stamp the observation ONCE. TrippedAt is set-on-first-observation, never
@@ -179,7 +200,6 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 		now := metav1.Now()
 		hold.Status.TrippedAt = &now
 		hold.Status.Phase = spiceboxv1alpha1.SessionHoldPhaseActive
-		hold.Status.Containment = heldContainment(hold)
 		if err := r.Client.Status().Update(ctx, hold); err != nil {
 			logger.Info("SessionHold status stamp failed; will retry",
 				"session", sess.Namespace+"/"+sess.Name, "hold", hold.Name, "err", err.Error())
@@ -203,6 +223,7 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 	// snapshot has landed, or the freeze destroys the thing it exists to keep.
 	// hold.Status.SnapshotHandle is set only on success, so it also doubles as
 	// the guard against launching a second snapshot Job on a later reconcile.
+	snapshotPending := false
 	if hold.Status.SnapshotHandle == "" {
 		done, serr := r.ensureHoldSnapshot(ctx, sess, hold)
 		switch {
@@ -212,12 +233,22 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 			// the one forbidden outcome.
 			logger.Info("hold snapshot failed; parking without workspace evidence",
 				"session", sess.Namespace+"/"+sess.Name, "hold", hold.Name, "err", serr.Error())
-			r.setHoldContainment(ctx, hold, snapshotFailedContainment(serr), logger)
+			containment = snapshotFailedContainment(serr)
 		case !done:
 			// Job still running. Park the phase (containment is already in
 			// force) and come back; do NOT reap yet.
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, false, nil
+			snapshotPending = true
 		}
+	}
+
+	// Publish one complete narrative, including the early snapshot-wait path.
+	// Competing intermediate messages would wake this same hold watch forever.
+	if pending {
+		containment += "; " + invocationMessage
+	}
+	r.setHoldContainment(ctx, hold, containment, logger)
+	if snapshotPending {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, false, nil
 	}
 
 	// Project the Held phase through the lifecycle machine, exactly as the
@@ -249,6 +280,9 @@ func (r *Reconciler) reconcileHold(ctx context.Context, sess *spiceboxv1alpha1.A
 		return ctrl.Result{}, false, err // already logged inside reapSessionPods; retry
 	}
 
+	if pending {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, false, nil
+	}
 	return ctrl.Result{}, false, nil
 }
 
@@ -398,4 +432,32 @@ func (r *Reconciler) ensureHoldSnapshot(ctx context.Context, sess *spiceboxv1alp
 		return false, fmt.Errorf("ensureHoldSnapshot: record SnapshotHandle: %w", err)
 	}
 	return true, nil
+}
+
+// Physical termination and storage destruction are independent observations.
+// A held session must keep cleanup uncertainty visible after the VM has stopped.
+func invocationCleanupContainment(ctx context.Context, reader client.Reader, sess *spiceboxv1alpha1.AgentSession, terminationPending bool) (string, error) {
+	var calls spiceboxv1alpha1.ToolCallList
+	if err := reader.List(ctx, &calls, client.InNamespace(sess.Namespace)); err != nil {
+		return "", err
+	}
+	cleanupPending, uncertain := false, false
+	for _, tc := range calls.Items {
+		e := tc.Status.Execution
+		if e == nil || e.OwnerUID != sess.UID || e.CleanupCompletedAt != nil {
+			continue
+		}
+		cleanupPending = true
+		uncertain = uncertain || e.CleanupState == "uncertain"
+	}
+	message := ""
+	if terminationPending {
+		message = pendingInvocationContainment
+	} else if cleanupPending {
+		message = "host-confirmed invocation termination; waiting for cleanup"
+	}
+	if uncertain {
+		message += "; invocation cleanup uncertain; backend admissions remain closed"
+	}
+	return message, nil
 }

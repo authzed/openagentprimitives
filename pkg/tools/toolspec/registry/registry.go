@@ -24,7 +24,7 @@ var ErrNotFound = errors.New("toolkit not found")
 // Registry resolves toolkit references.
 type Registry struct {
 	builtins map[key]*toolkit.Toolkit
-	cli      client.Client
+	cli      client.Reader
 }
 
 type key struct{ Name, Revision string }
@@ -32,7 +32,7 @@ type key struct{ Name, Revision string }
 // NewWithBuiltins constructs a registry seeded with compile-time built-ins.
 // cli may be nil for unit tests that exercise built-ins only; production
 // callers must supply a client.
-func NewWithBuiltins(cli client.Client) (*Registry, error) {
+func NewWithBuiltins(cli client.Reader) (*Registry, error) {
 	r := &Registry{
 		builtins: map[key]*toolkit.Toolkit{},
 		cli:      cli,
