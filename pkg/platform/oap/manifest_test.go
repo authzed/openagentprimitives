@@ -114,10 +114,10 @@ func TestManifestValidate_Errors(t *testing.T) {
 		yaml string
 		want string
 	}{
-		{"missing format version: error", "agent:\n  name: a\n  version: \"1\"\n", "oapFormatVersion is required"},
-		{"future major: upgrade oap", "oapFormatVersion: \"2\"\nagent:\n  name: a\n  version: \"1\"\n", "newer than this oap supports"},
-		{"non-integer major: error", "oapFormatVersion: \"x\"\nagent:\n  name: a\n  version: \"1\"\n", "major must be an integer"},
-		{"missing agent.name: error", "oapFormatVersion: \"1\"\nagent:\n  version: \"1\"\n", "agent.name is required"},
+		{"missing format version: error", "agent:\n  name: a\n  version: \"1.0.0\"\n", "oapFormatVersion is required"},
+		{"future major: upgrade oap", "oapFormatVersion: \"2\"\nagent:\n  name: a\n  version: \"1.0.0\"\n", "newer than this oap supports"},
+		{"non-integer major: error", "oapFormatVersion: \"x\"\nagent:\n  name: a\n  version: \"1.0.0\"\n", "major must be an integer"},
+		{"missing agent.name: error", "oapFormatVersion: \"1\"\nagent:\n  version: \"1.0.0\"\n", "agent.name is required"},
 		{"missing agent.version: error", "oapFormatVersion: \"1\"\nagent:\n  name: a\n", "agent.version is required"},
 	}
 	for _, tc := range cases {
@@ -197,5 +197,46 @@ func TestValidateRejectsIncompleteImageBuild(t *testing.T) {
 			require.NoError(t, err)
 			assert.Error(t, m.Validate())
 		})
+	}
+}
+
+func TestManifestValidate_AgentVersionMustBeSemver(t *testing.T) {
+	cases := []struct {
+		name    string
+		version string
+		wantErr bool
+	}{
+		{name: "plain semver: valid", version: "1.2.0"},
+		{name: "leading v: valid, as the semver library accepts it", version: "v1.2.0"},
+		{name: "prerelease and build metadata: valid", version: "2.0.0-rc.1+build.5"},
+		{name: "a word: refused, it cannot be ordered", version: "latest", wantErr: true},
+		{name: "four parts: refused", version: "1.2.3.4", wantErr: true},
+		{name: "major only: refused, not a full semantic version", version: "1", wantErr: true},
+		{name: "major.minor only: refused", version: "1.2", wantErr: true},
+		{name: "double v: refused", version: "vv1.2.0", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "demo-agent", Version: tc.version}}
+			err := m.Validate()
+			if !tc.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "agent.version")
+			assert.Contains(t, err.Error(), "semantic version")
+		})
+	}
+}
+
+func TestDisplayVersion(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{name: "bare semver: v added", in: "1.2.0", want: "v1.2.0"},
+		{name: "already v-prefixed: not doubled", in: "v2.0.0", want: "v2.0.0"},
+		{name: "empty: stays empty", in: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, DisplayVersion(tc.in)) })
 	}
 }

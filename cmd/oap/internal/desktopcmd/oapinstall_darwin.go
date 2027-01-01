@@ -220,7 +220,26 @@ func installOapBundle(ctx context.Context, kb *kube.Bundle, out io.Writer, oapBy
 			return nil, fmt.Errorf("digest .oap: %w", err)
 		}
 	}
-	workflow := newDesktopOapWorkflow(ctx, kb, out, b, namespace, opts)
+	dp, err := planDesktopBundle(ctx, kb, out, b, namespace, opts, dialogAdoptDecision(b.Manifest.Agent.Name))
+	if err != nil {
+		return nil, err
+	}
+	return executeDesktopPlan(ctx, dp)
+}
+
+// desktopPlan is a desktop install worked out without changing the cluster:
+// the workflow and the plan it made, which only that workflow can execute.
+type desktopPlan struct {
+	workflow *install.Workflow
+	plan     *install.GraphPlan
+	out      io.Writer
+}
+
+// planDesktopBundle plans b non-interactively (question defaults and capacity
+// suggestions taken, adoption decided by adopt). A required question with no
+// default is errNeedsConfig. Nothing on the cluster changes.
+func planDesktopBundle(ctx context.Context, kb *kube.Bundle, out io.Writer, b *oap.Bundle, namespace string, source install.InstallOpts, adopt adoptHook) (*desktopPlan, error) {
+	workflow := newDesktopOapWorkflow(ctx, kb, out, b, namespace, source, adopt)
 	plan, err := workflow.Plan(ctx, b, install.GraphAnswers{Interactive: false})
 	if err != nil {
 		var missing *install.MissingAnswersError
@@ -229,7 +248,13 @@ func installOapBundle(ctx context.Context, kb *kube.Bundle, out io.Writer, oapBy
 		}
 		return nil, err
 	}
-	graphResult, err := workflow.Execute(ctx, plan)
+	return &desktopPlan{workflow: workflow, plan: plan, out: out}, nil
+}
+
+// executeDesktopPlan applies dp exactly as planned.
+func executeDesktopPlan(ctx context.Context, dp *desktopPlan) (*install.Result, error) {
+	workflow, out := dp.workflow, dp.out
+	graphResult, err := workflow.Execute(ctx, dp.plan)
 	if err != nil {
 		// Workflow errors already carry the install and logical agent path.
 		// Returned as-is so the caller
@@ -353,7 +378,26 @@ var (
 		return installOapBundle(s.ctx, kb, s.logWriter(), data, demoChatNamespace, src)
 	}
 	installStatus = (*desktopState).setStatus
+	// executeLinkPlan runs an install plan the user approved from a link.
+	executeLinkPlan = func(s *desktopState, dp *desktopPlan) (*install.Result, error) {
+		return executeDesktopPlan(s.ctx, dp)
+	}
 )
+
+// runningClusterBundle is the client for the running cluster, or
+// errClusterNotRunning. Every path that reads or changes the cluster on the
+// user's behalf goes through it, and through the clusterBundle seam.
+func (s *desktopState) runningClusterBundle() (*kube.Bundle, error) {
+	dg := s.runningCluster()
+	if dg == nil {
+		return nil, errClusterNotRunning
+	}
+	kb, err := clusterBundle(dg)
+	if err != nil {
+		return nil, fmt.Errorf("could not connect to the local cluster: %w", err)
+	}
+	return kb, nil
+}
 
 // runningCluster returns the cluster's client config while the cluster is
 // running, and nil otherwise. s.dg is set once and never cleared, so it alone
@@ -383,17 +427,29 @@ func (s *desktopState) runningCluster() *apcmd.Globals {
 // DURING the install makes it fail against the downed VM; the menu bar is
 // then left to the stop, never set back to Running.
 func (s *desktopState) installApproved(data []byte, label, name string, src bundleSource) {
+	s.runApprovedInstall(label, name, func(kb *kube.Bundle) (*install.Result, error) {
+		return installBundle(s, kb, data, src)
+	})
+}
+
+// installPlanned executes a plan the user approved from an install link:
+// the plan its approval dialog summarized, with the same running checks as
+// installApproved.
+func (s *desktopState) installPlanned(dp *desktopPlan, label, name string) {
+	s.runApprovedInstall(label, name, func(*kube.Bundle) (*install.Result, error) {
+		return executeLinkPlan(s, dp)
+	})
+}
+
+// runApprovedInstall is the shared half of installApproved and
+// installPlanned: check the cluster runs, show progress, run, report.
+func (s *desktopState) runApprovedInstall(label, name string, run func(*kube.Bundle) (*install.Result, error)) {
 	// Fail before the progress window opens: an install that cannot start
 	// should not flash a window up first.
-	dg := s.runningCluster()
-	if dg == nil {
-		s.logf("install agent: %s refused, the cluster isn't running", label)
-		s.reportInstallOutcome(name, label, nil, errClusterNotRunning)
-		return
-	}
-	kb, err := clusterBundle(dg)
+	kb, err := s.runningClusterBundle()
 	if err != nil {
-		s.reportInstallOutcome(name, label, nil, fmt.Errorf("could not connect to the local cluster: %w", err))
+		s.logf("install agent: %s refused: %v", label, err)
+		s.reportInstallOutcome(name, label, nil, err)
 		return
 	}
 
@@ -403,7 +459,7 @@ func (s *desktopState) installApproved(data []byte, label, name string, src bund
 		}
 		installStatus(s, menubaricons.StateSetup, "Installing agent…", "OAP Desktop — installing agent…")
 		defer s.restoreRunningStatus()
-		return installBundle(s, kb, data, src)
+		return run(kb)
 	})
 }
 

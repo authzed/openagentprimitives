@@ -30,7 +30,7 @@ spec:
   repoURL: https://github.com/fakeorg/playbooks
 `
 	b := &Bundle{
-		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "a", Version: "1"}},
+		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "a", Version: "1.0.0"}},
 		Manifests: []byte(manifests),
 	}
 
@@ -44,7 +44,7 @@ spec:
 
 func TestBundle_SkillClones_NoneWhenNoSkillSource(t *testing.T) {
 	b := &Bundle{
-		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "a", Version: "1"}},
+		Manifest:  &Manifest{OapFormatVersion: "1", Agent: Agent{Name: "a", Version: "1.0.0"}},
 		Manifests: []byte("apiVersion: agentprimitives.authzed.com/v1alpha1\nkind: AgentClass\nmetadata:\n  name: a\n"),
 	}
 	clones, err := b.SkillClones()
