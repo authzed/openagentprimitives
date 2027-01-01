@@ -81,6 +81,11 @@ of agents can't fan out without limit. A subagent is still just an [AgentSession
 budgeted, audited, and torn down when done — the parent doesn't get to escape those rules by going through a
 child.
 
+A class's session cap (`spec.maxConcurrentSessions`) is not one of those bounds. It limits sessions started
+directly; a delegated child rides on its parent's place and is neither counted against the specialist's cap nor
+held back by it. With label selection, that applies to every class a selector can reach, so a capped specialist
+can run more sessions than its cap when other agents delegate to it.
+
 ## Delegating from a scheduled goal
 
 A [group goal's](/docs/oap-goals) scheduled run can delegate too, without anyone watching. The managers'
