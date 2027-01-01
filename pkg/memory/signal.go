@@ -1,9 +1,25 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
+
+type appendedEntryKey struct{}
+
+// AppendedEntry identifies the durable append behind a local framework signal.
+// It is available only in the appending process, independently of signal payloads.
+type AppendedEntry struct {
+	Scope Scope
+	Kind  string
+	ID    string
+}
+
+func EntryBehindAppend(ctx context.Context) (AppendedEntry, bool) {
+	entry, ok := ctx.Value(appendedEntryKey{}).(AppendedEntry)
+	return entry, ok
+}
 
 // SignalKind is a free-form, namespaced signal identifier owned by some Kind's
 // package (convention: "<owning-kind>/<event>"). Deliberately not an enum, so a

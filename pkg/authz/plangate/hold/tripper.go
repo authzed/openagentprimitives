@@ -173,9 +173,13 @@ func activePhaseIndex(records []plangateaudit.Content) int {
 // memory.Local.SendSignal), so it is wrapped in a system approval here, the
 // same way kg_ingestion's and lifecycle's OnSignal do, before reaching
 // plangateaudit.List's Query.
-func loadPlanGateRecords(ctx context.Context, mem memory.Memory, scope memory.Scope) ([]plangateaudit.Content, error) {
+func loadPlanGateRecords(ctx context.Context, mem memory.Memory, scope memory.Scope, evidence *tripEvidence) ([]plangateaudit.Content, error) {
 	ctx = memory.WithSystemApproval(ctx, "operator:plangate-denial-streak")
-	return plangateaudit.List(ctx, mem, scope)
+	rows, complete, err := plangateaudit.ListObserved(ctx, mem, scope, evidence.observe(scope))
+	if !complete {
+		evidence.Incomplete = true
+	}
+	return rows, err
 }
 
 // OnSignal reacts to a plan_gate_audit append by recomputing the denial
@@ -231,11 +235,12 @@ func (d *DenialStreak) OnSignal(ctx context.Context, sig memory.Signal) error {
 	}
 
 	rootScope := memory.Scope{Kind: sig.Scope.Kind, ID: root.Namespace + "/" + root.Name}
+	evidence := newTripEvidence(ctx, sig.Scope, d.deps.Threshold)
 
 	if len(closure) == 0 && root.Namespace == ns && root.Name == sessionName {
 		// The common case: sess is its own root and has no labelled
 		// descendants. Take the pre-existing single-scope path unchanged.
-		records, err := loadPlanGateRecords(ctx, d.deps.Mem, sig.Scope)
+		records, err := loadPlanGateRecords(ctx, d.deps.Mem, sig.Scope, evidence)
 		if err != nil {
 			return fmt.Errorf("denial-streak: load plangate_audit for %s: %w", sig.Scope.ID, err)
 		}
@@ -243,7 +248,7 @@ func (d *DenialStreak) OnSignal(ctx context.Context, sig memory.Signal) error {
 		if !d.shouldTrip(streak) {
 			return nil
 		}
-		return d.trip(ctx, sig.Scope, streak, records, 1)
+		return d.tripWithEvidence(ctx, sig.Scope, streak, records, 1, evidence)
 	}
 
 	// Delegation is in play: read every member's own plan_gate_audit log — the
@@ -259,7 +264,7 @@ func (d *DenialStreak) OnSignal(ctx context.Context, sig memory.Signal) error {
 
 	var all []plangateaudit.Content
 	for _, s := range scopes {
-		records, err := loadPlanGateRecords(ctx, d.deps.Mem, s)
+		records, err := loadPlanGateRecords(ctx, d.deps.Mem, s, evidence)
 		if err != nil {
 			return fmt.Errorf("denial-streak: load plangate_audit for %s: %w", s.ID, err)
 		}
@@ -271,7 +276,7 @@ func (d *DenialStreak) OnSignal(ctx context.Context, sig memory.Signal) error {
 	if !d.shouldTrip(streak) {
 		return nil
 	}
-	return d.trip(ctx, rootScope, streak, all, len(scopes))
+	return d.tripWithEvidence(ctx, rootScope, streak, all, len(scopes), evidence)
 }
 
 // trip creates the SessionHold that freezes scope's session.
@@ -298,6 +303,10 @@ func (d *DenialStreak) OnSignal(ctx context.Context, sig memory.Signal) error {
 // deliberate — it tells whoever is triaging the freeze how many sessions
 // the cascade is about to freeze, which is the number they need.
 func (d *DenialStreak) trip(ctx context.Context, scope memory.Scope, streak int, records []plangateaudit.Content, closureSize int) error {
+	return d.tripWithEvidence(ctx, scope, streak, records, closureSize, nil)
+}
+
+func (d *DenialStreak) tripWithEvidence(ctx context.Context, scope memory.Scope, streak int, records []plangateaudit.Content, closureSize int, evidence *tripEvidence) error {
 	ns, sessionName, ok := strings.Cut(scope.ID, "/")
 	if !ok || ns == "" || sessionName == "" {
 		return fmt.Errorf("denial-streak: session scope id %q is not <namespace>/<name>", scope.ID)
@@ -381,6 +390,9 @@ func (d *DenialStreak) trip(ctx context.Context, scope memory.Scope, streak int,
 			Reason:     reason,
 			Source:     "tripper/" + d.Name(),
 		},
+	}
+	if evidence != nil {
+		evidence.stamp(h, streak, closureSize)
 	}
 
 	if err := d.deps.Client.Create(ctx, h); err != nil {

@@ -77,22 +77,36 @@ func List[C any](
 	k memory.Kind,
 	label string,
 ) ([]C, error) {
+	out, _, err := ListObserved[C](ctx, m, scope, k, label, nil)
+	return out, err
+}
+
+// ListObserved keeps the normal read semantics and reports whether any rows
+// were omitted. observe sees each successfully decoded row in query order.
+func ListObserved[C any](ctx context.Context, m memory.Memory, scope memory.Scope, k memory.Kind,
+	label string, observe func(memory.Entry, C),
+) ([]C, bool, error) {
 	res, err := m.Query(ctx, memory.Query{
 		Scope:   scope,
 		Kinds:   []string{k.Name()},
 		OrderBy: memory.OrderBy{Field: "createdAt"}, // oldest-first; backends iterate maps in random order otherwise
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, false, fmt.Errorf("%s: %w", label, err)
 	}
+	complete := !res.Partial && !res.Truncated
 	out := make([]C, 0, len(res.Entries))
 	for _, e := range res.Entries {
 		var c C
 		if err := json.Unmarshal(e.Content, &c); err != nil {
 			undecodable.Skipped(label, scope, e, err)
+			complete = false
 			continue
 		}
 		out = append(out, c)
+		if observe != nil {
+			observe(e, c)
+		}
 	}
-	return out, nil
+	return out, complete, nil
 }

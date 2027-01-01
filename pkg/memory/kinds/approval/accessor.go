@@ -105,6 +105,66 @@ func hasTag(tags []string, want string) bool {
 	return false
 }
 
+// CallEvidence contains only the presence of a linked request and the
+// disposition of a linked outcome. No cross-log timing is implied.
+type CallEvidence struct {
+	Request string `json:"request"`
+	Outcome string `json:"outcome"`
+}
+
+// EvidenceByToolCall uses the same session-scoped link as ByToolCall, while
+// retaining ambiguity and incomplete reads instead of picking the last row.
+func EvidenceByToolCall(ctx context.Context, m memory.Memory, scope memory.Scope, useID string) (CallEvidence, error) {
+	res, err := m.Query(ctx, memory.Query{
+		Scope: scope, Kinds: []string{KindName},
+		LinkedTo:        []memory.LinkFilter{{Relation: "for_tool_call", ID: useID}},
+		OmitContentKeys: []string{"approver", "reason", "details", "resources"},
+	})
+	if err != nil {
+		return CallEvidence{}, err
+	}
+	unknown := CallEvidence{Request: "unknown", Outcome: "unknown"}
+	if res.Partial || res.Truncated {
+		return unknown, nil
+	}
+	evidence := CallEvidence{Request: "no_record", Outcome: "no_record"}
+	requests, outcomes := 0, 0
+	for _, entry := range res.Entries {
+		linked := false
+		for _, link := range entry.Links {
+			if link.Relation == "for_tool_call" && link.ID == useID {
+				linked = true
+			}
+		}
+		if !linked || entry.Scope != scope || entry.Kind != KindName {
+			return unknown, nil
+		}
+		request, outcome := hasTag(entry.Tags, "kind:request"), hasTag(entry.Tags, "kind:outcome")
+		switch {
+		case request && !outcome:
+			requests++
+			var record *Request
+			if requests == 1 && json.Unmarshal(entry.Content, &record) == nil && record != nil {
+				evidence.Request = "recorded"
+			} else {
+				evidence.Request = "unknown"
+			}
+		case outcome && !request:
+			outcomes++
+			var record Outcome
+			if outcomes == 1 && json.Unmarshal(entry.Content, &record) == nil &&
+				(record.Decision == "approved" || record.Decision == "denied") {
+				evidence.Outcome = record.Decision
+			} else {
+				evidence.Outcome = "unknown"
+			}
+		default:
+			return unknown, nil
+		}
+	}
+	return evidence, nil
+}
+
 // RequestByID returns the request entry tagged request:<requestID>, or
 // (nil, nil) when no such entry exists (requests recorded before payload
 // persistence, or an unknown id). Only a query/decode failure is an error.
