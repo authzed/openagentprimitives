@@ -10,7 +10,7 @@
 // apiserver, NATS, the browser).
 //
 // Only TestFullOAuthAndMCPFlow drives the full browser-grade OAuth dance
-// (DCR -> authorize -> consent -> token). The other three mint directly
+// (DCR -> authorize -> consent -> token). The other tests mint directly
 // through the same production Minter the token endpoint calls — the claim
 // under test in each of them is about SpiceDB-backed authorization at tool-call
 // time, not the OAuth wire protocol, which TestFullOAuthAndMCPFlow already
@@ -86,7 +86,7 @@ type mcpFixture struct {
 	baseURL string
 }
 
-// newMCPFixture stands up everything TestFullOAuthAndMCPFlow and its three
+// newMCPFixture stands up everything TestFullOAuthAndMCPFlow and its
 // siblings need: testspicedb + spicedb.NewClient -> schema, inmem memory +
 // httpsrv on httptest (webd read-only token registered), a fake K8s client
 // seeded with AgentSession demo-session (class demo-agent) in ns demo-ns plus
@@ -333,7 +333,7 @@ var (
 // TestFullOAuthAndMCPFlow drives the complete browser-grade OAuth dance —
 // protected-resource metadata, DCR, authorize, consent, token exchange — and
 // then proves the minted bearer actually works against the real /mcp surface:
-// exactly the six read tools are advertised, list_sessions sees demo-session,
+// exactly the registered read tools are advertised, list_sessions sees demo-session,
 // and get_transcript returns the fixture's own turn text (asserted on the
 // TOOL RESULT, never on a reply).
 func TestFullOAuthAndMCPFlow(t *testing.T) {
@@ -431,7 +431,7 @@ func TestFullOAuthAndMCPFlow(t *testing.T) {
 	assert.Equal(t, "role:read classes:"+fixtureSessionNamespace+"/"+fixtureClassName, tok.Scope)
 	require.NotEmpty(t, tok.AccessToken)
 
-	// 6/8. tools/list has exactly the six read tools (no write/send tool
+	// 6/8. tools/list has exactly the expected read tools (no write/send tool
 	// exists in Phase 1).
 	probeClient := &probe.Client{HTTP: &http.Client{}, URL: f.baseURL + "/mcp"}
 	toolList, err := probeClient.ListTools(ctx, "Authorization", "Bearer "+tok.AccessToken)
@@ -441,7 +441,7 @@ func TestFullOAuthAndMCPFlow(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	assert.ElementsMatch(t,
-		[]string{"list_sessions", "get_session", "get_transcript", "search_memory", "list_artifacts", "get_artifact"},
+		[]string{"list_notifications", "list_sessions", "get_session", "get_transcript", "search_memory", "list_artifacts", "get_artifact"},
 		names)
 
 	// 6. list_sessions contains demo-session.
@@ -655,4 +655,28 @@ func TestSessionIdentityIsPerRequest(t *testing.T) {
 	// bearer middleware itself only ever answers 401 or 429, and the stranger's
 	// token is valid, so no other layer produces this status.
 	assert.Contains(t, err.Error(), http.StatusText(http.StatusForbidden), "refused by the SDK's session binding")
+}
+
+// A session reader only gets the notice while the verified account is
+// unambiguously linked. Reuse the same bearer across grant and withdrawal.
+func TestNotificationRecipientChanges(t *testing.T) {
+	f := newMCPFixture(t)
+	ctx := t.Context()
+	s := noticeSession("event")
+	require.NoError(t, f.k8s.Create(ctx, s))
+	require.NoError(t, f.spdb.TouchSessionOwner(ctx, s.Namespace, s.Name, f.owner))
+	token := f.mint(t, accesstoken.RoleRead, []string{"team/worker"}, false)
+	list := func() []Notification {
+		t.Helper()
+		result := f.callTool(t, token.Value, "list_notifications", ListNotificationsIn{Agent: "worker"})
+		require.False(t, result.IsError, "%+v", result)
+		var out ListNotificationsOut
+		require.NoError(t, json.Unmarshal([]byte(result.Content[0].Text), &out))
+		return out.Notifications
+	}
+	require.Empty(t, list())
+	require.NoError(t, f.spdb.TouchSoleIdentity(ctx, "github_user", "42", f.owner))
+	require.Len(t, list(), 1)
+	require.NoError(t, f.spdb.DeleteSoleIdentity(ctx, "github_user", "42"))
+	require.Empty(t, list())
 }
