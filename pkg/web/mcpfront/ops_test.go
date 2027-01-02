@@ -36,7 +36,10 @@ import (
 // test can script per-call, plus a record of every call it received — the
 // "pin the exact permission names" assertions read opCalls/mirrorCalls back.
 type scriptedAuthz struct {
-	mu sync.Mutex
+	subjects       []string
+	subjectQueries []string
+	subjectErr     error
+	mu             sync.Mutex
 
 	opCalls        []spicedb.AccessTokenCheck
 	opDecision     func(chk spicedb.AccessTokenCheck) (spicedb.AccessTokenDecision, error)
@@ -47,6 +50,13 @@ type scriptedAuthz struct {
 	// snapshotReads counts calls made with fullyConsistent=false. Every check
 	// an op makes is a gate, so this must stay zero.
 	snapshotReads int
+}
+
+func (s *scriptedAuthz) LookupSubjects(_ context.Context, ref string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.subjectQueries = append(s.subjectQueries, ref)
+	return s.subjects, s.subjectErr
 }
 
 func newScriptedAuthz() *scriptedAuthz {
@@ -551,6 +561,14 @@ func TestRoleMatrixOnTools(t *testing.T) {
 				return err
 			},
 			wantOp: permReadTranscript,
+		},
+		{
+			tool: "list_notifications",
+			run: func(t *testing.T, d *fakeOpsDeps) error {
+				_, err := opListNotifications(ctx, d, act, ListNotificationsIn{})
+				return err
+			},
+			wantMirror: permReadTranscript,
 		},
 		{
 			tool: "list_sessions",

@@ -53,6 +53,8 @@ type Deps interface {
 // trivial to construct in tests — the same shape as mint.go's GrantWriter.
 // Satisfied by *spicedb.Client; see the compile-time guard below.
 type AccessTokenAuthz interface {
+	// LookupSubjects resolves the sole linked account for a notification.
+	LookupSubjects(ctx context.Context, subjectRef string) ([]string, error)
 	CheckAccessTokenOp(ctx context.Context, chk spicedb.AccessTokenCheck, fullyConsistent bool) (spicedb.AccessTokenDecision, error)
 	CheckAccessTokenMirror(ctx context.Context, tokenID string, owner identity.CanonicalUserID, permission string, fullyConsistent bool) (bool, error)
 	FilterAccessTokenCoveredClasses(ctx context.Context, tokenID string, classIDs []string, fullyConsistent bool) (map[string]bool, error)

@@ -95,7 +95,7 @@ var errSessionNotAccessible = errors.New("session not found or not accessible")
 // ListSessionsIn / SessionSummary / ListSessionsOut, GetSessionIn/Out,
 // GetTranscriptIn/TranscriptEntry/Out, SearchMemoryIn/SearchHit/Out,
 // ListArtifactsIn/ArtifactSummary/Out and GetArtifactIn/Out are the shared
-// typed contract the six /mcp tools expose — also the contract the Phase-2
+// typed contract the /mcp tools expose — also the contract the Phase-2
 // CLI backend imports directly (see task-10-brief.md), so field names and
 // JSON tags here are the wire format, not an implementation detail.
 // Phase-1 narrowing, recorded: the spec's time-range filtering (e.g.
@@ -315,7 +315,7 @@ type coveredSessionRow struct {
 	Class string // ns/class
 }
 
-// coveredSessions is the shared derivation behind list_sessions and
+// coveredSessions is the shared derivation behind list_notifications, list_sessions and
 // search_memory's no-explicit-session branch: gate on the token's role
 // mirror for mirrorPerm (leg 1 ALONE — cheaper than a full CheckAccessTokenOp
 // per candidate), then join the owner's readable sessions against the K8s

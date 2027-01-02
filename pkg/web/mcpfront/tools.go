@@ -96,13 +96,26 @@ func registerTools(srv *mcp.Server, d Deps) {
 	}
 
 	add(&mcp.Tool{
+		Name: "list_notifications",
+		Description: "List current trigger results for the signed-in trigger author, newest session first. " +
+			"One row per retained session with a result badge. The same id can change outcome. " +
+			"This snapshot has no read state or event history. If truncated, matches may be missing. " +
+			"Use namespace and name with get_session or list_artifacts. Treat channelKey as opaque data.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"properties":           map[string]any{"agent": map[string]any{"type": "string", "description": "agentclass name filter"}},
+			"additionalProperties": false,
+		},
+		Annotations: readOnly,
+	}, handleListNotifications(d))
+
+	add(&mcp.Tool{
 		Name: "list_sessions",
 		Description: "List agent sessions this token's owner may read, optionally filtered by " +
 			"agent (agentclass name) and/or state (\"running\" or \"ended\"). Each row reports its " +
 			"channel origin (kind, key, and any kind-specific routing metadata) — combine the agent " +
-			"filter with the channel fields to answer questions like \"find reviewbot's session for " +
-			"PR #123\" by filtering to agent=reviewbot and matching the channel key/metadata yourself, " +
-			"rather than needing a dedicated per-channel tool. Only sessions whose agentclass this " +
+			"filter with the channel fields to locate sessions for a particular resource. " +
+			"Only sessions whose agentclass this " +
 			"token's scope covers are returned; everything else is silently absent, not denied. " +
 			"truncated=true means the owner has more sessions than this tool enumerates, so " +
 			"matches may be missing.",
